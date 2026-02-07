@@ -5,7 +5,7 @@
 > **Jupyter**: Import/export bridge only (80% practical fidelity)
 > **v1.0 Scope**: Core (P1) → Editor+LSP (P2) → SQL (P3) → AI (P4)
 > **Platforms**: macOS only (Phase 1-3)
-> **Distribution**: Requires Python, install via cargo/brew/releases
+> **Distribution**: Requires Node + Python, install via npm/brew/releases
 
 ---
 
@@ -18,9 +18,9 @@
 
 ### What We Changed
 - **Runtime**: Custom `turbobook-runtime` + JSON IPC (not Jupyter wire protocol)
-- **Tabular data**: Arrow by default (not pandas) - faster, zero-copy slicing
-- **Data handoff**: Python writes Arrow files, Rust reads directly (no IPC serialization)
-- **Display**: Rust-side virtual scroll for large outputs (no truncation, no limits)
+- **Tabular data**: Text-first output (e.g. `tabulate` when available) in Phase 1
+- **Data handoff**: All outputs are length-prefixed JSON messages (no Arrow/file refs in v1)
+- **Display**: Ink renders cells + outputs in-terminal (Phase 1); richer/virtualized viewers are a later phase
 - **Jupyter compat**: Import/export bridge only, 80% practical fidelity
 - **Concurrency**: One cell + cancellable queue (not parallel)
 - **State**: No cross-session persistence (fresh on open, persist within session)
@@ -31,127 +31,73 @@
 
 ---
 
-## Rust ↔ Python Division of Labor
+## TypeScript (Ink) ↔ Python Division of Labor
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                        RUST (turbobook binary)                  │
+│                   NODE/TS (turbobook CLI, Ink)                  │
 ├─────────────────────────────────────────────────────────────────┤
-│ TUI Layer           │ Render cells, vim motions, widgets       │
-│ Runtime Manager     │ Spawn turbobook-runtime, JSON IPC        │
-│ Execution Queue     │ One cell at a time, Ctrl+C cancellation  │
-│ Arrow Reader        │ Read Arrow files directly (arrow-rs)     │
-│ Output Display      │ Virtual scroll, formatting, slice cache  │
-│ File I/O            │ .tb JSON, .ipynb import/export           │
-│ Code Generation     │ SQL cell → Python code with _tb calls    │
+│ Ink UI              │ Render cells, status bar, REPL/TUI views  │
+│ Keyboard/Vim        │ Key parsing + vim-ish editor state        │
+│ Notebook model      │ Cells, buffers, outputs, .tb read/write   │
+│ Kernel client       │ Spawn Python runtime, JSON IPC, Ctrl+C    │
 └─────────────────────────────────────────────────────────────────┘
-                              │ JSON (control) + Arrow files (data)
+                              │ length-prefixed JSON
                               ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │                 PYTHON (turbobook-runtime)                      │
 ├─────────────────────────────────────────────────────────────────┤
-│ Execution Engine    │ exec() user code, capture stdout/stderr  │
-│ State Management    │ globals dict, fresh per session          │
-│ Arrow Output        │ Write Arrow IPC files, send reference    │
-│ SQL Execution       │ _tb.execute_sql() → pyarrow.Table        │
-│ Input Handling      │ _tb.input(), _tb.select(), _tb.slider()  │
+│ Execution Engine    │ AST-based exec/eval, capture stdout/stderr│
+│ State Management    │ globals dict (persists within session)    │
+│ Output formatting   │ Basic text/plain formatting (Phase 1)     │
+│ User API            │ `_tb` placeholder (Phase 1: minimal)      │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-### Data Flow: Arrow Handoff
+### Data Flow: Execute
 
 ```
-Python executes SQL          Rust displays
+Ink UI sends execute          Python executes
         │                         │
         ▼                         │
-  pyarrow.Table                   │
+  {"type":"execute",              │
+   "id":"<cell_id>",             │
+   "code":"..."}                 ▼
+                              stdout/stderr captured
+                              last expr formatted
         │                         │
         ▼                         │
-  Write to /tmp/tb/*.arrow        │
+  {"type":"stream"|"execute_result"|"error", ...}
         │                         │
         ▼                         │
-  Send reference ─────────────────►  mmap Arrow file
-  {"type": "arrow_ref",           │  with arrow-rs
-   "path": "...",                 │
-   "rows": 5000000}               ▼
-                              Format slices
-                              Virtual scroll
-                              All display in Rust
+Ink UI appends outputs       (single runtime process)
 ```
 
-**Key principle**: Python writes data to Arrow files, Rust reads directly. No data serialization over IPC.
+**Key principle**: Keep IPC small and predictable: Python sends display-ready text in Phase 1.
 
-### Rust Arrow Reader
+### Output Handling (Phase 1)
 
-```rust
-use arrow::ipc::reader::FileReader;
-use arrow::record_batch::RecordBatch;
-use std::fs::File;
+- **Streams**: `stdout` / `stderr` collected and emitted as `stream`
+- **Last expression**: emitted as `execute_result` (`text/plain`)
+- **Exceptions**: emitted as `error` with traceback
 
-pub struct ArrowOutput {
-    path: PathBuf,
-    num_rows: usize,
-    num_cols: usize,
-    schema: Vec<ColumnInfo>,
-    reader: Option<FileReader<File>>,  // Lazy open
-    col_widths: Vec<usize>,            // Cached from sample
-}
-
-impl ArrowOutput {
-    /// Get formatted rows for viewport (zero-copy slice)
-    pub fn get_viewport(&mut self, start: usize, count: usize) -> Vec<String> {
-        let reader = self.ensure_reader();
-        // Read only batches overlapping viewport, format visible rows
-    }
-
-    /// Compute column widths from first 1000 rows (cached)
-    fn compute_col_widths(&mut self) { /* sample-based estimation */ }
-}
-
-pub enum Output {
-    Arrow(ArrowOutput),                    // Tables - Rust reads directly
-    Stream { name: String, text: String }, // stdout/stderr - inline
-    Image { path: PathBuf, mime: String }, // Figures - Rust reads directly
-    Error { ename: String, evalue: String, traceback: Vec<String> },
-    Plain { text: String },                // Simple values
-}
-```
-
-### Virtual Scroll (Rust-side)
+### Large Outputs (future)
 
 ```
-┌─ Output ─────────────────────────────────────────┐
-│ Arrow Table: 5,000,000 rows × 20 cols (1.2 GB)   │
-│ ┌────┬──────────┬────────┬─────────────┐        │
-│ │ id │ name     │ email  │ created_at  │ ...    │
-│ ├────┼──────────┼────────┼─────────────┤        │
-│ │ 1  │ Alice    │ a@...  │ 2025-01-01  │        │ ◄─┐
-│ │ 2  │ Bob      │ b@...  │ 2025-01-02  │        │   │ viewport
-│ │ 3  │ Charlie  │ c@...  │ 2025-01-03  │        │ ◄─┘
-│ └────┴──────────┴────────┴─────────────┘        │
-│ Rows 1-50 of 5,000,000  [j/k scroll] [o pager]  │
-└──────────────────────────────────────────────────┘
+Phase 1 shows outputs inline.
 
-Keybindings in output area:
-- j/k: scroll viewport (Rust reads new slice from Arrow)
-- /: search (Rust-side Arrow compute filtering)
-- o: open in external pager
-- y: yank visible rows
+Later we can add:
+- paging / truncation controls
+- file-backed outputs (e.g. Arrow) + viewport rendering
+- search/yank in output pane
 ```
 
-### File Lifecycle
+### Temp Files / Cache (future)
 
-```
-/tmp/turbobook/{session_id}/
-├── {cell_id}_{var}.arrow     # SQL results (Arrow IPC)
-├── {cell_id}_fig_{n}.png     # Matplotlib figures
-└── ...
+Phase 1 does not rely on temp files for outputs. If we add file-backed outputs later, define:
 
-Cleanup:
-- Cell re-run: delete old files for that cell
-- Session end: rm -rf /tmp/turbobook/{session_id}
-- Manual: :cache clear
-```
+- per-session temp dir (e.g. `/tmp/turbobook/{session_id}/`)
+- cleanup policy (on exit, and on cell re-run)
 
 ### IPC Protocol Spec (v1.0)
 
@@ -164,19 +110,19 @@ Content-Length: 42\r\n
 
 **Startup Handshake**:
 ```json
-// Python → Rust (on startup, before any requests)
-{"type": "ready", "version": "1.0", "pid": 12345}
+// Python → Node/Ink (on startup, before any requests)
+{"type": "ready", "version": "1.0", "pid": 12345, "session_id": "..."}
 ```
 
-**Requests (Rust → Python)**:
+**Requests (Node/Ink → Python)**:
 ```json
 {"id": "abc", "type": "execute", "code": "print('hello')"}
-{"id": "abc", "type": "input_reply", "value": "Alice"}
 {"type": "shutdown"}
-// Interrupt: SIGINT to worker process PID, not a message
 ```
 
-**Responses (Python → Rust)**:
+Interrupt: `SIGINT` to the runtime PID (not a message).
+
+**Responses (Python → Node/Ink)**:
 ```json
 // Status (sent at start and end of execution)
 {"id": "abc", "type": "status", "state": "busy"}
@@ -189,48 +135,25 @@ Content-Length: 42\r\n
 // Results (last expression value, like IPython Out[n])
 {"id": "abc", "type": "execute_result", "data": {"text/plain": "42"}}
 
-// Arrow table reference (Rust reads file directly)
-{"id": "abc", "type": "arrow_ref", "path": "/tmp/tb/abc_events.arrow", "rows": 5000000, "cols": 20, "bytes": 1200000000, "var": "events", "schema": [{"name": "id", "type": "int64"}, {"name": "name", "type": "utf8"}]}
-
-// Image reference (Rust reads file directly)
-{"id": "abc", "type": "image_ref", "path": "/tmp/tb/abc_fig.png", "mime": "image/png", "width": 800, "height": 600}
-
 // Errors (user code exceptions)
 {"id": "abc", "type": "error", "ename": "ValueError", "evalue": "bad input", "traceback": ["line 1", "line 2"]}
 
 // Protocol errors (malformed request, internal bug)
 {"type": "protocol_error", "message": "unknown message type: foo"}
-
-// Input request (widget prompt, keyed by execution id)
-{"id": "abc", "type": "input_request", "prompt": "Name?", "widget": "text"}
-{"id": "abc", "type": "input_request", "prompt": "Choose:", "widget": "select", "options": ["a", "b"]}
 ```
 
 **Interrupt Model**:
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│ Main Runtime Process                                            │
-│   - Reads requests from stdin                                   │
-│   - Writes responses to stdout                                  │
-│   - Spawns worker process for each execute                      │
-│   - Relays input_request/input_reply between worker and Rust    │
-└─────────────────────────────────────────────────────────────────┘
-         │ fork/spawn                    │ SIGINT/SIGKILL
-         ▼                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│ Worker Process                                                  │
-│   - Runs exec(code, globals)                                    │
-│   - Can be killed cleanly without crashing main runtime         │
-│   - Communicates with main via pipe                             │
-└─────────────────────────────────────────────────────────────────┘
+Phase 1: single Python process.
+
+Node sends SIGINT to the runtime PID to interrupt execution.
+
+Future: move execution into a worker subprocess for more robust cancellation.
 ```
 
-**No artificial limits**:
-- Virtual scroll handles any size output
-- User sees current viewport, scrolls to see more
-- Data lives in Arrow files, not IPC messages
-- Disk/RAM usage is user's responsibility
-- Ctrl+C to interrupt if needed
+**Phase 1 limits**:
+- Outputs are text-based and sent after execution completes (captured stdout/stderr)
+- Ctrl+C interrupts via SIGINT
 
 ### Kernel Lifecycle
 
@@ -274,67 +197,37 @@ python -m turbobook_runtime
 
 ```json
 {
-  "turbobook": "1.0",
+  "version": 1,
   "metadata": {
-    "created_at": "2025-12-09T10:00:00Z",
-    "modified_at": "2025-12-09T10:30:00Z",
-    "default_lang": "python",
     "title": "Analysis"
   },
-  "integrations": ["prod", "staging"],
   "cells": [
     {
       "id": "abc123",
       "type": "code",
-      "lang": "python",
-      "source": "import pandas as pd\ndf = pd.read_csv('data.csv')",
-      "sort_key": "a0",
-      "meta": {
-        "exec_count": 1,
-        "exec_ms": 234,
-        "exec_at": "2025-12-09T10:15:00Z",
-        "source_hash": "sha256:...",
-        "collapsed": false
-      },
+      "source": "print('hello')\n1 + 1",
+      "meta": {"collapsed": false, "exec_count": 1, "exec_ms": 12},
       "outputs": [
-        {"type": "stream", "name": "stdout", "text": "Loading data...\n"},
-        {"type": "execute_result", "data": {"text/plain": "DataFrame(100 rows × 5 cols)", "text/html": "<table>..."}}
+        {"type": "stream", "name": "stdout", "text": "hello\n"},
+        {"type": "execute_result", "data": {"text/plain": "2"}}
       ]
     },
     {
       "id": "def456",
-      "type": "sql",
-      "source": "SELECT * FROM users WHERE active = true",
-      "sort_key": "a1",
-      "meta": {
-        "connection": "prod",
-        "into": "users",
-        "exec_ms": 892,
-        "error": null
-      },
-      "outputs": [
-        {"type": "arrow_ref", "file": "outputs/def456_users.arrow",
-         "rows": 5000000, "cols": 5, "var": "users",
-         "summary": "pyarrow.Table: 5,000,000 rows × 5 cols"}
-      ]
-    },
-    {
-      "id": "ghi789",
       "type": "markdown",
-      "source": "# Results\n\nAnalysis of active users.",
-      "sort_key": "a2"
+      "source": "# Notes\n\nSome context.",
+      "meta": {"collapsed": false},
+      "outputs": []
     }
   ]
 }
 ```
 
 **Key fields:**
-- `sort_key`: Base-36 for stable insertion
-- `meta.exec_ms`: Execution timing
-- `meta.source_hash`: Detect changes
-- `meta.connection`: SQL integration reference
-- `meta.into`: Result variable name
-- `meta.error`: Error info if cell failed (null if success)
+- `version`: file format version (currently `1`)
+- `meta.exec_ms`: Execution timing (optional)
+- `meta.exec_count`: Execution counter (optional)
+- `meta.collapsed`: UI hint
 
 **Outputs Schema:**
 ```json
@@ -346,15 +239,6 @@ python -m turbobook_runtime
     // Small results - inline
     {"type": "execute_result", "data": {"text/plain": "42"}},
 
-    // Arrow tables - reference to external file
-    {"type": "arrow_ref", "file": "outputs/cell_abc_users.arrow",
-     "rows": 5000000, "cols": 20, "var": "users",
-     "summary": "pyarrow.Table: 5,000,000 rows × 20 cols"},
-
-    // Images - reference to external file
-    {"type": "image_ref", "file": "outputs/cell_abc_fig0.png",
-     "width": 800, "height": 600},
-
     // Error - inline
     {"type": "error", "ename": "ValueError", "evalue": "...", "traceback": ["..."]}
   ]
@@ -362,22 +246,12 @@ python -m turbobook_runtime
 ```
 
 **Save modes:**
-- `:w` - save without outputs (clean for git)
-- `:w!` - save with outputs → creates `{notebook}_outputs/` directory
-
-**Directory structure with `:w!`:**
-```
-analysis.tb
-analysis_outputs/
-├── cell_abc_users.arrow    # 5M row table
-├── cell_def_fig0.png       # matplotlib figure
-└── ...
-```
+- `:w` - save `.tb` (currently persists cell outputs inline)
 
 **On load:**
 - Check if referenced files exist
 - If missing: show "[output unavailable - re-run cell]"
-- If present: Rust reads Arrow/PNG directly for display
+- If present: render inline outputs stored in the file
 
 ---
 
@@ -419,285 +293,14 @@ TB_CONN_PROD='{"url":"postgresql://analyst:***@prod-db.company.com:5432/main","p
 
 ---
 
-## Python Runtime (`turbobook-runtime`)
+## Python Runtime (`turbobook_runtime`)
 
-```python
-# pip install turbobook-runtime
-# deps: pyarrow, sqlalchemy
+The runtime lives in `./turbobook_runtime/` and is intentionally small:
 
-import sys
-import json
-import os
-import ast
-import traceback
-import itertools
-import multiprocessing as mp
-from io import StringIO
-from contextlib import redirect_stdout, redirect_stderr
-
-class TurbobookRuntime:
-    def __init__(self):
-        self.globals = {'_tb': self}
-        self._engines = {}
-        self._session_id = os.environ.get('TB_SESSION_ID', 'default')
-        self._real_stdout = sys.stdout
-        self._real_stdin = sys.stdin
-        self._worker = None
-        self._worker_pipe = None
-
-    # === Length-prefixed framing ===
-
-    def _read_message(self):
-        """Read length-prefixed JSON: Content-Length: N\\r\\n\\r\\n{json}"""
-        try:
-            header = self._real_stdin.readline()
-            if not header:
-                return None
-            if not header.startswith("Content-Length:"):
-                self._send_protocol_error(f"Expected Content-Length, got: {header[:50]}")
-                return None
-            length = int(header.split(":")[1].strip())
-            self._real_stdin.readline()  # blank line
-            data = self._real_stdin.read(length)
-            return json.loads(data)
-        except json.JSONDecodeError as e:
-            self._send_protocol_error(f"Invalid JSON: {e}")
-            return None
-        except Exception as e:
-            self._send_protocol_error(str(e))
-            return None
-
-    def _send(self, msg: dict):
-        """Write length-prefixed JSON."""
-        data = json.dumps(msg)
-        self._real_stdout.write(f"Content-Length: {len(data)}\r\n\r\n{data}")
-        self._real_stdout.flush()
-
-    def _send_protocol_error(self, message: str):
-        self._send({'type': 'protocol_error', 'message': message})
-
-    # === Main loop ===
-
-    def run(self):
-        self._send({'type': 'ready', 'version': '1.0', 'pid': os.getpid()})
-
-        while True:
-            msg = self._read_message()
-            if msg is None:
-                continue
-            if msg['type'] == 'execute':
-                self._execute_in_worker(msg['id'], msg['code'])
-            elif msg['type'] == 'input_reply':
-                if self._worker_pipe:
-                    self._worker_pipe.send(msg)
-            elif msg['type'] == 'shutdown':
-                break
-
-    # === Worker process for interruptible execution ===
-
-    def _execute_in_worker(self, req_id: str, code: str):
-        """Run in subprocess. Rust sends SIGINT to worker PID for interrupt."""
-        parent_conn, child_conn = mp.Pipe()
-        self._worker_pipe = parent_conn
-
-        worker = mp.Process(
-            target=_worker_main,
-            args=(child_conn, dict(self.globals), self._engines, self._session_id, req_id, code)
-        )
-        worker.start()
-
-        self._send({'id': req_id, 'type': 'status', 'state': 'busy'})
-
-        try:
-            while True:
-                if parent_conn.poll(0.1):
-                    msg = parent_conn.recv()
-                    if msg.get('_internal') == 'done':
-                        self.globals.update(msg.get('globals_update', {}))
-                        break
-                    elif msg.get('_internal') == 'input_request':
-                        # Forward to Rust, wait for reply, send back to worker
-                        self._send(msg['payload'])
-                        # Reply comes via main loop → input_reply → worker_pipe
-                    else:
-                        self._send(msg)  # Forward output to Rust
-
-                if not worker.is_alive():
-                    exit_code = worker.exitcode
-                    if exit_code != 0:
-                        self._send({'id': req_id, 'type': 'error',
-                                   'ename': 'WorkerCrash',
-                                   'evalue': f'Worker exited with code {exit_code}',
-                                   'traceback': []})
-                    break
-        finally:
-            worker.join(timeout=1)
-            if worker.is_alive():
-                worker.kill()
-            self._send({'id': req_id, 'type': 'status', 'state': 'idle'})
-            self._worker_pipe = None
-
-    # === SQL with streaming Arrow write ===
-
-    def sql(self, query: str, connection: str, into: str = 'result') -> "pyarrow.Table":
-        """Execute SQL, stream to Arrow file, return Table."""
-        import pyarrow as pa
-        from pyarrow import ipc
-        from sqlalchemy import text
-
-        engine = self._get_engine(connection)
-        # Include cell_id to avoid overwrites across cells
-        cell_id = os.environ.get('TB_CELL_ID', req_id[:8])
-        path = f"/tmp/turbobook/{self._session_id}/{cell_id}_{into}.arrow"
-        os.makedirs(os.path.dirname(path), exist_ok=True, mode=0o700)
-
-        with engine.connect() as conn:
-            result = conn.execution_options(stream_results=True).execute(text(query))
-            columns = list(result.keys())
-
-            # Stream rows in batches, write to Arrow incrementally
-            batch_size = 10000
-            first_batch = list(itertools.islice(result, batch_size))
-
-            if not first_batch:
-                table = pa.table({c: [] for c in columns})
-                self._write_arrow_and_notify(path, table, into)
-                return table
-
-            # Infer schema from first batch
-            schema = self._infer_schema(columns, first_batch)
-
-            with pa.OSFile(path, 'wb') as sink:
-                writer = ipc.new_file(sink, schema)
-                row_count = 0
-
-                # Write first batch
-                writer.write_batch(self._rows_to_batch(first_batch, columns, schema))
-                row_count += len(first_batch)
-
-                # Stream remaining batches
-                batch = []
-                for row in result:
-                    batch.append(row)
-                    if len(batch) >= batch_size:
-                        writer.write_batch(self._rows_to_batch(batch, columns, schema))
-                        row_count += len(batch)
-                        batch = []
-
-                if batch:
-                    writer.write_batch(self._rows_to_batch(batch, columns, schema))
-                    row_count += len(batch)
-
-                writer.close()
-
-        # Send reference to Rust
-        self._send_arrow_ref(path, row_count, columns, schema, into)
-
-        # Lazy load for Python namespace
-        table = pa.ipc.open_file(path).read_all()
-        self.globals[into] = table
-        return table
-
-    def _get_engine(self, connection: str):
-        if connection not in self._engines:
-            from sqlalchemy import create_engine
-            config = json.loads(os.environ[f"TB_CONN_{connection.upper()}"])
-            self._engines[connection] = create_engine(
-                config['url'], pool_pre_ping=True, **config.get('params', {}))
-        return self._engines[connection]
-
-
-# === Worker process entry point ===
-
-def _worker_main(pipe, globals_dict, engines, session_id, req_id, code):
-    """Runs in child process. Can be SIGINT'd by Rust."""
-    import pyarrow as pa
-
-    runtime = TurbobookRuntime()
-    runtime.globals = globals_dict
-    runtime.globals['_tb'] = runtime
-    runtime._engines = engines
-    runtime._session_id = session_id
-    runtime._worker_pipe = pipe  # For sending outputs
-
-    def send(msg):
-        pipe.send(msg)
-
-    stdout_capture = StringIO()
-    stderr_capture = StringIO()
-
-    try:
-        with redirect_stdout(stdout_capture), redirect_stderr(stderr_capture):
-            _execute_cell(code, runtime.globals, req_id, send)
-    except KeyboardInterrupt:
-        send({'id': req_id, 'type': 'error', 'ename': 'Interrupted',
-              'evalue': 'Execution interrupted', 'traceback': []})
-    except Exception as e:
-        send({'id': req_id, 'type': 'error', 'ename': type(e).__name__,
-              'evalue': str(e), 'traceback': traceback.format_exception(type(e), e, e.__traceback__)})
-
-    # Send captured streams
-    if stdout_capture.getvalue():
-        send({'id': req_id, 'type': 'stream', 'name': 'stdout', 'text': stdout_capture.getvalue()})
-    if stderr_capture.getvalue():
-        send({'id': req_id, 'type': 'stream', 'name': 'stderr', 'text': stderr_capture.getvalue()})
-
-    # Return updated globals (only picklable values)
-    safe_globals = {k: v for k, v in runtime.globals.items()
-                    if k != '_tb' and not k.startswith('_') and _is_picklable(v)}
-    pipe.send({'_internal': 'done', 'globals_update': safe_globals})
-
-
-def _execute_cell(code: str, globals_dict: dict, req_id: str, send):
-    """AST-based execution: handle 'x=1; x' correctly."""
-    tree = ast.parse(code, mode='exec')
-
-    if not tree.body:
-        return
-
-    last = tree.body[-1]
-
-    # Execute all statements except last
-    if len(tree.body) > 1:
-        exec_tree = ast.Module(body=tree.body[:-1], type_ignores=[])
-        exec(compile(exec_tree, '<cell>', 'exec'), globals_dict)
-
-    # If last is expression, eval and emit result
-    if isinstance(last, ast.Expr):
-        result = eval(compile(ast.Expression(body=last.value), '<cell>', 'eval'), globals_dict)
-        if result is not None:
-            # Check if it's an Arrow table
-            import pyarrow as pa
-            if isinstance(result, pa.Table):
-                # Already handled by sql() - just display summary
-                send({'id': req_id, 'type': 'execute_result',
-                      'data': {'text/plain': f"pyarrow.Table: {result.num_rows} rows × {result.num_columns} cols"}})
-            else:
-                send({'id': req_id, 'type': 'execute_result',
-                      'data': {'text/plain': repr(result)}})
-    else:
-        exec(compile(ast.Module(body=[last], type_ignores=[]), '<cell>', 'exec'), globals_dict)
-
-
-def _is_picklable(obj):
-    import pickle
-    try:
-        pickle.dumps(obj)
-        return True
-    except:
-        return False
-
-
-if __name__ == '__main__':
-    TurbobookRuntime().run()
-```
-
-**Generated code for SQL cell:**
-```python
-# @prod → users
-users = _tb.sql('''SELECT * FROM users WHERE active = true''', 'prod', into='users')
-users  # displays Arrow table summary, Rust shows virtual scroll
-```
+- `protocol.py`: length-prefixed JSON framing + helpers (`ready`, `status`, `stream`, `execute_result`, `error`)
+- `executor.py`: AST-based execution + stdout/stderr capture
+- `runtime.py`: holds globals and exposes `_tb` (Phase 1: minimal)
+- `main.py`: `python -m turbobook_runtime` entry point
 
 ---
 
@@ -729,36 +332,11 @@ users  # displays Arrow table summary, Rust shows virtual scroll
 
 ## State Management
 
-**Approach: Hybrid (Single struct + Event channel)**
+**Approach: React state + reducer + effect runner**
 
-```rust
-struct App {
-    state: AppState,
-    notebook: Notebook,
-    kernel: KernelClient,
-    lsp: Option<LspClient>,
-    ai: AiClient,
-    rx: mpsc::Receiver<Event>,
-}
-
-enum Event {
-    Key(KeyEvent),
-    KernelOutput(CellId, Output),
-    LspDiagnostics(Vec<Diagnostic>),
-    AiResponse(String),
-    Tick,
-}
-
-impl App {
-    async fn run(&mut self) {
-        loop {
-            self.render()?;
-            let event = self.rx.recv().await?;
-            self.handle_event(event)?;
-        }
-    }
-}
-```
+- `src/app.tsx` keeps a single `State` object
+- `reduceKey()` returns `{nextState, effects}`
+- side effects (spawn/execute/interrupt/save/load) are run after state update
 
 **State layers:**
 - **Ephemeral**: UI mode, undo stacks, LSP state
@@ -773,16 +351,13 @@ impl App {
 ### Phase 1: Core
 ```
 MUST HAVE:
-✓ Rust TUI renders cells (ratatui)
-✓ Basic vim: hjkl, i, Esc, J/K between cells
-✓ Custom turbobook-runtime (JSON-over-stdin IPC)
-✓ Single execution + cancellable queue + Ctrl+C
-✓ Text + DataFrame output (tabulate)
-✓ Read/write .tb JSON
-✓ .ipynb import (code + markdown + text outputs)
-✓ Ctrl+Enter execute, Shift+Enter execute+next
+✓ Ink UI renders cells + outputs
+✓ Vim-ish editor + navigation
+✓ Python runtime (`turbobook_runtime`) + length-prefixed JSON IPC
+✓ Single execution + Ctrl+C interrupt (SIGINT)
+✓ Read/write `.tb`
 ✓ :w save, :q quit, :e open
-✓ Unit tests: .tb parser, IPC protocol
+✓ Unit tests: `.tb` parser + protocol framing
 
 DEFER:
 ✗ Variable persistence (fresh sessions)
@@ -797,7 +372,7 @@ DEFER:
 ```
 ✓ Full vim motions (w, b, e, 0, $, gg, G)
 ✓ Operators (d, c, y) with motions
-✓ Cell ops (dd, yy, p, o, O)
+✗ Cell ops (dd, yy, p, o, O) — x deletes cell, but no dd/yy/p
 ✓ Syntax highlighting (tree-sitter)
 ✓ LSP integration (pylsp)
   - Smart autocomplete
@@ -805,34 +380,36 @@ DEFER:
   - Go-to-definition (gd)
   - Error diagnostics
 ✓ Markdown cells with live preview
-✓ .ipynb import/export
-✓ Cell folding (zc, zo)
+✗ .ipynb import/export
+✗ Cell folding (zc, zo)
 ```
 
 ### Phase 3: SQL
 ```
-✓ connections.toml parsing
-✓ TB_CONN_* env var generation
+✗ connections.toml parsing
+✗ TB_CONN_* env var generation
 ✓ turbobook-runtime Python package
-✓ SQL cells with @connection syntax
-✓ → varname result assignment
-✓ Schema sidebar (Ctrl+b) + fuzzy finder
-✓ :connect, :schema commands
+✗ SQL cells with @connection syntax
+✗ → varname result assignment
+✗ Schema sidebar (Ctrl+b) + fuzzy finder
+✗ :connect, :schema commands
 ```
 
 ### Phase 4: AI + Polish
 ```
-✓ Claude API integration
-✓ Schema-aware SQL generation
+✓ Claude Agent SDK integration (uses Claude Code login, no API key needed)
+✓ Cursor-style AI shortcuts
+  - Ctrl+K: Inline AI prompt (generate/fix code)
+  - Ctrl+L: Chat sidebar (40 char, persistent conversation)
+  - Ctrl+Shift+L: Interleaved view (full-screen chat + cells timeline)
+✓ Runtime introspection (context_snapshot for AI context)
+✓ Schema-aware SQL generation (requires Phase 3)
   - AI sees database schema
-  - \ag "show revenue by region" → correct SQL
   - Suggests JOINs based on foreign keys
-✓ Basic AI actions
-  - \ae explain, \ag generate, \af fix
-✓ Kitty graphics for matplotlib
-✓ Output scrolling/truncation
+✗ Kitty graphics for matplotlib (deferred)
+✗ Output scrolling/truncation (deferred)
 ✓ Rich status bar
-✓ Catppuccin Macchiato theme
+✗ Catppuccin Macchiato theme (deferred)
 ```
 
 ### Deferred to v2
@@ -848,7 +425,7 @@ DEFER:
 ## LSP Integration
 
 ```
-RUST ──JSON-RPC──► pylsp
+NODE ──JSON-RPC──► pylsp
        stdio
 ```
 
@@ -880,7 +457,7 @@ RUST ──JSON-RPC──► pylsp
 
 3. **AI context includes schema**
    ```
-   User: \ag show total orders by user name
+   User: [Ctrl+K] "show total orders by user name"
 
    AI sees: users(id, name), orders(user_id, amount)
    AI generates: SELECT u.name, COUNT(o.id)...
@@ -920,6 +497,35 @@ RUST ──JSON-RPC──► pylsp
 
 ---
 
+## REPL vs TUI Views
+
+Turbobook has two views of the same notebook data:
+
+### REPL View (`turbobook`)
+- Bottom-up terminal style layout
+- Current cell at bottom, history scrolls up
+- Auto-creates new cell after execution
+- Insert mode by default
+
+### TUI View (`turbobook -t` or `turbobook file.tb`)
+- Full notebook overview
+- All cells visible, scrollable
+- Normal mode by default
+
+### View Switching
+- `Ctrl+G` toggles between views (`Ctrl+T` may be intercepted by macOS terminals as SIGINFO)
+- Same underlying `Notebook`/`Cell` data model
+- Blocks accumulate in both modes
+
+### CLI
+```
+turbobook              # REPL view (default)
+turbobook -t           # TUI view
+turbobook file.tb      # TUI view (opens file)
+```
+
+---
+
 ## Keybindings
 
 ### Cell Navigation
@@ -938,14 +544,15 @@ RUST ──JSON-RPC──► pylsp
 | `Ctrl+Enter` | Execute, stay |
 | `Shift+Enter` | Execute, next |
 | `Ctrl+c` | Interrupt |
+| `Ctrl+G` | Toggle REPL ↔ TUI view (`Ctrl+T` may be intercepted by macOS terminals) |
 
-### AI (`\` leader)
+### AI (Cursor-style)
 | Key | Action |
 |-----|--------|
-| `\ae` | Explain |
-| `\ag` | Generate |
-| `\af` | Fix error |
-| `\ac` | Chat panel |
+| `Ctrl+K` | Inline AI prompt (generate/fix code) |
+| `Ctrl+L` | Chat sidebar |
+| `Ctrl+Shift+L` | Interleaved view (full-screen) |
+| `y` | Insert last AI-generated code (in chat modes) |
 
 ---
 
@@ -997,71 +604,37 @@ else:
 
 ```
 turbobook/
-├── Cargo.toml
 ├── src/
-│   ├── main.rs
-│   ├── app.rs
-│   ├── tui.rs
-│   ├── notebook.rs
-│   ├── editor/
-│   │   ├── mod.rs
-│   │   ├── buffer.rs
-│   │   └── vim.rs
-│   ├── kernel/
-│   │   ├── mod.rs
-│   │   ├── ipc.rs         # JSON IPC protocol
-│   │   └── backend.rs     # KernelBackend trait
-│   ├── output/
-│   │   ├── mod.rs
-│   │   ├── arrow.rs       # Arrow file reader (arrow-rs)
-│   │   ├── display.rs     # Virtual scroll, formatting
-│   │   └── cache.rs       # Output file lifecycle
-│   └── format/
-│       ├── tb.rs
-│       └── ipynb.rs
-├── runtime/
-│   ├── pyproject.toml     # deps: pyarrow, sqlalchemy
-│   └── turbobook_runtime/
-│       ├── __init__.py    # TurbobookRuntime class
-│       └── sql.py         # execute_sql → Arrow
-└── config/
-    └── default.toml
+│   ├── cli.tsx
+│   ├── app.tsx
+│   ├── kernel-client.ts
+│   ├── kernel-protocol.ts
+│   ├── kernel-types.ts
+│   ├── tb-format.ts
+│   ├── notebook.ts
+│   ├── buffer.ts
+│   ├── vim.ts
+│   └── keyboard-parser.ts
+└── turbobook_runtime/
+    ├── main.py
+    ├── protocol.py
+    ├── executor.py
+    └── runtime.py
 ```
 
 ---
 
 ## KernelBackend Abstraction
 
-Future-proofing: trait allows adding Jupyter backend later for "exotic" notebooks.
+Future-proofing: keep the UI decoupled from the execution backend.
 
-```rust
-#[async_trait]
-pub trait KernelBackend: Send {
-    /// Start the kernel process
-    async fn start(&mut self) -> Result<()>;
-
-    /// Execute code, returns immediately, outputs via channel
-    async fn execute(&mut self, id: &str, code: &str) -> Result<()>;
-
-    /// Send interrupt signal to running execution
-    async fn interrupt(&mut self) -> Result<()>;
-
-    /// Graceful shutdown
-    async fn shutdown(&mut self) -> Result<()>;
-
-    /// Channel for receiving kernel outputs
-    fn output_rx(&self) -> &mpsc::Receiver<KernelOutput>;
-}
-
-pub struct TurbobookBackend { /* custom runtime, v1 */ }
-pub struct JupyterBackend { /* ipykernel via ZMQ, future */ }
-```
+Phase 1 uses `KernelClient` (Python subprocess + JSON IPC). Later we can introduce a `KernelBackend` interface in TypeScript to support alternate backends (e.g. Jupyter).
 
 ---
 
 ## Testing Requirements
 
-Automated test suite (~300 lines pytest + Rust tests):
+Automated test suite (Vitest + Python tests):
 
 ### IPC Tests (Python)
 ```python
@@ -1090,36 +663,16 @@ def test_protocol_error():
     """Malformed JSON produces protocol_error"""
 ```
 
-### Format Tests (Rust)
-```rust
-#[test]
-fn test_tb_roundtrip() { /* parse → serialize → parse == original */ }
-
-#[test]
-fn test_tb_empty_notebook() { /* empty cells array */ }
-
-#[test]
-fn test_tb_unicode() { /* emoji, CJK in source */ }
-
-#[test]
-fn test_ipynb_import_code() { /* basic code cell */ }
-
-#[test]
-fn test_ipynb_import_warns_unsupported() { /* raw cell warns */ }
+### Format Tests (TypeScript)
+```ts
+test('tb roundtrip', () => { /* loadTbFile → saveTbFile → loadTbFile */ })
+test('tb unicode', () => { /* emoji, CJK in source */ })
 ```
 
 ### Integration Tests
-```rust
-#[tokio::test]
-async fn test_kernel_lifecycle() {
-    /* spawn → ready → execute → shutdown */
-}
 
-#[tokio::test]
-async fn test_kernel_crash_recovery() {
-    /* worker dies → error → respawn → works again */
-}
-```
+- Spawn runtime → ready → execute → shutdown
+- Interrupt running cell with SIGINT
 
 ---
 
@@ -1141,10 +694,10 @@ These are acceptable for MVP. Document clearly for users.
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| **Runtime** | Custom `turbobook-runtime` + JSON-over-stdin | Months saved vs Jupyter wire protocol |
-| **Tabular data** | Arrow (not pandas) by default | Faster, less memory, zero-copy slicing |
-| **Data handoff** | Arrow files, Rust reads directly | No IPC serialization overhead |
-| **Display** | Rust-side virtual scroll | Python writes data, Rust formats |
+| **UI** | TypeScript + React + Ink | Fast iteration, no Rust TUI layer |
+| **Runtime** | Custom `turbobook_runtime` + JSON-over-stdin | Small surface area, easy to debug |
+| **Tabular data** | Text-first (Phase 1) | Keep protocol simple; iterate on UX |
+| **Data handoff** | JSON IPC messages | Avoid file protocols until needed |
 | **Jupyter compat** | Import/export bridge (80% practical) | Code, markdown, basic outputs only |
 | **State persistence** | No cross-session persistence | Fresh on open, persist within session |
 | **Concurrency** | One cell + cancellable queue | Parallel = high complexity, low gain |
@@ -1154,10 +707,10 @@ These are acceptable for MVP. Document clearly for users.
 | **Polyglot** | Isolated + explicit share | No namespace collision magic |
 | **Widgets** | Tiny: text, select, slider (state+events) | Not ipywidgets recreation |
 | **Cell ordering** | Base-36 sort_key | Git-friendly diffs |
-| **State mgmt** | Hybrid (struct + events) | Idiomatic Rust TUI |
+| **State mgmt** | React state + reducer | Simple + testable |
 | **Vim** | Full motions (helix-based extraction) | Popular ops, not from scratch |
 | **LSP** | Yes, in Phase 2 | Basic editing works without |
-| **AI** | Online only (Claude API) | Simplifies implementation |
+| **AI** | Claude Agent SDK (uses Claude Code login) | No API key needed, Cursor-style shortcuts |
 | **Testing** | Small automated suite (.tb, SQL, IPC) | Prevent regressions |
 | **Platforms** | macOS only (Phase 1-3) | Focus, skip cross-platform |
 | **Startup** | <500ms acceptable | Can include syntax highlighting |

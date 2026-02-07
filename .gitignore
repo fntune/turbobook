@@ -1,0 +1,19 @@
+# Rust
+target/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Node/TypeScript
+node_modules/
+dist/
+.tsbuildinfo
+package-lock.json
+
+# macOS
+.DS_Store

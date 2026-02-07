@@ -1,0 +1,47 @@
+Test File for Vim Functionality
+================================
+
+Test 1: Yank Line (yy → p)
+---------------------------
+Line to yank
+Line below
+
+
+Test 2: Yank Word (yw → p)
+---------------------------
+hello world
+(yank "hello " and paste)
+
+
+Test 3: Word End Motion (e)
+----------------------------
+one two three
+(press e to go to end of "one")
+
+
+Test 4: Delete and Paste (dd → p)
+----------------------------------
+Delete this line
+Keep this line
+And this line
+
+
+Test 5: Yank Multiple Lines (3yy → p)
+--------------------------------------
+First line
+Second line
+Third line
+Fourth line
+
+
+Test 6: Change Word (cw)
+-------------------------
+oldname = 42
+(change oldname to newname)
+
+
+Instructions:
+- Open with: turbobook test-vim.txt (if linked) or pnpm start test-vim.txt
+- Use vim commands to test functionality
+- Press i to enter insert mode, ESC to return to normal mode
+- Use :q to quit
