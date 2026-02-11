@@ -1,0 +1,9 @@
+[project]
+name = "turbobook-runtime"
+version = "0.1.0"
+description = "Python runtime for Turbobook"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["runtime/tests"]
+pythonpath = ["runtime"]
