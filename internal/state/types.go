@@ -1,9 +1,9 @@
 package state
 
 import (
-	"github.com/sour4bh/turbobook/internal/buffer"
-	"github.com/sour4bh/turbobook/internal/format"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 // Screen represents the current screen.

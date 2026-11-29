@@ -3,7 +3,7 @@ package vim
 import (
 	"unicode"
 
-	"github.com/sour4bh/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/buffer"
 )
 
 func handleInsert(vim VimState, key KeyEvent, buf *buffer.Buffer) VimResult {

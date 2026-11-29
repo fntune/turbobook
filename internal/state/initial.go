@@ -1,8 +1,8 @@
 package state
 
 import (
-	"github.com/sour4bh/turbobook/internal/format"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 // NewAppState creates the initial application state with a splash screen and one empty cell.

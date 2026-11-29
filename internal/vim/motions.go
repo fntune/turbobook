@@ -1,6 +1,6 @@
 package vim
 
-import "github.com/sour4bh/turbobook/internal/buffer"
+import "github.com/fntune/turbobook/internal/buffer"
 
 // MotionResult describes the result of a motion.
 type MotionResult struct {

@@ -2,7 +2,7 @@ package state
 
 import (
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 // keyInfo holds parsed key information for reducer dispatch.
