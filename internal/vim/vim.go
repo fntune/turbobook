@@ -1,6 +1,6 @@
 package vim
 
-import "github.com/sour4bh/turbobook/internal/buffer"
+import "github.com/fntune/turbobook/internal/buffer"
 
 // HandleVimKey is the main dispatch for the vim emulation layer. Pure function, zero side effects.
 func HandleVimKey(vim VimState, key KeyEvent, buf *buffer.Buffer) VimResult {

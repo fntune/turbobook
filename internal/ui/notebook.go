@@ -6,9 +6,9 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/sour4bh/turbobook/internal/format"
-	"github.com/sour4bh/turbobook/internal/state"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/state"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 func renderNotebook(s state.AppState, viewportTop int) string {

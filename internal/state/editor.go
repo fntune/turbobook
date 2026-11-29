@@ -1,7 +1,7 @@
 package state
 
 import (
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 func reduceEditor(state AppState, ki keyInfo) ReducerResult {

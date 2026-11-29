@@ -1,6 +1,6 @@
 package vim
 
-import "github.com/sour4bh/turbobook/internal/buffer"
+import "github.com/fntune/turbobook/internal/buffer"
 
 func handleSearch(vim VimState, key KeyEvent, buf *buffer.Buffer) VimResult {
 	k := key.Key

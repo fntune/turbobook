@@ -3,9 +3,9 @@ package ui
 import (
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/sour4bh/turbobook/internal/format"
-	"github.com/sour4bh/turbobook/internal/kernel"
-	"github.com/sour4bh/turbobook/internal/state"
+	"github.com/fntune/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/kernel"
+	"github.com/fntune/turbobook/internal/state"
 )
 
 // effectsToCmds converts state effects into Bubble Tea commands.

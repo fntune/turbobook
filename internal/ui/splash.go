@@ -7,7 +7,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/sour4bh/turbobook/internal/state"
+	"github.com/fntune/turbobook/internal/state"
 )
 
 const logo = `

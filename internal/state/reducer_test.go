@@ -5,9 +5,9 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/sour4bh/turbobook/internal/buffer"
-	"github.com/sour4bh/turbobook/internal/format"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 // notebookState creates a state on the notebook screen with optional overrides.

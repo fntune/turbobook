@@ -1,8 +1,8 @@
 package state
 
 import (
-	"github.com/sour4bh/turbobook/internal/buffer"
-	"github.com/sour4bh/turbobook/internal/format"
+	"github.com/fntune/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/format"
 )
 
 // NewCell creates a new empty CellState with a random UUID.

@@ -3,7 +3,7 @@ package vim
 import (
 	"testing"
 
-	"github.com/sour4bh/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/buffer"
 )
 
 // --- Test helpers ---

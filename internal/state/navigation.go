@@ -3,8 +3,8 @@ package state
 import (
 	"strings"
 
-	"github.com/sour4bh/turbobook/internal/buffer"
-	"github.com/sour4bh/turbobook/internal/vim"
+	"github.com/fntune/turbobook/internal/buffer"
+	"github.com/fntune/turbobook/internal/vim"
 )
 
 func reduceNavigation(state AppState, ki keyInfo) ReducerResult {

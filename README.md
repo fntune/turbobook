@@ -1,134 +1,169 @@
 # turbobook
 
-> Jupyter notebooks in the terminal. Real vim. Live Python kernel.
+> A vim-native notebook for Python that lives in your terminal.
 
-```
-turbobook notebook.tb
+```bash
+turbobook analysis.tb
 ```
 
-No browser. No Electron. A 30ms keystroke-to-render notebook that works like an editor.
+turbobook puts notebook cells, a live Python kernel and real vim editing in one terminal window. No browser tab, no Electron app, no mouse. Open a file, move between cells with `j` and `k`, edit with the motions your fingers already know, and run a cell with `Ctrl+Enter`.
 
 ---
 
-## Why
+## Why turbobook
 
-Web notebooks are slow and mouse-dependent. Most "vim mode" add-ons are keybinding shims — they don't compose operators with motions. Jupyter's wire protocol is overkill for local work.
+Notebooks are the fastest way to explore data, but the tools around them pull you out of the editor. Browser notebooks want the mouse, and most of their vim modes map a few keys without letting operators and motions combine. turbobook starts from the other end: an editor first, with a kernel attached.
 
-turbobook is a terminal-first notebook editor built from scratch:
-
-- **Vim that actually composes.** `d2w`, `c$`, `yip`, `ct)` — operators + motions work the way vim users expect, with correct inclusive/exclusive/linewise semantics.
-- **Persistent Python kernel.** A subprocess connected over a Unix socket keeps all your globals alive across cell executions.
-- **Git-friendly format.** `.tb` files are versioned JSON with stable UUID cell IDs (not execution counts). They diff cleanly.
-- **Execute anywhere.** `Ctrl+Enter` runs the focused cell from normal, insert, or visual mode — no mode switching required.
+- **Vim that composes.** Operators take counts and motions, so `d2w`, `c$`, `y}` and `dt)` do what you expect, with vim's inclusive, exclusive and linewise rules.
+- **A kernel that remembers.** One Python process stays up for the whole session, so variables, imports and loaded data carry over from cell to cell.
+- **Run from anywhere.** `Ctrl+Enter` runs the focused cell whether you are navigating, typing or selecting.
+- **Files that diff.** Notebooks are `.tb` files: indented JSON with a stable random ID per cell, so reordering or rerunning cells keeps `git diff` readable.
+- **Small and local.** A single Go binary plus a standard-library Python runtime. Nothing to sign in to, and nothing left running after you quit.
 
 ---
 
-## Installation
+## Install
 
-Requires Go 1.21+ and Python 3.10+.
+You need:
+
+- **Go 1.24 or newer** to build.
+- **Python 3.12 or newer**, available as `python` on your `PATH`. An activated virtual environment works, and its packages are what your cells can import.
+- **macOS or Linux.** The kernel talks over a Unix socket, so Windows is not supported.
 
 ```bash
 git clone https://github.com/fntune/turbobook
 cd turbobook
 go build -o turbobook .
-sudo mv turbobook /usr/local/bin/   # optional
 ```
 
----
-
-## Usage
+Keep the binary next to the `runtime/` folder in the clone, because that is where turbobook looks for its Python runtime. To run it from anywhere, add the clone to your `PATH`:
 
 ```bash
-turbobook notebook.tb   # open an existing notebook
-turbobook               # splash screen with recent files
+export PATH="$PWD:$PATH"   # add this to your shell profile to keep it
 ```
 
 ---
 
-## Key bindings
+## Quick start
 
-### Navigation (normal mode)
+```bash
+turbobook               # splash screen with your recent notebooks
+turbobook analysis.tb   # open an existing notebook
+```
+
+1. Press `a` to add a cell below the focused one. You land in insert mode.
+2. Type `x = 41` and press `Ctrl+Enter` to run it.
+3. Press `Esc` for vim normal mode, then `Ctrl+D` to leave the cell.
+4. Press `a` again, type `x + 1` and run it. The kernel still knows `x`, so you get `42`.
+5. Type `:w analysis.tb` to save, then `:q` to quit.
+
+---
+
+## Keys
+
+### Between cells
 
 | Key | Action |
 |-----|--------|
-| `j` / `k` | Move focus between cells |
-| `Ctrl+Enter` | Execute focused cell |
-| `o` / `O` | Insert cell below / above |
-| `dd` | Delete cell |
-| `gg` / `G` | First / last cell |
-| `:` | Command mode |
+| `j` / `k` (or arrows) | Move focus down / up |
+| `Enter` | Edit the focused cell (opens in vim normal mode) |
+| `Ctrl+Enter` | Run the focused cell |
+| `a` / `b` | Add a cell below / above and start typing |
+| `dd` | Delete the focused cell |
+| `:` | Command line |
 
-### Editor (insert mode, inside a cell)
+### Inside a cell
 
-Full vim editing — all motions, operators, and text objects work:
+Normal mode works like vim. `Esc` returns to normal mode, and `Ctrl+D` leaves the cell.
 
-| Pattern | Examples |
-|---------|---------|
-| Motions | `w` `b` `e` `B` `E` `0` `^` `$` `gg` `G` `{` `}` |
-| Operators | `d` `c` `y` with any motion (`d2w`, `c$`, `yip`) |
-| Find/till | `f` `F` `t` `T` + char, then `;` / `,` to repeat |
-| Visual | `v` (char), `V` (line) — then any operator |
-| Replace | `r` (single char), `~` (toggle case) |
-| Search | `/` forward, `?` backward, `n` / `N` to cycle |
-| Join | `J` joins next line |
+| Group | Keys |
+|-------|------|
+| Motions | `h` `j` `k` `l` `w` `b` `e` `W` `B` `E` `0` `^` `$` `gg` `G` `{` `}` |
+| Operators | `d` `c` `y` with a count and any motion, plus `dd` `cc` `yy` `D` `C` `Y` |
+| Find and till | `f` `F` `t` `T` and a character, then `;` / `,` to repeat |
+| Insert | `i` `a` `I` `A` `o` `O` |
+| Visual | `v` for characters, `V` for lines, then an operator |
+| Edit | `x` `r` `~` `J` `p` `P` |
+| Search | `/` forward, `?` backward, `n` / `N` to step through matches |
+
+Some terminals can't send `Ctrl+Enter` as its own key. `Ctrl+J` does the same thing.
 
 ### Commands
 
 | Command | Action |
 |---------|--------|
-| `:w` | Save (source only) |
-| `:w!` | Save with outputs |
-| `:q` | Quit |
+| `:w` | Save, including cell outputs |
+| `:w path.tb` | Save to a new path |
+| `:wq` | Save and quit |
+| `:q` | Quit (refuses if there are unsaved changes) |
+| `:q!` | Quit without saving |
 
 ---
 
-## Format
+## The `.tb` format
 
-Notebooks are stored as `.tb` files — plain JSON, designed to diff cleanly:
+A notebook is plain JSON, written with indentation so changes show up line by line:
 
 ```json
 {
-  "version": "1",
+  "version": 1,
+  "metadata": {
+    "title": "analysis",
+    "modified": "2026-01-01T12:00:00Z"
+  },
   "cells": [
     {
       "id": "3f2a1c8b-...",
       "type": "code",
       "source": "import pandas as pd\ndf = pd.read_csv('data.csv')",
       "outputs": [],
-      "meta": { "exec_count": 1, "exec_ms": 42, "collapsed": false }
+      "meta": { "exec_count": 1, "exec_ms": 42 }
     }
   ]
 }
 ```
 
-Cell IDs are UUIDs — reordering cells doesn't rewrite the whole file.
+Each cell keeps its random ID for life, so moving or rerunning a cell changes only the lines that belong to it.
 
 ---
 
-## Architecture
+## How it works
 
 ```
 turbobook (Go binary)
-├── bubbletea TUI                 event loop, terminal rendering
-├── vim layer (pure functions)    VimState × Buffer → VimState × Buffer × Action
+├── Bubble Tea UI                 event loop and terminal rendering
+├── vim layer (pure functions)    (VimState, Buffer, key) → (VimState, Buffer, Action)
 │   ├── normal mode               operators, motions, counts, registers
-│   ├── insert mode               text input, ctrl sequences
-│   └── visual mode               inclusive/exclusive selection
-├── kernel client                 Unix socket IPC to Python subprocess
-│   ├── execute / interrupt       cell execution, cancellation
-│   └── status / ready            kernel lifecycle events
-└── .tb format                    versioned JSON, UUID cells, MIME outputs
+│   ├── insert mode               text input and control keys
+│   └── visual mode               character and line selection
+├── kernel client                 Unix socket connection to the Python runtime
+└── .tb format                    versioned JSON with stable cell IDs
 
-Python runtime (subprocess)
-└── Unix socket server            JSON-RPC, Content-Length framing
-    ├── execute handler           eval in shared namespace, captures stdout/stderr
-    └── ready / shutdown          lifecycle handshake
+Python runtime (child process)
+└── socket server                 JSON-RPC with Content-Length framing
+    ├── execute                   runs code in one shared namespace, captures stdout and stderr
+    └── ready / shutdown          start-up and exit handshake
 ```
 
-The vim layer is entirely pure: every key event is a function from `(VimState, Buffer, key)` to `(VimState, Buffer, Action)`. No side effects, no global state — the UI drives side effects based on the returned `Action`.
+The vim layer has no side effects. Every key press is a function from the current state and buffer to a new state, a new buffer and an action, and the UI carries out the action. That keeps the editor easy to test with plain Go unit tests.
 
 ---
 
 ## Status
 
-Working alpha. Core vim editing, kernel execution, cell management, and `.tb` format are complete. Planned: LSP code completion, SQL cells with remote DB connections, AI generation and fix commands.
+Working alpha. Vim editing, cell management, kernel execution and the `.tb` format work today. Text objects such as `iw` and `ip`, and undo, are not in yet. On the roadmap: code completion through a language server, SQL cells, and commands that write or fix a cell with AI.
+
+---
+
+## Development
+
+```bash
+go test ./...                # Go unit tests
+python -m pytest             # Python runtime tests (needs pytest)
+```
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
