@@ -1,0 +1,63 @@
+name: Bug report
+description: Something in turbobook doesn't work the way it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. For a security problem, don't use this form: see SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The keys you pressed, or a small `.tb` file that shows the problem.
+      placeholder: |
+        1. turbobook demo.tb
+        2. Enter, then d2w
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error output
+      description: Anything printed to the terminal, or the cell's error output.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: turbobook version or commit
+      description: The release tag, or `git rev-parse --short HEAD` if you built from source.
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple silicon)
+        - macOS (Intel)
+        - Linux (x86_64)
+        - Linux (arm64)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      description: Output of `python --version`.
+    validations:
+      required: true
+  - type: input
+    id: terminal
+    attributes:
+      label: Terminal and multiplexer
+      description: For example iTerm2, Alacritty, kitty, GNOME Terminal, inside tmux or not.
