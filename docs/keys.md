@@ -23,7 +23,7 @@ You see this when you start `turbobook` without a file.
 | `a` / `b` | Add a cell below / above and start typing |
 | `dd` | Delete the focused cell |
 | `:` | Command line |
-| `Ctrl+C` | Quit. With unsaved changes it asks first: `y` saves and quits, `n` quits, `c` or `Esc` cancels |
+| `Ctrl+C` | Quit. With unsaved changes it asks first: `y` saves and quits, `n` quits, `c` or `Esc` cancels. It does not stop a running cell, and there is no interrupt key yet |
 
 ## Inside a cell
 
