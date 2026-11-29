@@ -211,3 +211,69 @@ func TestValidateTbFile_FailsNil(t *testing.T) {
 		t.Fatal("expected error for nil")
 	}
 }
+
+func TestSaveTbFile_FileWithoutCellTypeLoadsAgain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nb.tb")
+	in := TbFile{
+		Metadata: TbMetadata{Title: "demo"},
+		Cells: []TbCell{
+			{ID: "a", Source: "x = 1"},
+			{ID: "b", Source: "x", Outputs: []TbOutput{{Type: "stream", Name: "stdout", Text: "1\n"}}},
+		},
+	}
+
+	if err := SaveTbFile(path, in); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := LoadTbFile(path)
+	if err != nil {
+		t.Fatalf("a saved file must load again: %v", err)
+	}
+
+	if got.Version != FormatVersion {
+		t.Fatalf("version = %d, want %d", got.Version, FormatVersion)
+	}
+	if got.Metadata.Created == "" || got.Metadata.Modified == "" {
+		t.Fatalf("expected created and modified timestamps, got %+v", got.Metadata)
+	}
+	if len(got.Cells) != 2 {
+		t.Fatalf("got %d cells, want 2", len(got.Cells))
+	}
+	for i, c := range got.Cells {
+		if c.Type != "code" {
+			t.Fatalf("cell %d type = %q, want \"code\"", i, c.Type)
+		}
+		if c.Outputs == nil {
+			t.Fatalf("cell %d outputs is nil, want an array", i)
+		}
+	}
+	if got.Cells[1].Outputs[0].Text != "1\n" {
+		t.Fatalf("outputs not kept: %+v", got.Cells[1].Outputs)
+	}
+
+	// The caller's notebook is not changed.
+	if in.Cells[0].Type != "" || in.Cells[0].Outputs != nil || in.Metadata.Created != "" {
+		t.Fatal("SaveTbFile changed its input")
+	}
+}
+
+func TestSaveTbFile_KeepsCreatedAcrossSaves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nb.tb")
+	created := "2026-01-02T03:04:05Z"
+	nb := NewNotebook(nil)
+	nb.Metadata.Created = created
+
+	for i := 0; i < 2; i++ {
+		if err := SaveTbFile(path, nb); err != nil {
+			t.Fatalf("save %d: %v", i, err)
+		}
+		loaded, err := LoadTbFile(path)
+		if err != nil {
+			t.Fatalf("load %d: %v", i, err)
+		}
+		if loaded.Metadata.Created != created {
+			t.Fatalf("save %d: created = %q, want %q", i, loaded.Metadata.Created, created)
+		}
+		nb = loaded
+	}
+}

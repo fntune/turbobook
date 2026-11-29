@@ -71,10 +71,30 @@ func NewNotebook(cells []TbCell) TbFile {
 }
 
 // SaveTbFile writes the notebook to path as pretty JSON with a trailing newline.
-// It copies the notebook and sets the modified timestamp on the copy, leaving the input unchanged.
+// It works on a copy, leaving the input unchanged. The copy gets the modified
+// timestamp, a created timestamp if it has none, and the cell defaults that
+// LoadTbFile requires (type "code", outputs as an array), so every saved file
+// can be loaded again.
 func SaveTbFile(path string, nb TbFile) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	cp := nb
-	cp.Metadata.Modified = time.Now().UTC().Format(time.RFC3339Nano)
+	if cp.Version == 0 {
+		cp.Version = FormatVersion
+	}
+	if cp.Metadata.Created == "" {
+		cp.Metadata.Created = now
+	}
+	cp.Metadata.Modified = now
+	cp.Cells = make([]TbCell, len(nb.Cells))
+	for i, c := range nb.Cells {
+		if c.Type == "" {
+			c.Type = "code"
+		}
+		if c.Outputs == nil {
+			c.Outputs = []TbOutput{}
+		}
+		cp.Cells[i] = c
+	}
 	data, err := json.MarshalIndent(cp, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal notebook: %w", err)

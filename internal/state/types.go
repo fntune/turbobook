@@ -39,6 +39,9 @@ type NotebookState struct {
 	Modified     bool
 	FilePath     string
 	Title        string
+	// Created is the notebook's creation time from its .tb metadata, kept so
+	// that saving does not reset it. Empty for a notebook not yet saved.
+	Created string
 }
 
 // KernelState holds the state of the Python kernel connection.

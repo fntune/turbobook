@@ -20,7 +20,10 @@ type Model struct {
 }
 
 // saveCompleteMsg signals that a file save completed.
-type saveCompleteMsg struct{ err error }
+type saveCompleteMsg struct {
+	created string
+	err     error
+}
 
 // loadCompleteMsg signals that a file load completed.
 type loadCompleteMsg struct {
@@ -104,6 +107,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case saveCompleteMsg:
 		if msg.err != nil {
 			m.state.UI.StatusMessage = "Save failed: " + msg.err.Error()
+		} else if m.state.Notebook.Created == "" {
+			m.state.Notebook.Created = msg.created
 		}
 		return m, nil
 
@@ -207,6 +212,7 @@ func (m *Model) loadFile(f *format.TbFile, path string) {
 		FocusedIndex: 0,
 		FilePath:     path,
 		Title:        f.Metadata.Title,
+		Created:      f.Metadata.Created,
 	}
 	m.state.UI.AppMode = state.ModeNavigation
 	m.state.Vim = vim.NewVimState()
@@ -296,4 +302,3 @@ func countLines(s string) int {
 	}
 	return n
 }
-

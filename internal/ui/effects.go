@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"time"
+
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fntune/turbobook/internal/format"
@@ -29,8 +31,8 @@ func effectsToCmds(effects []state.Effect, k *kernel.Client, s state.AppState) [
 			filePath := eff.FilePath
 			nb := s.Notebook
 			saveCmd = func() tea.Msg {
-				err := saveNotebook(nb, filePath)
-				return saveCompleteMsg{err: err}
+				created, err := saveNotebook(nb, filePath)
+				return saveCompleteMsg{created: created, err: err}
 			}
 
 		case state.EffectLoad:
@@ -68,12 +70,14 @@ func effectsToCmds(effects []state.Effect, k *kernel.Client, s state.AppState) [
 	return cmds
 }
 
-// saveNotebook builds a TbFile from state and saves it.
-func saveNotebook(nb state.NotebookState, filePath string) error {
+// saveNotebook builds a TbFile from state and saves it. It returns the
+// created timestamp written to the file, so the caller can keep it.
+func saveNotebook(nb state.NotebookState, filePath string) (string, error) {
 	cells := make([]format.TbCell, len(nb.Cells))
 	for i, c := range nb.Cells {
 		cells[i] = format.TbCell{
 			ID:      c.ID,
+			Type:    "code",
 			Source:  c.Source,
 			Outputs: c.Outputs,
 			Meta:    c.Meta,
@@ -81,12 +85,16 @@ func saveNotebook(nb state.NotebookState, filePath string) error {
 	}
 
 	f := format.TbFile{
-		Version: 1,
+		Version: format.FormatVersion,
 		Metadata: format.TbMetadata{
-			Title: nb.Title,
+			Title:   nb.Title,
+			Created: nb.Created,
 		},
 		Cells: cells,
 	}
 
-	return format.SaveTbFile(filePath, f)
+	if f.Metadata.Created == "" {
+		f.Metadata.Created = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return f.Metadata.Created, format.SaveTbFile(filePath, f)
 }
