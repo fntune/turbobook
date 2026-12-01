@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "metadata": {
+    "title": "demo"
+  },
+  "cells": [
+    {
+      "id": "6f1d2a40-3c5e-4b7a-9d21-0e8f4c6b1a01",
+      "type": "code",
+      "source": "import statistics\n\nlatencies_ms = [12, 15, 11, 42, 13, 14, 12, 90, 13, 12]",
+      "outputs": [],
+      "meta": {}
+    },
+    {
+      "id": "6f1d2a40-3c5e-4b7a-9d21-0e8f4c6b1a02",
+      "type": "code",
+      "source": "p50 = statistics.median(latencies_ms)\nprint(f\"p50: {p50} ms\")\nprint(f\"max: {max(latencies_ms)} ms\")",
+      "outputs": [],
+      "meta": {}
+    },
+    {
+      "id": "6f1d2a40-3c5e-4b7a-9d21-0e8f4c6b1a03",
+      "type": "code",
+      "source": "slow = [x for x in latencies_ms if x > 2 * p50]\nlen(slow), slow",
+      "outputs": [],
+      "meta": {}
+    }
+  ]
+}

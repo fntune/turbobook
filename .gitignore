@@ -2,6 +2,7 @@
 turbobook
 *.exe
 *.test
+dist/
 
 # Python
 __pycache__/
