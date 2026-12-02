@@ -44,6 +44,67 @@ def kill_session(app: App, session: str) -> None:
     app.wait_for(lambda: not app.call("session", "list", attach=False))
 
 
+def test_native_recent_files_import_without_modifying_go_history(cli: App) -> None:
+    state = cli.root / "state"
+    state.mkdir()
+    legacy = state / "recent.json"
+    native = state / "native-recent.json"
+    titled = cli.root / "go-titled.tb"
+    path_only = cli.root / "go-path-only.tb"
+    later = cli.root / "go-opened-later.tb"
+    go_entries = [
+        {"path": str(titled), "title": "Go notebook title", "openedAt": "2026-01-01T12:00:00Z"},
+        {"path": 3, "title": "Invalid path"},
+        {"path": str(path_only)},
+    ]
+    go_bytes = json.dumps(go_entries, indent=2).encode()
+    legacy.write_bytes(go_bytes)
+    blank_notebook = '{"version": 1, "cells": []}'
+
+    cli.notebook.write_text(blank_notebook)
+    cli.start()
+    assert legacy.read_bytes() == go_bytes
+    assert [row["path"] for row in json.loads(native.read_bytes())] == [
+        str(cli.notebook), str(titled), str(path_only)
+    ]
+
+    go_entries.insert(0, {"path": str(later), "title": "Another Go title"})
+    go_bytes = json.dumps(go_entries, indent=2).encode()
+    legacy.write_bytes(go_bytes)
+    first_native = cli.notebook
+    cli.notebook = titled
+    titled.write_text(blank_notebook)
+    cli.start()
+    assert legacy.read_bytes() == go_bytes
+    assert [row["path"] for row in json.loads(native.read_bytes())] == [
+        str(titled), str(first_native), str(path_only)
+    ]
+
+
+def test_unreadable_legacy_recent_files_can_be_imported_later(cli: App) -> None:
+    state = cli.root / "state"
+    state.mkdir()
+    legacy = state / "recent.json"
+    native = state / "native-recent.json"
+    legacy.mkdir()
+    blank_notebook = '{"version": 1, "cells": []}'
+    cli.notebook.write_text(blank_notebook)
+    cli.start()
+    assert not native.exists()
+
+    legacy.rmdir()
+    imported_path = str(cli.notebook)
+    old_history = json.dumps([{"path": imported_path, "title": "Restored history"}])
+    legacy.write_text(old_history)
+    cli.notebook = cli.root / "next.tb"
+    cli.notebook.write_text(blank_notebook)
+    cli.start()
+    assert [row["path"] for row in json.loads(native.read_bytes())] == [
+        str(cli.notebook), imported_path
+    ]
+    assert legacy.read_text() == old_history
+
+
 def test_recovered_draft_retains_its_base_after_another_client_edits(cli: App) -> None:
     session = cli.start()["id"]
     base = "a = 1\nb = 1\n"

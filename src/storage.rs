@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
@@ -268,6 +268,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 use std::os::unix::fs::DirBuilderExt;
 
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Recent {
     path: PathBuf,
     opened_at: String,
@@ -290,55 +291,60 @@ pub(crate) fn recovery_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn recent_data() -> Result<(PathBuf, Vec<Recent>)> {
-    let path = state_dir()?.join("recent.json");
-    let entries = read_optional::<Vec<BTreeMap<String, Value>>>(&path)
+fn legacy_recent(state: &Path) -> Result<Vec<Recent>> {
+    Ok(read_optional::<Vec<Value>>(&state.join("recent.json"))?
         .unwrap_or_default()
-        .unwrap_or_default();
-    let entries = entries
         .into_iter()
-        .filter_map(|mut value| {
-            let path = serde_json::from_value(value.remove("path")?).ok()?;
+        .filter_map(|value| {
+            let path = value.get("path")?.as_str()?.into();
             let opened_at = value
-                .remove("openedAt")
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_default();
+                .get("openedAt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             Some(Recent { path, opened_at })
         })
-        .collect();
-    Ok((path, entries))
+        .collect())
+}
+
+fn update_recent(state: &Path, opened: Option<&Path>) -> Result<Vec<Recent>> {
+    let index = state.join("native-recent.json");
+    if opened.is_none()
+        && let Some(entries) = read_optional(&index)?
+    {
+        return Ok(entries);
+    }
+
+    fs::create_dir_all(state)?;
+    let _lock = lock(&state.join("native-recent.lock"))?;
+    let mut entries = match (opened, read_optional(&index)?) {
+        (None, Some(entries)) => return Ok(entries),
+        (Some(_), Some(entries)) => entries,
+        (_, None) => legacy_recent(state)?,
+    };
+    if let Some(path) = opened {
+        entries.retain(|entry| entry.path != path);
+        entries.insert(
+            0,
+            Recent {
+                path: path.to_owned(),
+                opened_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+    }
+    entries.truncate(20);
+    write_json(&index, &entries)?;
+    Ok(entries)
 }
 
 pub(crate) fn recent() -> Result<Vec<PathBuf>> {
-    Ok(recent_data()?
-        .1
+    Ok(update_recent(&state_dir()?, None)?
         .into_iter()
         .map(|entry| entry.path)
         .collect())
 }
 
 pub(crate) fn add_recent(path: &Path) -> Result<()> {
-    let (recent, _) = recent_data()?;
-    let parent = recent.parent().context("recent file needs a parent")?;
-    fs::create_dir_all(parent)?;
-    let _lock = lock(&parent.join("recent.lock"))?;
-    let (_, mut entries) = recent_data()?;
-    entries.retain(|entry| entry.path != path);
-    entries.insert(
-        0,
-        Recent {
-            path: path.to_owned(),
-            opened_at: chrono::Utc::now().to_rfc3339(),
-        },
-    );
-    entries.truncate(20);
-    let values: Vec<_> = entries
-        .into_iter()
-        .map(|entry| {
-            serde_json::json!({
-                "path": entry.path, "openedAt": entry.opened_at,
-            })
-        })
-        .collect();
-    write_json(&recent, &values)
+    update_recent(&state_dir()?, Some(path))?;
+    Ok(())
 }
