@@ -1,8 +1,9 @@
 use super::*;
 use crate::{agent_runtime::TurnRecord, agent_ui::LiveTurn};
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::{
-    FollowMode, ListSizingBehavior, Pixels, Role, ScrollHandle, base::Scrollbar, list, point,
+    FollowMode, Hsla, ListSizingBehavior, Pixels, Role, ScrollHandle, StyleRefinement,
+    base::Scrollbar, list, point,
 };
 
 // A build-only reference for measuring eager and virtualized rows in the same panel.
@@ -249,6 +250,7 @@ impl Conversation {
         turn: &str,
         revision: Option<u64>,
         source: &str,
+        code_tint: Hsla,
         cx: &App,
     ) -> Option<AnyElement> {
         self.markdown_use += 1;
@@ -261,15 +263,15 @@ impl Conversation {
         }
         cached.last_used = self.markdown_use;
         cached.row = row;
-        Some(
-            if cached.text.read(cx).rendered_text().source().len() == source.len() {
-                TextView::new(&cached.text)
-                    .selectable(true)
-                    .into_any_element()
-            } else {
-                div().child(cached.source.clone()).into_any_element()
-            },
-        )
+        if cached.text.read(cx).rendered_text().source().len() != source.len() {
+            return Some(div().child(cached.source.clone()).into_any_element());
+        }
+        let mut reply = TextView::new(&cached.text).selectable(true);
+        if code_tint.a < 1. {
+            let code_block = StyleRefinement::default().bg(code_tint);
+            reply = reply.style(TextViewStyle::default().code_block(code_block));
+        }
+        Some(reply.into_any_element())
     }
 
     fn key(&self, key: &str) -> bool {
@@ -453,6 +455,14 @@ mod tests {
     }
 
     fn thread_window(count: usize, cx: &mut TestAppContext) -> (WindowHandle<Notebook>, ThreadId) {
+        window_with_turns(px(850.), (0..count).map(saved_turn).collect(), cx)
+    }
+
+    fn window_with_turns(
+        width: Pixels,
+        turns: Vec<TurnRecord>,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Notebook>, ThreadId) {
         let target = ThreadId("test-thread".into());
         let project = cx.update(|cx| {
             cx.new(|_| {
@@ -466,14 +476,14 @@ mod tests {
                             executable: "/test-adapter".into(),
                             arguments: vec![],
                         },
-                        turns: (0..count).map(saved_turn).collect(),
+                        turns,
                         session: None,
                         updated: 0,
                     }],
                 )
             })
         });
-        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+        let window = cx.open_window(size(width, px(600.)), |window, cx| {
             let mut notebook = Notebook::unconnected(None, cx);
             notebook.agents.binding_attempted = true;
             notebook.set_agent_project(Some(project), window, cx);
@@ -481,6 +491,68 @@ mod tests {
             notebook
         });
         (window, target)
+    }
+
+    #[gpui_kit::test]
+    fn saved_reply_code_uses_the_workspace_panel_tint(cx: &mut TestAppContext) {
+        use crate::preferences::{Material, Preferences, WorkspaceOpacity};
+        use gpui_kit::component::ActiveTheme as _;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Preferences {
+                workspace_opacity: Some(WorkspaceOpacity::try_from(0).unwrap()),
+                ..Preferences::default()
+            });
+        });
+        let mut turn = saved_turn(0);
+        turn.response = "```python\nprint('hello')\n```".into();
+        let (window, target) = window_with_turns(px(950.), vec![turn], cx);
+        let scroll = window
+            .update(cx, |notebook, _, _| {
+                notebook.agents.conversations[&target].scroll.clone()
+            })
+            .unwrap();
+        let window = window.into();
+        cx.run_until_parked();
+
+        for material in [Material::Workspace, Material::Frame] {
+            cx.update(|cx| {
+                cx.global_mut::<Preferences>().material = material;
+                cx.refresh_windows();
+            });
+            cx.update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let tint = if material == Material::Frame {
+                    cx.theme().muted
+                } else {
+                    Colors::from(cx).panel
+                };
+                assert_eq!(tint.a == 1., material == Material::Frame);
+                let row = scroll
+                    .bounds_for_item(0)
+                    .unwrap()
+                    .scale(window.scale_factor());
+                let quads = window.painted_quads();
+                let code = quads
+                    .iter()
+                    .find(|quad| {
+                        quad.border_color == cx.theme().border
+                            && quad.border_widths.left > Default::default()
+                            && quad.border_widths.right > Default::default()
+                            && quad.bounds.top() >= row.top()
+                            && quad.bounds.bottom() <= row.bottom()
+                    })
+                    .expect("The reply draws a border around the fenced code.");
+                assert!(
+                    quads.iter().any(|quad| {
+                        quad.bounds == code.bounds && quad.background.as_solid() == Some(tint)
+                    }),
+                    "The fenced code has the wrong background in {material:?} mode."
+                );
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

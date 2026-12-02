@@ -811,6 +811,7 @@ impl Notebook {
     ) {
         let input = cx.new(|cx| {
             EditorState::new(window, cx)
+                .soft_wrap(true)
                 .language("python")
                 .default_value(source.clone())
                 .placeholder("Enter Python")

@@ -725,7 +725,9 @@ impl Notebook {
                     .conversations
                     .get_mut(target)
                     .expect("conversation exists");
-                if let Some(body) = conversation.cached_markdown(index, &id, revision, text, cx) {
+                if let Some(body) =
+                    conversation.cached_markdown(index, &id, revision, text, colors.panel, cx)
+                {
                     body
                 } else {
                     let source = SharedString::from(text.clone());

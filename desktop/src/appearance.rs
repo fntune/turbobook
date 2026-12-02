@@ -15,7 +15,9 @@ use gpui_kit::{
     },
     div, px, rgb, size, transparent_black,
 };
-use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _};
+use gpui_kit::{
+    InteractiveElement as _, StatefulInteractiveElement as _, prelude::FluentBuilder as _,
+};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum PaneTab {
@@ -68,9 +70,9 @@ pub(crate) fn init(cx: &mut App) {
 
 fn init_material(cx: &mut App) {
     apply_theme(cx);
-    let mut previous = (Material::current(cx), WorkspaceOpacity::current(cx));
+    let mut previous = Material::current(cx);
     cx.observe_global::<Preferences>(move |cx| {
-        let settings = (Material::current(cx), WorkspaceOpacity::current(cx));
+        let settings = Material::current(cx);
         if settings != previous {
             previous = settings;
             apply_theme(cx);
@@ -196,7 +198,11 @@ impl Colors {
         let reduce = reduced(cx);
         let workspace = material == Material::Workspace && !reduce;
         let tint = if workspace {
-            f32::from(WorkspaceOpacity::current(cx).percent()) / 100.
+            f32::from(
+                OpacityPreview::value(cx)
+                    .unwrap_or_else(|| WorkspaceOpacity::current(cx))
+                    .percent(),
+            ) / 100.
         } else {
             f32::from(WorkspaceOpacity::for_mode(dark).percent()) / 100.
         };
@@ -220,6 +226,22 @@ impl Colors {
     }
 }
 
+struct OpacityPreview(Option<WorkspaceOpacity>);
+impl Global for OpacityPreview {}
+
+impl OpacityPreview {
+    fn value(cx: &App) -> Option<WorkspaceOpacity> {
+        cx.try_global::<Self>().and_then(|preview| preview.0)
+    }
+
+    fn set(value: Option<WorkspaceOpacity>, cx: &mut App) {
+        if Self::value(cx) != value {
+            cx.set_global(Self(value));
+            cx.refresh_windows();
+        }
+    }
+}
+
 impl WorkspaceOpacity {
     fn current(cx: &App) -> Self {
         cx.try_global::<Preferences>()
@@ -238,7 +260,7 @@ impl Material {
 // The editor and table paint their own backgrounds inside a workspace region.
 fn apply_theme(cx: &mut App) {
     let colors = Colors::from(cx);
-    let nested = if colors.surface.a < 1. {
+    let nested = if !reduced(cx) && Material::current(cx) == Material::Workspace {
         transparent_black()
     } else {
         colors.surface
@@ -254,7 +276,8 @@ fn apply_theme(cx: &mut App) {
         theme.table_hover = colors.panel;
         let editor = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         editor.editor_background = Some(nested);
-        editor.editor_gutter_background = Some(colors.overlay);
+        // Wrapped source cannot scroll beneath the line numbers.
+        editor.editor_gutter_background = Some(nested);
         editor.editor_active_line = Some(colors.panel);
     });
 }
@@ -317,6 +340,7 @@ struct Settings {
     page: SettingsPage,
     opacity: Entity<SliderState>,
     saved_opacity: WorkspaceOpacity,
+    opacity_pressed: bool,
     executable: Entity<InputState>,
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
     advanced: bool,
@@ -329,32 +353,10 @@ impl Settings {
         let saved_opacity = WorkspaceOpacity::current(cx);
         let opacity =
             cx.new(|_| SliderState::new().default_value(f32::from(saved_opacity.percent())));
-        cx.subscribe_in(
-            &opacity,
-            window,
-            |settings, slider, event: &SliderEvent, window, cx| {
-                let percent = match event {
-                    SliderEvent::Change(_) if cx.has_active_drag() => {
-                        cx.notify();
-                        return;
-                    }
-                    SliderEvent::Change(value) | SliderEvent::Release(value) => value.end() as u8,
-                };
-                let opacity =
-                    WorkspaceOpacity::try_from(percent).expect("slider uses 0–100 percent");
-                if opacity != WorkspaceOpacity::current(cx) {
-                    let mut prefs = Preferences::current(cx);
-                    prefs.workspace_opacity = Some(opacity);
-                    settings.notice = prefs.save(cx).err().map(|error| {
-                        let saved = f32::from(WorkspaceOpacity::current(cx).percent());
-                        slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
-                        format!("Could not save opacity. {error:#}")
-                    });
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
+        cx.subscribe_in(&opacity, window, Self::change_opacity)
+            .detach();
+        cx.on_release(|_, cx| OpacityPreview::set(None, cx))
+            .detach();
         let (path, args) = prefs.adapter.map_or_else(Default::default, |adapter| {
             (
                 adapter.executable.to_string_lossy().into_owned(),
@@ -368,6 +370,7 @@ impl Settings {
             page,
             opacity,
             saved_opacity,
+            opacity_pressed: false,
             executable: cx.new(|cx| InputState::new(window, cx).default_value(path)),
             arguments: args
                 .into_iter()
@@ -652,6 +655,110 @@ impl Settings {
             )
     }
 
+    fn change_opacity(
+        &mut self,
+        slider: &Entity<SliderState>,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if reduced(cx) || Material::current(cx) != Material::Workspace {
+            return;
+        }
+        let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+        let opacity =
+            WorkspaceOpacity::try_from(value.end() as u8).expect("slider uses 0–100 percent");
+        if matches!(event, SliderEvent::Change(_)) && self.opacity_pressed {
+            OpacityPreview::set(Some(opacity), cx);
+            return;
+        }
+        if opacity != WorkspaceOpacity::current(cx) {
+            let mut prefs = Preferences::current(cx);
+            prefs.workspace_opacity = Some(opacity);
+            self.notice = prefs.save(cx).err().map(|error| {
+                let saved = f32::from(WorkspaceOpacity::current(cx).percent());
+                slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
+                format!("Could not save opacity. {error:#}")
+            });
+            cx.notify();
+        }
+        OpacityPreview::set(None, cx);
+    }
+
+    fn opacity_control(&self, cx: &mut Context<Self>) -> Div {
+        let disabled = reduced(cx);
+        let ring = cx.theme().ring;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mt_2()
+            .child(format!(
+                "Background opacity · {}%",
+                self.opacity.read(cx).value().end()
+            ))
+            .child(
+                div()
+                    // Disabling during a press must discard the track's pending drag.
+                    .id(("opacity-slider", usize::from(disabled)))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .rounded(px(4.))
+                    .when(!disabled, |control| {
+                        control
+                            .tab_index(0)
+                            .capture_any_mouse_down(cx.listener(
+                                |settings, event: &gpui_kit::MouseDownEvent, _, _| {
+                                    if event.button == gpui_kit::MouseButton::Left {
+                                        settings.opacity_pressed = true;
+                                    }
+                                },
+                            ))
+                            .capture_any_mouse_up(cx.listener(
+                                |settings, event: &gpui_kit::MouseUpEvent, _, _| {
+                                    if event.button == gpui_kit::MouseButton::Left {
+                                        settings.opacity_pressed = false;
+                                    }
+                                },
+                            ))
+                            .on_mouse_up_out(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|settings, _, _, _| {
+                                    settings.opacity_pressed = false;
+                                }),
+                            )
+                            .focus_visible(|style| style.border_color(ring))
+                            .on_key_down(cx.listener(
+                                |settings, event: &gpui_kit::KeyDownEvent, window, cx| {
+                                    if event.keystroke.modifiers.modified() {
+                                        return;
+                                    }
+                                    let direction = match event.keystroke.key.as_str() {
+                                        "left" | "down" => -1.,
+                                        "right" | "up" => 1.,
+                                        _ => return,
+                                    };
+                                    settings.opacity.update(cx, |slider, cx| {
+                                        slider.step_thumb(
+                                            false,
+                                            direction * slider.step_value(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                },
+                            ))
+                    })
+                    .child(
+                        Slider::new(&self.opacity)
+                            .accessibility_label("Background opacity")
+                            .disabled(disabled),
+                    ),
+            )
+    }
+
     fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let current = EditingMode::current(cx);
         let modes = [
@@ -680,7 +787,15 @@ impl Render for Settings {
         let material = Material::current(cx);
         let colors = Colors::from(cx);
         let saved_opacity = WorkspaceOpacity::current(cx);
-        if self.saved_opacity != saved_opacity && !cx.has_active_drag() {
+        let cancel_preview = (self.opacity_pressed || OpacityPreview::value(cx).is_some())
+            && (reduced(cx)
+                || material != Material::Workspace
+                || self.page != SettingsPage::Appearance);
+        if cancel_preview {
+            self.opacity_pressed = false;
+            OpacityPreview::set(None, cx);
+        }
+        if cancel_preview || (self.saved_opacity != saved_opacity && !self.opacity_pressed) {
             self.saved_opacity = saved_opacity;
             let value = f32::from(saved_opacity.percent());
             if self.opacity.read(cx).value().end() != value {
@@ -699,6 +814,7 @@ impl Render for Settings {
             .child(
                 div()
                     .id("settings-content")
+                    .tab_group()
                     .size_full()
                     .overflow_y_scroll()
                     .p_5()
@@ -738,22 +854,9 @@ impl Render for Settings {
                                         cx,
                                     )),
                             )
-                            .children((material == Material::Workspace).then(|| {
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .mt_2()
-                                    .child(format!(
-                                        "Background opacity · {}%",
-                                        self.opacity.read(cx).value().end()
-                                    ))
-                                    .child(
-                                        Slider::new(&self.opacity)
-                                            .accessibility_label("Background opacity")
-                                            .disabled(reduced(cx)),
-                                    )
-                            }))
+                            .children(
+                                (material == Material::Workspace).then(|| self.opacity_control(cx)),
+                            )
                             .children(reduced(cx).then(|| {
                                 div()
                                     .text_sm()
@@ -842,10 +945,15 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use crate::notebook::Notebook;
-        use gpui_kit::{point, test::TestWindowExt as _};
+        use gpui_kit::{
+            MouseButton, point,
+            test::{TestEventExt as _, TestWindowExt as _},
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
+        let original = br#"{"workspace_opacity":100}"#;
+        std::fs::write(&path, original).unwrap();
         let (notebook, settings) = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::preferences::load(path.clone(), cx).unwrap();
@@ -899,16 +1007,57 @@ mod tests {
         };
         // Clear space in the title bar, navigator, notebook and activity pane.
         let regions = [(500., 18.), (100., 330.), (600., 330.), (1080., 330.)];
-        assert_eq!(paints(cx, notebook, &regions), [0.90; 4]);
+        assert_eq!(paints(cx, notebook, &regions), [1.; 4]);
+        cx.update(|cx| {
+            let editor = &cx.theme().highlight_theme.style;
+            assert_eq!(editor.editor_background.unwrap().a, 0.);
+            assert_eq!(editor.editor_gutter_background.unwrap().a, 0.);
+            assert_eq!(cx.theme().tokens.table.a, 0.);
+        });
+        let track = cx
+            .update_window(settings, |_, window, cx| {
+                window.render_frame(cx);
+                let track = window.find("slider-bar-container").bounds();
+                window.pointer_move(track.center(), None, cx);
+                window.pointer_down(track.center(), MouseButton::Left, cx);
+                track
+            })
+            .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.50; 4]);
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "Pressing the track saved an unfinished gesture"
+        );
+        let end = point(track.left() + px(1.), track.center().y);
         cx.update_window(settings, |_, window, cx| {
-            window.render_frame(cx);
-            window.click_at("slider-bar-container", point(px(1.), px(10.)), cx);
+            window.pointer_move(
+                track.center() + point(px(10.), px(0.)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            window.pointer_move(end, Some(MouseButton::Left), cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "Dragging saved the preview before release"
+        );
+        cx.update_window(settings, |_, window, cx| {
+            window.pointer_up(end, MouseButton::Left, cx);
         })
         .unwrap();
         assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
         assert_eq!(paints(cx, settings, &[(250., 420.)]), [0.]);
         let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.workspace_opacity.unwrap().percent(), 0);
+        cx.update_window(settings, |_, window, cx| {
+            window.pointer_move(track.center(), None, cx);
+            window.pointer_down(track.center(), MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.50; 4]);
         cx.update(|cx| {
             assert_eq!(cx.theme().tokens.table.a, 0.);
             assert_eq!(
@@ -920,9 +1069,23 @@ mod tests {
                     .a,
                 0.
             );
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_gutter_background
+                    .unwrap()
+                    .a,
+                0.
+            );
             cx.set_global(ReduceTransparency(true));
         });
         assert_eq!(paints(cx, notebook, &regions), [1.; 4]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_up(track.center(), MouseButton::Left, cx);
+        })
+        .unwrap();
         cx.update(|cx| {
             assert_eq!(native_background(cx), WindowBackgroundAppearance::Opaque);
             assert_eq!(cx.theme().tokens.table.a, 1.);
@@ -931,6 +1094,15 @@ mod tests {
                     .highlight_theme
                     .style
                     .editor_background
+                    .unwrap()
+                    .a,
+                1.
+            );
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_gutter_background
                     .unwrap()
                     .a,
                 1.
@@ -956,6 +1128,58 @@ mod tests {
             assert_eq!(Material::current(cx), Material::Workspace);
             assert_eq!(WorkspaceOpacity::current(cx).percent(), 0);
         });
+    }
+
+    #[gpui_kit::test]
+    fn tab_reaches_opacity_and_arrow_keys_save_one_percent_steps(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_settings(cx);
+            cx.windows()[0]
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for name in [
+                "Appearance",
+                "Editor",
+                "Local Agent",
+                "Sidebar & toolbar only",
+                "Entire window",
+            ] {
+                window.press("tab", cx);
+                assert_eq!(window.find(name).focused(), Some(true), "{name}");
+            }
+            window.press("tab", cx);
+            window.press("left", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| WorkspaceOpacity::current(cx).percent()), 89);
+        cx.update_window(handle, |_, window, cx| {
+            window.press("up", cx);
+            window.press("right", cx);
+            window.press("down", cx);
+            window.press("shift-tab", cx);
+            assert_eq!(window.find("Entire window").focused(), Some(true));
+            window.press("left", cx);
+        })
+        .unwrap();
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.workspace_opacity.unwrap().percent(), 90);
+        cx.update(|cx| cx.set_global(ReduceTransparency(true)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            assert_eq!(window.find("Appearance").focused(), Some(true));
+            window.press("left", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| WorkspaceOpacity::current(cx).percent()), 90);
     }
 
     #[gpui_kit::test]
