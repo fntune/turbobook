@@ -1,0 +1,67 @@
+{
+  "name": "turbobook-session",
+  "displayName": "Turbobook Session",
+  "description": "Run cells in a live Turbobook session.",
+  "version": "0.1.0",
+  "publisher": "fntune",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fntune/turbobook.git",
+    "directory": "integrations/vscode"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "main": "./dist/extension.js",
+  "categories": ["Notebooks"],
+  "extensionKind": ["ui"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "notebooks": [
+      {
+        "type": "turbobook-session",
+        "displayName": "Turbobook Session",
+        "selector": [{"filenamePattern": "*.turbobook-session"}]
+      }
+    ],
+    "commands": [
+      {
+        "command": "turbobook.openSession",
+        "title": "Turbobook: Open Live Notebook"
+      },
+      {
+        "command": "turbobook.refreshSession",
+        "title": "Turbobook: Refresh Live Notebook"
+      }
+    ],
+    "configuration": {
+      "title": "Turbobook",
+      "properties": {
+        "turbobook.executable": {
+          "type": "string",
+          "scope": "machine",
+          "default": "turbobook",
+          "description": "Path to the Turbobook CLI."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/extension.ts src/smoke.ts --bundle --platform=node --external:vscode --outdir=dist"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.96.0",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.9.0",
+    "zod": "^4.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": ["esbuild"]
+  }
+}

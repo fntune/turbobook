@@ -1,0 +1,237 @@
+"""Check session recovery, queue updates, and shutdown through the built CLI."""
+
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+from typing import Any
+
+from session_test import App, cli, result_text
+
+
+def connect_socket(app: App, session: str) -> socket.socket:
+    """Connect to the socket for a session in this test's runtime directory."""
+    connection = socket.socket(socket.AF_UNIX)
+    connection.settimeout(3)
+    try:
+        connection.connect(str(app.root / "sock" / f"{session}.sock"))
+    except OSError:
+        connection.close()
+        raise
+    return connection
+
+
+def request(connection: socket.socket, command: str, **fields: Any) -> dict[str, Any]:
+    """Send an editor or lifecycle request that the CLI does not expose directly."""
+    message = {"version": 1, "actor": "test-editor", "request": {"command": command, **fields}}
+    connection.sendall(json.dumps(message).encode() + b"\n")
+    with connection.makefile("rb") as response:
+        return json.loads(response.readline())
+
+
+def kill_session(app: App, session: str) -> None:
+    """Stop the session without letting it run normal cleanup."""
+    processes = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True)
+    owners = [
+        int(line.split(None, 1)[0])
+        for line in processes.stdout.splitlines()
+        if line.endswith(f" __serve {session}")
+    ]
+    assert len(owners) == 1, owners
+    os.kill(owners[0], signal.SIGKILL)
+    app.wait_for(lambda: not app.call("session", "list", attach=False))
+
+
+def test_recovered_draft_retains_its_base_after_another_client_edits(cli: App) -> None:
+    session = cli.start()["id"]
+    base = "a = 1\nb = 1\n"
+    draft_source = "a = 2\nb = 1\n"
+    published_source = "a = 1\nb = 2\n"
+    cell = cli.call("cell", "add", "--stdin", source=base)
+    with connect_socket(cli, session) as attachment:
+        assert request(attachment, "attach")["type"] == "ok"
+        with connect_socket(cli, session) as connection:
+            assert request(connection, "draft", draft={
+                "cell": cell["id"], "base_revision": cell["revision"],
+                "base": base, "source": draft_source,
+            })["type"] == "ok"
+        cli.call("cell", "edit", cell["id"], "--revision", str(cell["revision"]),
+                 "--stdin", source=published_source)
+        kill_session(cli, session)
+
+    cli.start()
+    restored = cli.call("recover", "restore")
+    assert restored["cells"][0]["source"] == published_source
+    draft, = restored["recovered_drafts"]
+    assert draft["base"] == base
+    assert draft["source"] == draft_source
+    assert draft["base_revision"] != restored["cells"][0]["revision"]
+    rejected = cli.call("cell", "edit", draft["cell"], "--revision", str(draft["base_revision"]),
+                        "--stdin", source=draft["source"], code=2)
+    assert rejected["code"] == "conflict"
+    assert cli.call("cell", "get", cell["id"])["source"] == published_source
+
+
+def test_failed_recovery_write_leaves_add_and_run_safe_to_retry(cli: App) -> None:
+    cli.start()
+    recovery = cli.root / "state" / "recovery"
+    original = recovery.with_name("offline")
+    recovery.rename(original)
+    recovery.write_text("Force a write error even when the test runs as root.\n")
+    add = ("cell", "add", "--stdin", "--run", "--request-id", "only-once")
+    source = "print('once')"
+    try:
+        rejected = cli.call(*add, source=source, code=2)
+        assert rejected["code"] == "session_error"
+        assert cli.call("cell", "list")["cells"] == []
+        assert cli.call("run", "list") == []
+    finally:
+        recovery.unlink()
+        original.rename(recovery)
+
+    accepted = cli.call(*add, source=source)["run"]
+    repeated = cli.call(*add, source=source)["run"]
+    assert accepted["id"] == repeated["id"]
+    assert result_text(accepted) == "once\n"
+    assert [cell["id"] for cell in cli.call("cell", "list")["cells"]] == [accepted["cell"]]
+    assert [run["id"] for run in cli.call("run", "list")] == [accepted["id"]]
+
+
+def test_save_as_preserves_recovery_for_a_destination_without_a_saved_file(cli: App) -> None:
+    destination = App(cli.root)
+    destination.notebook = cli.root / "recover-me.tb"
+    previous = destination.start()
+    unsaved = destination.call("cell", "add", "--stdin", source="recover me")
+    kill_session(destination, previous["id"])
+    assert not destination.notebook.exists()
+
+    cli.start()
+    cli.call("cell", "add", "--stdin", source="other notebook")
+    rejected = cli.call("save", "--revision", str(cli.status()["revision"]),
+                        "--path", str(destination.notebook), code=2)
+    assert rejected["code"] == "conflict"
+    assert not destination.notebook.exists()
+    assert destination.start()["recovery_available"]
+    restored = destination.call("recover", "restore")["cells"]
+    assert [(cell["id"], cell["source"]) for cell in restored] == [(unsaved["id"], "recover me")]
+
+
+def test_paused_queue_offers_the_latest_cell_revision(cli: App) -> None:
+    cli.start()
+    cell = cli.call("cell", "add", "--stdin", source="1")
+    cli.call("eval", "--stdin", "--detach", "--request-id", "block", source="""
+from pathlib import Path
+import time
+release = Path('release')
+deadline = time.monotonic() + 10
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.025)
+""")
+    queued = cli.call("cell", "run", cell["id"], "--revision", str(cell["revision"]),
+                      "--detach", "--request-id", "queued")
+    second = cli.call("cell", "edit", cell["id"], "--revision", str(cell["revision"]),
+                      "--stdin", source="2")
+    (cli.root / "release").touch()
+    pause = cli.wait_for(lambda: cli.call("queue")["pause"])
+    assert pause["reason"] == "source_changed"
+    assert pause["current_revision"] == second["revision"]
+
+    latest = cli.call("cell", "edit", cell["id"], "--revision", str(second["revision"]),
+                      "--stdin", source="3")
+    refreshed = cli.call("queue")["pause"]
+    assert refreshed["run"] == queued["id"]
+    assert refreshed["current_revision"] == latest["revision"]
+    cli.call("run", "resolve", refreshed["id"], "current", "--revision", str(refreshed["current_revision"]))
+    finished = cli.call("run", "wait", queued["id"])["run"]
+    assert result_text(finished) == "3"
+
+
+def test_stop_unpublishes_session_even_while_registry_is_busy(cli: App) -> None:
+    session = cli.start()["id"]
+    socket_path = cli.root / "sock" / f"{session}.sock"
+    with (cli.root / "sock" / "registry.lock").open("rb") as registry:
+        fcntl.flock(registry, fcntl.LOCK_EX)
+        with connect_socket(cli, session) as connection:
+            assert request(connection, "stop", force=True)["type"] == "ok"
+        assert not socket_path.exists()
+
+    assert cli.start()["id"] != session
+
+
+def test_incremental_recovery_ignores_an_incomplete_tail(cli: App) -> None:
+    # A source edit on a saved cell must not write its captured output to the log.
+    source = "x = 1"
+    large_text = "z" * (1 << 20)
+    cell = {"id": "large", "type": "code", "source": source,
+            "outputs": [{"type": "stream", "text": large_text}], "meta": {}}
+    cli.notebook.write_text(json.dumps({"version": 1, "metadata": {}, "cells": [cell]}))
+    session = cli.start()["id"]
+    cli.call("cell", "edit", "large", "--revision", "1", "--stdin", source="x = 2")
+    with connect_socket(cli, session) as attachment:
+        assert request(attachment, "attach")["type"] == "ok"
+        with connect_socket(cli, session) as connection:
+            assert request(connection, "draft", draft={
+                "cell": "large", "base_revision": 2, "base": "x = 2", "source": "x = 42",
+            })["type"] == "ok"
+        log, = (cli.root / "state" / "recovery").iterdir()
+        assert log.stat().st_size < 4096
+        kill_session(cli, session)
+    with log.open("ab") as handle:
+        handle.write(b'{"draft":{"actor":')
+    assert cli.start()["recovery_available"]
+    restored = cli.call("recover", "restore")
+    assert restored["cells"][0]["outputs"][0]["text"] == large_text
+    assert restored["cells"][0]["source"] == "x = 2"
+    assert restored["recovered_drafts"][0]["source"] == "x = 42"
+
+
+def test_missing_output_owners_match_get_errors(cli: App) -> None:
+    cli.start()
+    for group in ("cell", "run"):
+        for command, args in (("get", []), ("table", []), ("export", [str(cli.root / "missing.png")])):
+            error = cli.call(group, command, "missing", *args, code=2)
+            assert error["code"] == "not_found"
+    assert not (cli.root / "missing.png").exists()
+
+
+def test_persisted_result_names_the_submitter_after_reopen(cli: App) -> None:
+    cli.start()
+    cell = cli.call("cell", "add", "--stdin", source="42")
+    run = cli.call("--actor", "agent-reviewer", "cell", "run", cell["id"],
+                   "--revision", "1", "--request-id", "attribution")["run"]
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    cli.call("session", "stop")
+    cli.start()
+    restored = cli.call("cell", "get", cell["id"])
+    assert restored["previous_session"]
+    assert restored["result_revision"] == run["revision"]
+    assert restored["result_actor"] == {"kind": "cli", "id": "agent-reviewer"}
+
+
+def test_external_file_change_preserves_unknown_run_id(cli: App) -> None:
+    cli.notebook.write_text(json.dumps({"version": 1, "metadata": {}, "cells": []}))
+    session = cli.start()["id"]
+    run = cli.call("eval", "--stdin", "--detach", "--request-id", "uncertain",
+                   source="from pathlib import Path\nimport time\nPath('started').touch()\ntime.sleep(30)")
+    cli.wait_for(lambda: (cli.root / "started").exists())
+    kill_session(cli, session)
+    cli.notebook.write_text(json.dumps({"version": 1, "metadata": {"external": True}, "cells": []}))
+    state = cli.start()
+    assert run["id"] in state["unknown_runs"]
+    assert cli.call("recover", "restore", code=2)["code"] == "session_error"
+    cli.call("recover", "discard")
+
+
+def test_worker_loss_stays_unknown_if_the_idle_session_also_crashes(cli: App) -> None:
+    session = cli.start()["id"]
+    run = cli.call("eval", "--stdin", "--detach", "--request-id", "lost-worker",
+                   source="import os\nos._exit(3)")
+    cli.wait_for(lambda: cli.status()["pause"])
+    assert run["id"] in cli.status()["unknown_runs"]
+    kill_session(cli, session)
+    reopened = cli.start()
+    assert reopened["recovery_available"]
+    assert run["id"] in reopened["unknown_runs"]
+    assert cli.call("recover", "restore")["active"] is None
