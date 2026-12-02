@@ -1,5 +1,6 @@
 pub mod client;
 pub mod editor;
+pub mod feedback;
 mod history;
 mod journal;
 pub mod mcp;

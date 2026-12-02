@@ -116,7 +116,10 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
-            show_file_error(format!("{}: {error:#}", path.display()), cx);
+            show_file_error(
+                connection::explain(turbobook::feedback::Action::Open, &error),
+                cx,
+            );
             return;
         }
     };
@@ -175,10 +178,23 @@ fn pick_notebook(cx: &mut App) {
                 cx.update(|cx| open_notebook(path, cx));
             }
         }
-        Ok(Err(error)) => cx.update(|cx| show_file_error(format!("{error:#}"), cx)),
+        Ok(Err(error)) => cx.update(|cx| {
+            show_file_error(
+                connection::explain(turbobook::feedback::Action::ChooseFile, &error),
+                cx,
+            )
+        }),
         _ => {}
     })
     .detach();
+}
+
+fn close_all_windows(cx: &mut App) {
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, cx| {
+            window.dispatch_action(Box::new(CloseNotebook), cx)
+        });
+    }
 }
 
 fn menu(cx: &mut App) {
@@ -200,12 +216,8 @@ fn menu(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| {
         if cx.windows().is_empty() {
             cx.quit();
-            return;
-        }
-        for handle in cx.windows() {
-            let _ = handle.update(cx, |_, window, cx| {
-                window.dispatch_action(Box::new(CloseNotebook), cx)
-            });
+        } else {
+            close_all_windows(cx);
         }
     });
     cx.on_action(|action: &OpenRecent, cx| {
@@ -315,8 +327,8 @@ fn install_menus(cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Project Navigator", ShowProjectAgents),
-            MenuItem::action("Toggle Right Pane", ToggleRightPane),
-            MenuItem::action("Session Details", ShowSessionDetails),
+            MenuItem::action("Activity & Threads", ToggleRightPane),
+            MenuItem::action("Python technical details…", ShowSessionDetails),
         ]),
         // AppKit maintains its window list in the menu registered with this name.
         Menu::new("Window"),
@@ -348,6 +360,19 @@ fn run() -> anyhow::Result<()> {
         appearance::init(cx);
         cx.set_quit_mode(QuitMode::LastWindowClosed);
         menu(cx);
+        #[cfg(target_os = "macos")]
+        {
+            let app = cx.to_async();
+            gpui_macos::MacPlatform::on_should_terminate(move || {
+                app.update(|cx| {
+                    if cx.windows().is_empty() {
+                        return true;
+                    }
+                    close_all_windows(cx);
+                    false
+                })
+            });
+        }
         cx.spawn(async move |cx| {
             cx.update(|cx| {
                 if let Some(path) = path {

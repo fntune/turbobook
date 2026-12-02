@@ -2,34 +2,63 @@
 use crate::{
     agent_runtime::{
         AgentRuntime, AgentThread, Attachment, NotebookLink, RunningTurn, ThreadStore, TurnContext,
-        TurnEvent, TurnStatus,
+        TurnEvent, TurnStatus, user_error,
     },
     preferences::AdapterConfig,
 };
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, Global, WeakEntity, WindowId};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-pub(crate) fn actor_name(id: &str) -> &str {
-    if id
-        .strip_prefix("agent:")
-        .is_some_and(|s| uuid::Uuid::parse_str(s.split('@').next().unwrap_or_default()).is_ok())
-    {
-        return id.split_once('@').map_or("Agent", |(_, name)| name);
+fn program_name(executable: &str) -> &'static str {
+    match executable {
+        "claude" | "claude-code-acp" => "Claude Code",
+        "codex" | "codex-acp" => "Codex",
+        "gemini" | "gemini-cli" => "Gemini CLI",
+        "opencode" => "OpenCode",
+        "cursor-agent" => "Cursor Agent",
+        "kiro-cli" => "Kiro",
+        _ => "Agent",
     }
-    id
+}
+
+pub(crate) fn actor_name(id: &str) -> &'static str {
+    let Some(actor) = id.strip_prefix("agent:") else {
+        return "CLI";
+    };
+    actor
+        .split_once('@')
+        .map_or("Agent", |(_, executable)| program_name(executable))
+}
+
+pub(crate) fn configured_agent_name(config: &AdapterConfig) -> &'static str {
+    config
+        .executable
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map_or("Agent", program_name)
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct ThreadId(pub String);
 
+pub(crate) enum ThreadChange {
+    Rename(String),
+    Delete,
+}
+
 pub(crate) enum ProjectEvent {
     Ready,
     Catalog,
+    SourceChanged,
+    Deleted {
+        target: ThreadId,
+        origin: Option<TurnContext>,
+    },
     Created {
         id: String,
         window: WindowId,
@@ -64,7 +93,7 @@ pub(crate) struct LiveTurn {
     pub permissions: Vec<Permission>,
     pub status: TurnStatus,
     handle: Option<RunningTurn>,
-    cancel_requested: bool,
+    pub cancel_requested: bool,
 }
 
 impl LiveTurn {
@@ -97,6 +126,7 @@ impl Global for Projects {}
 #[derive(Default)]
 pub(crate) struct Project {
     pub root: PathBuf,
+    windows: HashSet<WindowId>,
     store: Option<ThreadStore>,
     runtime: Option<Arc<AgentRuntime>>,
     pub threads: Vec<AgentThread>,
@@ -108,6 +138,7 @@ pub(crate) struct Project {
     pub error: Option<String>,
     pub creating: bool,
     pending_reads: HashMap<String, String>,
+    pending_changes: std::collections::HashSet<ThreadId>,
 }
 
 fn helper() -> Result<PathBuf> {
@@ -136,6 +167,34 @@ fn helper() -> Result<PathBuf> {
 }
 
 impl Project {
+    pub fn attach_window(&mut self, id: WindowId) {
+        self.windows.insert(id);
+    }
+
+    pub fn detach_window(&mut self, id: WindowId) {
+        self.windows.remove(&id);
+    }
+
+    pub fn has_other_window(&self, id: WindowId, cx: &gpui_kit::App) -> bool {
+        cx.windows().iter().any(|window| {
+            let peer = window.window_id();
+            peer != id && self.windows.contains(&peer)
+        })
+    }
+
+    pub fn has_running_turn(&self) -> bool {
+        self.live
+            .values()
+            .any(|turn| turn.status == TurnStatus::Running)
+    }
+
+    pub fn unprotected_store(&self) -> Option<ThreadStore> {
+        self.store
+            .as_ref()
+            .filter(|store| store.has_unprotected_replies())
+            .cloned()
+    }
+
     pub fn open(root: PathBuf, cx: &mut gpui_kit::App) -> Entity<Self> {
         if let Some(p) = cx
             .try_global::<Projects>()
@@ -162,10 +221,10 @@ impl Project {
                             p.index_threads();
                             match runtime {
                                 Ok(r) => p.runtime = Some(r),
-                                Err(e) => p.error = Some(e.to_string()),
+                                Err(e) => p.error = Some(user_error(&e, "The notebook helper is unavailable. Reopen or reinstall Turbobook.")),
                             }
                         }
-                        Err(e) => p.error = Some(format!("{e:#}")),
+                        Err(e) => p.error = Some(user_error(&e, "Could not open the project’s thread history.")),
                     }
                     p.catalog_revision += 1;
                     cx.emit(ProjectEvent::Ready);
@@ -197,6 +256,13 @@ impl Project {
             ..Self::default()
         };
         project.index_threads();
+        project
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store(root: PathBuf, store: ThreadStore) -> Self {
+        let mut project = Self::with_threads(root, store.list().expect("test thread history"));
+        project.store = Some(store);
         project
     }
 
@@ -253,6 +319,7 @@ impl Project {
             .get(target)
             .is_some_and(|t| t.status == TurnStatus::Running)
             || self.pending_reads.contains_key(&target.0)
+            || self.pending_changes.contains(target)
     }
 
     pub fn ready(&self) -> bool {
@@ -283,7 +350,7 @@ impl Project {
                         cx.emit(ProjectEvent::Created { id, window });
                     }
                     Err(e) => {
-                        p.error = Some(e.to_string());
+                        p.error = Some(user_error(&e, "Could not create the thread."));
                         cx.emit(ProjectEvent::Catalog);
                     }
                 }
@@ -291,6 +358,86 @@ impl Project {
         })
         .detach();
         cx.emit(ProjectEvent::Catalog);
+    }
+
+    pub fn change_thread(
+        &mut self,
+        target: ThreadId,
+        change: ThreadChange,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        if self.busy(&target) || self.thread(&target.0).is_none() {
+            self.error = Some("Wait for the current reply to finish, then try again.".into());
+            cx.emit(ProjectEvent::Catalog);
+            return;
+        }
+        self.error = None;
+        self.pending_changes.insert(target.clone());
+        let id = target.0.clone();
+        let deleting = matches!(change, ThreadChange::Delete);
+        let runtime = self.runtime.clone();
+        let job = cx.background_spawn(async move {
+            match change {
+                ThreadChange::Rename(title) => store.rename(&id, &title),
+                ThreadChange::Delete => match runtime {
+                    Some(runtime) => runtime.delete(&id),
+                    None => store.delete(&id),
+                },
+            }
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |p, cx| {
+                p.pending_changes.remove(&target);
+                match result {
+                    Ok(row) if deleting => {
+                        if let Some(index) = p.thread_indices.get(&target.0) {
+                            p.threads.remove(*index);
+                        }
+                        p.attachments.remove(&target.0);
+                        p.live.remove(&target);
+                        p.index_threads();
+                        p.catalog_revision += 1;
+                        cx.emit(ProjectEvent::Deleted {
+                            target,
+                            origin: row.origin().cloned(),
+                        });
+                    }
+                    Ok(row) => {
+                        p.replace_thread(row);
+                        p.catalog_revision += 1;
+                        cx.emit(ProjectEvent::Catalog);
+                    }
+                    Err(error) => {
+                        p.error = Some(user_error(
+                            &error,
+                            if deleting {
+                                "Could not delete the thread."
+                            } else {
+                                "Could not rename the thread."
+                            },
+                        ));
+                        cx.emit(ProjectEvent::Catalog);
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.emit(ProjectEvent::Catalog);
+    }
+
+    fn replace_thread(&mut self, row: AgentThread) {
+        if let Some(index) = self.thread_indices.get(&row.id) {
+            self.threads.remove(*index);
+        }
+        let index = self.threads.partition_point(|other| {
+            other.updated > row.updated || (other.updated == row.updated && other.id < row.id)
+        });
+        self.threads.insert(index, row);
+        self.index_threads();
     }
 
     pub fn start(
@@ -311,7 +458,7 @@ impl Project {
         let id = thread.clone().unwrap_or_else(|| turn_id.to_string());
         let target = ThreadId(id.clone());
         if self.busy(&target) {
-            bail!("Wait for the current turn to finish.");
+            bail!("Wait for the current reply to finish.");
         }
         self.live.insert(
             target.clone(),
@@ -330,15 +477,16 @@ impl Project {
                 Ok(handle) => handle,
                 Err(e) => {
                     let _ = weak.update(cx, |p, cx| {
+                        let message = user_error(&e, "Could not send the message. Try again.");
                         if inline {
                             p.live.remove(&target);
                             cx.emit(ProjectEvent::InlineSubmitted {
                                 id: turn_id.to_string(),
-                                error: Some(format!("{e:#}")),
+                                error: Some(message),
                             });
                             p.turn_changed(&target, true, cx);
                         } else {
-                            p.finish(&target, TurnStatus::Failed(format!("{e:#}")), cx);
+                            p.finish(&target, TurnStatus::Failed(message), cx);
                         }
                     });
                     return;
@@ -385,6 +533,9 @@ impl Project {
                                     choices: options,
                                 }),
                                 TurnEvent::Link(link) => t.links.push(link),
+                                TurnEvent::HistoryWarning(warning) => {
+                                    p.error = Some(warning.message().into());
+                                }
                                 TurnEvent::Finished(status) => {
                                     p.finish(&target, status, cx);
                                     return true;
@@ -431,7 +582,9 @@ impl Project {
         self.pending_reads
             .insert(thread_id.clone(), turn_id.clone());
         let read_id = thread_id.clone();
-        let job = cx.background_spawn(async move { store.read(&read_id) });
+        // Reading without crash recovery keeps a failed final save from turning
+        // the reply into a false interruption while its result is visible.
+        let job = cx.background_spawn(async move { store.read_latest(&read_id) });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
@@ -442,27 +595,28 @@ impl Project {
                 let target = ThreadId(thread_id.clone());
                 match result {
                     Ok(row) => {
-                        if row
-                            .turns
-                            .last()
-                            .is_some_and(|t| t.id == turn_id && t.status != TurnStatus::Running)
-                            && p.live.get(&target).is_some_and(|t| {
-                                t.id.as_ref() == Some(&turn_id) && t.status != TurnStatus::Running
-                            })
+                        if let Some(saved) = row.turns.last().filter(|t| t.id == turn_id)
+                            && let Some(live) = p
+                                .live
+                                .get(&target)
+                                .filter(|t| t.id.as_ref() == Some(&turn_id))
                         {
-                            p.live.remove(&target);
+                            if saved.status == live.status {
+                                p.live.remove(&target);
+                            } else {
+                                p.error = Some(
+                                    crate::agent_runtime::HistoryWarning::SaveReply
+                                        .message()
+                                        .into(),
+                                );
+                            }
                         }
-                        if let Some(ix) = p.thread_indices.get(&thread_id) {
-                            p.threads.remove(*ix);
-                        }
-                        let ix = p.threads.partition_point(|other| {
-                            other.updated > row.updated
-                                || (other.updated == row.updated && other.id < row.id)
-                        });
-                        p.threads.insert(ix, row);
-                        p.index_threads();
+                        p.replace_thread(row);
                     }
-                    Err(e) => p.error = Some(e.to_string()),
+                    Err(e) => {
+                        let error = user_error(&e, "Could not reload thread history.");
+                        p.error.get_or_insert(error);
+                    }
                 }
                 p.turn_changed(&target, true, cx);
             });
@@ -471,12 +625,15 @@ impl Project {
     }
 
     pub fn cancel(&mut self, target: &ThreadId, cx: &mut Context<Self>) {
-        if let Some(t) = self.live.get_mut(target) {
+        if let Some(t) = self.live.get_mut(target)
+            && t.status == TurnStatus::Running
+            && !t.cancel_requested
+        {
             t.cancel_requested = true;
             if let Some(h) = &t.handle
                 && let Err(e) = h.cancel()
             {
-                self.error = Some(e.to_string());
+                self.error = Some(user_error(&e, "Could not cancel the request."));
             }
             self.turn_changed(target, false, cx);
         }
@@ -495,7 +652,9 @@ impl Project {
         {
             match h.answer(request, option) {
                 Ok(()) => t.permissions.retain(|p| p.id != request),
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => {
+                    self.error = Some(user_error(&e, "Could not send your choice to the agent."))
+                }
             }
             self.turn_changed(target, true, cx);
         }
@@ -507,6 +666,62 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
     use std::fs;
+
+    #[gpui_kit::test]
+    fn failed_history_save_leaves_the_completed_reply_visible(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let first = store
+            .create(
+                "Thread",
+                AdapterConfig {
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut record = serde_json::to_value(&first).unwrap();
+        record["turns"] = serde_json::json!([{
+            "id": "turn-1", "actor": "agent", "prompt": "Inspect", "response": "",
+            "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+        }]);
+        fs::write(
+            thread_dir.join(format!("{}.json", first.id)),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        let target = ThreadId(first.id.clone());
+        let project = cx.new(|cx| {
+            let mut project = Project::with_threads(root, vec![first]);
+            project.store = Some(store.clone());
+            let mut reply = LiveTurn::fixture("turn-1", "Inspect");
+            reply.text = "42".into();
+            project.live.insert(target.clone(), reply);
+            project.finish(&target, TurnStatus::Complete, cx);
+            project
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let state = project.read(cx);
+            assert_eq!(state.live[&target].status, TurnStatus::Complete);
+            assert_eq!(state.live[&target].text, "42");
+            assert_eq!(
+                state.error.as_deref(),
+                Some(crate::agent_runtime::HistoryWarning::SaveReply.message())
+            );
+        });
+        assert_eq!(
+            store.read_saved(&target.0).unwrap().turns[0].status,
+            TurnStatus::Running
+        );
+    }
 
     #[gpui_kit::test]
     fn finishing_one_turn_refreshes_only_its_thread(cx: &mut TestAppContext) {

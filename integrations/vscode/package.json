@@ -1,6 +1,6 @@
 {
   "name": "turbobook-session",
-  "displayName": "Turbobook Session",
+  "displayName": "Turbobook Live Notebook",
   "description": "Run cells in a live Turbobook session.",
   "version": "0.1.0",
   "publisher": "fntune",
@@ -16,6 +16,7 @@
   "main": "./dist/extension.js",
   "categories": ["Notebooks"],
   "extensionKind": ["ui"],
+  "activationEvents": ["onFileSystem:turbobook"],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false
@@ -25,7 +26,7 @@
     "notebooks": [
       {
         "type": "turbobook-session",
-        "displayName": "Turbobook Session",
+        "displayName": "Turbobook Live Notebook",
         "selector": [{"filenamePattern": "*.turbobook-session"}]
       }
     ],
@@ -52,7 +53,8 @@
     }
   },
   "scripts": {
-    "build": "tsc --noEmit && esbuild src/extension.ts src/smoke.ts --bundle --platform=node --external:vscode --outdir=dist"
+    "build": "tsc --noEmit && esbuild src/extension.ts src/smoke.ts --bundle --platform=node --external:vscode --outdir=dist",
+    "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

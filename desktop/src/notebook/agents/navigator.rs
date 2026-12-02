@@ -4,7 +4,11 @@ use gpui_kit::{
     FocusHandle, KeyDownEvent, MouseButton, Role, ScrollStrategy, UniformListScrollHandle,
     WeakEntity,
     base::TestSupportExt as _,
-    component::{Disableable as _, tooltip::Tooltip},
+    component::{
+        Disableable as _,
+        input::{Input, InputEvent},
+        tooltip::Tooltip,
+    },
     prelude::FluentBuilder as _,
     uniform_list,
 };
@@ -52,7 +56,11 @@ struct Entry {
 
 enum Detail {
     Thread,
-    Cell { notebook: String, cell: String },
+    Cell {
+        notebook: PathBuf,
+        cell: String,
+        captured: Option<String>,
+    },
 }
 
 enum Row {
@@ -66,12 +74,36 @@ struct Catalog {
     positions: HashMap<ThreadId, usize>,
 }
 
+struct CatalogSelection {
+    selected: Option<ThreadId>,
+    highlighted: Option<ThreadId>,
+}
+
 impl Catalog {
-    fn from_project(project: &Project) -> Self {
+    fn from_project(project: &Project, query: &str) -> Self {
         let mut groups: [Vec<Entry>; 3] = array::from_fn(|_| Vec::new());
         for thread in &project.threads {
             let target = ThreadId(thread.id.clone());
             let live = project.live.get(&target);
+            let title = thread_title(thread, live);
+            let origin = thread.origin();
+            if !query.is_empty()
+                && !title.to_lowercase().contains(query)
+                && !origin
+                    .and_then(|context| context.notebook.as_ref())
+                    .is_some_and(|path| {
+                        path.file_name().is_some_and(|name| {
+                            name.to_string_lossy().to_lowercase().contains(query)
+                        })
+                    })
+                && !thread
+                    .turns
+                    .iter()
+                    .any(|turn| turn.prompt.to_lowercase().contains(query))
+                && !live.is_some_and(|turn| turn.prompt.to_lowercase().contains(query))
+            {
+                continue;
+            }
             let status = live
                 .map(|turn| &turn.status)
                 .or_else(|| thread.turns.last().map(|turn| &turn.status));
@@ -79,20 +111,16 @@ impl Catalog {
                 status,
                 live.is_some_and(|turn| !turn.permissions.is_empty()),
             );
-            let detail = thread
-                .origin()
-                .and_then(|origin| origin.notebook.as_ref().zip(origin.cell.as_ref()))
-                .map_or(Detail::Thread, |(notebook, cell)| Detail::Cell {
-                    notebook: notebook
-                        .strip_prefix(&project.root)
-                        .unwrap_or(notebook)
-                        .display()
-                        .to_string(),
+            let detail = origin
+                .and_then(|origin| Some((origin, origin.notebook.as_ref()?, origin.cell.as_ref()?)))
+                .map_or(Detail::Thread, |(origin, notebook, cell)| Detail::Cell {
+                    notebook: notebook.clone(),
                     cell: cell.clone(),
+                    captured: super::threads::captured_cell_label(origin).map(str::to_owned),
                 });
             groups[group as usize].push(Entry {
                 target,
-                title: thread_title(thread, live),
+                title,
                 detail,
             });
         }
@@ -130,6 +158,9 @@ fn prompt_title(prompt: &str) -> Option<String> {
 }
 
 pub(super) fn thread_title(thread: &AgentThread, live: Option<&LiveTurn>) -> String {
+    if thread.title_custom {
+        return thread.title.clone();
+    }
     thread
         .turns
         .first()
@@ -151,6 +182,9 @@ pub(super) struct Navigator {
     catalog: Arc<Catalog>,
     permission_revision: Option<u64>,
     permissions: Vec<(ThreadId, String)>,
+    search: Option<Entity<InputState>>,
+    _search_subscription: Option<Subscription>,
+    query: String,
 }
 
 impl Navigator {
@@ -161,6 +195,15 @@ impl Navigator {
         self.catalog = Arc::default();
         self.permission_revision = None;
         self.permissions.clear();
+        self.search = None;
+        self._search_subscription = None;
+        self.query.clear();
+    }
+
+    pub(super) fn remove_target(&mut self, target: &ThreadId) {
+        if self.cursor.as_ref() == Some(target) {
+            self.cursor = None;
+        }
     }
 
     fn focus_handle(&mut self, cx: &mut Context<Notebook>) -> FocusHandle {
@@ -273,6 +316,9 @@ impl Notebook {
         self.agents.review = None;
         let replaces_detail =
             self.shell.tab != PaneTab::Threads || self.agents.selected.as_ref() != Some(&target);
+        if replaces_detail {
+            self.agents.rename_thread = None;
+        }
         let navigator = &mut self.agents.navigator;
         if replaces_detail
             && self
@@ -388,6 +434,27 @@ impl Notebook {
                 }
             }));
         }
+        if navigator.search.is_none() && self.agents.project.is_some() {
+            let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
+            navigator._search_subscription = Some(cx.subscribe(
+                &search,
+                |notebook, input, event: &InputEvent, cx| {
+                    if !matches!(event, InputEvent::Change) {
+                        return;
+                    }
+                    let query = input.read(cx).value().trim().to_lowercase();
+                    let navigator = &mut notebook.agents.navigator;
+                    if navigator.query != query {
+                        navigator.query = query;
+                        navigator.cursor = None;
+                        navigator.revision = None;
+                        navigator.scroll = UniformListScrollHandle::new();
+                        cx.notify();
+                    }
+                },
+            ));
+            navigator.search = Some(search);
+        }
         let mut pane = div()
             .id("project-navigator")
             .accessibility_id("project-navigator")
@@ -414,7 +481,7 @@ impl Notebook {
                 pane.absolute()
                     .left_0()
                     .top_0()
-                    .bg(colors.background)
+                    .bg(colors.overlay)
                     .shadow_md()
             });
         let project = self.agents.project.as_ref().map(|entity| entity.read(cx));
@@ -447,7 +514,7 @@ impl Notebook {
                     .disabled(project.creating),
             );
             if navigator.revision != Some(project.catalog_revision) {
-                navigator.catalog = Arc::new(Catalog::from_project(project));
+                navigator.catalog = Arc::new(Catalog::from_project(project, &navigator.query));
                 navigator.revision = Some(project.catalog_revision);
             }
         }
@@ -466,18 +533,28 @@ impl Notebook {
             .or_else(|| self.agents.selected.clone());
         let selected = self.agents.selected.clone();
         let highlighted = focus.is_focused(window).then_some(cursor).flatten();
+        let search = navigator.search.clone();
+        let searching = !navigator.query.is_empty();
         let body = if self.agents.project.is_none() {
             picker_notice("Save the notebook or open a project folder.", colors).into_any_element()
         } else if rows.rows.is_empty() {
-            picker_notice("No project agents yet.", colors).into_any_element()
+            if searching {
+                picker_notice("No threads match your search.", colors).into_any_element()
+            } else {
+                picker_notice("Create a thread with the + button.", colors).into_any_element()
+            }
         } else {
             project_rows(
                 rows,
                 scroll,
-                selected,
-                highlighted,
+                CatalogSelection {
+                    selected,
+                    highlighted,
+                },
                 colors,
                 cx.weak_entity(),
+                self,
+                cx,
             )
         };
         let project_root = project.map(|project| &project.root);
@@ -505,7 +582,11 @@ impl Notebook {
                 .justify_start()
                 .label(title)
                 .when_some(path, |button, path| {
-                    button.tooltip(path.display().to_string())
+                    let folder = path.parent().and_then(Path::file_name).map_or_else(
+                        || "Project folder".to_owned(),
+                        |name| format!("Folder · {}", name.to_string_lossy()),
+                    );
+                    button.tooltip(folder)
                 })
                 .toggled(current)
                 .on_click(cx.listener(move |notebook, _, w, cx| {
@@ -526,23 +607,53 @@ impl Notebook {
                 .overflow_y_scroll()
                 .px_2()
                 .pb_2()
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child("Open notebooks"),
+                )
                 .children(notebooks)
         });
-        pane = pane.child(header).children(notebooks).child(
-            div()
-                .id("project-agent-list-focus")
-                .role(Role::ListBox)
-                .aria_label("Project agents")
-                .tab_stop(true)
-                .on_key_down(cx.listener(Self::project_picker_keys))
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(body)
-                .test_support()
-                .track_focus(&focus),
-        );
+        pane = pane
+            .child(header)
+            .children(notebooks)
+            .children(search.map(|input| {
+                div()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .p_2()
+                    .child(
+                        Input::new(&input)
+                            .bg(colors.panel)
+                            .aria_label("Search threads"),
+                    )
+                    .capture_key_down(cx.listener(|notebook, event: &KeyDownEvent, window, cx| {
+                        if !event.keystroke.modifiers.modified() && event.keystroke.key == "down" {
+                            notebook.agents.navigator.focus_handle(cx).focus(window, cx);
+                            notebook.project_picker_keys(event, window, cx);
+                        }
+                        if !event.keystroke.modifiers.modified() && event.keystroke.key == "enter" {
+                            notebook.project_picker_keys(event, window, cx);
+                        }
+                    }))
+            }))
+            .child(
+                div()
+                    .id("project-agent-list-focus")
+                    .role(Role::ListBox)
+                    .aria_label("Project agents")
+                    .tab_stop(true)
+                    .on_key_down(cx.listener(Self::project_picker_keys))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body)
+                    .test_support()
+                    .track_focus(&focus),
+            );
         let pane = pane.test_support().track_focus(&scope);
         if pinned {
             pane.into_any_element()
@@ -571,13 +682,15 @@ fn picker_notice(message: &'static str, colors: Colors) -> Div {
 fn project_rows(
     catalog: Arc<Catalog>,
     scroll: UniformListScrollHandle,
-    selected: Option<ThreadId>,
-    cursor: Option<ThreadId>,
+    selection: CatalogSelection,
     colors: Colors,
     notebook: WeakEntity<Notebook>,
+    book: &Notebook,
+    cx: &App,
 ) -> AnyElement {
     let count = catalog.rows.len();
-    let render = move |range: Range<usize>| {
+    let weak = notebook.clone();
+    let render = move |range: Range<usize>, book: &Notebook, cx: &App| {
         range
             .map(|index| match &catalog.rows[index] {
                 Row::Heading(group) => div()
@@ -598,10 +711,11 @@ fn project_rows(
                 Row::Agent(group, entry) => render_entry(
                     *group,
                     entry,
-                    selected.as_ref() == Some(&entry.target),
-                    cursor.as_ref() == Some(&entry.target),
+                    &selection,
                     colors,
                     notebook.clone(),
+                    book,
+                    cx,
                 ),
             })
             .collect::<Vec<_>>()
@@ -613,11 +727,12 @@ fn project_rows(
             .track_scroll(&scroll.0.borrow().base_handle)
             .flex_1()
             .min_h_0()
-            .children(render(0..count))
+            .children(render(0..count, book, cx))
             .into_any_element()
     } else {
-        uniform_list("project-agent-list", count, move |range, _, _| {
-            render(range)
+        uniform_list("project-agent-list", count, move |range, _, cx| {
+            weak.upgrade()
+                .map_or_else(Vec::new, |book| render(range, book.read(cx), cx))
         })
         .track_scroll(&scroll)
         .flex_1()
@@ -630,12 +745,15 @@ fn project_rows(
 fn render_entry(
     group: Group,
     entry: &Entry,
-    selected: bool,
-    cursor: bool,
+    selection: &CatalogSelection,
     colors: Colors,
     notebook: WeakEntity<Notebook>,
+    book: &Notebook,
+    cx: &App,
 ) -> AnyElement {
     let target = entry.target.clone();
+    let selected = selection.selected.as_ref() == Some(&target);
+    let cursor = selection.highlighted.as_ref() == Some(&target);
     let ThreadId(id) = &target;
     let id = format!("project-agent-thread-{id}");
     let (label, detail) = match &entry.detail {
@@ -643,18 +761,32 @@ fn render_entry(
             format!("{} · Project thread", entry.title),
             div().child("Project thread"),
         ),
-        Detail::Cell { notebook, cell } => (
-            format!("{} · Cell {cell} · {notebook}", entry.title),
-            div()
-                .flex()
-                .min_w_0()
-                .gap_1()
-                .child(div().min_w_0().truncate().child(notebook.clone()))
-                .child(div().flex_shrink_0().child(format!(
-                    "· Cell {}",
-                    cell.chars().take(8).collect::<String>()
-                ))),
-        ),
+        Detail::Cell {
+            notebook,
+            cell,
+            captured,
+        } => {
+            let label = book
+                .open_notebook_for(notebook, cx)
+                .filter(|book| book.state.is_some())
+                .map(|book| book.agent_cell_label(cell))
+                .or_else(|| captured.clone())
+                .unwrap_or_else(|| "Open cell".into());
+            let name = notebook
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            (
+                format!("{} · {name} · {label}", entry.title),
+                div()
+                    .flex()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(div().flex_shrink_0().child(format!("· {label}"))),
+            )
+        }
     };
     div()
         .id(id.clone())
@@ -681,7 +813,26 @@ fn render_entry(
         .hover(|row| row.bg(colors.panel))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .child(div().text_sm().truncate().child(entry.title.clone()))
+        .child(
+            row()
+                .flex_nowrap()
+                .children((!matches!(group, Group::History)).then(|| {
+                    div().flex_shrink_0().size(px(6.)).rounded_full().bg(
+                        if matches!(group, Group::Attention) {
+                            colors.warning
+                        } else {
+                            colors.accent
+                        },
+                    )
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .truncate()
+                        .child(entry.title.clone()),
+                ),
+        )
         .child(detail.text_xs().text_color(colors.muted))
         .on_click(move |_, window, cx| {
             let _ = notebook.update(cx, |notebook, cx| {

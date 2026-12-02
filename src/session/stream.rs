@@ -20,6 +20,7 @@ const MAX_BATCH_BYTES: usize = 256 * 1024;
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 64;
 const MAX_PREVIEW_OUTPUTS: usize = 8;
+const MAX_NOTEBOOK_PREVIEW_OUTPUTS: usize = 64;
 const MAX_PREVIEW_BYTES: usize = 128 * 1024;
 const MAX_PREVIEW_TEXT_BYTES: usize = 4096;
 
@@ -587,32 +588,30 @@ impl Session {
 
     pub(super) fn run_preview(&self, id: &str) -> Result<Reply, Fault> {
         let run = self.get_run(id)?;
-        let outputs = run
-            .outputs
-            .iter()
-            .take(MAX_PREVIEW_OUTPUTS)
-            .map(|output| {
-                if client::encode_with_limit(output, MAX_PREVIEW_BYTES).is_ok() {
-                    OutputPreview::Complete {
-                        output: output.clone(),
-                    }
-                } else {
-                    let text = output
-                        .text
-                        .as_deref()
-                        .or_else(|| output.data.get("text/plain").map(String::as_str))
-                        .unwrap_or_default();
-                    let end = text.floor_char_boundary(MAX_PREVIEW_TEXT_BYTES);
-                    OutputPreview::Reference {
-                        text: text[..end].into(),
-                    }
-                }
-            })
-            .collect();
         Ok(Reply::RunPreview {
             count: run.outputs.len(),
-            outputs,
+            outputs: preview_outputs(&run.outputs, MAX_PREVIEW_OUTPUTS),
         })
+    }
+
+    pub(super) fn notebook_previews(&self) -> Vec<CellPreview> {
+        let mut remaining = MAX_NOTEBOOK_PREVIEW_OUTPUTS;
+        let mut previews = Vec::new();
+        for cell in &self.notebook.cells {
+            if remaining == 0 {
+                break;
+            }
+            if cell.outputs.is_empty() {
+                continue;
+            }
+            let outputs = preview_outputs(&cell.outputs, remaining.min(MAX_PREVIEW_OUTPUTS));
+            remaining -= outputs.len();
+            previews.push(CellPreview {
+                owner: self.cell_output_range(cell).owner,
+                outputs,
+            });
+        }
+        previews
     }
 
     pub(super) fn run_output_range(run: &Run) -> OutputRange {
@@ -664,6 +663,37 @@ impl Session {
             .ok_or_else(|| Fault::missing("output reference is no longer available"))?;
         self.output_cache.add(key, output, offset)
     }
+}
+
+fn preview_outputs(outputs: &[Output], limit: usize) -> Vec<OutputPreview> {
+    outputs
+        .iter()
+        .take(limit)
+        .map(|output| {
+            let oversized = output
+                .text
+                .as_ref()
+                .is_some_and(|text| text.len() >= MAX_PREVIEW_BYTES)
+                || output
+                    .data
+                    .values()
+                    .any(|text| text.len() >= MAX_PREVIEW_BYTES);
+            if !oversized && client::encode_with_limit(output, MAX_PREVIEW_BYTES).is_ok() {
+                return OutputPreview::Complete {
+                    output: output.clone(),
+                };
+            }
+            let text = output
+                .text
+                .as_deref()
+                .or_else(|| output.data.get("text/plain").map(String::as_str))
+                .unwrap_or_default();
+            let end = text.floor_char_boundary(MAX_PREVIEW_TEXT_BYTES);
+            OutputPreview::Reference {
+                text: text[..end].into(),
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

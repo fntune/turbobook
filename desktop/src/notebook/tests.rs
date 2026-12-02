@@ -324,6 +324,103 @@ fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn standard_editing_uses_native_keys_and_scopes_run_shortcuts(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::preferences::Preferences {
+            editing_mode: EditingMode::Standard,
+            ..Default::default()
+        });
+    });
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "x = 1"), window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "end i escape h");
+    for shortcut in ["shift-enter", "cmd-enter"] {
+        window.update(cx, |book, _, _| book.message = None).unwrap();
+        cx.simulate_keystrokes(*window, shortcut);
+        window
+            .update(cx, |book, _, cx| {
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).value().as_ref(),
+                    "x = 1ih"
+                );
+                assert_eq!(
+                    book.message.as_deref(),
+                    Some("Reconnect to Python before running a cell.")
+                );
+            })
+            .unwrap();
+    }
+    window
+        .update(cx, |book, window, cx| {
+            book.dismiss_notice(cx);
+            book.open_pane(window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "shift-enter cmd-enter");
+    window
+        .update(cx, |book, _, _| assert!(book.message.is_none()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn result_and_python_technical_details_copy_to_clipboard(cx: &mut TestAppContext) {
+    use gpui_kit::{KeyBinding, base::Root, test::TestWindowExt as _};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys([KeyBinding::new(
+            "cmd-alt-i",
+            crate::ShowSessionDetails,
+            None,
+        )]);
+    });
+    let window = cx.open_window(gpui_kit::size(px(900.), px(520.)), |window, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snapshot = state(1, "x = 1");
+            snapshot.cells[0].result_revision = Some(1);
+            book.receive(snapshot, window, cx);
+            book.enter_now("cell", false, false, window, cx);
+            book
+        });
+        Root::new(book, window, cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("result-details", cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("copy-technical-details", cx);
+    })
+    .unwrap();
+    let details = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(details.contains("Actor ID: Unknown"));
+    assert!(details.contains("Cell ID: cell"));
+    assert!(details.contains("Source revision: 1"));
+    cx.simulate_keystrokes(*window, "escape");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.simulate_keystrokes(*window, "cmd-alt-i");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("copy-technical-details", cx);
+    })
+    .unwrap();
+    let details = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(details.contains("Python path: /usr/local/bin/python3"));
+    assert!(details.contains("Session ID: test"));
+}
+
+#[gpui_kit::test]
 fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
     use turbobook::protocol::{CellState, Cursor, Output};
 
@@ -848,15 +945,120 @@ fn closing_reports_only_the_work_that_this_window_will_stop() {
 }
 
 #[gpui_kit::test]
+fn offline_focus_and_close_preserve_unsaved_edits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snapshot = state(3, "x = 1");
+        let mut other = snapshot.cells[0].clone();
+        other.id = "other".into();
+        snapshot.cells.push(other);
+        book.receive(snapshot, window, cx);
+        book.enter_now("cell", true, false, window, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, window, cx| {
+            let input = book.fields["cell"].input.clone();
+            input.update(cx, |field, cx| field.set_value("x = 2", window, cx));
+            book.note_draft(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, window, cx| {
+            assert!(book.source_readonly("other"));
+            book.fields["other"]
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "shift-enter i");
+    window
+        .update(cx, |book, window, cx| {
+            assert!(
+                book.fields["other"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(book.fields["other"].input.read(cx).text(), "x = 1");
+            assert_eq!(book.fields["cell"].input.read(cx).text(), "x = 2");
+            assert!(book.has_draft());
+            book.save(false, false, window, cx);
+            assert_eq!(
+                book.message.as_deref(),
+                Some("Reconnect to Python before saving this notebook.")
+            );
+            assert!(!book.ask_close(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (title, text) = cx.pending_prompt().unwrap();
+    assert_eq!(title, "Close notebook?");
+    assert!(text.contains("Reconnect to save your edits before closing."));
+    assert_eq!(
+        CloseFacts::new(&state(3, "x = 1"), true, false)
+            .choices()
+            .iter()
+            .map(CloseChoice::label)
+            .collect::<Vec<_>>(),
+        ["Reconnect", "Close Without Saving", "Keep Open"],
+    );
+    cx.simulate_prompt_answer("Keep Open");
+    window
+        .update(cx, |book, _, _| assert!(book.has_draft()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn save_notice_uses_the_file_name_and_expires(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
+    window
+        .update(cx, |book, window, cx| {
+            book.saved(
+                Ok(Reply::Saved {
+                    revision: 1,
+                    path: "/notebooks/Temperatures.tb".into(),
+                    drafts: vec![],
+                }),
+                false,
+                window,
+                cx,
+            );
+            assert_eq!(book.saved_notice(), Some("Saved Temperatures.tb"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| assert!(book.saved_notice().is_none()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn failed_and_unconfirmed_saves_keep_the_window_open(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let handle = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
-    for outcome in [Err(anyhow::anyhow!("Disk is full")), Ok(Reply::Ok)] {
+    for (outcome, expected) in [
+        (
+            Err(anyhow::anyhow!("Disk is full")),
+            "Could not save the notebook.",
+        ),
+        (Ok(Reply::Ok), "The session did not confirm the save."),
+    ] {
         handle
             .update(cx, |book, window, cx| {
                 book.saved(outcome, true, window, cx);
                 assert!(!book.close_after_draft);
-                assert!(book.message.as_ref().unwrap().contains("confirm the save"));
+                assert_eq!(book.message.as_deref(), Some(expected));
             })
             .unwrap();
         assert_eq!(cx.windows().len(), 1);
@@ -890,22 +1092,34 @@ fn typing_updates_private_drafts_and_only_notifies_for_visible_changes(cx: &mut 
                 n.pending_draft.as_ref().unwrap().source.to_string(),
                 "#x = 1"
             );
-            assert_eq!(count.get(), 0);
+            assert_eq!(
+                count.get(),
+                1,
+                "offline editing makes the other sources read-only"
+            );
         })
         .unwrap();
+    cx.simulate_input(*window, " ");
+    assert_eq!(
+        count.get(),
+        1,
+        "further private typing only changes the edited field"
+    );
+    cx.simulate_keystrokes(*window, "backspace");
+    assert_eq!(count.get(), 1);
     cx.simulate_keystrokes(*window, "backspace");
     window
         .update(cx, |n, _, _| {
             assert!(!n.has_draft());
-            assert_eq!(count.get(), 0);
+            assert_eq!(count.get(), 2);
             n.state.as_mut().unwrap().saved_revision = 1;
         })
         .unwrap();
     // On a saved notebook the same edit first shows the unsaved title, then clears it.
     cx.simulate_input(*window, "#");
-    assert_eq!(count.get(), 1);
+    assert_eq!(count.get(), 3);
     cx.simulate_keystrokes(*window, "backspace");
-    assert_eq!(count.get(), 2);
+    assert_eq!(count.get(), 4);
     window
         .update(cx, |n, _, _| {
             let state = n.state.as_mut().unwrap();
@@ -915,9 +1129,9 @@ fn typing_updates_private_drafts_and_only_notifies_for_visible_changes(cx: &mut 
         .unwrap();
     // A private edit also changes the result's source label on an unsaved notebook.
     cx.simulate_input(*window, "#");
-    assert_eq!(count.get(), 3);
+    assert_eq!(count.get(), 5);
     cx.simulate_keystrokes(*window, "backspace");
-    assert_eq!(count.get(), 4);
+    assert_eq!(count.get(), 6);
     window
         .update(cx, |n, w, cx| {
             n.state.as_mut().unwrap().cells[0].result_revision = None;

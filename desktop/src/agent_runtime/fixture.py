@@ -51,7 +51,10 @@ def run(mode: str) -> None:
             active = json.loads(scope.read_text())
             text = params["prompt"][-1]["text"]
             if text == "disconnect":
+                sys.stderr.write("a" * 1048576 + "\nfixture exited\n")
                 return
+            if text == "broken history":
+                Path(f"{scope}.{active['turn_id']}.jsonl").write_text("{\n")
             if text == "permission":
                 pending = sequence
                 send({"id": "approval", "method": "session/request_permission", "params": {
@@ -70,6 +73,8 @@ def run(mode: str) -> None:
             send({"method": "session/update", "params": {"sessionId": session, "update": {
                 "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text},
             }}})
+            if text == "unwritable history":
+                scope.parent.parent.chmod(0o500)
             send({"id": sequence, "result": {"stopReason": "end_turn"}})
         elif method == "session/cancel":
             send({"id": pending, "result": {"stopReason": "cancelled"}})

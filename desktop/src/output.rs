@@ -118,12 +118,12 @@ impl Preview {
         let row_count = if rows == self.total_rows {
             format!("{rows} rows")
         } else {
-            format!("{rows} of {} rows captured", self.total_rows)
+            format!("{rows} of {} rows shown", self.total_rows)
         };
         let column_count = if columns == self.total_columns {
             format!("{columns} columns")
         } else {
-            format!("{columns} of {} columns captured", self.total_columns)
+            format!("{columns} of {} columns shown", self.total_columns)
         };
         let caption = format!("{row_count} · {column_count}");
         if self.truncated_values == 0 {
@@ -180,7 +180,7 @@ mod tests {
         assert_eq!(preview.rows[0][0].as_ref(), "42");
         assert_eq!(
             preview.caption(),
-            "1 of 104 rows captured · 1 of 2 columns captured"
+            "1 of 104 rows shown · 1 of 2 columns shown"
         );
     }
 }

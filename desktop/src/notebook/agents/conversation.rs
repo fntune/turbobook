@@ -16,6 +16,13 @@ pub(super) enum Turn<'a> {
 }
 
 impl<'a> Turn<'a> {
+    pub(super) fn context(self) -> &'a TurnContext {
+        match self {
+            Self::Saved(turn) => &turn.context,
+            Self::Live(turn) => &turn.context,
+        }
+    }
+
     pub(super) fn id(self) -> &'a str {
         match self {
             Self::Saved(turn) => &turn.id,
@@ -42,9 +49,11 @@ pub(super) struct Turns<'a> {
 impl<'a> Turns<'a> {
     pub(super) fn new(mut saved: &'a [TurnRecord], mut live: Option<&'a LiveTurn>) -> Self {
         if let Some(last) = saved.last()
-            && live.is_some_and(|turn| turn.id.as_deref() == Some(last.id.as_str()))
+            && let Some(current) = live.filter(|turn| turn.id.as_deref() == Some(last.id.as_str()))
         {
-            if last.status == TurnStatus::Running {
+            if last.status == TurnStatus::Running
+                || (current.status == TurnStatus::Complete && current.status != last.status)
+            {
                 saved = &saved[..saved.len() - 1];
             } else {
                 live = None;
@@ -88,6 +97,7 @@ pub(super) struct Conversation {
     markdown: HashMap<String, Markdown>,
     markdown_use: u64,
     eager: ScrollHandle,
+    expanded_activity: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -113,7 +123,7 @@ impl Conversation {
     }
 
     pub(super) fn new(cx: &mut App) -> Self {
-        let scroll = ListState::new(0, ListAlignment::Bottom, px(96.));
+        let scroll = ListState::new(0, ListAlignment::Top, px(96.));
         scroll.set_follow_mode(FollowMode::Tail);
         Self {
             scroll,
@@ -122,7 +132,19 @@ impl Conversation {
             markdown: HashMap::new(),
             markdown_use: 0,
             eager: ScrollHandle::new(),
+            expanded_activity: HashSet::new(),
         }
+    }
+
+    pub(super) fn activity_open(&self, turn: &str) -> bool {
+        self.expanded_activity.contains(turn)
+    }
+
+    pub(super) fn toggle_activity(&mut self, turn: &str, row: usize) {
+        if !self.expanded_activity.remove(turn) {
+            self.expanded_activity.insert(turn.into());
+        }
+        self.invalidate(row);
     }
 
     pub(super) fn sync(&mut self, turns: &Turns<'_>) {
@@ -316,8 +338,7 @@ impl Notebook {
                 .flex()
                 .flex_col()
                 .overflow_y_scroll()
-                .track_scroll(&eager)
-                .child(div().flex_1());
+                .track_scroll(&eager);
             for index in 0..count {
                 body =
                     body.child(self.render_conversation_turn(project, target, index, window, cx));
@@ -344,9 +365,9 @@ impl Notebook {
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .border_1()
+            .border_l_1()
             .border_color(gpui_kit::transparent_black())
-            .focus_visible(|style| style.border_color(colors.accent))
+            .focus_visible(|style| style.border_color(colors.accent.opacity(0.6)))
             .track_focus(&focus)
             .tab_stop(true)
             .role(Role::List)
@@ -440,6 +461,7 @@ mod tests {
                     vec![AgentThread {
                         id: "test-thread".into(),
                         title: "Test thread".into(),
+                        title_custom: false,
                         agent: AdapterConfig {
                             executable: "/test-adapter".into(),
                             arguments: vec![],
@@ -459,6 +481,21 @@ mod tests {
             notebook
         });
         (window, target)
+    }
+
+    #[gpui_kit::test]
+    fn a_short_thread_starts_at_the_top_of_the_conversation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, target) = thread_window(1, cx);
+        cx.run_until_parked();
+        window
+            .update(cx, |notebook, _, _| {
+                let scroll = &notebook.agents.conversations[&target].scroll;
+                let row = scroll.bounds_for_item(0).unwrap();
+                assert_eq!(row.top(), scroll.viewport_bounds().top());
+                assert!(scroll.is_following_tail());
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]
@@ -649,7 +686,7 @@ mod tests {
             if window
                 .update(cx, |_, w, _| {
                     snapshots(w).iter().any(|e| {
-                        e.focused() == Some(true) && e.label() == Some("Inspect run · book.tb · r3")
+                        e.focused() == Some(true) && e.label() == Some("Inspect run · book.tb")
                     })
                 })
                 .unwrap()

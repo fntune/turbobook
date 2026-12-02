@@ -1,4 +1,8 @@
 use super::*;
+use gpui_kit::{
+    ScrollHandle,
+    base::{ElementExt as _, Scrollbar, SelectableText, TextSelectionScopeId},
+};
 
 const PAGE: usize = 24;
 
@@ -12,6 +16,7 @@ pub(super) struct Edits {
     selected: Option<String>,
     diff: Option<Diff>,
     shown: usize,
+    activity_scroll: ScrollHandle,
 }
 
 #[derive(Clone, Copy)]
@@ -26,12 +31,13 @@ pub(super) struct Diff {
     cell: String,
     header: String,
     actor: String,
+    before_revision: Option<u64>,
+    after_revision: Option<u64>,
     lines: Vec<(similar::ChangeTag, String)>,
+    selection: [TextSelectionScopeId; 3],
+    scroll: [ScrollHandle; 3],
 }
 
-fn revision(r: Option<u64>) -> String {
-    r.map(|n| format!("r{n}")).unwrap_or_else(|| "∅".into())
-}
 fn title(edit: &EditRef) -> String {
     let verb = match edit.kind {
         EditKind::Add => "Added",
@@ -41,14 +47,14 @@ fn title(edit: &EditRef) -> String {
     let actor = match edit.actor.kind {
         ActorKind::Mac => "Mac app",
         ActorKind::Terminal => "Terminal",
-        ActorKind::Editor => "Notebook editor",
-        ActorKind::Cli => crate::agent_ui::actor_name(&edit.actor.id),
+        ActorKind::Editor => "Another editor",
+        ActorKind::Cli => match edit.actor.id.as_str() {
+            "vscode" => "VS Code",
+            "zed" => "Zed",
+            id => crate::agent_ui::actor_name(id),
+        },
     };
-    format!(
-        "{verb} · {actor} · {} → {}",
-        revision(edit.before_revision),
-        revision(edit.after_revision)
-    )
+    format!("{verb} by {actor}")
 }
 
 impl Notebook {
@@ -126,8 +132,13 @@ impl Notebook {
                             e.entries.push(edit);
                         }
                     }
-                    Ok(_) => n.message = Some("The session returned an invalid edit list.".into()),
-                    Err(err) => n.message = Some(err.to_string()),
+                    Ok(_) => n.message = Some("Could not load the change history.".into()),
+                    Err(err) => {
+                        n.message = Some(crate::agent_runtime::user_error(
+                            &err,
+                            "Could not load the change history.",
+                        ))
+                    }
                 }
             },
             window,
@@ -137,7 +148,9 @@ impl Notebook {
 
     pub(super) fn show_edit(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.agents.edits.selected = Some(id.clone());
-        self.agents.edits.diff = None;
+        if let Some(diff) = self.agents.edits.diff.take() {
+            self.remeasure(&diff.cell);
+        }
         self.agents.edits.shown = 40;
         self.load_diff(id, false, window, cx);
     }
@@ -179,16 +192,20 @@ impl Notebook {
                     }
                 }
             }
-            Ok::<_, anyhow::Error>(Diff {
-                id,
-                cell: edit.change.cell.clone(),
-                header: title(&edit.change),
-                actor: edit.change.actor.id.clone(),
-                lines,
-            })
+            Ok::<_, anyhow::Error>((edit.change, lines))
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let result = task.await.map(|(change, lines)| Diff {
+                header: title(&change),
+                id: change.id,
+                cell: change.cell,
+                actor: change.actor.id,
+                before_revision: change.before_revision,
+                after_revision: change.after_revision,
+                lines,
+                selection: std::array::from_fn(|_| TextSelectionScopeId::new()),
+                scroll: std::array::from_fn(|_| ScrollHandle::new()),
+            });
             let _ = weak.update_in(cx, |n, _, cx| {
                 if review {
                     if let Some(review) = &mut n.agents.review
@@ -196,7 +213,12 @@ impl Notebook {
                     {
                         match result {
                             Ok(diff) => review.diff = Some(diff),
-                            Err(error) => review.error = Some(error.to_string()),
+                            Err(error) => {
+                                review.error = Some(crate::agent_runtime::user_error(
+                                    &error,
+                                    "Could not load the change.",
+                                ))
+                            }
                         }
                         cx.notify();
                     }
@@ -210,7 +232,12 @@ impl Notebook {
                         n.remeasure(&diff.cell);
                         n.agents.edits.diff = Some(diff);
                     }
-                    Err(e) => n.message = Some(e.to_string()),
+                    Err(e) => {
+                        n.message = Some(crate::agent_runtime::user_error(
+                            &e,
+                            "Could not load the change.",
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -234,25 +261,31 @@ impl Notebook {
             .pl_2()
             .child(diff.header.clone());
         if !matches!(surface, DiffSurface::Cell) {
-            let details = format!(
+            let mut details = format!(
                 "Actor ID: {}\nEdit ID: {}\nCell ID: {}",
                 diff.actor, diff.id, diff.cell
             );
-            pane = pane.child(action(
+            if let Some(before) = diff.before_revision {
+                details.push_str(&format!("\nPrevious revision: {before}"));
+            }
+            if let Some(after) = diff.after_revision {
+                details.push_str(&format!("\nUpdated revision: {after}"));
+            }
+            pane = pane.child(row().child(action(
                 "edit-details",
-                "Edit details",
+                "Technical details…",
                 move |_, window, cx| {
-                    let _answer = window.prompt(
-                        PromptLevel::Info,
-                        "Edit details",
-                        Some(&details),
-                        &["OK"],
+                    crate::view::technical_details(
+                        "Edit technical details",
+                        details.clone(),
+                        window,
                         cx,
                     );
                 },
                 cx,
-            ));
+            )));
         }
+        let scroll = &diff.scroll[surface as usize];
         let mut lines = div()
             .id(match surface {
                 DiffSurface::Cell => "cell-diff-lines",
@@ -261,16 +294,32 @@ impl Notebook {
             })
             .max_h(px(170.))
             .overflow_y_scroll()
-            .font_family("Menlo");
-        for (tag, line) in diff.lines.iter().take(shown) {
+            .track_scroll(scroll)
+            .pr_2()
+            .font_family(cx.theme().mono_font_family.clone());
+        for (index, (tag, line)) in diff.lines.iter().take(shown).enumerate() {
             let (prefix, color) = match tag {
                 similar::ChangeTag::Insert => ("+", cx.theme().success),
                 similar::ChangeTag::Delete => ("−", cx.theme().danger),
                 similar::ChangeTag::Equal => (" ", colors.muted),
             };
-            lines = lines.child(div().text_color(color).child(format!("{prefix} {line}")));
+            lines = lines.child(div().text_color(color).child(
+                SelectableText::new(index, format!("{prefix} {line}")).document_order(index as u64),
+            ));
         }
-        pane = pane.child(lines);
+        pane = pane.child(
+            div()
+                .relative()
+                .child(lines)
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(scroll)
+                            .id("diff-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .text_selection_scope(diff.selection[surface as usize]),
+        );
         if diff.lines.len() > shown {
             pane = pane.child(action(
                 "more-diff",
@@ -291,6 +340,14 @@ impl Notebook {
         pane.into_any_element()
     }
 
+    fn close_edit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(diff) = self.agents.edits.diff.take() {
+            self.remeasure(&diff.cell);
+        }
+        self.agents.edits.selected = None;
+        cx.notify();
+    }
+
     pub(crate) fn render_edits(
         &self,
         cell: &str,
@@ -299,20 +356,31 @@ impl Notebook {
     ) -> Option<AnyElement> {
         let e = &self.agents.edits;
         if let Some(diff) = e.diff.as_ref().filter(|d| d.cell == cell) {
-            return Some(self.diff_view(diff, DiffSurface::Cell, e.shown, cx));
+            return Some(
+                stack()
+                    .child(self.diff_view(diff, DiffSurface::Cell, e.shown, cx))
+                    .child(row().child(action(
+                        "close-cell-diff",
+                        "Close change",
+                        Self::close_edit,
+                        cx,
+                    )))
+                    .into_any_element(),
+            );
         }
         let id = e.latest.get(cell)?.clone();
         Some(
-            action(
-                (
-                    ElementId::from("cell-edit"),
-                    SharedString::from(cell.to_owned()),
-                ),
-                "View change",
-                move |n, w, cx| n.show_edit(id.clone(), w, cx),
-                cx,
-            )
-            .into_any_element(),
+            row()
+                .child(action(
+                    (
+                        ElementId::from("cell-edit"),
+                        SharedString::from(cell.to_owned()),
+                    ),
+                    "View change",
+                    move |n, w, cx| n.show_edit(id.clone(), w, cx),
+                    cx,
+                ))
+                .into_any_element(),
         )
     }
 
@@ -328,7 +396,9 @@ impl Notebook {
         let mut list = stack()
             .id("activity-edits")
             .max_h(px(152.))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .track_scroll(&e.activity_scroll)
+            .pr_2();
         for edit in &e.entries {
             let id = edit.id.clone();
             let cell = edit.cell.clone();
@@ -336,15 +406,19 @@ impl Notebook {
                 || "Deleted cell".into(),
                 |_| format!("Cell {}", self.row(&cell) + 1),
             );
-            list = list.child(action(
-                (ElementId::from("show-edit"), SharedString::from(id.clone())),
-                format!("{name} · {}", title(edit)),
-                move |n, w, cx| {
-                    n.reveal_row(&cell, cx);
-                    n.show_edit(id.clone(), w, cx);
-                },
-                cx,
-            ));
+            list = list.child(
+                action(
+                    (ElementId::from("show-edit"), SharedString::from(id.clone())),
+                    format!("{name} · {}", title(edit)),
+                    move |n, w, cx| {
+                        n.reveal_row(&cell, cx);
+                        n.show_edit(id.clone(), w, cx);
+                    },
+                    cx,
+                )
+                .w_full()
+                .justify_start(),
+            );
         }
         if e.more && !e.loading {
             list = list.child(action(
@@ -357,7 +431,15 @@ impl Notebook {
                 cx,
             ));
         }
-        let mut pane = stack().child(list);
+        let mut pane = stack().child(
+            div().relative().child(list).child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&e.activity_scroll)
+                        .id("activity-edits-scrollbar")
+                        .viewport_from_layout(),
+                ),
+            ),
+        );
         if let Some(diff) = &e.diff {
             let id = diff.id.clone();
             pane = pane
@@ -366,18 +448,7 @@ impl Notebook {
                         .id((ElementId::from("selected-edit"), SharedString::from(id)))
                         .child(self.diff_view(diff, DiffSurface::Activity, e.shown, cx)),
                 )
-                .child(action(
-                    "close-diff",
-                    "Close change",
-                    |n, _, cx| {
-                        if let Some(d) = n.agents.edits.diff.take() {
-                            n.remeasure(&d.cell);
-                        }
-                        n.agents.edits.selected = None;
-                        cx.notify();
-                    },
-                    cx,
-                ));
+                .child(row().child(action("close-diff", "Close change", Self::close_edit, cx)));
         }
         Some(pane.into_any_element())
     }

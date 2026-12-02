@@ -1,5 +1,8 @@
 use super::*;
-use std::{fs, os::unix::fs::MetadataExt};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+};
 use tempfile::TempDir;
 
 struct Fixture {
@@ -45,6 +48,7 @@ impl Fixture {
                 uri: "turbobook://cells/c1".into(),
                 title: "Cell".into(),
                 text: "x = 0".into(),
+                session: None,
             }],
         }
     }
@@ -89,6 +93,55 @@ fn finish(turn: &RunningTurn) -> Result<(TurnStatus, Vec<NotebookLink>)> {
             } => turn.answer(&request_id, Some(&options[0].0))?,
             _ => {}
         }
+    }
+}
+
+pub(crate) struct ReplySaveFailure {
+    fixture: Fixture,
+    pub(crate) thread: String,
+}
+
+impl ReplySaveFailure {
+    pub(crate) fn new(block_recovery: bool) -> Result<Self> {
+        let fixture = Fixture::new("live")?;
+        let recovery = fixture._temp.path().join("state/reply-recovery");
+        if block_recovery {
+            fs::create_dir(&recovery)?;
+            fs::set_permissions(&recovery, fs::Permissions::from_mode(0o500))?;
+        }
+        let runtime = fixture.runtime();
+        let turn = fixture.start(&runtime, None, "unwritable history", false)?;
+        assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+        Ok(Self {
+            fixture,
+            thread: turn.id.clone(),
+        })
+    }
+
+    pub(crate) fn store(&self) -> ThreadStore {
+        self.fixture.store.clone()
+    }
+
+    pub(crate) fn project(&self) -> PathBuf {
+        self.fixture.store.project.clone()
+    }
+
+    pub(crate) fn restore_recovery(&self) -> Result<()> {
+        Ok(fs::set_permissions(
+            self.fixture._temp.path().join("state/reply-recovery"),
+            fs::Permissions::from_mode(0o700),
+        )?)
+    }
+
+    pub(crate) fn reopen(&self) -> Result<ThreadStore> {
+        ThreadStore::at(&self.project(), &self.fixture._temp.path().join("state"))
+    }
+}
+
+impl Drop for ReplySaveFailure {
+    fn drop(&mut self) {
+        let _ = self.restore_recovery();
+        let _ = fs::set_permissions(&self.fixture.store.dir, fs::Permissions::from_mode(0o700));
     }
 }
 
@@ -258,6 +311,246 @@ fn resume_capability_restores_thread_without_requesting_history() -> Result<()> 
     assert_eq!(f.store.list()?[0].title, "First line");
     assert_eq!(f.packets("session/resume")?.len(), 1);
     assert!(f.packets("session/load")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn corrupted_history_does_not_hide_other_threads_or_change_completed_reply() -> Result<()> {
+    let fixture = Fixture::new("live")?;
+    let corrupt = fixture
+        .store
+        .create("Unreadable", fixture.adapter.clone())?;
+    let intact = fixture.store.create("Intact", fixture.adapter.clone())?;
+    fs::write(fixture.store.dir.join(format!("{}.json", corrupt.id)), b"{")?;
+    let rows = fixture.store.list()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, intact.id);
+
+    let runtime = fixture.runtime();
+    let turn = fixture.start(&runtime, Some(&intact.id), "broken history", false)?;
+    assert!(matches!(turn.events.recv_blocking()?, TurnEvent::Text(_)));
+    assert!(matches!(
+        turn.events.recv_blocking()?,
+        TurnEvent::HistoryWarning(HistoryWarning::ReadActions)
+    ));
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let saved = fixture.store.read(&intact.id)?;
+    assert_eq!(saved.turns[0].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[0].response, "broken history");
+    Ok(())
+}
+
+#[test]
+fn failed_final_save_preserves_the_reply_when_a_follow_up_is_sent() -> Result<()> {
+    let fixture = Fixture::new("live")?;
+    let runtime = fixture.runtime();
+    let turn = fixture.start(&runtime, None, "unwritable history", false)?;
+    let events = [(); 3].map(|_| turn.events.recv_blocking());
+    let rejected = fixture.start(&runtime, Some(&turn.id), "try while unwritable", false);
+    fs::set_permissions(&fixture.store.dir, fs::Permissions::from_mode(0o700))?;
+    assert!(matches!(events.as_slice(), [
+        Ok(TurnEvent::Text(reply)),
+        Ok(TurnEvent::HistoryWarning(HistoryWarning::RecoveredReply)),
+        Ok(TurnEvent::Finished(TurnStatus::Complete)),
+    ] if reply == "unwritable history"));
+    assert!(rejected.is_err());
+    let row = fixture.store.read_saved(&turn.id)?;
+    assert_eq!(row.turns[0].status, TurnStatus::Running);
+    let viewer = fixture.store.clone();
+    let visible = viewer.read_latest(&turn.id)?;
+    assert_eq!(visible.turns[0].status, TurnStatus::Complete);
+    assert_eq!(visible.turns[0].response, "unwritable history");
+
+    let follow_up = fixture.start(&runtime, Some(&turn.id), "follow-up", false)?;
+    assert_eq!(finish(&follow_up)?.0, TurnStatus::Complete);
+    let saved = viewer.read_saved(&turn.id)?;
+    assert_eq!(saved.turns.len(), 2);
+    assert_eq!(saved.turns[0].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[0].response, "unwritable history");
+    assert_eq!(saved.turns[1].response, "follow-up");
+    let prompts = fixture.packets("session/prompt")?;
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(
+        prompts[0]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["text"],
+        "unwritable history"
+    );
+    assert_eq!(
+        prompts[1]["params"]["prompt"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["text"],
+        "follow-up"
+    );
+    Ok(())
+}
+
+#[test]
+fn reopen_displays_recovery_then_repairs_the_same_turn_without_replay() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let state = f._temp.path().join("state");
+    let runtime = f.runtime();
+    let thread = f
+        .store
+        .create("Recovered conversation", f.adapter.clone())?;
+    let first = f.start(&runtime, Some(&thread.id), "first", false)?;
+    assert_eq!(finish(&first)?.0, TurnStatus::Complete);
+    let reply = f.start(&runtime, Some(&thread.id), "unwritable history", false)?;
+    assert_eq!(finish(&reply)?.0, TurnStatus::Complete);
+    let expected = serde_json::to_value(f.store.read_latest(&thread.id)?)?;
+    drop(runtime);
+
+    let recovery = state
+        .join("reply-recovery")
+        .join(f.store.dir.file_name().unwrap())
+        .join(format!("{}.json", thread.id));
+    assert_eq!(fs::metadata(&recovery)?.mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(recovery.parent().unwrap())?.mode() & 0o777,
+        0o700
+    );
+    let reopen = || ThreadStore::at(&f.store.project, &state);
+    let reopened = reopen()?;
+    assert!(!reopened.has_unprotected_replies());
+    assert_eq!(serde_json::to_value(&reopened.list()?[0])?, expected);
+    assert_eq!(
+        reopened.read_saved(&thread.id)?.turns[1].status,
+        TurnStatus::Running
+    );
+
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let repaired = reopen()?;
+    assert_eq!(serde_json::to_value(&repaired.list()?[0])?, expected);
+    assert_eq!(
+        serde_json::to_value(repaired.read_saved(&thread.id)?)?,
+        expected
+    );
+    assert!(!recovery.try_exists()?);
+    assert_eq!(f.packets("session/prompt")?.len(), 2);
+    repaired.delete(&thread.id)?;
+    assert!(reopen()?.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn memory_only_reply_keeps_the_lease_until_either_save_path_works() -> Result<()> {
+    for restore_primary in [false, true] {
+        let f = Fixture::new("live")?;
+        let state = f._temp.path().join("state");
+        let root = state.join("reply-recovery");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
+        let rt = f.runtime();
+        let turn = f.start(&rt, None, "unwritable history", false)?;
+        assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+        assert!(f.store.has_unprotected_replies());
+        assert_eq!(f.store.unprotected_replies(), ["unwritable history"]);
+        assert!(f.store.protect_replies().is_err());
+
+        let independent = ThreadStore::at(&f.store.project, &state)?;
+        assert!(independent.lock(&turn.id).is_err());
+        assert_eq!(
+            f.store.read_latest(&turn.id)?.turns[0].status,
+            TurnStatus::Complete
+        );
+        assert_eq!(
+            independent.read_saved(&turn.id)?.turns[0].status,
+            TurnStatus::Running
+        );
+
+        let writable = if restore_primary { &f.store.dir } else { &root };
+        fs::set_permissions(writable, fs::Permissions::from_mode(0o700))?;
+        f.store.protect_replies()?;
+        assert!(!f.store.has_unprotected_replies());
+        let recovered = independent.list()?;
+        assert_eq!(recovered[0].turns.len(), 1);
+        assert_eq!(recovered[0].turns[0].id, turn.id);
+        assert_eq!(recovered[0].turns[0].response, "unwritable history");
+        assert_eq!(recovered[0].turns[0].status, TurnStatus::Complete);
+        assert_eq!(f.packets("session/prompt")?.len(), 1);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn readonly_recovery_cleanup_preserves_follow_ups_and_prevents_deleted_threads_from_returning()
+-> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let follow_up = f.start(&rt, Some(&turn.id), "next message", false)?;
+    assert_eq!(finish(&follow_up)?.0, TurnStatus::Complete);
+    let visible = f.store.read_latest(&turn.id)?;
+    assert_eq!(visible.turns[0].response, "unwritable history");
+    assert_eq!(visible.turns[1].response, "next message");
+    assert!(f.store.delete(&turn.id).is_err());
+    assert_eq!(f.store.list()?.len(), 1);
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    f.store.delete(&turn.id)?;
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn healthy_history_works_when_the_optional_recovery_directory_is_unavailable() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let root = f._temp.path().join("state/reply-recovery");
+    fs::write(&root, "blocked")?;
+    let rt = f.runtime();
+    let thread = f.store.create("Ordinary thread", f.adapter.clone())?;
+    let turn = f.start(&rt, Some(&thread.id), "healthy reply", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    assert_eq!(f.store.list()?[0].turns[0].response, "healthy reply");
+    f.store.rename(&thread.id, "Renamed")?;
+    f.store.delete(&thread.id)?;
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn thread_changes_respect_a_live_reply_and_persist_across_store_instances() -> Result<()> {
+    let fixture = Fixture::new("live")?;
+    let other = fixture.store.clone();
+    let id = fixture
+        .store
+        .create("New thread", fixture.adapter.clone())?
+        .id;
+    other.rename(&id, "  Test results  ")?;
+    let runtime = fixture.runtime();
+    let waiting = fixture.start(&runtime, Some(&id), "permission", false)?;
+    assert!(matches!(
+        waiting.events.recv_blocking()?,
+        TurnEvent::Permission { .. }
+    ));
+    assert!(other.rename(&id, "Cannot change yet").is_err());
+    assert!(other.delete(&id).is_err());
+    assert_eq!(fixture.store.read(&id)?.title, "Test results");
+    waiting.cancel()?;
+    assert_eq!(finish(&waiting)?.0, TurnStatus::Cancelled);
+    assert_eq!(other.rename(&id, "New thread")?.title, "New thread");
+    assert!(fixture.store.read(&id)?.title_custom);
+    runtime.delete(&id)?;
+    assert!(other.list()?.is_empty());
+    assert!(
+        fixture
+            .start(&runtime, Some(&id), "follow-up", false)
+            .is_err()
+    );
+    assert!(runtime.idle.lock().unwrap().0.is_empty());
     Ok(())
 }
 

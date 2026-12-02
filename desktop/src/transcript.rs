@@ -2,7 +2,9 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, FollowMode, InteractiveElement as _, IntoElement,
     ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Render, Role, ScrollEvent,
     SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
-    component::ActiveTheme as _, div, list, px,
+    base::{ElementExt as _, Scrollbar, SelectableText, TextSelectionScopeId},
+    component::ActiveTheme as _,
+    div, list, px,
 };
 
 const LINE_HEIGHT: f32 = 20.;
@@ -43,7 +45,11 @@ impl Transcript {
                         scroll.set_follow_mode(FollowMode::Tail);
                     }
                     let source = cx.weak_entity();
-                    cx.new(|_| TranscriptPane { source, scroll })
+                    cx.new(|_| TranscriptPane {
+                        source,
+                        scroll,
+                        selection: TextSelectionScopeId::new(),
+                    })
                 })
                 .clone()
         })
@@ -93,6 +99,7 @@ impl Transcript {
 pub(crate) struct TranscriptPane {
     source: WeakEntity<Transcript>,
     scroll: ListState,
+    selection: TextSelectionScopeId,
 }
 
 impl TranscriptPane {
@@ -107,7 +114,7 @@ impl TranscriptPane {
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
             .text_color(cx.theme().foreground)
-            .child(text)
+            .child(SelectableText::new("transcript-line", text).document_order(index as u64))
     }
 
     fn scroll_line(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -126,7 +133,7 @@ impl Render for TranscriptPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let source = self.source.upgrade();
-        list(self.scroll.clone(), move |index, _, cx| {
+        let rows = list(self.scroll.clone(), move |index, _, cx| {
             let Some(source) = &source else {
                 return div().into_any_element();
             };
@@ -135,7 +142,19 @@ impl Render for TranscriptPane {
         })
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .w_full()
-        .max_h(px(MAX_HEIGHT))
+        .max_h(px(MAX_HEIGHT));
+        div()
+            .relative()
+            .w_full()
+            .child(rows)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.scroll)
+                        .id("output-transcript-scrollbar")
+                        .viewport_from_layout(),
+                ),
+            )
+            .text_selection_scope(self.selection)
     }
 }
 

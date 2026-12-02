@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ShowProjectAgents, ShowSessionDetails, ToggleRightPane, preferences::AdapterConfig};
+use crate::{ShowProjectAgents, ToggleRightPane, preferences::AdapterConfig};
 use gpui_kit::{
     KeyBinding, Modifiers, TestAppContext, VisualTestContext, WindowHandle,
     base::test_support::{find, snapshots},
@@ -11,6 +11,7 @@ fn thread(index: usize) -> AgentThread {
     AgentThread {
         id: format!("thread-{index}"),
         title: format!("Thread {index}"),
+        title_custom: false,
         agent: AdapterConfig {
             executable: "/bin/false".into(),
             arguments: Vec::new(),
@@ -50,7 +51,6 @@ fn init(cx: &mut TestAppContext) {
         cx.bind_keys([
             KeyBinding::new("cmd-shift-j", ShowProjectAgents, None),
             KeyBinding::new("cmd-alt-b", ToggleRightPane, None),
-            KeyBinding::new("cmd-alt-i", ShowSessionDetails, None),
         ]);
     });
 }
@@ -135,7 +135,10 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
                 "id": "inline", "actor": "agent", "prompt": "Review this cell", "response": "",
                 "inline": true, "status": "Running", "links": [], "activity": [],
                 "context": { "notebook": "/project/other.tb", "cell": "second",
-                             "session": "test", "revision": 1, "attachments": [] }
+                             "session": "test", "revision": 1, "attachments": [{
+                                 "uri": "file:///project/other.tb#cell=second&revision=1",
+                                 "title": "other.tb · Cell 2 · r1", "text": "x = 1"
+                             }] }
             })).unwrap());
                 let mut project =
                     Project::with_threads("/project".into(), vec![thread(0), cell_thread]);
@@ -171,10 +174,7 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
             );
             let target = find(window, &[], &"project-agent-thread-thread-1".into()).unwrap();
             assert_eq!(target.description(), Some("Needs attention"));
-            assert_eq!(
-                target.label(),
-                Some("Review this cell · Cell second · other.tb")
-            );
+            assert_eq!(target.label(), Some("Review this cell · other.tb · Cell 2"));
         })
         .unwrap();
     cx.simulate_keystrokes(*narrow, "escape");
@@ -298,6 +298,50 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
                     .focus_handle(cx)
                     .is_focused(window)
             );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn search_filters_threads_and_enter_opens_the_match(cx: &mut TestAppContext) {
+    init(cx);
+    let project = cx.update(|cx| {
+        cx.new(|_| {
+            let mut named = thread(1);
+            named.title = "Numerical results".into();
+            named.title_custom = true;
+            Project::with_threads("/project".into(), vec![thread(0), named, thread(2)])
+        })
+    });
+    let window = book(850., "book.tb", project, cx);
+    cx.simulate_keystrokes(*window, "cmd-shift-j");
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook
+                .agents
+                .navigator
+                .search
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+    cx.simulate_input(*window, "RESULTS");
+    cx.run_until_parked();
+    let target = ThreadId("thread-1".into());
+    window
+        .update(cx, |notebook, _, _| {
+            let positions = &notebook.agents.navigator.catalog.positions;
+            assert_eq!(positions.len(), 1);
+            assert!(positions.contains_key(&target));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "enter");
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.agents.selected.as_ref(), Some(&target));
         })
         .unwrap();
 }
@@ -517,39 +561,6 @@ fn panels_keep_the_source_width_when_overlaid_and_restore_the_editor(cx: &mut Te
             })
             .unwrap();
     }
-}
-
-#[gpui_kit::test]
-fn result_details_work_without_an_actor_and_session_details_report_the_interpreter(
-    cx: &mut TestAppContext,
-) {
-    init(cx);
-    let project = cx.update(|cx| cx.new(|_| Project::with_threads("/project".into(), vec![])));
-    let window = book(1180., "result.ipynb", project, cx);
-    let python = window
-        .update(cx, |n, w, cx| {
-            let mut state = n.state.clone().unwrap();
-            state.cells[0].result_revision = Some(1);
-            state.cells[0].result_actor = None;
-            let python = state.python.display().to_string();
-            n.receive(state, w, cx);
-            n.remeasure("cell");
-            cx.notify();
-            python
-        })
-        .unwrap();
-    cx.run_until_parked();
-    click(window, "result-details", cx);
-    let (title, text) = cx.pending_prompt().unwrap();
-    assert_eq!(title, "Result Details");
-    assert!(text.contains("Actor ID: Unknown author"));
-    assert!(text.contains("Source revision: 1"));
-    cx.simulate_prompt_answer("OK");
-    cx.simulate_keystrokes(*window, "cmd-alt-i");
-    let (title, text) = cx.pending_prompt().unwrap();
-    assert_eq!(title, "Session Details");
-    assert!(text.contains(&format!("Python: {python}")));
-    cx.simulate_prompt_answer("OK");
 }
 
 #[gpui_kit::test]

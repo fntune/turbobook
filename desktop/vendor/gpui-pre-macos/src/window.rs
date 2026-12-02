@@ -1,3 +1,4 @@
+// Modified by Turbobook to present GPUI frames in an AppKit transaction.
 use crate::{
     BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,

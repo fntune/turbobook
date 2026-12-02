@@ -6,4 +6,6 @@ The original registry archive has SHA-256 `2de7d3f4ad51ac387e822495db363fcc1188d
 
 The local changes add the `appkit-transaction-frames` feature in `Cargo.toml` and its implementation in `src/window.rs`. Turbobook enables this feature. A request for a frame marks the window layer for display on the main queue. AppKit requests GPUI's scene and presents it with its Core Animation transaction. All updates use this presentation path. An idle window has no periodic frame source.
 
+The changes in `src/platform.rs` let the app protect an unsaved agent reply before macOS quits.
+
 [Upstream crate](https://crates.io/crates/gpui-pre-macos/0.3.12)

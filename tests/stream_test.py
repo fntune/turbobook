@@ -35,12 +35,31 @@ def call(app: App, session: str, command: str, **fields: Any) -> dict[str, Any]:
 
 
 def run_from_zed(app: App, cell: str) -> dict[str, Any]:
-    completed = subprocess.run(
-        [sys.executable, str(REPO / "integrations/zed/run_cell.py"), "--binary", str(BINARY),
-         "--notebook", str(app.notebook), "--cell", cell],
-        env=app.env, capture_output=True, check=True, timeout=12,
-    )
+    completed = zed_task(app, "--cell", cell, "--json")
+    assert completed.returncode == 0, completed.stdout
     return json.loads(completed.stdout)["data"]["run"]
+
+
+def zed_task(
+    app: App, *args: str, selection: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = {
+        key: value for key, value in app.env.items()
+        if key not in ("TURBOBOOK_TASK_CELL", "TURBOBOOK_TASK_CELL_NUMBER")
+    }
+    if selection is not None:
+        env.update(selection)
+    return subprocess.run(
+        [
+            sys.executable, str(REPO / "integrations/zed/run_cell.py"), "--binary", str(BINARY),
+            "--notebook", str(app.notebook), *args,
+        ],
+        env=env,
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=12,
+    )
 
 
 def test_cell_acknowledgements_refer_to_the_session_stream(cli: App) -> None:
@@ -250,6 +269,10 @@ def test_host_commands_run_a_small_cell_next_to_65_mib_saved_output(cli: App) ->
         metadata = cli.call("session", "status", "--metadata")
         assert len(json.dumps(metadata)) < 2048
         assert metadata["cells"][0]["outputs"]["count"] == 1
+        metadata_with_previews = cli.call("session", "status", "--metadata", "--previews")
+        assert metadata_with_previews["cells"][0]["preview"] == [{"kind": "reference", "text": "x" * 4096}]
+        assert "preview" not in metadata_with_previews["cells"][1]
+        assert len(json.dumps(metadata_with_previews)) < 6144
         assert cli.call("cell", "get", "small", "--metadata") == {
             "session": session, "id": "small", "revision": 1,
         }
@@ -267,6 +290,90 @@ def test_host_commands_run_a_small_cell_next_to_65_mib_saved_output(cli: App) ->
         assert zed_run["outputs"][0]["text"] == "42"
     finally:
         cli.call("session", "stop", "--session", session, "--force", attach=False)
+
+
+def test_notebook_preview_bounds_items_per_cell_and_for_the_notebook(cli: App) -> None:
+    cli.notebook.write_text(json.dumps({
+        "version": 1,
+        "cells": [
+            {
+                "id": f"cell-{index}",
+                "type": "code",
+                "source": "1",
+                "meta": {},
+                "outputs": [{"type": "execute_result", "text": str(value)} for value in range(10)],
+            }
+            for index in range(9)
+        ],
+    }))
+    cli.start()
+    cells = cli.call("session", "status", "--metadata", "--previews")["cells"]
+    assert [cell["outputs"]["count"] for cell in cells] == [10] * 9
+    assert [len(cell.get("preview", [])) for cell in cells] == [8] * 8 + [0]
+    assert [item["output"]["text"] for item in cells[0]["preview"]] == list(map(str, range(8)))
+
+
+def test_zed_uses_explicit_selection_and_displays_outputs_in_order(cli: App) -> None:
+    cli.notebook.write_text(json.dumps({
+        "version": 1,
+        "cells": [
+            {
+                "id": "first",
+                "type": "code",
+                "source": (
+                    "import sys\n"
+                    "sys.stdout.write('first-out')\n"
+                    "sys.stderr.write('second-err')\n"
+                    "display('third-result')\n"
+                    "raise ValueError('fourth-error')"
+                ),
+                "outputs": [],
+                "meta": {},
+            },
+            {"id": "1", "type": "code", "source": "42", "outputs": [], "meta": {}},
+        ],
+    }))
+    cli.start()
+    unspecified = zed_task(cli)
+    assert unspecified.returncode == 2
+    assert unspecified.stderr == "Turbobook: Set a cell ID or cell number.\n"
+    assert cli.call("run", "list") == []
+
+    failed = zed_task(cli, "--cell-number", "1")
+    assert failed.returncode == 1
+    assert failed.stderr == ""
+    assert failed.stdout.splitlines() == [
+        "Standard output", "first-out",
+        "Standard error", "second-err",
+        "Result", "'third-result'",
+        "Python error", "ValueError: fourth-error",
+        "Turbobook: Run failed. Open Turbobook to resume the queue.",
+    ]
+    pause = cli.status()["pause"]
+    cli.call("queue", "resume", pause["id"])
+
+    numbered = zed_task(cli, selection={"TURBOBOOK_TASK_CELL_NUMBER": "2"})
+    assert numbered.returncode == 0
+    assert numbered.stdout == "Result\n42\nTurbobook: Run completed.\n"
+    exact = run_from_zed(cli, "1")
+    assert exact["cell"] == "1"
+    assert exact["outcome"] == "succeeded"
+    assert exact["outputs"][0]["text"] == "42"
+    exact_env = zed_task(cli, "--json", selection={"TURBOBOOK_TASK_CELL": "1"})
+    assert exact_env.returncode == 0
+    assert json.loads(exact_env.stdout)["data"]["run"]["cell"] == "1"
+
+    missing = zed_task(cli, "--cell-number", "3")
+    assert missing.returncode == 2
+    assert missing.stdout == ""
+    assert missing.stderr == "Turbobook: No cell matches the selection. Check the cell number or ID in Turbobook.\n"
+    json_error = zed_task(cli, "--cell-number", "3", "--json")
+    assert json_error.returncode == 2
+    assert json.loads(json_error.stdout)["data"]["code"] == "not_found"
+    no_cli = zed_task(cli, "--cell-number", "1", "--binary", str(cli.root / "missing-executable"))
+    assert no_cli.returncode == 4
+    assert no_cli.stdout == ""
+    assert no_cli.stderr == "Turbobook: Turbobook CLI not found. Check TURBOBOOK_TASK_BINARY.\n"
 
 
 def test_run_preview_limits_large_images_and_output_count(cli: App) -> None:
@@ -305,4 +412,4 @@ for _ in range(9):
     assert zed_run["output_count"] == 10
     assert zed_run["preview_limited"]
     assert len(zed_run["outputs"]) == 8
-    assert zed_run["outputs"][0]["text"].startswith("large image\n")
+    assert zed_run["outputs"][0]["text"] == "large image\nOpen Turbobook to view the full output."

@@ -1,11 +1,11 @@
 [
   {
     "label": "Turbobook: Run Existing Cell",
-    "command": "python3",
+    "command": "python",
     "args": [".zed/turbobook.py"],
     "env": {
       "TURBOBOOK_TASK_NOTEBOOK": "analysis.tb",
-      "TURBOBOOK_TASK_CELL": "REPLACE_WITH_CELL_ID"
+      "TURBOBOOK_TASK_CELL_NUMBER": "1"
     },
     "cwd": "$ZED_WORKTREE_ROOT",
     "allow_concurrent_runs": false,

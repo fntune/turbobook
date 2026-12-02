@@ -1,9 +1,10 @@
 //! Local ACP sessions and private project conversation history.
 #[cfg(test)]
 mod real;
+mod recovery;
 mod storage;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
@@ -25,6 +26,25 @@ use crate::preferences::AdapterConfig;
 pub use storage::ThreadStore;
 use transport::{Input, Transport};
 
+#[derive(Debug)]
+pub(super) struct UserError(pub(super) &'static str);
+
+impl std::fmt::Display for UserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for UserError {}
+
+pub(crate) fn user_error(error: &anyhow::Error, fallback: &str) -> String {
+    eprintln!("Turbobook agent: {error:#}");
+    error
+        .downcast_ref::<UserError>()
+        .map_or(fallback, |message| message.0)
+        .into()
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TurnContext {
     pub notebook: Option<PathBuf>,
@@ -40,6 +60,29 @@ pub struct Attachment {
     pub uri: String,
     pub title: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+impl Attachment {
+    pub(crate) fn source(&self) -> Option<(PathBuf, Option<String>, u64)> {
+        let uri = url::Url::parse(&self.uri).ok()?;
+        let path = uri.to_file_path().ok()?;
+        let mut cell = None;
+        let mut revision = None;
+        for (key, value) in url::form_urlencoded::parse(uri.fragment()?.as_bytes()) {
+            match key.as_ref() {
+                "cell" => cell = Some(value.into_owned()),
+                "revision" => revision = value.parse::<u64>().ok(),
+                _ => {}
+            }
+        }
+        Some((path, cell, revision?))
+    }
+
+    pub(crate) fn is_capture(&self, uri: &str, session: Option<&str>) -> bool {
+        self.uri == uri && self.session.as_deref() == session
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,6 +130,8 @@ impl TurnRecord {
 pub struct AgentThread {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_custom: bool,
     pub agent: AdapterConfig,
     pub turns: Vec<TurnRecord>,
     pub session: Option<String>,
@@ -98,6 +143,7 @@ impl AgentThread {
         Self {
             id,
             title: title.into(),
+            title_custom: false,
             agent,
             turns: Vec::new(),
             session: None,
@@ -123,7 +169,33 @@ pub enum TurnEvent {
         title: String,
         options: Vec<(String, String)>,
     },
+    HistoryWarning(HistoryWarning),
     Finished(TurnStatus),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryWarning {
+    CloseRequest,
+    ReadActions,
+    RecoveredReply,
+    SaveReply,
+    CloseHistory,
+}
+
+impl HistoryWarning {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::CloseRequest => "Could not finish closing the agent request.",
+            Self::ReadActions => "Could not load all actions from this reply.",
+            Self::RecoveredReply => {
+                "Thread history could not be updated. A recovery copy is saved. You can close this project."
+            }
+            Self::SaveReply => {
+                "Could not save this reply or its recovery copy. Keep this project open until you can save the reply."
+            }
+            Self::CloseHistory => "Could not finish updating thread history.",
+        }
+    }
 }
 
 pub struct RunningTurn {
@@ -189,6 +261,13 @@ impl AgentRuntime {
         }
     }
 
+    pub(crate) fn delete(&self, id: &str) -> Result<AgentThread> {
+        let row = self.store.delete(id)?;
+        let adapter = self.idle.lock().expect("idle agents").take(id);
+        drop(adapter);
+        Ok(row)
+    }
+
     pub fn start(
         &self,
         turn_id: Uuid,
@@ -200,9 +279,9 @@ impl AgentRuntime {
     ) -> Result<RunningTurn> {
         ensure!(
             !agent.executable.as_os_str().is_empty(),
-            "Select an agent executable."
+            UserError("Choose a local agent in Settings.")
         );
-        ensure!(!prompt.trim().is_empty(), "Enter a prompt.");
+        ensure!(!prompt.trim().is_empty(), UserError("Enter a message."));
         ensure!(
             self.helper.is_absolute(),
             "The notebook helper needs an absolute path."
@@ -211,10 +290,7 @@ impl AgentRuntime {
         context.validate(&self.store.project, inline)?;
         let id = turn_id.to_string();
         let thread_id = thread_id.unwrap_or_else(|| id.clone());
-        let lease = self.store.lease(&thread_id)?;
-        lease
-            .try_lock()
-            .context("Another agent turn is running in this thread")?;
+        let lease = self.store.lock(&thread_id)?;
         let mut row = if inline {
             ensure!(
                 !self
@@ -222,7 +298,7 @@ impl AgentRuntime {
                     .dir
                     .join(format!("{thread_id}.json"))
                     .try_exists()?,
-                "This ask was already submitted."
+                UserError("This message was already sent.")
             );
             AgentThread::empty(thread_id.clone(), "New thread", agent.clone())
         } else {
@@ -230,11 +306,11 @@ impl AgentRuntime {
         };
         ensure!(
             row.agent == agent,
-            "This thread belongs to a different agent."
+            UserError("This thread uses a different agent.")
         );
         ensure!(
             !row.turns.iter().any(|turn| turn.id == id),
-            "This turn was already submitted."
+            UserError("This message was already sent.")
         );
         let idle = self.idle.lock().expect("idle agents").take(&thread_id);
         // Another app process can advance a thread while this adapter is idle.
@@ -266,7 +342,7 @@ impl AgentRuntime {
             scope: Some(transport.scope()),
         };
         let (events, receiver) = async_channel::bounded(256);
-        if row.turns.is_empty() && row.title == "New thread" {
+        if row.turns.is_empty() && !row.title_custom && row.title == "New thread" {
             row.title = turn
                 .prompt
                 .trim()
@@ -274,7 +350,7 @@ impl AgentRuntime {
                 .next()
                 .expect("validated prompt")
                 .chars()
-                .take(60)
+                .take(120)
                 .collect();
         }
         row.turns.push(turn.clone());
@@ -302,17 +378,34 @@ impl AgentRuntime {
                 let reuse = matches!(result, Ok(TurnStatus::Complete | TurnStatus::Cancelled))
                     && transport.reusable()
                     && (work.row.origin().is_none() || !transport.can_reopen());
-                let mut status = result.unwrap_or_else(|e| TurnStatus::Failed(format!("{e:#}")));
-                if let Err(e) = disable_scope(&scope).and_then(|_| work.receipts()) {
-                    status = TurnStatus::Failed(format!("Read the agent action history: {e:#}"));
+                let status = result.unwrap_or_else(|error| {
+                    TurnStatus::Failed(user_error(&error, "The agent could not finish its reply."))
+                });
+                let mut history_warning = None;
+                let scope_closed = match disable_scope(&scope) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        eprintln!("Turbobook agent notebook access: {error:#}");
+                        history_warning = Some(HistoryWarning::CloseRequest);
+                        false
+                    }
+                };
+                if let Err(error) = work.receipts() {
+                    eprintln!("Turbobook agent action history: {error:#}");
+                    history_warning.get_or_insert(HistoryWarning::ReadActions);
                 }
                 work.owner.take();
                 work.turn.scope = None;
                 work.turn.status = status.clone();
-                if let Err(e) = work.save() {
-                    status = TurnStatus::Failed(format!("Save agent history: {e:#}"));
+                let mut lease = Some(lease);
+                if let Err(error) = work.save() {
+                    eprintln!("Turbobook agent reply history: {error:#}");
+                    history_warning = Some(work.store.preserve_reply(work.row, &mut lease));
                 }
-                if reuse && let Some(pool) = pool.upgrade() {
+                if reuse
+                    && scope_closed
+                    && let Some(pool) = pool.upgrade()
+                {
                     transport.last_turn = Some(work.turn.id.clone());
                     let evicted = pool
                         .lock()
@@ -322,10 +415,17 @@ impl AgentRuntime {
                 }
                 // A concurrent fork can carry a copy of the descriptor until exec.
                 // Release the shared lock before reporting that a follow-up can start.
-                if let Err(error) = lease.unlock() {
-                    status = TurnStatus::Failed(format!("Release agent history: {error}"));
+                if let Some(lease) = lease
+                    && let Err(error) = lease.unlock()
+                {
+                    eprintln!("Turbobook agent history lock: {error:#}");
+                    history_warning.get_or_insert(HistoryWarning::CloseHistory);
                 }
-                drop(lease);
+                if let Some(warning) = history_warning {
+                    let _ = work
+                        .events
+                        .send_blocking(TurnEvent::HistoryWarning(warning));
+                }
                 let _ = work.events.send_blocking(TurnEvent::Finished(status));
             })
             .context("start the agent worker")?;
@@ -345,27 +445,27 @@ impl TurnContext {
                 path.is_absolute()
                     && turbobook::absolute(path)?.starts_with(project)
                     && !path.is_dir(),
-                "The notebook must be in this project."
+                UserError("Choose a notebook in this project.")
             );
         }
         ensure!(
             self.cell.is_some() == self.revision.is_some(),
-            "A selected cell needs its source revision."
+            UserError("Select a current cell and try again.")
         );
         ensure!(
             !inline
                 || (self.notebook.is_some()
                     && self.cell.is_some()
                     && self.session.as_deref().is_some_and(|s| !s.is_empty())),
-            "Select a saved cell in a live notebook session for an inline prompt."
+            UserError("Connect to Python and select an applied cell before you ask the agent.")
         );
         ensure!(
             self.revision.is_none_or(|r| r > 0)
                 && self.cell.as_deref().is_none_or(|s| !s.is_empty()),
-            "Invalid cell revision or ID."
+            UserError("Select a current cell and try again.")
         );
         for attachment in &self.attachments {
-            url::Url::parse(&attachment.uri).context("invalid attachment URI")?;
+            url::Url::parse(&attachment.uri).context(UserError("Attach the source again."))?;
         }
         Ok(())
     }
@@ -477,7 +577,7 @@ impl Work {
                                 .and_then(|id| self.tool_titles.get(id).map(String::as_str))
                         })
                         .unwrap_or("Agent tool");
-                    let label = match field("status") {
+                    let label = match field("status").and_then(tool_status) {
                         Some(status) => format!("{name} · {status}"),
                         None => name.into(),
                     };
@@ -541,6 +641,25 @@ impl Work {
         parts.push(json!({"type":"text","text":self.turn.prompt}));
         parts
     }
+}
+
+fn tool_status(status: &str) -> Option<&'static str> {
+    match status {
+        "pending" => Some("Waiting"),
+        "in_progress" => Some("Running"),
+        "completed" => Some("Completed"),
+        "failed" => Some("Failed"),
+        _ => None,
+    }
+}
+
+pub(crate) fn activity_label(label: &str) -> String {
+    if let Some((name, status)) = label.rsplit_once(" · ")
+        && let Some(status) = tool_status(status)
+    {
+        return format!("{name} · {status}");
+    }
+    label.into()
 }
 
 fn disable_scope(scope: &Path) -> Result<()> {

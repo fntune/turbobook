@@ -83,6 +83,7 @@ fn real_adapter_restores_thread_edits_cell_and_returns_run_output() -> Result<()
             uri: "turbobook://cells/sum".into(),
             title: "Selected source".into(),
             text: "1 + 1".into(),
+            session: Some(session.0.id().into()),
         }],
         ..notebook.clone()
     };

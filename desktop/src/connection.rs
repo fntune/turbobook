@@ -145,3 +145,8 @@ fn receive(
 pub(crate) fn request(client: &Client, request: Request) -> Result<Reply> {
     client.call(request)?.checked()
 }
+
+pub(crate) fn explain(action: turbobook::feedback::Action, error: &anyhow::Error) -> String {
+    eprintln!("Turbobook: {error:#}");
+    action.message(error)
+}

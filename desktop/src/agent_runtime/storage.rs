@@ -1,8 +1,12 @@
-use super::{AgentThread, TurnRecord, TurnStatus};
+use super::{
+    AgentThread, TurnRecord, TurnStatus, UserError,
+    recovery::{self, ReplyRecovery},
+};
 use crate::preferences::{self, AdapterConfig};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -15,6 +19,26 @@ use uuid::Uuid;
 pub struct ThreadStore {
     pub(super) project: PathBuf,
     pub(super) dir: PathBuf,
+    recovery: ReplyRecovery,
+}
+
+pub(super) struct ThreadLease(Option<File>);
+
+impl ThreadLease {
+    pub(super) fn unlock(mut self) -> std::io::Result<()> {
+        self.0.take().expect("active thread lock").unlock()
+    }
+}
+
+impl Drop for ThreadLease {
+    fn drop(&mut self) {
+        // A concurrent child can inherit the descriptor until exec.
+        if let Some(file) = self.0.take()
+            && let Err(error) = file.unlock()
+        {
+            eprintln!("Turbobook thread history lock: {error}");
+        }
+    }
 }
 
 pub(super) fn now() -> u128 {
@@ -45,30 +69,94 @@ impl ThreadStore {
             metadata.is_dir() && metadata.mode() & 0o077 == 0,
             "The thread folder must be private."
         );
-        Ok(Self { project, dir })
+        Ok(Self {
+            project,
+            dir,
+            recovery: ReplyRecovery::new(data.join("reply-recovery").join(format!("{key:x}"))),
+        })
     }
 
     pub fn create(&self, title: &str, agent: AdapterConfig) -> Result<AgentThread> {
-        ensure!(!title.trim().is_empty(), "Enter a thread title.");
+        ensure!(!title.trim().is_empty(), UserError("Enter a thread name."));
         let record = AgentThread::empty(Uuid::new_v4().to_string(), title.trim(), agent);
         self.save(&record)?;
         Ok(record)
     }
 
     pub fn list(&self) -> Result<Vec<AgentThread>> {
-        let mut rows = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                let id = path
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .context("invalid thread filename")?;
-                rows.push(self.read(id)?);
+        let recovered: BTreeSet<_> = self
+            .recovery
+            .thread_ids()
+            .unwrap_or_else(|error| {
+                eprintln!("Turbobook cannot list reply recovery: {error:#}");
+                self.recovery.unprotected_ids()
+            })
+            .into_iter()
+            .collect();
+        let mut ids = recovered.clone();
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    if path.extension().is_some_and(|ext| ext == "json")
+                        && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        ids.insert(id.to_owned());
+                    }
+                }
+            }
+            Err(error) if !recovered.is_empty() => {
+                eprintln!("Turbobook cannot list ordinary thread history: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.open_thread(&id, recovered.contains(&id)) {
+                Ok(row) => rows.push(row),
+                Err(error) => eprintln!("Turbobook thread history {id}: {error:#}"),
             }
         }
         rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
         Ok(rows)
+    }
+
+    pub(crate) fn rename(&self, id: &str, title: &str) -> Result<AgentThread> {
+        let title = title.trim();
+        ensure!(!title.is_empty(), UserError("Enter a thread name."));
+        ensure!(
+            title.chars().count() <= 120 && !title.chars().any(char::is_control),
+            UserError("Enter one line with up to 120 characters.")
+        );
+        let _lease = self.lock(id)?;
+        let mut row = self.read_locked(id)?;
+        row.title = title.into();
+        row.title_custom = true;
+        self.save(&row)?;
+        Ok(row)
+    }
+
+    pub(crate) fn delete(&self, id: &str) -> Result<AgentThread> {
+        let _lease = self.lock(id)?;
+        let row = self.read_locked(id)?;
+        // A leftover recovery copy must never recreate an explicitly deleted thread.
+        self.recovery.clear(id)?;
+        // Keep the lock file so each process continues to use the same lock.
+        fs::remove_file(self.dir.join(format!("{id}.json")))?;
+        File::open(&self.dir)?.sync_all()?;
+        Ok(row)
+    }
+
+    pub(super) fn lock(&self, id: &str) -> Result<ThreadLease> {
+        self.retry_unprotected(id)?;
+        let lease = self.lease(id)?;
+        match lease.try_lock() {
+            Ok(()) => Ok(ThreadLease(Some(lease))),
+            Err(fs::TryLockError::WouldBlock) => {
+                Err(UserError("Wait for the reply to finish in the other window.").into())
+            }
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     pub(super) fn lease(&self, id: &str) -> Result<File> {
@@ -83,28 +171,116 @@ impl ThreadStore {
         Ok(file)
     }
 
-    fn raw(&self, id: &str) -> Result<AgentThread> {
+    pub(crate) fn read_saved(&self, id: &str) -> Result<AgentThread> {
         Uuid::parse_str(id).context("invalid local thread ID")?;
-        Ok(serde_json::from_slice(&fs::read(
-            self.dir.join(format!("{id}.json")),
-        )?)?)
+        let row: AgentThread =
+            serde_json::from_slice(&fs::read(self.dir.join(format!("{id}.json")))?)?;
+        ensure!(row.id == id, "thread filename does not match the record");
+        Ok(row)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(&self, id: &str) -> Result<AgentThread> {
-        let row = self.raw(id)?;
-        if row.turns.last().is_some_and(TurnRecord::running) {
-            let lease = self.lease(id)?;
-            match lease.try_lock() {
-                Ok(()) => return self.read_locked(id),
-                Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        self.open_thread(id, true)
+    }
+
+    fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
+        let copy = if check_recovery {
+            self.available_copy(id)?
+        } else {
+            None
+        };
+        let row = self.display_thread(id, copy.as_deref())?;
+        if copy.is_some() || row.turns.last().is_some_and(TurnRecord::running) {
+            let repair = || -> Result<Option<AgentThread>> {
+                let lease = self.lease(id)?;
+                match lease.try_lock() {
+                    Ok(()) => {
+                        let _lease = ThreadLease(Some(lease));
+                        Ok(Some(self.read_locked(id)?))
+                    }
+                    Err(fs::TryLockError::WouldBlock) => Ok(None),
+                    Err(fs::TryLockError::Error(error)) => Err(error.into()),
+                }
+            };
+            match repair() {
+                Ok(Some(latest)) => return Ok(latest),
+                Ok(None) => {}
+                // The recovered text stays readable even while ordinary history is read-only.
+                Err(error) if copy.is_some() && !is_missing(&error) => {
+                    eprintln!("Turbobook reply recovery: {error:#}")
+                }
+                Err(error) => return Err(error),
             }
         }
         Ok(row)
     }
 
+    fn available_copy(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
+        match self.recovery.get(id) {
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
+                    && self
+                        .read_saved(id)?
+                        .turns
+                        .last()
+                        .is_none_or(|turn| !turn.running()) =>
+            {
+                // A turn is durably marked running before the agent receives its prompt.
+                // A terminal ordinary record stays usable if the recovery volume is inaccessible.
+                eprintln!("Turbobook cannot inspect reply recovery for {id}: {error:#}");
+                Ok(None)
+            }
+            result => result,
+        }
+    }
+
+    fn with_copy(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
+        match self.read_saved(id) {
+            Ok(mut row) => {
+                if let Some(copy) = copy {
+                    recovery::merge(&mut row, copy)?;
+                }
+                Ok(row)
+            }
+            Err(error) => match copy {
+                // A missing ordinary file can be rebuilt from the complete snapshot.
+                Some(copy)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
+                {
+                    Ok(copy.clone())
+                }
+                _ => Err(error),
+            },
+        }
+    }
+
+    fn display_thread(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
+        match (self.with_copy(id, copy), copy) {
+            (Err(error), Some(copy)) => {
+                eprintln!("Turbobook showing recovered thread {id}: {error:#}");
+                Ok(copy.clone())
+            }
+            (result, _) => result,
+        }
+    }
+
     pub(super) fn read_locked(&self, id: &str) -> Result<AgentThread> {
-        let mut row = self.raw(id)?;
+        let copy = self.available_copy(id)?;
+        let mut row = self.with_copy(id, copy.as_deref())?;
+        if copy.is_some() {
+            self.save(&row).context(UserError(
+                "Could not update thread history. The previous reply is still available.",
+            ))?;
+            if let Err(error) = self.recovery.clear(id) {
+                // The primary save is durable. Reapplying this same turn is idempotent.
+                eprintln!("Turbobook could not remove an applied recovery copy: {error:#}");
+            }
+        }
         if let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
             if let Some(scope) = turn.scope.take() {
                 super::disable_scope(&scope)?;
@@ -122,12 +298,57 @@ impl ThreadStore {
         Ok(row)
     }
 
+    pub(super) fn preserve_reply(
+        &self,
+        row: AgentThread,
+        lease: &mut Option<ThreadLease>,
+    ) -> super::HistoryWarning {
+        if let Err(error) = self.recovery.write(&row) {
+            eprintln!("Turbobook agent reply recovery: {error:#}");
+            self.recovery
+                .keep_in_memory(row, lease.take().expect("turn owns history lease"));
+            super::HistoryWarning::SaveReply
+        } else {
+            super::HistoryWarning::RecoveredReply
+        }
+    }
+
+    pub(crate) fn has_unprotected_replies(&self) -> bool {
+        self.recovery.has_unprotected()
+    }
+
+    pub(crate) fn unprotected_replies(&self) -> Vec<String> {
+        self.recovery.unprotected_replies()
+    }
+
+    fn retry_unprotected(&self, id: &str) -> Result<()> {
+        self.recovery.retry(id, |row| self.save(row))
+    }
+
+    pub(crate) fn protect_replies(&self) -> Result<()> {
+        let mut result = Ok(());
+        for id in self.recovery.unprotected_ids() {
+            result = result.and(self.retry_unprotected(&id));
+        }
+        result
+    }
+
+    pub(crate) fn read_latest(&self, id: &str) -> Result<AgentThread> {
+        self.display_thread(id, self.available_copy(id)?.as_deref())
+    }
+
     pub(super) fn save(&self, row: &AgentThread) -> Result<()> {
         turbobook::write_atomic(
             &self.dir.join(format!("{}.json", row.id)),
             &serde_json::to_vec(row)?,
         )
     }
+}
+
+fn is_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 pub(super) fn remove_if_present(path: &Path) -> Result<()> {

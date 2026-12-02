@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Focusable as _, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Render,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    WeakEntity, Window,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Focusable as _, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
+    ParentElement as _, Render, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, StyledText, WeakEntity, Window,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
+        WindowExt as _,
         button::{Button, ButtonVariants as _},
+        clipboard::Clipboard,
+        dialog::{DialogClose, DialogFooter},
         input::Editor as NativeEditor,
         menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
@@ -32,6 +35,7 @@ use crate::{
     appearance::{Colors, PaneTab, Shell},
     notebook::{EMPTY_CELL, Notebook, OutputItem, OutputView, RunView},
     output::{PresentedOutput, Preview},
+    preferences::EditingMode,
     transcript::{Pane, Transcript},
 };
 
@@ -40,7 +44,6 @@ const MAX_OUTPUT_HEIGHT: f32 = 300.;
 const COLUMN_WIDTH: f32 = 156.;
 const TABLE_HEADER_HEIGHT: f32 = 42.;
 const GUTTER_WIDTH: f32 = 36.;
-const LONG_SPACE: f32 = 24.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
 const RADIUS: f32 = 8.;
@@ -80,6 +83,15 @@ fn icon_button(id: impl Into<ElementId>, icon: IconName, title: &'static str) ->
         .tooltip(title)
 }
 
+fn dismiss_button(id: &'static str, title: &'static str) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .label("×")
+        .accessibility_label(title)
+        .tooltip(title)
+}
+
 fn command_button(
     id: impl Into<ElementId>,
     title: impl Into<SharedString>,
@@ -92,6 +104,27 @@ fn command_button(
         move |this, window, cx| this.command(request.clone(), window, cx),
         cx,
     )
+}
+
+fn result_provenance(
+    cell: Option<&str>,
+    actor: Option<&str>,
+    run: Option<&str>,
+    revision: Option<u64>,
+) -> String {
+    let mut details = Vec::with_capacity(4);
+    if let Some(id) = cell {
+        details.push(format!("Cell ID: {id}"));
+    }
+    if let Some(id) = run {
+        details.push(format!("Run ID: {id}"));
+    }
+    details.push(format!("Actor ID: {}", actor.unwrap_or("Unknown")));
+    details.push(format!(
+        "Source revision: {}",
+        revision.map_or_else(|| "Unknown".into(), |rev| rev.to_string())
+    ));
+    details.join("\n")
 }
 
 fn run_status(run: &Run) -> &'static str {
@@ -225,17 +258,51 @@ fn preview_table(
 
 fn output_text(text: impl Into<SharedString>, colors: Colors, cx: &App) -> AnyElement {
     let text: SharedString = text.into();
-    div()
-        .id("text-output")
+    code_region("text-output", colors, cx)
         .role(gpui_kit::Role::Label)
         .aria_label(text.clone())
+        .child(text)
+        .into_any_element()
+}
+
+fn code_region(id: &'static str, colors: Colors, cx: &App) -> gpui_kit::Stateful<Div> {
+    div()
+        .id(id)
         .max_h(px(MAX_OUTPUT_HEIGHT))
         .overflow_y_scroll()
         .font_family(cx.theme().mono_font_family.clone())
         .text_sm()
         .text_color(colors.foreground)
-        .child(text)
-        .into_any_element()
+}
+
+pub(crate) fn technical_details(
+    title: &'static str,
+    details: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        dialog
+            .title(title)
+            .w(px(520.))
+            .child(
+                code_region("technical-details-text", Colors::from(cx), cx)
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(details.clone())
+                    .child(details.clone()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Clipboard::new("copy-technical-details")
+                            .small()
+                            .value(details.clone())
+                            .tooltip("Copy technical details")
+                            .accessibility_label("Copy technical details"),
+                    )
+                    .child(DialogClose::new().trigger(|button| button.label("Done"))),
+            )
+    });
 }
 
 fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
@@ -307,19 +374,34 @@ fn source_change(
     cx: &mut Context<Notebook>,
 ) -> Div {
     let token = pause.id.clone();
-    let submitted = run.map_or("", |run| &run.source);
-    let submitted_title = pause.submitted_revision.map_or_else(
-        || "Submitted source".to_owned(),
-        |revision| format!("Submitted source · Revision {revision}"),
-    );
+    let original = run.map(|run| run.source.as_str());
+    let (original_view, updated_view) = if let (Some(original), Some(updated)) = (original, current)
+    {
+        let diff = similar::TextDiff::configure()
+            .timeout(std::time::Duration::from_millis(8))
+            .diff_lines(original, updated);
+        (
+            code_diff(&diff, true, colors, cx),
+            code_diff(&diff, false, colors, cx),
+        )
+    } else {
+        (
+            original.map_or_else(
+                || label("Original code is unavailable.", colors.muted).into_any_element(),
+                |code| output_text(code.to_owned(), colors, cx),
+            ),
+            current.map_or_else(
+                || label("The cell was deleted.", colors.muted).into_any_element(),
+                |code| output_text(code.to_owned(), colors, cx),
+            ),
+        )
+    };
     let submitted = column()
-        .flex_1()
-        .min_w_0()
-        .child(label(submitted_title, colors.foreground))
-        .child(output_text(submitted.to_owned(), colors, cx))
+        .child(label("Original code", colors.foreground))
+        .child(original_view)
         .child(row().child(command_button(
             "run-submitted",
-            "Run Submitted Source",
+            "Run original code",
             Request::Resolve {
                 pause: token.clone(),
                 choice: Resolution::Submitted,
@@ -327,32 +409,26 @@ fn source_change(
             },
             cx,
         )));
-    let current = match (current, pause.current_revision) {
-        (Some(current), Some(revision)) => column()
-            .child(label(
-                format!("Current source · Revision {revision}"),
-                colors.foreground,
-            ))
-            .child(output_text(current.to_owned(), colors, cx))
-            .child(row().child(command_button(
+    let current = column()
+        .child(label("Updated code", colors.foreground))
+        .child(updated_view)
+        .children(current.and(pause.current_revision).map(|revision| {
+            row().child(command_button(
                 "run-current",
-                "Run Current Source",
+                "Run updated code",
                 Request::Resolve {
                     pause: token.clone(),
                     choice: Resolution::Current,
                     revision: Some(revision),
                 },
                 cx,
-            ))),
-        _ => column()
-            .child(label("Current source", colors.foreground))
-            .child(label("The cell was deleted.", colors.muted)),
-    };
+            ))
+        }));
     column()
         .p_3()
         .bg(colors.panel)
         .rounded(px(RADIUS))
-        .child(label("Queued source changed", colors.warning))
+        .child(label("Cell changed while waiting to run", colors.warning))
         .child(
             row()
                 .items_start()
@@ -376,6 +452,48 @@ fn source_change(
             },
             cx,
         )))
+}
+
+fn code_diff<'source>(
+    diff: &similar::TextDiff<'source, 'source, 'source, str>,
+    original: bool,
+    colors: Colors,
+    cx: &App,
+) -> AnyElement {
+    use similar::ChangeTag::{Delete, Equal, Insert};
+
+    let (changed, prefix, color) = if original {
+        (Delete, "− ", colors.danger)
+    } else {
+        (Insert, "+ ", cx.theme().success)
+    };
+    let mut highlights = Vec::new();
+    let mut text = String::new();
+    for change in diff
+        .iter_all_changes()
+        .filter(|line| matches!(line.tag(), Equal) || line.tag() == changed)
+    {
+        let start = text.len();
+        if change.tag() == changed {
+            text.push_str(prefix);
+        } else {
+            text.push_str("  ");
+        }
+        text.push_str(change.value());
+        if change.tag() == changed {
+            highlights.push((
+                start..text.len(),
+                HighlightStyle {
+                    color: Some(color),
+                    background_color: Some(color.opacity(0.12)),
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    code_region("queue-code", colors, cx)
+        .child(StyledText::new(text).with_highlights(highlights))
+        .into_any_element()
 }
 
 #[derive(Clone)]
@@ -454,36 +572,16 @@ impl Notebook {
             return;
         };
         let mut details = format!(
-            "Python: {}\nSession ID: {}\nNotebook revision: {}\nConnected editors: {}",
+            "Python path: {}\nSession ID: {}\nNotebook revision: {}\nConnected windows: {}",
             state.python.display(),
             state.id,
             state.revision,
             state.editor_count
         );
         for run in &state.unknown_runs {
-            details.push_str(&format!("\nOutcome unknown: {run}"));
+            details.push_str(&format!("\nRun ID with unknown outcome: {run}"));
         }
-        let recover = !state.recovered_drafts.is_empty();
-        let choices: &[&str] = if recover {
-            &["OK", "Recovered Drafts…"]
-        } else {
-            &["OK"]
-        };
-        let answer = window.prompt(
-            gpui_kit::PromptLevel::Info,
-            "Session Details",
-            Some(&details),
-            choices,
-            cx,
-        );
-        if recover {
-            cx.spawn_in(window, async move |weak, cx| {
-                if answer.await == Ok(1) {
-                    let _ = weak.update_in(cx, |this, w, cx| this.choose_recovered_draft(0, w, cx));
-                }
-            })
-            .detach();
-        }
+        technical_details("Python technical details", details, window, cx);
     }
 
     fn attention_items(&mut self, cx: &App) -> Vec<(String, AttentionTarget)> {
@@ -500,8 +598,8 @@ impl Notebook {
                     .get(&pause.run)
                     .map_or_else(|| "Queue".into(), |view| self.run_title(&view.run));
                 let reason = match pause.reason {
-                    PauseReason::SourceChanged => "Source changed",
-                    PauseReason::RunFailed => "Queue paused",
+                    PauseReason::SourceChanged => "Code changed before running",
+                    PauseReason::RunFailed => "Paused after error",
                     PauseReason::WorkerLost => "Python disconnected",
                 };
                 let target = cell
@@ -519,7 +617,7 @@ impl Notebook {
                 let title = self
                     .runs
                     .get(run)
-                    .map_or_else(|| run.clone(), |view| self.run_title(&view.run));
+                    .map_or_else(|| "Previous run".into(), |view| self.run_title(&view.run));
                 items.push((
                     format!("{title} · Outcome unknown"),
                     AttentionTarget::Run(run.clone()),
@@ -527,7 +625,7 @@ impl Notebook {
             }
             if !state.recovered_drafts.is_empty() {
                 items.push((
-                    format!("Recovered Drafts ({})", state.recovered_drafts.len()),
+                    format!("Recovered edits ({})", state.recovered_drafts.len()),
                     AttentionTarget::RecoveredDraft,
                 ));
             }
@@ -541,7 +639,11 @@ impl Notebook {
         conflicts.sort_unstable();
         for (row, id) in conflicts {
             items.push((
-                format!("Cell {} · Edit conflict", row + 1),
+                if self.cell(id).is_some() {
+                    format!("Cell {} · Edit conflict", row + 1)
+                } else {
+                    "Deleted cell · Unsaved edits".into()
+                },
                 AttentionTarget::Cell(id.clone()),
             ));
         }
@@ -566,9 +668,6 @@ impl Notebook {
                 self.open_pane(window, cx);
                 self.shell.tab = PaneTab::Activity;
                 self.shell.selected_run = Some(id.clone());
-                if !self.runs.contains_key(id) {
-                    self.session_details(window, cx);
-                }
                 cx.notify();
             }
             AttentionTarget::Permission(agent) => self.activate_agent(agent.clone(), window, cx),
@@ -581,12 +680,25 @@ impl Notebook {
         if items.is_empty() {
             return None;
         }
+        let multiple = items.len() > 1;
+        let count = items.len().to_string();
+        let colors = Colors::from(cx);
         let button = Button::new("attention")
             .accessibility_id("attention")
             .small()
-            .ghost()
-            .label("Needs attention");
-        if items.len() == 1 {
+            .warning()
+            .dropdown_caret(multiple)
+            .accessibility_label(format!("Needs attention, {count} items"))
+            .child(
+                row().gap_1().child("Needs attention").child(
+                    div()
+                        .rounded_full()
+                        .px_1()
+                        .bg(colors.warning.opacity(0.16))
+                        .child(count),
+                ),
+            );
+        if !multiple {
             let (label, target) = items.into_iter().next().unwrap();
             return Some(
                 button
@@ -613,63 +725,56 @@ impl Notebook {
         )
     }
 
-    fn actor_label<'a>(&self, id: &'a str, kind: ActorKind) -> &'a str {
+    fn actor_label(&self, id: &str, kind: ActorKind) -> Option<&'static str> {
         if self.connected() && id == self.actor() {
-            return "This window";
+            return None;
         }
-        match kind {
-            ActorKind::Mac => "Mac window",
-            ActorKind::Terminal => "Terminal editor",
-            ActorKind::Editor => "Notebook editor",
+        Some(match kind {
+            ActorKind::Mac => "Mac app",
+            ActorKind::Terminal => "Terminal",
+            ActorKind::Editor => "Another editor",
             ActorKind::Cli => match id {
                 "vscode" => "VS Code",
                 "zed" => "Zed",
-                "cli" | "" => "CLI",
-                named => crate::agent_ui::actor_name(named),
+                id if id.starts_with("agent:") => "Agent",
+                _ => "Command line",
             },
-        }
+        })
     }
 
-    fn result_details(
+    fn run_details(&self, run: &Run) -> String {
+        let mut text = result_provenance(
+            run.cell.as_deref(),
+            Some(&run.actor),
+            Some(&run.id),
+            run.revision,
+        );
+        if let Some(pause) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.pause.as_ref())
+            .filter(|pause| pause.run == run.id && pause.reason == PauseReason::SourceChanged)
+        {
+            if let Some(revision) = pause.submitted_revision {
+                text.push_str(&format!("\nOriginal code revision: {revision}"));
+            }
+            if let Some(revision) = pause.current_revision {
+                text.push_str(&format!("\nUpdated code revision: {revision}"));
+            }
+        }
+        text
+    }
+
+    fn details_button(
         &self,
-        cell: Option<&str>,
-        actor: Option<&str>,
-        run: Option<&str>,
-        revision: Option<u64>,
+        id: &'static str,
+        title: &'static str,
+        details: String,
         cx: &mut Context<Self>,
     ) -> Button {
-        let mut details = format!("Actor ID: {}", actor.unwrap_or("Unknown author"));
-        if let Some(id) = run {
-            details.push_str(&format!("\nRun ID: {id}"));
-        }
-        if let Some(id) = cell {
-            details.push_str(&format!("\nCell ID: {id}"));
-        }
-        details.push_str(&format!(
-            "\nSource revision: {}",
-            revision.map_or_else(|| "Unknown".into(), |rev| rev.to_string())
-        ));
-        let id = run.map_or_else(
-            || ElementId::from("result-details"),
-            |id| {
-                (
-                    ElementId::from("run-result-details"),
-                    SharedString::from(id.to_owned()),
-                )
-                    .into()
-            },
-        );
-        icon_button(id, IconName::Info, "Result Details").on_click(cx.listener(
-            move |_, _, window, cx| {
-                let _answer = window.prompt(
-                    gpui_kit::PromptLevel::Info,
-                    "Result Details",
-                    Some(&details),
-                    &["OK"],
-                    cx,
-                );
-            },
-        ))
+        icon_button(id, IconName::Info, title).on_click(cx.listener(move |_, _, window, cx| {
+            technical_details(title, details.clone(), window, cx);
+        }))
     }
 
     fn run_summary(
@@ -682,20 +787,28 @@ impl Notebook {
         let run = &view.run;
         let by = self.actor_label(&run.actor, view.kind);
         let status = run_status(run);
-        let revision = run
-            .revision
-            .map(|rev| format!(" · Revision {rev}"))
-            .unwrap_or_default();
-        let mut summary = row()
-            .justify_between()
-            .child(label(format!("{status}{revision} · {by}"), colors.muted))
-            .child(self.result_details(
-                run.cell.as_deref(),
-                Some(&run.actor),
-                Some(&run.id),
-                run.revision,
+        let color = match run.outcome {
+            Some(Outcome::Failed) => colors.danger,
+            Some(Outcome::Interrupted | Outcome::Unknown) => colors.warning,
+            _ => colors.muted,
+        };
+        let mut summary = row().child(label(status, color)).children(by.map(|by| {
+            div()
+                .rounded_full()
+                .px_2()
+                .bg(colors.panel)
+                .text_xs()
+                .text_color(colors.muted)
+                .child(by)
+        }));
+        if matches!(pane, Pane::Activity) {
+            summary = summary.child(div().flex_1()).child(self.details_button(
+                "run-result-details",
+                "Run technical details",
+                self.run_details(run),
                 cx,
             ));
+        }
         let resolving = self
             .state
             .as_ref()
@@ -749,11 +862,11 @@ impl Notebook {
             })
         };
         let mut tools = column().items_center().gap_0();
-        let hint = if deleted {
-            "Draft in deleted cell"
+        let hint = if field.conflict.is_some() || deleted {
+            "My edits"
         } else if id == EMPTY_CELL {
             "New cell"
-        } else if active {
+        } else if active && self.editing_mode == EditingMode::Vim {
             mode
         } else {
             ""
@@ -809,11 +922,15 @@ impl Notebook {
                 NativeEditor::new(&field.input)
                     .appearance(false)
                     .bordered(false)
+                    .readonly(self.source_readonly(&id))
                     .h(px((lines as f32) * 21. + 18.))
                     .aria_label(format!("Python source for cell {position}")),
             );
         let mut body = column().min_w_0();
-        if active && let Some((prompt, search)) = self.editor.prompt() {
+        if active
+            && self.editing_mode == EditingMode::Vim
+            && let Some((prompt, search)) = self.editor.prompt()
+        {
             body = body.child(label(format!("{prompt}{search}"), colors.foreground).px_2());
         }
         if deleted || field.conflict.is_some() {
@@ -824,27 +941,30 @@ impl Notebook {
                 .as_ref()
                 .and_then(|conflict| conflict.published.clone());
             let note = if deleted {
-                "Another client deleted this cell."
+                "This cell was deleted in another window."
             } else {
                 "Edit conflict"
             };
             let actions = row()
-                .child(make_button(
-                    "keep-draft",
-                    if deleted {
-                        "Keep Draft as Cell"
-                    } else {
-                        "Use My Draft"
-                    },
-                    move |this, window, cx| this.resolve_draft(&keep, true, window, cx),
-                    cx,
-                ))
+                .child(
+                    make_button(
+                        "keep-draft",
+                        if deleted {
+                            "Keep as new cell"
+                        } else {
+                            "Keep my edits"
+                        },
+                        move |this, window, cx| this.resolve_draft(&keep, true, window, cx),
+                        cx,
+                    )
+                    .disabled(!self.connected()),
+                )
                 .child(make_button(
                     "discard-draft",
                     if deleted {
-                        "Discard Draft"
+                        "Discard edits"
                     } else {
-                        "Use Published Source"
+                        "Use latest"
                     },
                     move |this, window, cx| this.resolve_draft(&discard, false, window, cx),
                     cx,
@@ -857,7 +977,7 @@ impl Notebook {
                     .child(label(note, colors.warning))
                     .children(published.map(|source| {
                         column()
-                            .child(label("Published source", colors.muted))
+                            .child(label("Latest version", colors.muted))
                             .child(output_text(source, colors, cx))
                     }))
                     .child(actions),
@@ -874,95 +994,74 @@ impl Notebook {
         let latest = indexed
             .and_then(|index| index.latest.as_ref())
             .and_then(|id| self.runs.get(id));
-        let current_result =
-            cell.and_then(|cell| cell.result_revision.map(|revision| (cell, revision)));
+        let result = cell.filter(|cell| {
+            cell.result_revision.is_some()
+                || cell.previous_session
+                || self
+                    .cell_outputs
+                    .get(&id)
+                    .is_some_and(|range| range.count != 0)
+        });
         let earlier_source = (active && self.has_draft())
             || field.conflict.is_some()
-            || current_result.is_some_and(|(cell, revision)| cell.revision != revision);
+            || result.is_some_and(|cell| {
+                cell.result_revision
+                    .is_some_and(|revision| cell.revision != revision)
+            });
         let matching_run = latest.filter(|view| {
-            current_result.is_some_and(|(cell, revision)| {
+            result.is_some_and(|cell| {
                 !cell.previous_session
-                    && view.run.revision == Some(revision)
+                    && cell.result_revision.is_some()
+                    && view.run.revision == cell.result_revision
                     && cell
                         .result_actor
                         .as_ref()
                         .is_some_and(|actor| actor.id == view.run.actor)
             })
         });
-        let mut metadata = None;
-        if let Some(run) = running.or(matching_run.filter(|_| !earlier_source)) {
-            if run.run.outcome == Some(Outcome::Succeeded) {
-                tools = tools.child(secondary(self.result_details(
-                    Some(&id),
-                    Some(&run.run.actor),
-                    Some(&run.run.id),
-                    run.run.revision,
-                    cx,
-                )));
-            } else {
-                metadata = Some(self.run_summary(run, Pane::Cell, colors, cx));
-            }
-        } else if let Some((cell, revision)) = current_result {
-            let actor = cell.result_actor.as_ref();
-            let details = self.result_details(
+        let latest_problem = latest.filter(|view| {
+            matches!(
+                view.run.outcome,
+                Some(Outcome::Failed | Outcome::Interrupted | Outcome::Unknown)
+            )
+        });
+        let run = running
+            .or(latest_problem)
+            .or_else(|| latest.filter(|_| result.is_none()));
+        let details = if let Some(cell) = result.filter(|_| running.is_none()) {
+            let mut text = result_provenance(
                 Some(&id),
-                actor.map(|a| a.id.as_str()),
+                cell.result_actor.as_ref().map(|actor| actor.id.as_str()),
                 matching_run.map(|view| view.run.id.as_str()),
-                Some(revision),
-                cx,
+                cell.result_revision,
             );
-            if cell.previous_session || earlier_source {
-                let by = actor.map_or("Unknown author", |a| self.actor_label(&a.id, a.kind));
-                let status = match (cell.previous_session, earlier_source) {
-                    (true, true) => "Earlier Python session · Earlier source",
-                    (true, false) => "Earlier Python session",
-                    _ => "Earlier source",
-                };
-                metadata = Some(
-                    row()
-                        .child(label(
-                            format!("{status} · Revision {revision} · {by}"),
-                            colors.muted,
-                        ))
-                        .child(details),
+            if let Some(problem) = latest_problem.filter(|_| matching_run.is_none()) {
+                text = format!(
+                    "Displayed result\n{text}\n\nLatest run\n{}",
+                    self.run_details(&problem.run)
                 );
-            } else {
-                tools = tools.child(secondary(details));
             }
-            if let Some(run) = latest
-                && matches!(
-                    run.run.outcome,
-                    Some(Outcome::Failed | Outcome::Interrupted | Outcome::Unknown)
-                )
-            {
-                body = body.child(self.run_summary(run, Pane::Cell, colors, cx));
-            }
-        } else if let Some(run) = latest {
-            metadata = Some(self.run_summary(run, Pane::Cell, colors, cx));
-        } else if let Some(cell) = cell
-            && (cell.previous_session
-                || self
-                    .cell_outputs
-                    .get(&id)
-                    .is_some_and(|range| range.count != 0))
-        {
-            let status = if cell.previous_session {
-                "Earlier Python session · Unknown revision"
-            } else {
-                "Unknown revision"
-            };
-            metadata = Some(
-                row()
-                    .child(label(status, colors.muted))
-                    .child(self.result_details(
-                        Some(&id),
-                        cell.result_actor.as_ref().map(|actor| actor.id.as_str()),
-                        None,
-                        None,
-                        cx,
-                    )),
-            );
+            Some(text)
+        } else {
+            run.map(|view| self.run_details(&view.run))
+        };
+        if let Some(details) = details {
+            tools = tools.child(secondary(self.details_button(
+                "result-details",
+                "Result technical details",
+                details,
+                cx,
+            )));
         }
+        let result_status = result.filter(|_| running.is_none()).and_then(|cell| {
+            match (cell.previous_session, earlier_source) {
+                (true, true) => Some("From previous session · Edited since last run"),
+                (true, false) => Some("From previous session"),
+                (false, true) => Some("Edited since last run"),
+                (false, false) => None,
+            }
+        });
+        let run_summary = run.map(|run| self.run_summary(run, Pane::Cell, colors, cx));
         let range = running
             .or(matching_run)
             .map(|run| &run.outputs)
@@ -996,14 +1095,18 @@ impl Notebook {
                     cx,
                 ));
             } else if pause.reason == PauseReason::RunFailed {
-                activity = activity.child(row().child(command_button(
-                    "resume",
-                    "Resume Queue",
-                    Request::Resume {
-                        pause: pause.id.clone(),
-                    },
-                    cx,
-                )));
+                activity = activity.child(
+                    row()
+                        .child(label("Paused after error", colors.warning))
+                        .child(command_button(
+                            "resume",
+                            "Resume Queue",
+                            Request::Resume {
+                                pause: pause.id.clone(),
+                            },
+                            cx,
+                        )),
+                );
             }
         }
         let interrupt = running.map(|view| view.run.id.clone());
@@ -1033,7 +1136,7 @@ impl Notebook {
             let (icon, title) = if interrupt.is_some() {
                 (IconName::Square, "Interrupt cell")
             } else {
-                (IconName::Play, "Run cell")
+                (IconName::Play, "Run cell (⇧↩ or ⌘↩)")
             };
             gutter = gutter.child(icon_button("run", icon, title).on_click(cx.listener(
                 move |this, _, window, cx| {
@@ -1067,7 +1170,8 @@ impl Notebook {
                         b.child(div().text_xs().text_color(colors.muted).child(hint))
                     })
                     .child(body)
-                    .children(metadata)
+                    .children(run_summary)
+                    .children(result_status.map(|status| label(status, colors.muted)))
                     .children(output)
                     .child(activity)
                     .children(self.render_inline(&id, window, cx))
@@ -1101,42 +1205,41 @@ impl Notebook {
         let mut section = div().flex().flex_col().flex_1().min_h_0();
         if let Some(pause) = &state.pause {
             let run = self.runs.get(&pause.run).map(|view| &view.run);
-            let row = run
+            let cell = run
                 .and_then(|run| run.cell.as_deref())
                 .filter(|id| self.rows.get(self.row(id)).is_some_and(|row| row == id));
             let text = match pause.reason {
-                PauseReason::SourceChanged => "Queue paused for a changed cell",
+                PauseReason::SourceChanged => "Cell changed while waiting to run",
                 PauseReason::RunFailed => "Queue paused after a failed or interrupted run",
-                PauseReason::WorkerLost => "Python process disconnected",
+                PauseReason::WorkerLost => "Python disconnected",
             };
-            section = section.child(label(text, colors.foreground));
-            if pause.reason == PauseReason::SourceChanged && row.is_none() {
-                section = section.child(source_change(run, pause, None, colors, cx));
-            } else if pause.reason == PauseReason::WorkerLost
-                || pause.reason == PauseReason::RunFailed && row.is_none()
-            {
-                section = section.child(command_button(
-                    "resume-activity",
-                    "Resume Queue",
-                    Request::Resume {
-                        pause: pause.id.clone(),
-                    },
-                    cx,
-                ));
-            } else if let Some(id) = row {
-                let id = id.to_owned();
-                section = section.child(make_button(
-                    "show-paused-cell",
-                    "Show Cell",
-                    move |this, window, cx| this.reveal_notebook_cell(&id, window, cx),
-                    cx,
-                ));
+            let mut banner = column().p_3().bg(colors.warning.opacity(0.09));
+            if pause.reason == PauseReason::SourceChanged && cell.is_none() {
+                banner = banner.child(source_change(run, pause, None, colors, cx));
+            } else {
+                banner = banner.child(label(text, colors.warning));
+                if pause.reason == PauseReason::WorkerLost || cell.is_none() {
+                    banner = banner.child(row().child(command_button(
+                        "resume-activity",
+                        "Resume Queue",
+                        Request::Resume {
+                            pause: pause.id.clone(),
+                        },
+                        cx,
+                    )));
+                } else if let Some(id) = cell {
+                    let id = id.to_owned();
+                    banner = banner.child(row().child(make_button(
+                        "show-paused-cell",
+                        "Show Cell",
+                        move |this, window, cx| this.reveal_notebook_cell(&id, window, cx),
+                        cx,
+                    )));
+                }
             }
+            section = section.child(banner);
         }
         section = section.children(self.render_edit_activity(window, cx));
-        if self.activity_rows.is_empty() {
-            return section.child(label("No runs yet.", colors.muted).p_3());
-        }
         let selected = self.selected_activity_run().cloned();
         let entity = cx.weak_entity();
         let content = list(self.activity_scroll.clone(), move |index, _, cx| {
@@ -1150,20 +1253,30 @@ impl Notebook {
         .min_h_0()
         .w_full();
         section
-            .child(content)
+            .when(self.activity_rows.is_empty(), |section| {
+                section.when(selected.is_none(), |section| {
+                    section.child(label("No runs yet.", colors.muted).p_3())
+                })
+            })
+            .when(!self.activity_rows.is_empty(), |section| {
+                section.child(content)
+            })
             .children(selected.map(|id| self.run_detail(&id, colors, window, cx)))
     }
 
     fn selected_activity_run(&self) -> Option<&String> {
-        self.shell
-            .selected_run
-            .as_ref()
-            .filter(|id| self.runs.contains_key(*id))
+        self.shell.selected_run.as_ref().filter(|id| {
+            self.runs.contains_key(*id)
+                || self
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.unknown_runs.contains(id))
+        })
     }
 
     fn run_title(&self, run: &Run) -> String {
         match run.cell.as_ref() {
-            None => "Scratch run".into(),
+            None => "Run outside a cell".into(),
             Some(id) => {
                 if self.cell(id).is_some() {
                     format!("Cell {}", self.row(id) + 1)
@@ -1187,7 +1300,10 @@ impl Notebook {
         let title = self.run_title(run);
         let actor = self.actor_label(&run.actor, view.kind);
         let status = run_status(run);
-        let text = format!("{title} · {actor} · {status}");
+        let text = actor.map_or_else(
+            || format!("{title} · {status}"),
+            |actor| format!("{title} · {actor} · {status}"),
+        );
         Button::new((
             ElementId::from("activity-run"),
             SharedString::from(id.clone()),
@@ -1212,16 +1328,17 @@ impl Notebook {
                         .child(label(title, colors.foreground))
                         .child(div().text_xs().text_color(colors.muted).child(status)),
                 )
-                .child(
+                .children(actor.map(|actor| {
                     div()
                         .text_xs()
                         .text_color(colors.muted)
                         .truncate()
-                        .child(actor.to_owned()),
-                ),
+                        .child(actor)
+                })),
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.shell.selected_run = Some(id.clone());
+            this.shell.selected_run =
+                (this.shell.selected_run.as_ref() != Some(&id)).then(|| id.clone());
             cx.notify();
         }))
         .into_any_element()
@@ -1234,7 +1351,38 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let view = &self.runs[id];
+        let closer = (self.shell.tab == PaneTab::Activity).then(|| {
+            dismiss_button("close-run-details", "Close run details").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.shell.selected_run = None;
+                    cx.notify();
+                },
+            ))
+        });
+        let Some(view) = self.runs.get(id) else {
+            return column()
+                .p_3()
+                .border_t_1()
+                .border_color(colors.border)
+                .bg(colors.panel)
+                .child(
+                    row()
+                        .justify_between()
+                        .child(label("Previous run", colors.foreground))
+                        .children(closer),
+                )
+                .child(label(
+                    "Outcome unknown. Check the effects of this run before you run it again.",
+                    colors.warning,
+                ))
+                .child(row().child(self.details_button(
+                    "run-result-details",
+                    "Run technical details",
+                    format!("Run ID: {id}"),
+                    cx,
+                )))
+                .into_any_element();
+        };
         let keep = view.run.cell.is_none()
             && matches!(
                 view.run.outcome,
@@ -1245,7 +1393,12 @@ impl Notebook {
         let source = view.run.source.clone();
         let body = column()
             .flex_shrink_0()
-            .child(label(header, colors.foreground))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(header, colors.foreground))
+                    .children(closer),
+            )
             .child(self.run_summary(view, Pane::Activity, colors, cx))
             .child(output_text(source, colors, cx))
             .when(outputs.count != 0, |detail| {
@@ -1271,7 +1424,7 @@ impl Notebook {
             .p_3()
             .border_t_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(colors.panel)
             .child(body)
             .into_any_element()
     }
@@ -1369,6 +1522,7 @@ impl Render for NotebookContent {
 
 impl Render for Notebook {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_editing_mode(cx);
         self.bind_project(window, cx);
         let colors = Colors::from(cx);
         let connected = self.state.is_some() && self.connected();
@@ -1516,14 +1670,21 @@ impl Render for Notebook {
                         .top_0()
                         .right_0()
                         .occlude()
-                        .bg(colors.background)
+                        .bg(colors.overlay)
                         .shadow_md()
                 })
-                .child(header.child(
-                    icon_button("session-details", IconName::Info, "Session Details").on_click(
-                        cx.listener(|this, _, window, cx| this.session_details(window, cx)),
+                .child(
+                    header.child(div().flex_1()).child(
+                        icon_button(
+                            "session-details",
+                            IconName::Info,
+                            "Python technical details",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.session_details(window, cx)),
+                        ),
                     ),
-                ))
+                )
                 .child(content)
         });
         let navigator = navigator_open.then(|| self.render_project_picker(colors, window, cx));
@@ -1538,6 +1699,7 @@ impl Render for Notebook {
             .flex_col()
             .text_color(colors.foreground)
             .track_focus(&self.focus)
+            .capture_action(cx.listener(Self::source_enter))
             .capture_key_down(cx.listener(Self::keyboard))
             .on_action(
                 cx.listener(|this, _: &AskActiveAgent, window, cx| {
@@ -1599,32 +1761,55 @@ impl Render for Notebook {
                     .children(pane)
                     .children(picker),
             );
-        if self.message.is_some() || self.state.is_some() && !self.connected() && !self.connecting {
+        let disconnected = self.state.is_some() && !self.connected() && !self.connecting;
+        let notice = self.message.as_deref().or_else(|| self.saved_notice());
+        if disconnected || notice.is_some() {
             root = root.child(
-                row()
-                    .justify_between()
-                    .px(px(LONG_SPACE))
-                    .py_2()
+                column()
+                    .gap_0()
                     .border_t_1()
                     .border_color(colors.border)
                     .bg(colors.frame)
-                    .when(
-                        self.state.is_some() && !self.connected() && !self.connecting,
-                        |bar| {
-                            bar.child(label("Python disconnected", colors.warning))
+                    .when(disconnected, |footer| {
+                        footer.child(
+                            row()
+                                .px(px(SPACE))
+                                .py_1()
+                                .bg(colors.warning.opacity(0.09))
+                                .child(label(
+                                    if self.has_draft() {
+                                        "Python disconnected. Reconnect to save or edit another cell."
+                                    } else {
+                                        "Python disconnected"
+                                    },
+                                    colors.warning,
+                                ).flex_1().min_w_0())
                                 .child(make_button(
                                     "reconnect",
                                     "Reconnect",
                                     |this, w, cx| this.connect(None, w, cx),
                                     cx,
-                                ))
-                        },
-                    )
-                    .children(
-                        self.message
-                            .as_ref()
-                            .map(|message| label(message.clone(), colors.foreground)),
-                    ),
+                                )),
+                        )
+                    })
+                    .children(notice.map(|text| {
+                        let color = if self.message.is_some() {
+                            colors.danger
+                        } else {
+                            colors.foreground
+                        };
+                        row()
+                            .px(px(SPACE))
+                            .py_1()
+                            .bg(color.opacity(0.07))
+                            .child(label(text.to_owned(), color).flex_1().min_w_0())
+                            .child(
+                                dismiss_button("dismiss-notice", "Dismiss notice")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.dismiss_notice(cx)),
+                                    ),
+                            )
+                    })),
             );
         }
         root

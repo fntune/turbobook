@@ -50,9 +50,10 @@ class TerminalTest(unittest.TestCase):
         )
         return result.stdout
 
-    def cli(self, *arguments: str, check: bool = True) -> dict[str, Any]:
+    def cli(self, *arguments: str, check: bool = True, source: str | None = None) -> dict[str, Any]:
         result = subprocess.run(
             [str(self.binary), *arguments, "--notebook", str(self.notebook)],
+            input=source,
             check=check,
             capture_output=True,
             timeout=8,
@@ -148,6 +149,53 @@ class TerminalTest(unittest.TestCase):
         self.keys("C-j")
         self.assert_visible("NameError", history=True)
 
+    def test_queue_help_and_stable_scratch_numbers(self) -> None:
+        self.assertNotIn("Ctrl+D Cells", self.assert_visible("Insert"))
+        self.keys("Escape")
+        self.assert_visible("Ctrl+D Cells")
+        self.keys(":", "h", "e", "l", "p", "Enter")
+        self.assert_visible(":cancel #N", history=True)
+        one = self.cli("eval", "--stdin", "--request-id", "first", source="41 + 1")
+        self.assertEqual(one["data"]["run"]["outcome"], "succeeded")
+        self.keys(":", "h", "i", "s", "t", "o", "r", "y", "Enter")
+        self.assert_visible("#1 · Scratch", history=True)
+        self.keys(":")
+        self.paste("keep #1")
+        self.keys("Enter")
+        self.assertEqual(len(self.cli("cell", "list")["data"]["cells"]), 1)
+
+    def test_output_burst_finishes_in_scrollback_after_notifications_coalesce(self) -> None:
+        self.assert_visible("Insert")
+        run = self.cli("eval", "--stdin", "--request-id", "burst", source=(
+            "import sys\nfor i in range(160):\n    sys.stdout.write(f'line {i}\\n')\n"
+            "sys.stdout.write('last burst line\\n')"
+        ))["data"]["run"]
+        self.assertEqual(run["outcome"], "succeeded")
+        self.assert_visible("\nlast burst line", history=True)
+
+    def test_review_both_versions_before_resolving_a_queued_run(self) -> None:
+        self.assert_visible("Insert")
+        cell = self.cli("cell", "add", "--stdin", source="41 + 1")["data"]
+        release = self.root / "release"
+        self.cli("eval", "--stdin", "--detach", "--request-id", "hold", source=(
+            f"from pathlib import Path\nimport time\nwhile not Path({str(release)!r}).exists(): time.sleep(.01)"
+        ))
+        queued = self.cli("cell", "run", cell["id"], "--revision", str(cell["revision"]),
+                          "--detach", "--request-id", "waiting")["data"]
+        self.cli("cell", "edit", cell["id"], "--revision", str(cell["revision"]),
+                 "--stdin", source="41 + 2")
+        release.touch()
+        choices = self.assert_visible(":resolve submitted", history=True)
+        for text in ("Original code", "41 + 1", "Updated code", "41 + 2"):
+            self.assertIn(text, choices)
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys(":")
+        self.paste("resolve current")
+        self.keys("Enter")
+        self.assert_visible("\n43", history=True)
+        self.assertEqual(self.cli("run", "get", queued["id"])["data"]["revision"], 2)
+
     def test_failed_save_and_quit_retains_source(self) -> None:
         self.assert_visible("Insert")
         self.paste("x = 41")
@@ -156,7 +204,7 @@ class TerminalTest(unittest.TestCase):
         self.keys(":")
         self.paste(f"wq {self.root}")
         self.keys("Enter")
-        self.assert_visible("directory")
+        self.assert_visible("Choose a file instead of a folder")
         self.assert_visible("x = 41")
         self.assertFalse(self.notebook.exists())
         self.keys(":", "w", "Enter")

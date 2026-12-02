@@ -1,16 +1,18 @@
+use crate::connection::explain;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use turbobook::feedback::Action as NotebookAction;
 
 use anyhow::{Result, bail};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
     KeyDownEvent, ListAlignment, ListOffset, ListState, PromptLevel, Subscription, Task, Window,
-    base::input::{Rope, RopeExt as _},
+    base::input::{Enter, Rope, RopeExt as _},
     component::input::{EditorState, InputEvent},
     px,
 };
@@ -28,6 +30,7 @@ use crate::{
     appearance::PaneTab,
     connection::{Connection, request},
     output::{PresentedOutput, StreamChannel},
+    preferences::EditingMode,
     transcript::Transcript,
 };
 
@@ -141,6 +144,7 @@ impl From<LocalDraft> for Draft {
 
 type Action = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
 type CellAction = Box<dyn FnOnce(&mut Notebook, AcceptedCell, &mut Window, &mut Context<Notebook>)>;
+type LeaveAction = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
 
 struct PublishedAction {
     accepted: AcceptedCell,
@@ -163,6 +167,7 @@ pub(crate) struct Notebook {
     pub active: String,
     pub path: Option<PathBuf>,
     pub message: Option<String>,
+    saved_notice: Option<(String, Task<()>)>,
     pub connecting: bool,
     pub activity: bool,
     pub shell: crate::appearance::Shell,
@@ -174,6 +179,7 @@ pub(crate) struct Notebook {
     row_focus: HashMap<String, FocusHandle>,
     pub focus: FocusHandle,
     pub editor: Editor,
+    pub editing_mode: EditingMode,
     outputs: HashMap<OutputOwner, LoadedOutput>,
     pending_draft: Option<LocalDraft>,
     draft_saved: Option<LocalDraft>,
@@ -200,7 +206,7 @@ impl Notebook {
         this
     }
 
-    fn unconnected(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn unconnected(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         Self {
             connection: None,
             generation: 0,
@@ -215,6 +221,7 @@ impl Notebook {
             active: EMPTY_CELL.into(),
             path,
             message: None,
+            saved_notice: None,
             connecting: false,
             activity: false,
             shell: Default::default(),
@@ -226,6 +233,7 @@ impl Notebook {
             row_focus: HashMap::new(),
             focus: cx.focus_handle(),
             editor: Editor::new("", true),
+            editing_mode: EditingMode::current(cx),
             outputs: HashMap::new(),
             pending_draft: None,
             draft_saved: None,
@@ -254,6 +262,7 @@ impl Notebook {
         let path = self.path.clone();
         self.connecting = true;
         self.message = None;
+        self.saved_notice = None;
         cx.notify();
         let connection = cx
             .background_spawn(async move { Connection::open(path.as_deref(), python.as_deref()) });
@@ -269,7 +278,7 @@ impl Notebook {
                     }
                     Err(error) => {
                         this.connecting = false;
-                        this.message = Some(format!("{error:#}"));
+                        this.message = Some(explain(NotebookAction::Connect, &error));
                     }
                 }
                 cx.notify();
@@ -342,7 +351,7 @@ impl Notebook {
                 self.draft_timer.take();
                 self.connecting = false;
                 self.reset_publish();
-                self.message = Some(format!("Session connection lost. {error:#}"));
+                self.message = Some(explain(NotebookAction::Connect, &error));
                 None
             }
         }
@@ -419,6 +428,7 @@ impl Notebook {
             self.record_edit(edit);
         }
         let mut topology_changed = false;
+        let mut source_changed = false;
         let mut changed_rows = HashSet::new();
         let mut output_changed = None;
         if let Some(cell) = change.cell {
@@ -434,6 +444,7 @@ impl Notebook {
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
                     if let Some(current) = state.cells.get_mut(index).filter(|old| old.id == id) {
+                        source_changed = current.revision != cell.revision;
                         *current = cell;
                         changed_rows.insert(id);
                     } else {
@@ -504,6 +515,9 @@ impl Notebook {
         }
         if topology_changed {
             self.reconcile_rows(cx);
+        }
+        if source_changed || topology_changed || path_changed {
+            self.agent_sources_changed(cx);
         }
         if let Some(id) = output_changed
             && !self.hydrate_visible_stream(&id, window, cx)
@@ -686,7 +700,7 @@ impl Notebook {
                 entry.append(outputs, owner, cx);
                 entry.error = None;
             }
-            Err(error) => entry.error = Some(format!("Output unavailable. {error:#}")),
+            Err(error) => entry.error = Some(explain(NotebookAction::ReadOutput, &error)),
         }
         match owner {
             OutputOwner::Cell { id, .. } => self.remeasure(id),
@@ -727,7 +741,7 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let Some(connection) = &self.connection else {
-            self.message = Some("Open a notebook before sending a command.".into());
+            self.message = Some("Reconnect to the notebook to continue.".into());
             cx.notify();
             return;
         };
@@ -746,10 +760,11 @@ impl Notebook {
     }
 
     pub fn command(&mut self, command: Request, window: &mut Window, cx: &mut Context<Self>) {
+        let action = NotebookAction::for_request(&command);
         self.remote(
             move |client| request(&client, command),
-            |this, result, _, _| {
-                this.message = result.err().map(|error| format!("{error:#}"));
+            move |this, result, _, _| {
+                this.message = result.err().map(|error| explain(action, &error));
             },
             window,
             cx,
@@ -766,6 +781,20 @@ impl Notebook {
 
     pub fn has_draft(&self) -> bool {
         self.pending_draft.is_some()
+    }
+
+    pub fn source_readonly(&self, id: &str) -> bool {
+        !self.connected() && self.has_draft() && self.active != id
+    }
+
+    pub fn saved_notice(&self) -> Option<&str> {
+        self.saved_notice.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.message = None;
+        self.saved_notice = None;
+        cx.notify();
     }
 
     pub fn row_focus(&self, id: &str) -> &FocusHandle {
@@ -865,6 +894,16 @@ impl Notebook {
         {
             return;
         }
+        let source_changed = self.state.as_ref().is_none_or(|old| {
+            old.id != state.id
+                || old.path != state.path
+                || old.cells.len() != state.cells.len()
+                || old
+                    .cells
+                    .iter()
+                    .zip(&state.cells)
+                    .any(|(prior, cell)| prior.id != cell.id || prior.revision != cell.revision)
+        });
         let existing: HashSet<_> = state.cells.iter().map(|cell| cell.id.as_str()).collect();
         let missing: Vec<_> = self
             .fields
@@ -880,6 +919,9 @@ impl Notebook {
         }
         self.set_state(state, window, cx);
         self.reconcile_rows(cx);
+        if source_changed {
+            self.agent_sources_changed(cx);
+        }
     }
 
     fn sync_field(&mut self, cell: &Cell, window: &mut Window, cx: &mut Context<Self>) {
@@ -996,12 +1038,16 @@ impl Notebook {
         }
         let cell_label_changed = self
             .cell(&self.active)
-            .is_some_and(|cell| cell.result_revision.is_some())
+            .is_some_and(|cell| cell.result_revision.is_some() || cell.previous_session)
+            || self
+                .cell_outputs
+                .get(&self.active)
+                .is_some_and(|range| range.count != 0)
             || self.agents.inline_cell() == Some(self.active.as_str());
         if cell_label_changed {
             self.remeasure(&self.active);
         }
-        cell_label_changed || !self.state.as_ref().is_some_and(Snapshot::dirty)
+        cell_label_changed || !self.connected() || !self.state.as_ref().is_some_and(Snapshot::dirty)
     }
 
     fn schedule_draft(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1050,13 +1096,13 @@ impl Notebook {
                 match result {
                     Ok(_) => {
                         this.draft_saved = sent;
-                        if !this.finish_close_after_save(window) {
+                        if !this.finish_close_after_save(window, cx) {
                             this.schedule_draft(window, cx);
                         }
                     }
                     Err(error) => {
                         this.close_after_draft = false;
-                        this.message = Some(format!("Could not store the draft. {error:#}"));
+                        this.message = Some(explain(NotebookAction::StoreDraft, &error));
                         cx.notify();
                     }
                 }
@@ -1094,7 +1140,7 @@ impl Notebook {
                     |this, result, _, _| {
                         if let Err(error) = result {
                             this.recovering = false;
-                            this.message = Some(format!("{error:#}"));
+                            this.message = Some(explain(NotebookAction::Recover, &error));
                         }
                     },
                     window,
@@ -1118,13 +1164,17 @@ impl Notebook {
         }
         let index = index % count;
         let draft = state.recovered_drafts[index].clone();
-        let subject = draft.cell.as_deref().unwrap_or("New cell");
-        let title = format!("Recovered draft {} of {count} · {subject}", index + 1);
+        let subject = match draft.cell.as_deref() {
+            Some(id) if self.cell(id).is_some() => format!("Cell {}", self.row(id) + 1),
+            Some(_) => "Deleted cell".into(),
+            None => "New cell".into(),
+        };
+        let title = format!("Recovered edits {} of {count} · {subject}", index + 1);
         let preview: String = draft.source.chars().take(512).collect();
         let choices: &[&str] = if count > 1 {
-            &["Open Draft", "Next Draft", "Cancel"]
+            &["Open Edit", "Next Edit", "Cancel"]
         } else {
-            &["Open Draft", "Cancel"]
+            &["Open Edit", "Cancel"]
         };
         let answer = window.prompt(PromptLevel::Info, &title, Some(&preview), choices, cx);
         cx.spawn_in(window, async move |weak, cx| {
@@ -1144,7 +1194,7 @@ impl Notebook {
             .as_ref()
             .is_some_and(|state| state.recovered_drafts.contains(&draft))
         {
-            self.message = Some("Another editor already opened this draft.".into());
+            self.message = Some("Another window already opened these recovered edits.".into());
             cx.notify();
             return;
         }
@@ -1156,7 +1206,7 @@ impl Notebook {
                 .get(&self.active)
                 .is_some_and(|field| composing(&field.input, window, cx))
         {
-            self.message = Some("Finish the current edit before opening another draft.".into());
+            self.message = Some("Finish the current edit before opening recovered edits.".into());
             cx.notify();
             return;
         }
@@ -1217,7 +1267,7 @@ impl Notebook {
                     }
                 }
                 Err(error) => {
-                    this.message = Some(format!("{error:#}"));
+                    this.message = Some(explain(NotebookAction::ChooseFile, &error));
                     cx.notify();
                 }
                 Ok(None) => {}
@@ -1337,7 +1387,7 @@ impl Notebook {
                 if let Some(cell) = self.cell(&self.active).cloned() {
                     self.sync_field(&cell, window, cx);
                 }
-                self.message = Some(format!("{error:#}"));
+                self.message = Some(explain(NotebookAction::Edit, &error));
                 return;
             }
         };
@@ -1440,7 +1490,7 @@ impl Notebook {
             });
         }
         self.remeasure(id);
-        self.message = Some("Resolve the cell edit before publishing.".into());
+        self.message = Some("Choose which edits to keep before you continue.".into());
         cx.notify();
     }
 
@@ -1457,17 +1507,14 @@ impl Notebook {
         let Some(field) = self.fields.get_mut(id) else {
             return;
         };
-        let conflict = field.conflict.take();
-        if conflict
-            .as_ref()
-            .is_none_or(|conflict| conflict.revision.is_none())
-        {
+        if take_draft && self.connection.is_none() {
+            self.message = Some("Reconnect to Python before keeping your edits.".into());
+            cx.notify();
+            return;
+        }
+        let conflict = field.conflict.as_ref();
+        if conflict.is_none_or(|conflict| conflict.revision.is_none()) {
             if take_draft {
-                if self.connection.is_none() {
-                    self.message = Some("Reconnect before keeping your draft.".into());
-                    cx.notify();
-                    return;
-                }
                 let source = field.input.read(cx).value().to_string();
                 let id = id.to_owned();
                 self.submit_cell(
@@ -1491,7 +1538,10 @@ impl Notebook {
             }
             return;
         }
-        let conflict = conflict.expect("published conflict has a revision");
+        let conflict = field
+            .conflict
+            .take()
+            .expect("published conflict has a revision");
         let published = conflict.published.expect("published conflict has source");
         field.revision = conflict.revision;
         field.base = Arc::from(published.as_str());
@@ -1524,6 +1574,9 @@ impl Notebook {
     }
 
     pub fn enter(&mut self, id: &str, insert: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_readonly(id) {
+            return;
+        }
         if self.active != id {
             let target = id.to_owned();
             self.publish(
@@ -1561,6 +1614,7 @@ impl Notebook {
         let offset = input.cursor();
         let handle = input.focus_handle(cx);
         self.active = id.into();
+        let insert = insert || self.editing_mode == EditingMode::Standard;
         self.editor.sync(&source, offset, insert);
         self.editor.position(offset, insert);
         if reveal && !self.row_visible(self.row(id)) {
@@ -1596,6 +1650,11 @@ impl Notebook {
     }
 
     pub fn run_cell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() {
+            self.message = Some("Reconnect to Python before running a cell.".into());
+            cx.notify();
+            return;
+        }
         if self.active == id {
             self.publish(true, Box::new(|_, _, _| {}), window, cx);
         } else {
@@ -1681,7 +1740,7 @@ impl Notebook {
                             }
                             this.reconcile_rows(cx);
                         }
-                        Err(error) => this.message = Some(format!("{error:#}")),
+                        Err(error) => this.message = Some(explain(NotebookAction::Delete, &error)),
                     },
                     window,
                     cx,
@@ -1691,35 +1750,84 @@ impl Notebook {
         .detach();
     }
 
-    pub fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.platform {
+    pub fn refresh_editing_mode(&mut self, cx: &App) {
+        let mode = EditingMode::current(cx);
+        if self.editing_mode == mode {
             return;
         }
+        self.editing_mode = mode;
+        self.editor = Editor::new("", true);
+        if mode == EditingMode::Vim
+            && let Some(field) = self.fields.get(&self.active)
+        {
+            let input = field.input.read(cx);
+            self.editor.sync(&input.value(), input.cursor(), true);
+        }
+        self.remeasure(&self.active);
+    }
+
+    pub fn source_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.fields.get(&self.active) else {
+            return;
+        };
+        if !field.input.read(cx).focus_handle(cx).is_focused(window)
+            || composing(&field.input, window, cx)
+        {
+            return;
+        }
+        self.refresh_editing_mode(cx);
+        if self.editing_mode == EditingMode::Vim && self.editor.prompt().is_some() {
+            self.vim_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                window,
+                cx,
+            );
+        } else if action.secondary || action.shift {
+            let id = self.active.clone();
+            self.run_cell(&id, window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    pub fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_editing_mode(cx);
         let Some(field) = self.fields.get(&self.active) else {
             return;
         };
         let field_focused = field.input.read(cx).focus_handle(cx).is_focused(window);
         let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        let vim = self.editing_mode == EditingMode::Vim;
         if !field_focused && !self.focus.is_focused(window) {
             return;
         }
-        if field_focused && self.editor.prompt().is_some() {
+        if vim && field_focused && self.editor.prompt().is_some() {
             if let Some(edit_key) = editor_key(event)
-                && !key.modifiers.platform
+                && !modifiers.platform
             {
                 self.vim_key(edit_key, window, cx);
+            } else {
+                return;
             }
         } else if field_focused && composing(&field.input, window, cx) {
             return;
-        } else if key.modifiers.control && key.key == "enter" {
+        } else if key.key == "enter"
+            && !modifiers.alt
+            && !modifiers.function
+            && (modifiers.shift || modifiers.platform || modifiers.control)
+        {
             let id = self.active.clone();
             self.run_cell(&id, window, cx);
-        } else if key.modifiers.control
+        } else if modifiers.platform {
+            return;
+        } else if modifiers.control
             && key.key == "c"
             && let Some(id) = self.state.as_ref().and_then(|state| state.active.clone())
         {
             self.command(Request::Interrupt { id }, window, cx);
-        } else if key.modifiers.control && key.key == "d" && self.editor.mode() == Mode::Normal {
+        } else if vim && modifiers.control && key.key == "d" && self.editor.mode() == Mode::Normal {
             self.publish(
                 false,
                 Box::new(|this, window, cx| this.focus.focus(window, cx)),
@@ -1732,6 +1840,7 @@ impl Notebook {
                     let id = self.active.clone();
                     self.enter(&id, false, window, cx);
                 }
+                "j" | "k" if !vim => return,
                 "j" | "down" | "k" | "up" => {
                     let row = self.row(&self.active);
                     let down = key.key == "j" || key.key == "down";
@@ -1742,6 +1851,9 @@ impl Notebook {
                         row.saturating_sub(1)
                     };
                     if let Some(id) = self.rows.get(next).cloned() {
+                        if self.source_readonly(&id) {
+                            return;
+                        }
                         self.ensure_field(&id, window, cx);
                         self.active = id;
                         if !self.row_visible(next) {
@@ -1756,7 +1868,7 @@ impl Notebook {
                 _ => return,
             }
         } else {
-            if key.modifiers.platform || self.editor.mode() == Mode::Insert && key.key != "escape" {
+            if !vim || self.editor.mode() == Mode::Insert && key.key != "escape" {
                 return;
             }
             let Some(edit_key) = editor_key(event) else {
@@ -1782,7 +1894,7 @@ impl Notebook {
         let error = self.editor.key(key).err();
         let mut redraw = error.is_some();
         if let Some(error) = error {
-            self.message = Some(format!("{error:#}"));
+            self.message = Some(explain(NotebookAction::Edit, &error));
         }
         let search_active = self.editor.prompt().is_some();
         if !search_active {
@@ -1825,6 +1937,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.connected() || self.state.is_none() {
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
         self.publish(
             false,
             Box::new(move |this, window, cx| this.choose_save(save_as, close, window, cx)),
@@ -1860,7 +1977,7 @@ impl Notebook {
                 let _ = weak.update_in(cx, |this, window, cx| match answer {
                     Ok(Some(path)) => this.save_snapshot(Some(path), close, window, cx),
                     Err(error) => {
-                        this.message = Some(format!("{error:#}"));
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
                         cx.notify();
                     }
                     Ok(None) => {}
@@ -1900,23 +2017,36 @@ impl Notebook {
         match result {
             Ok(Reply::Saved { path, .. }) => {
                 crate::refresh_recent(cx);
-                self.message = Some(format!("Saved {}", path.display()));
+                self.message = None;
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                let timer = cx.background_executor().timer(Duration::from_secs(4));
+                let task = cx.spawn_in(window, async move |weak, cx| {
+                    timer.await;
+                    let _ = weak.update_in(cx, |this, _, cx| {
+                        this.saved_notice = None;
+                        cx.notify();
+                    });
+                });
+                self.saved_notice = Some((format!("Saved {name}"), task));
                 if close && !self.has_draft() {
                     self.close_after_draft = true;
-                    if !self.finish_close_after_save(window) {
+                    if !self.finish_close_after_save(window, cx) {
                         self.schedule_draft(window, cx);
                     }
                 }
             }
             Ok(_) => self.message = Some("The session did not confirm the save.".into()),
-            Err(error) => self.message = Some(format!("Could not confirm the save. {error:#}")),
+            Err(error) => self.message = Some(explain(NotebookAction::Save, &error)),
         }
     }
 
-    fn finish_close_after_save(&mut self, window: &mut Window) -> bool {
+    fn finish_close_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.close_after_draft && self.draft_saved.is_none() && !self.sending_draft {
             self.close_after_draft = false;
-            window.remove_window();
+            self.finish_close(window, cx);
             true
         } else {
             false
@@ -1927,9 +2057,6 @@ impl Notebook {
         if self.closing || self.close_after_draft {
             return false;
         }
-        if self.state.is_none() {
-            return true;
-        }
         if self.publishing {
             self.message = Some("The session is publishing the current cell.".into());
             cx.notify();
@@ -1938,41 +2065,46 @@ impl Notebook {
         self.closing = true;
         cx.defer_in(window, |this, window, cx| {
             this.closing = false;
-            if this.confirm_close(window, cx) {
-                window.remove_window();
-            }
+            this.check_agent_before_leaving(window, cx, Box::new(Self::confirm_close));
         });
         false
     }
 
-    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check_agent_before_leaving(window, cx, Box::new(Self::remove_window));
+    }
+
+    fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.detach_agent_window(window, cx);
+        window.remove_window();
+    }
+
+    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.state.as_ref() else {
-            return true;
+            self.remove_window(window, cx);
+            return;
         };
         let facts = CloseFacts::new(state, self.has_draft(), self.connected());
         if !facts.needs_prompt() {
-            return true;
+            self.remove_window(window, cx);
+            return;
         }
-        let detail = facts.detail();
-        let changed = facts.unsaved;
         self.closing = true;
-        let choices = if changed {
-            vec!["Save and Close", "Close Without Saving", "Cancel"]
-        } else {
-            vec!["Keep Open", "Close Notebook"]
-        };
+        let choices = facts.choices();
+        let labels: Vec<_> = choices.iter().map(|choice| choice.label()).collect();
         let answer = window.prompt(
             PromptLevel::Warning,
             "Close notebook?",
-            Some(&detail),
-            &choices,
+            Some(&facts.detail()),
+            &labels,
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
-            let answer = answer.await.ok();
+            let choice = answer.await.ok().and_then(|index| choices.get(index));
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.closing = false;
-                let will_close = answer == Some(1) || changed && answer == Some(0);
+                let will_close =
+                    matches!(choice, Some(CloseChoice::Save | CloseChoice::Close { .. }));
                 if will_close && let Some(state) = this.state.as_ref() {
                     let now = CloseFacts::new(state, this.has_draft(), this.connected());
                     if now.unsaved && !facts.unsaved
@@ -1984,30 +2116,17 @@ impl Notebook {
                         return;
                     }
                 }
-                match (changed, answer) {
-                    (true, Some(0)) => this.save(false, true, window, cx),
-                    (_, Some(1)) => {
-                        if !this.connected() {
-                            window.remove_window();
-                            return;
-                        }
-                        this.remote(
-                            move |client| {
-                                request(&client, Request::CloseEditor { discard: changed })
-                            },
-                            |this, result, window, _| match result {
-                                Ok(Reply::Ok) => window.remove_window(),
-                                Ok(_) => {
-                                    this.message =
-                                        Some("The session did not confirm the close.".into())
-                                }
-                                Err(error) => {
-                                    this.message =
-                                        Some(format!("Could not confirm the close. {error:#}"))
-                                }
-                            },
+                match choice {
+                    Some(CloseChoice::Save) => this.save(false, true, window, cx),
+                    Some(CloseChoice::Reconnect) => this.connect(None, window, cx),
+                    Some(CloseChoice::Close { discard }) => {
+                        let discard = *discard;
+                        this.check_agent_before_leaving(
                             window,
                             cx,
+                            Box::new(move |this, window, cx| {
+                                this.close_editor(discard, window, cx);
+                            }),
                         );
                     }
                     _ => {}
@@ -2015,7 +2134,23 @@ impl Notebook {
             });
         })
         .detach();
-        false
+    }
+
+    fn close_editor(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() {
+            self.remove_window(window, cx);
+            return;
+        }
+        self.remote(
+            move |client| request(&client, Request::CloseEditor { discard }),
+            |this, result, window, cx| match result {
+                Ok(Reply::Ok) => this.finish_close(window, cx),
+                Ok(_) => this.message = Some("The session did not confirm the close.".into()),
+                Err(error) => this.message = Some(explain(NotebookAction::Close, &error)),
+            },
+            window,
+            cx,
+        );
     }
 }
 
@@ -2028,9 +2163,8 @@ fn set_document_title(path: Option<&Path>, window: &mut Window) {
 }
 
 fn recovery_detail(unknown_runs: usize) -> String {
-    let mut detail = String::from(
-        "Recover cell edits and drafts. Python starts with an empty queue and no variables.",
-    );
+    let mut detail =
+        String::from("Restore unsaved edits. Python starts with no queued runs or variables.");
     match unknown_runs {
         0 => {}
         1 => detail.push_str(" One previous run has an unknown outcome. Check its effects before running it again."),
@@ -2045,6 +2179,25 @@ struct CloseFacts {
     active: bool,
     queued: usize,
     disconnected: bool,
+}
+
+enum CloseChoice {
+    Save,
+    Close { discard: bool },
+    Reconnect,
+    Cancel,
+}
+
+impl CloseChoice {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Save => "Save and Close",
+            Self::Close { discard: true } => "Close Without Saving",
+            Self::Close { discard: false } => "Close Notebook",
+            Self::Reconnect => "Reconnect",
+            Self::Cancel => "Keep Open",
+        }
+    }
 }
 
 impl CloseFacts {
@@ -2066,13 +2219,25 @@ impl CloseFacts {
         self.unsaved || self.active || self.queued > 0 || self.disconnected
     }
 
+    fn choices(self) -> &'static [CloseChoice] {
+        use CloseChoice::{Cancel, Close, Reconnect, Save};
+        match (self.unsaved, self.disconnected) {
+            (true, true) => &[Reconnect, Close { discard: true }, Cancel],
+            (true, false) => &[Save, Close { discard: true }, Cancel],
+            (false, _) => &[Cancel, Close { discard: false }],
+        }
+    }
+
     fn detail(self) -> String {
         let mut facts = Vec::new();
         if self.unsaved {
             facts.push("This notebook has unsaved edits.".into());
         }
         if self.disconnected {
-            facts.push("The session disconnected. Its current run status is unknown.".into());
+            facts.push("Python disconnected. Run status is unknown.".into());
+            if self.unsaved {
+                facts.push("Reconnect to save your edits before closing.".into());
+            }
         }
         if self.active {
             facts.push("Closing stops the active run.".into());

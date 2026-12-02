@@ -21,5 +21,5 @@ __pycache__/
 .DS_Store
 
 # Native notebook build output
-/target/
-/desktop/target/
+/target
+/desktop/target

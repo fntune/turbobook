@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     path::PathBuf,
     time::Duration,
@@ -109,6 +111,12 @@ enum SessionCommand {
     Status {
         #[arg(long, help = "Return session metadata and output references")]
         metadata: bool,
+        #[arg(
+            long,
+            requires = "metadata",
+            help = "Include bounded previews of cell results"
+        )]
+        previews: bool,
     },
     Stop {
         #[arg(long)]
@@ -123,6 +131,10 @@ enum CellCommand {
         id: String,
         #[arg(long, help = "Return only the cell ID, revision, and session ID")]
         metadata: bool,
+    },
+    /// Resolve a 1-based cell number to its stable ID and revision.
+    Locate {
+        number: usize,
     },
     Add {
         #[arg(long, required = true)]
@@ -342,7 +354,7 @@ fn execute(
                 Lifetime::Headless,
                 python.as_deref(),
             )?;
-            session_status(&client, metadata)
+            session_status(&client, metadata, false)
         }
         Command::Session {
             command: SessionCommand::List,
@@ -356,8 +368,8 @@ fn execute(
             print("sessions", json!(sessions))
         }
         Command::Session {
-            command: SessionCommand::Status { metadata },
-        } => session_status(&connect()?, metadata),
+            command: SessionCommand::Status { metadata, previews },
+        } => session_status(&connect()?, metadata, previews),
         Command::Session {
             command: SessionCommand::Stop { force },
         } => request(&connect()?, Request::Stop { force }, false),
@@ -380,6 +392,9 @@ fn execute(
                     },
                     false,
                 ),
+                CellCommand::Locate { number } => {
+                    request(&client, Request::GetCellRevisionAt { number }, false)
+                }
                 CellCommand::Table { id, output } => {
                     export_result(&client, OutputTarget::Cell { id }, output, None)
                 }
@@ -542,7 +557,7 @@ fn get_snapshot(client: &Client) -> Result<Snapshot> {
     Ok(snapshot)
 }
 
-fn session_status(client: &Client, metadata: bool) -> Result<i32> {
+fn session_status(client: &Client, metadata: bool, previews: bool) -> Result<i32> {
     if !metadata {
         return request(client, Request::Snapshot, false);
     }
@@ -550,6 +565,31 @@ fn session_status(client: &Client, metadata: bool) -> Result<i32> {
     let Some(StreamFrame::Projection(projection)) = session.recv()? else {
         bail!("session did not return notebook metadata");
     };
+    drop(session);
+    let mut previews_by_owner = HashMap::new();
+    if previews && projection.cells.iter().any(|cell| cell.outputs.count > 0) {
+        let Reply::NotebookPreviews(previews) =
+            client.call(Request::NotebookPreviews)?.checked()?
+        else {
+            bail!("session did not return notebook previews");
+        };
+        previews_by_owner.extend(previews.into_iter().map(|item| (item.owner, item.outputs)));
+    }
+    #[derive(Serialize)]
+    struct CellMetadata {
+        #[serde(flatten)]
+        state: CellState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<Vec<OutputPreview>>,
+    }
+    let cells: Vec<_> = projection
+        .cells
+        .into_iter()
+        .map(|state| CellMetadata {
+            preview: previews_by_owner.remove(&state.outputs.owner),
+            state,
+        })
+        .collect();
     print(
         "notebook_metadata",
         json!({
@@ -557,7 +597,7 @@ fn session_status(client: &Client, metadata: bool) -> Result<i32> {
             "path": projection.state.path,
             "revision": projection.state.revision,
             "saved_revision": projection.state.saved_revision,
-            "cells": projection.cells,
+            "cells": cells,
         }),
     )
 }
@@ -603,8 +643,11 @@ fn rejection(code: &str, message: &str) -> Result<i32> {
 
 fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
     let reply = client.call(command)?;
-    if let Reply::Error { code, message } = reply {
-        return rejection(&code, &message);
+    if let Reply::Error { .. } = &reply {
+        let mut value = serde_json::to_value(reply)?;
+        value["version"] = json!(1);
+        output(&value)?;
+        return Ok(2);
     }
     if wait {
         match &reply {

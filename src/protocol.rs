@@ -235,6 +235,13 @@ pub struct RunState {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RunEntry {
+    pub id: String,
+    pub cell: Option<String>,
+    pub actor: Actor,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct RunStatus {
     pub id: String,
     pub cell: Option<String>,
@@ -250,6 +257,12 @@ pub struct RunStatus {
 pub enum OutputPreview {
     Complete { output: Output },
     Reference { text: String },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct CellPreview {
+    pub owner: OutputOwner,
+    pub outputs: Vec<OutputPreview>,
 }
 
 impl RunState {
@@ -444,7 +457,12 @@ pub enum Request {
     GetCellRevision {
         id: String,
     },
+    GetCellRevisionAt {
+        number: usize,
+    },
+    NotebookPreviews,
     Runs,
+    RunIndex,
     GetRun {
         id: String,
     },
@@ -591,8 +609,10 @@ pub enum Reply {
         id: String,
         revision: u64,
     },
+    NotebookPreviews(Vec<CellPreview>),
     Run(Run),
     Runs(Vec<Run>),
+    RunIndex(Vec<RunEntry>),
     RunState {
         run: RunStatus,
         pause: Option<Pause>,
@@ -617,11 +637,49 @@ pub enum Reply {
     Error {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<ErrorCause>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCause {
+    IsDirectory,
+    PermissionDenied,
+    NotFound,
+    DiskFull,
+    Disconnected,
+    CellChanged,
+    NotebookChanged,
+    FileChanged,
+    DestinationExists,
+    DestinationOpen,
+    DestinationRecovery,
+    #[serde(other)]
+    Other,
+}
+
+impl ErrorCause {
+    pub fn from_error(error: &anyhow::Error) -> Option<Self> {
+        use std::io::{Error, ErrorKind};
+        match error.downcast_ref::<Error>()?.kind() {
+            ErrorKind::IsADirectory => Some(Self::IsDirectory),
+            ErrorKind::PermissionDenied => Some(Self::PermissionDenied),
+            ErrorKind::NotFound => Some(Self::NotFound),
+            ErrorKind::StorageFull => Some(Self::DiskFull),
+            ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof => Some(Self::Disconnected),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct SessionRefusal {
+    pub cause: Option<ErrorCause>,
     pub code: String,
     pub message: String,
 }
@@ -637,7 +695,16 @@ impl std::error::Error for SessionRefusal {}
 impl Reply {
     pub fn checked(self) -> anyhow::Result<Self> {
         match self {
-            Self::Error { code, message } => Err(SessionRefusal { code, message }.into()),
+            Self::Error {
+                code,
+                message,
+                cause,
+            } => Err(SessionRefusal {
+                code,
+                message,
+                cause,
+            }
+            .into()),
             reply => Ok(reply),
         }
     }

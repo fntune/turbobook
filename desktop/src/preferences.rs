@@ -12,9 +12,56 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Material {
-    #[default]
     Frame,
+    #[default]
     Workspace,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub(crate) struct WorkspaceOpacity(u8);
+
+impl WorkspaceOpacity {
+    pub(crate) fn for_mode(dark: bool) -> Self {
+        Self(if dark { 85 } else { 90 })
+    }
+
+    pub(crate) fn percent(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<WorkspaceOpacity> for u8 {
+    fn from(value: WorkspaceOpacity) -> Self {
+        value.0
+    }
+}
+
+impl TryFrom<u8> for WorkspaceOpacity {
+    type Error = &'static str;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        if percent <= 100 {
+            Ok(Self(percent))
+        } else {
+            Err("Workspace opacity must be between 0 and 100 percent.")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EditingMode {
+    #[default]
+    Vim,
+    Standard,
+}
+
+impl EditingMode {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .map_or(Self::default(), |prefs| prefs.editing_mode)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,7 +88,12 @@ impl AdapterConfig {
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Preferences {
+    #[serde(default)]
     pub material: Material,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_opacity: Option<WorkspaceOpacity>,
+    #[serde(default)]
+    pub editing_mode: EditingMode,
     pub adapter: Option<AdapterConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_folders: Vec<PathBuf>,
@@ -58,8 +110,14 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
     Ok(path)
 }
 
+struct PreferencesFile(PathBuf);
+impl Global for PreferencesFile {}
+
 pub(crate) fn init(cx: &mut App) -> Result<()> {
-    let path = data_dir()?.join("settings.json");
+    load(data_dir()?.join("settings.json"), cx)
+}
+
+pub(crate) fn load(path: PathBuf, cx: &mut App) -> Result<()> {
     let prefs: Preferences = match fs::read(&path) {
         Ok(data) => {
             serde_json::from_slice(&data).with_context(|| format!("Read {}", path.display()))?
@@ -67,6 +125,7 @@ pub(crate) fn init(cx: &mut App) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => Preferences::default(),
         Err(error) => return Err(error.into()),
     };
+    cx.set_global(PreferencesFile(path));
     cx.set_global(prefs);
     Ok(())
 }
@@ -96,10 +155,9 @@ impl Preferences {
     }
 
     pub(crate) fn save(self, cx: &mut App) -> Result<()> {
-        ensure!(
-            cx.try_global::<Preferences>().is_some(),
-            "The settings file could not be loaded. Check settings.json and reopen Turbobook."
-        );
+        let file = cx.try_global::<PreferencesFile>().context(
+            "The settings file could not be loaded. Check settings.json and reopen Turbobook.",
+        )?;
         if let Some(config) = &self.adapter {
             ensure!(
                 !config.executable.as_os_str().is_empty(),
@@ -118,10 +176,7 @@ impl Preferences {
                 "An agent argument contains a null character."
             );
         }
-        turbobook::write_atomic(
-            &data_dir()?.join("settings.json"),
-            &serde_json::to_vec_pretty(&self)?,
-        )?;
+        turbobook::write_atomic(&file.0, &serde_json::to_vec_pretty(&self)?)?;
         cx.set_global(self);
         Ok(())
     }

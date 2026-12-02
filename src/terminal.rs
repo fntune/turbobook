@@ -1,7 +1,11 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{IsTerminal, Stdout, stdout},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -29,11 +33,14 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use turbobook::{
     client::{self, Attachment, Client},
     editor::{Editor, Mode, merge_sources},
+    feedback::Action,
     protocol::{
-        ActorKind, Cell, Draft, Lifetime, Output, PauseReason, Reply, Request, Resolution, Run,
-        Snapshot,
+        Actor, ActorKind, Cell, Draft, Lifetime, Output, Pause, PauseReason, Reply, Request,
+        Resolution, Run, RunEntry, Snapshot,
     },
 };
+
+mod output;
 
 type Screen = Terminal<CrosstermBackend<Stdout>>;
 const HEIGHT: u16 = 7;
@@ -95,9 +102,60 @@ enum Focus {
     Recovery,
 }
 
+/// Coalesce subscription notifications while a person types. The event cursor
+/// still controls which output records enter terminal scrollback.
+struct Updates {
+    socket: UnixStream,
+    signal: Receiver<()>,
+    closed: bool,
+}
+
+impl Updates {
+    fn open(client: &Client) -> Result<Self> {
+        let mut frames = client.subscribe(None)?;
+        let socket = frames.shutdown_handle()?;
+        let (sender, signal) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("terminal-updates".into())
+            .spawn(move || {
+                while let Ok(Some(_)) = frames.recv() {
+                    if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(()) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            socket,
+            signal,
+            closed: false,
+        })
+    }
+
+    fn changed(&mut self) -> Result<bool> {
+        if self.closed {
+            return Ok(false);
+        }
+        match self.signal.try_recv() {
+            Ok(()) => Ok(true),
+            Err(TryRecvError::Empty) => Ok(false),
+            Err(TryRecvError::Disconnected) => {
+                self.closed = true;
+                bail!("The notebook connection closed. Reopen the notebook to reconnect.");
+            }
+        }
+    }
+}
+
+impl Drop for Updates {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
 struct Notebook {
     client: Client,
     attachment: Attachment,
+    updates: Updates,
     state: Snapshot,
     editor: Editor,
     target: Option<Target>,
@@ -106,9 +164,10 @@ struct Notebook {
     notice: String,
     last_draft: Option<Draft>,
     conflict: Option<Target>,
+    reviewed_pause: Option<Pause>,
     latest_event: u64,
     started: HashSet<String>,
-    streams: BTreeMap<String, (Option<String>, String)>,
+    streams: BTreeMap<String, (Option<String>, String, Style)>,
     last_activity: Instant,
 }
 
@@ -121,6 +180,7 @@ impl Notebook {
     fn open(path: Option<&Path>, python: Option<&Path>) -> Result<Self> {
         let client = Client::open(path, Lifetime::Editor, python)?;
         let attachment = client.attach_as(ActorKind::Terminal)?;
+        let updates = Updates::open(&client)?;
         let state = snapshot(&client)?;
         let focus = if state.recovery_available {
             Focus::Recovery
@@ -130,6 +190,7 @@ impl Notebook {
         Ok(Self {
             client,
             attachment,
+            updates,
             latest_event: state.event,
             state,
             focus,
@@ -139,6 +200,7 @@ impl Notebook {
             notice: String::new(),
             last_draft: None,
             conflict: None,
+            reviewed_pause: None,
             started: HashSet::new(),
             streams: BTreeMap::new(),
             last_activity: Instant::now(),
@@ -146,9 +208,11 @@ impl Notebook {
     }
 
     fn request(&self, request: Request) -> Result<Reply> {
+        let action = Action::for_request(&request);
         self.client
-            .call_as(request, self.attachment.id())?
-            .checked()
+            .call_as(request, self.attachment.id())
+            .and_then(Reply::checked)
+            .map_err(|error| anyhow::anyhow!(action.message(&error)))
     }
 
     fn show_existing(&self, screen: &mut Screen) -> Result<()> {
@@ -172,11 +236,14 @@ impl Notebook {
     }
 
     fn refresh(&mut self, screen: &mut Screen) -> Result<bool> {
+        if !self.updates.changed()? && self.latest_event >= self.state.event {
+            return Ok(false);
+        }
         let Reply::Events(events) = self.request(Request::Events {
             after: self.latest_event,
         })?
         else {
-            bail!("expected session events");
+            bail!("Could not read notebook activity.");
         };
         if events.is_empty() {
             return Ok(false);
@@ -187,7 +254,7 @@ impl Notebook {
             self.latest_event = self.latest_event.max(event.sequence);
             if event.kind == "resync" {
                 lines.push(Line::styled(
-                    "Some live events expired. Use :history to inspect run results.",
+                    "Some output was missed. Use :history to read the recorded results.",
                     WARNING,
                 ));
                 self.started.clear();
@@ -208,37 +275,90 @@ impl Notebook {
         }
         if self.state.active.is_none() {
             let streams = std::mem::take(&mut self.streams);
-            for (_, (name, text)) in streams {
-                lines.extend(stream_lines(name.as_deref(), &text));
+            for (_, (name, text, mut style)) in streams {
+                lines.extend(output::styled_lines(
+                    &text,
+                    stream_style(name.as_deref()),
+                    &mut style,
+                ));
             }
         }
         analyze_focus(self);
         insert_before(screen, lines)?;
+        self.review_pause(screen)?;
         Ok(true)
+    }
+
+    fn review_pause(&mut self, screen: &mut Screen) -> Result<()> {
+        let pause = self
+            .state
+            .pause
+            .as_ref()
+            .filter(|pause| pause.reason == PauseReason::SourceChanged);
+        if pause == self.reviewed_pause.as_ref() {
+            return Ok(());
+        }
+        if let Some(pause) = pause {
+            let Reply::Run(run) = self.request(Request::GetRun {
+                id: pause.run.clone(),
+            })?
+            else {
+                bail!("Could not read the queued code.");
+            };
+            let current = self
+                .state
+                .cells
+                .iter()
+                .find(|cell| Some(&cell.id) == run.cell.as_ref());
+            let mut lines = source_choice(
+                "Original code",
+                &run.source,
+                "Updated code",
+                current.map_or("(cell deleted)", |cell| cell.source.as_str()),
+            );
+            lines.push(Line::styled(
+                "Choose :resolve submitted, :resolve current, or :resolve cancel.",
+                ACTION,
+            ));
+            insert_before(screen, lines)?;
+        }
+        self.reviewed_pause = pause.cloned();
+        Ok(())
+    }
+
+    fn run_index(&self) -> Result<Vec<RunEntry>> {
+        match self.request(Request::RunIndex)? {
+            Reply::RunIndex(entries) => Ok(entries),
+            _ => bail!("Could not read the run list."),
+        }
+    }
+
+    fn resolve_run(&self, value: &str) -> Result<String> {
+        let Some(number) = value.strip_prefix('#') else {
+            return Ok(value.to_owned());
+        };
+        let entry = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let index = self.run_index()?;
+        entry
+            .and_then(|n| index.get(n))
+            .map(|row| row.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("Choose a run number from :history."))
     }
 
     fn run_header(&mut self, id: &str, lines: &mut Vec<Line<'static>>) -> Result<()> {
         if !self.started.insert(id.into()) {
             return Ok(());
         }
-        let Reply::Run(Run {
-            cell,
-            revision,
-            source,
-            ..
-        }) = self.request(Request::GetRun { id: id.into() })?
+        let Reply::Run(Run { cell, source, .. }) =
+            self.request(Request::GetRun { id: id.into() })?
         else {
-            bail!("expected run");
+            bail!("Could not read the run.");
         };
         let title = if let Some(index) = cell
             .as_ref()
             .and_then(|id| self.state.cells.iter().position(|c| c.id == *id))
         {
-            format!(
-                "In [{}] · revision {}",
-                index + 1,
-                revision.unwrap_or_default()
-            )
+            format!("In [{}]", index + 1)
         } else if cell.is_some() {
             "In [deleted cell]".into()
         } else {
@@ -257,26 +377,34 @@ impl Notebook {
             return;
         }
         let name = output.name.clone().or_else(|| Some(output.kind.clone()));
-        if self.streams.get(id).is_some_and(|(old, _)| *old != name) {
+        if self.streams.get(id).is_some_and(|(old, _, _)| *old != name) {
             self.flush_stream(id, lines);
         }
-        let (_, buffer) = self
+        let (_, buffer, style) = self
             .streams
             .entry(id.into())
-            .or_insert_with(|| (name.clone(), String::new()));
+            .or_insert_with(|| (name.clone(), String::new(), stream_style(name.as_deref())));
         if let Some(text) = &output.text {
             buffer.push_str(text);
         }
         if let Some(end) = buffer.rfind('\n') {
             let complete = &buffer[..=end];
-            lines.extend(stream_lines(name.as_deref(), complete));
+            lines.extend(output::styled_lines(
+                complete,
+                stream_style(name.as_deref()),
+                style,
+            ));
             buffer.drain(..=end);
         }
     }
 
     fn flush_stream(&mut self, id: &str, lines: &mut Vec<Line<'static>>) {
-        if let Some((name, text)) = self.streams.remove(id) {
-            lines.extend(stream_lines(name.as_deref(), &text));
+        if let Some((name, text, mut style)) = self.streams.remove(id) {
+            lines.extend(output::styled_lines(
+                &text,
+                stream_style(name.as_deref()),
+                &mut style,
+            ));
         }
     }
 
@@ -350,7 +478,7 @@ impl Notebook {
                         Err(_) => {
                             self.conflict = Some(published);
                             bail!(
-                                "Cell changed. Use :ours to publish your draft, :theirs to take the shared source, or :keep."
+                                "Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
                             );
                         }
                     };
@@ -395,7 +523,7 @@ impl Notebook {
         let id = match self.request(request)? {
             Reply::Cell(cell) => Some(cell.id),
             Reply::Run(run) => run.cell,
-            _ => bail!("expected a cell or run"),
+            _ => bail!("Could not confirm the cell edit."),
         };
         self.state = snapshot(&self.client)?;
         self.target = id
@@ -414,10 +542,13 @@ impl Notebook {
             path,
         })?
         else {
-            bail!("expected saved notebook");
+            bail!("Could not confirm the save. Keep the notebook open.");
         };
         self.state = snapshot(&self.client)?;
-        self.notice = format!("Saved {}", path.display());
+        self.notice = format!(
+            "Saved {}",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
         Ok(())
     }
 
@@ -508,22 +639,21 @@ impl Notebook {
             "draft" => {
                 ensure!(
                     self.draft().is_none(),
-                    "Publish or discard this draft before opening another."
+                    "Apply or discard your edits before opening recovered edits."
                 );
                 self.state = snapshot(&self.client)?;
                 self.activate_recovered()?;
             }
             "history" => {
                 let Reply::Runs(runs) = self.request(Request::Runs)? else {
-                    bail!("expected runs");
+                    bail!("Could not load run history.");
                 };
                 let mut lines = Vec::new();
-                for run in runs {
-                    let label = if run.cell.is_none() {
-                        "Scratch run"
-                    } else {
-                        "Cell run"
-                    };
+                let catalog = self.run_index()?;
+                let numbers = cell_numbers(&self.state);
+                for (index, run) in runs.iter().enumerate() {
+                    let entry = &catalog[index];
+                    let label = run_label(entry, &numbers, self.attachment.id());
                     let state = run.outcome.map_or_else(
                         || {
                             if run.started {
@@ -535,7 +665,7 @@ impl Notebook {
                         |outcome| format!("{outcome:?}").to_lowercase(),
                     );
                     lines.push(Line::styled(
-                        format!("{label} · {state} · {}", run.id),
+                        format!("#{} · {label} · {state}", index + 1),
                         EMPHASIS,
                     ));
                     lines.extend(text_lines(&run.source, Style::default()));
@@ -543,8 +673,11 @@ impl Notebook {
                         lines.extend(output_lines(output));
                     }
                 }
-                for id in &self.state.unknown_runs {
-                    lines.push(Line::styled(format!("Unknown outcome · {id}"), WARNING));
+                for (index, _) in self.state.unknown_runs.iter().enumerate() {
+                    lines.push(Line::styled(
+                        format!("Unconfirmed run {} · Unknown outcome", index + 1),
+                        WARNING,
+                    ));
                 }
                 if lines.is_empty() {
                     lines.push(Line::raw("No runs in this session"));
@@ -552,9 +685,8 @@ impl Notebook {
                 insert_before(screen, lines)?;
             }
             "queue" => {
-                let Reply::Runs(runs) = self.request(Request::Runs)? else {
-                    bail!("expected runs");
-                };
+                let entries = self.run_index()?;
+                let numbers = cell_numbers(&self.state);
                 let mut lines = Vec::new();
                 if let Some(pause) = &self.state.pause {
                     lines.push(Line::styled(
@@ -562,17 +694,17 @@ impl Notebook {
                         WARNING,
                     ));
                 }
-                for id in self.state.active.iter().chain(&self.state.pending) {
-                    if let Some(entry) = runs.iter().find(|run| run.id == *id) {
-                        let actor = if entry.actor == self.attachment.id() {
-                            "you"
-                        } else {
-                            entry.actor.as_str()
-                        };
-                        let status = if entry.started { "Running" } else { "Queued" };
-                        lines.push(Line::raw(format!("{status} · {actor} · {id}")));
-                        lines.extend(text_lines(&entry.source, MUTED));
-                    }
+                let pending: HashSet<_> = self.state.pending.iter().collect();
+                for (index, entry) in entries.iter().enumerate() {
+                    let status = if self.state.active.as_ref() == Some(&entry.id) {
+                        "Running"
+                    } else if pending.contains(&entry.id) {
+                        "Queued"
+                    } else {
+                        continue;
+                    };
+                    let label = run_label(entry, &numbers, self.attachment.id());
+                    lines.push(Line::raw(format!("#{} · {status} · {label}", index + 1)));
                 }
                 if lines.is_empty() {
                     lines.push(Line::raw("No active or queued runs"));
@@ -585,6 +717,10 @@ impl Notebook {
                     .pause
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("The queue is running"))?;
+                if name == "resolve" && self.reviewed_pause.as_ref() != Some(&pause) {
+                    self.review_pause(screen)?;
+                    bail!("Review the two versions before choosing.");
+                }
                 let request = if name == "resume" {
                     Request::Resume { pause: pause.id }
                 } else {
@@ -604,9 +740,12 @@ impl Notebook {
                 self.notice.clear();
             }
             "cancel" => {
-                ensure!(!argument.is_empty(), "Use :cancel run-id");
+                ensure!(
+                    !argument.is_empty(),
+                    "Use :cancel #N. See :queue for run numbers."
+                );
                 self.request(Request::Cancel {
-                    id: argument.into(),
+                    id: self.resolve_run(argument)?,
                 })?;
             }
             "discard" => {
@@ -640,7 +779,7 @@ impl Notebook {
                     self.publish(false)?;
                 } else {
                     self.request(Request::Keep {
-                        id: argument.into(),
+                        id: self.resolve_run(argument)?,
                     })?;
                 }
             }
@@ -659,7 +798,15 @@ impl Notebook {
                         ),
                         Line::raw(":e path  Open · :new  New notebook · :recent  Recent notebooks"),
                         Line::raw(
-                            ":queue  Show runs · :resume  Resume after failure · :resolve  Resolve source change",
+                            ":queue  Waiting runs · :resume  Resume after failure · :history  All runs",
+                        ),
+                        Line::raw(":resolve submitted|current|cancel  Choose queued code"),
+                        Line::raw(
+                            ":cancel #N  Cancel a waiting run · :keep #N  Keep a scratch result",
+                        ),
+                        Line::raw(":draft  Open recovered edits · :discard  Discard local edits"),
+                        Line::raw(
+                            ":ours  Keep my edits · :theirs  Use latest code · :keep  Copy edits to a new cell",
                         ),
                     ],
                 )?;
@@ -702,10 +849,10 @@ impl Notebook {
             });
         }
 
+        self.notice.clear();
         let focus = std::mem::replace(&mut self.focus, Focus::Input);
         let exit = match focus {
             Focus::Input => {
-                self.notice.clear();
                 match (key.code, ctrl, self.editor.mode()) {
                     (KeyCode::Enter | KeyCode::Char('j'), true, _) => {
                         if self.publish(true)?.is_some() {
@@ -854,7 +1001,7 @@ impl Notebook {
                     insert_before(
                         screen,
                         vec![Line::styled(
-                            "A previous run has an unknown outcome. Use :history for its ID.",
+                            "A previous run has an unknown outcome. Use :history for details.",
                             WARNING,
                         )],
                     )?;
@@ -883,10 +1030,65 @@ fn analyze_focus(notebook: &mut Notebook) {
 }
 
 fn snapshot(client: &Client) -> Result<Snapshot> {
-    let Reply::Snapshot(snapshot) = client.call(Request::Snapshot)?.checked()? else {
-        bail!("expected notebook state");
+    let Reply::Snapshot(snapshot) = client
+        .call(Request::Snapshot)
+        .and_then(Reply::checked)
+        .map_err(|error| anyhow::anyhow!(Action::Open.message(&error)))?
+    else {
+        bail!("Could not read the notebook.");
     };
     Ok(snapshot)
+}
+
+fn source_choice(first: &str, original: &str, second: &str, updated: &str) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::styled(first.to_owned(), EMPHASIS)];
+    lines.extend(text_lines(original, MUTED));
+    lines.push(Line::styled(second.to_owned(), EMPHASIS));
+    lines.extend(text_lines(updated, Style::default()));
+    lines
+}
+
+fn cell_numbers(state: &Snapshot) -> HashMap<&str, usize> {
+    state
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(index, cell)| (cell.id.as_str(), index + 1))
+        .collect()
+}
+
+fn run_label(entry: &RunEntry, numbers: &HashMap<&str, usize>, own_id: &str) -> String {
+    let target = entry.cell.as_ref().map_or_else(
+        || "Scratch".into(),
+        |id| {
+            numbers
+                .get(id.as_str())
+                .map_or_else(|| "Deleted cell".into(), |index| format!("Cell {index}"))
+        },
+    );
+    format!(
+        "{target} · {}",
+        visible_text(actor_label(&entry.actor, own_id))
+    )
+}
+
+fn actor_label<'a>(actor: &'a Actor, own_id: &str) -> &'a str {
+    if actor.id == own_id {
+        return "You";
+    }
+    match actor.kind {
+        ActorKind::Mac => "Mac app",
+        ActorKind::Terminal => "Terminal",
+        ActorKind::Editor => "Another editor",
+        ActorKind::Cli => match actor.id.as_str() {
+            "vscode" => "VS Code",
+            "zed" => "Zed",
+            "cli" => "CLI",
+            id if id.starts_with("agent:") => "Agent",
+            id if uuid::Uuid::try_parse(id).is_ok() => "CLI",
+            name => name,
+        },
+    }
 }
 
 fn pause_label(reason: PauseReason) -> &'static str {
@@ -921,20 +1123,23 @@ fn text_lines(text: &str, style: Style) -> Vec<Line<'static>> {
         .collect()
 }
 
+fn stream_style(name: Option<&str>) -> Style {
+    if name == Some("stderr") {
+        WARNING
+    } else {
+        Style::default()
+    }
+}
+
 fn stream_lines(name: Option<&str>, text: &str) -> Vec<Line<'static>> {
-    text_lines(
-        text,
-        if name == Some("stderr") {
-            WARNING
-        } else {
-            Style::default()
-        },
-    )
+    let base = stream_style(name);
+    let mut style = base;
+    output::styled_lines(text, base, &mut style)
 }
 
 fn output_lines(output: &Output) -> Vec<Line<'static>> {
     let mut lines = if !output.traceback.is_empty() {
-        text_lines(&output.traceback.join(""), WARNING)
+        stream_lines(Some("stderr"), &output.traceback.join(""))
     } else if let Some(text) = output
         .text
         .as_deref()
@@ -964,18 +1169,19 @@ fn insert_before(screen: &mut Screen, lines: Vec<Line<'static>>) -> Result<()> {
         let mut output = Vec::new();
         let mut column = 0;
         for span in line.spans {
+            let style = line.style.patch(span.style);
             let mut text = String::new();
             for character in span.content.chars() {
                 let cells = character.width().unwrap_or(0);
                 if column > 0 && column + cells > width {
-                    output.push(Span::styled(std::mem::take(&mut text), span.style));
+                    output.push(Span::styled(std::mem::take(&mut text), style));
                     wrapped.push(Line::from(std::mem::take(&mut output)));
                     column = 0;
                 }
                 text.push(character);
                 column += cells;
             }
-            output.push(Span::styled(text, span.style));
+            output.push(Span::styled(text, style));
         }
         wrapped.push(Line::from(output));
     }
@@ -1058,8 +1264,10 @@ fn draw(screen: &mut Screen, notebook: &mut Notebook) -> Result<Rect> {
                 "  ·  Queue paused: {}  ·  :queue",
                 pause_label(pause.reason)
             )
-        } else if notebook.state.active.is_some() || !notebook.state.pending.is_empty() {
+        } else if notebook.state.active.is_some() {
             format!("  ·  Running  ·  {} waiting", notebook.state.pending.len())
+        } else if !notebook.state.pending.is_empty() {
+            format!("  ·  {} waiting", notebook.state.pending.len())
         } else {
             String::new()
         };
@@ -1180,7 +1388,14 @@ fn draw(screen: &mut Screen, notebook: &mut Notebook) -> Result<Rect> {
                             |position| format!("Cell {}", position + 1),
                         );
                     (
-                        format!("{label}  ·  {target}  ·  Ctrl+Enter Run  ·  Ctrl+D Cells"),
+                        format!(
+                            "{label}  ·  {target}  ·  Ctrl+Enter Run  ·  {}",
+                            if notebook.editor.mode() == Mode::Normal {
+                                "Ctrl+D Cells"
+                            } else {
+                                "Esc Normal"
+                            }
+                        ),
                         MUTED,
                         false,
                     )
@@ -1214,14 +1429,18 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
     )?;
     if !notebook.state.recovery_available {
         notebook.show_existing(&mut screen)?;
+        notebook.review_pause(&mut screen)?;
     }
     let mut dirty = true;
+    let mut check_draft = false;
     let result = (|| -> Result<()> {
         loop {
             if notebook.last_activity.elapsed() >= POLL {
                 notebook.last_activity = Instant::now();
                 match notebook.refresh(&mut screen).and_then(|updated| {
-                    notebook.send_draft()?;
+                    if std::mem::take(&mut check_draft) {
+                        notebook.send_draft()?;
+                    }
                     Ok(updated)
                 }) {
                     Ok(updated) => dirty |= updated,
@@ -1239,18 +1458,35 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
             if !event::poll(POLL.saturating_sub(notebook.last_activity.elapsed()))? {
                 continue;
             }
-            match event::read()? {
+            let input = event::read()?;
+            check_draft |= matches!(input, Event::Key(_) | Event::Paste(_));
+            match input {
                 Event::Key(key) => match notebook.key(key, &mut screen) {
                     Ok(result) if result.exit => break,
                     Ok(result) => dirty |= result.redraw,
                     Err(error) => {
+                        if let Some(latest) = &notebook.conflict {
+                            insert_before(
+                                &mut screen,
+                                source_choice(
+                                    "Your edits",
+                                    &notebook.editor.source(),
+                                    "Latest code",
+                                    &latest.base,
+                                ),
+                            )?;
+                        }
                         notebook.notice = error.to_string();
                         dirty = true;
                     }
                 },
                 Event::Paste(text) => {
                     match &mut notebook.focus {
-                        Focus::Input => notebook.editor.insert_text(&text)?,
+                        Focus::Input => {
+                            if notebook.editor.insert_text(&text).is_err() {
+                                notebook.notice = "Could not paste into this cell.".into();
+                            }
+                        }
                         Focus::Command(command, _) => command.push_str(text.trim()),
                         _ => {}
                     }

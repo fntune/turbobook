@@ -368,6 +368,7 @@ impl Client {
     pub fn fetch_output(&self, range: &OutputRange, index: usize) -> Result<Output> {
         if index >= range.count {
             return Err(SessionRefusal {
+                cause: None,
                 code: "not_found".into(),
                 message: "output does not exist".into(),
             }

@@ -1,15 +1,18 @@
-use super::{TurnEvent, TurnStatus, Work, disable_scope};
+use super::{TurnEvent, TurnStatus, UserError, Work, disable_scope};
 use crate::preferences::AdapterConfig;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, Sender, SyncSender},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +32,40 @@ pub(super) enum Input {
 struct Process {
     child: Child,
     outbox: SyncSender<Vec<u8>>,
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+    stderr_done: Option<Receiver<()>>,
+}
+
+const STDERR_LIMIT: usize = 8 * 1024;
+
+#[cfg(test)]
+#[test]
+fn stderr_keeps_only_the_tail() {
+    let input = [vec![b'a'; STDERR_LIMIT * 3], b"last message\n".to_vec()].concat();
+    let tail = Mutex::new(VecDeque::new());
+    read_stderr(input.as_slice(), &tail);
+    let expected = &input[input.len() - STDERR_LIMIT..];
+    assert_eq!(tail.into_inner().unwrap().make_contiguous(), expected);
+}
+
+fn read_stderr(mut reader: impl Read, tail: &Mutex<VecDeque<u8>>) {
+    let mut bytes = [0; 4096];
+    loop {
+        match reader.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) => {
+                let mut tail = tail.lock().expect("agent stderr");
+                let discard = (tail.len() + count).saturating_sub(STDERR_LIMIT);
+                tail.drain(..discard);
+                tail.extend(&bytes[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                eprintln!("Turbobook agent stderr: {error}");
+                break;
+            }
+        }
+    }
 }
 
 impl Drop for Process {
@@ -127,13 +164,30 @@ impl Transport {
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("Start the ACP agent {}", agent.executable.display()))?;
+            .with_context(|| format!("start {}", agent.executable.display()))
+            .context(UserError(
+                "The agent did not start. Check the agent in Settings.",
+            ))?;
         let mut input = child.stdin.take().expect("piped adapter input");
         let output = child.stdout.take().expect("piped adapter output");
         let (outbox, outgoing) = mpsc::sync_channel::<Vec<u8>>(32);
-        self.process = Some(Process { child, outbox });
+        let stderr = child.stderr.take().expect("piped adapter errors");
+        let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_LIMIT)));
+        let (done, stderr_done) = mpsc::channel();
+        self.process = Some(Process {
+            child,
+            outbox,
+            stderr: tail.clone(),
+            stderr_done: Some(stderr_done),
+        });
+        thread::Builder::new()
+            .name("agent-error-reader".into())
+            .spawn(move || {
+                read_stderr(stderr, &tail);
+                let _ = done.send(());
+            })?;
         // Keep cancellation available when the adapter stops reading a large prompt.
         let errors = self.tx.clone();
         thread::Builder::new()
@@ -160,7 +214,10 @@ impl Transport {
                             .by_ref()
                             .take(16 * 1024 * 1024)
                             .read_until(b'\n', &mut bytes)?;
-                        ensure!(!bytes.is_empty(), "The agent closed its connection.");
+                        ensure!(
+                            !bytes.is_empty(),
+                            UserError("The agent closed its connection.")
+                        );
                         ensure!(
                             bytes.ends_with(b"\n"),
                             "Incomplete or oversized ACP message."
@@ -191,6 +248,28 @@ impl Transport {
                 self.process.take();
                 Ok(TurnStatus::Cancelled)
             }
+            Err(error) => {
+                if let Some(mut process) = self.process.take() {
+                    let exited = process.child.try_wait().ok().flatten();
+                    let stderr = process.stderr.clone();
+                    // Drop the process before waiting for its pipes to close.
+                    let done = process.stderr_done.take();
+                    drop(process);
+                    if let Some(done) = done {
+                        let _ = done.recv_timeout(Duration::from_millis(100));
+                    }
+                    let mut tail = stderr.lock().expect("agent stderr");
+                    if !tail.is_empty() {
+                        eprintln!(
+                            "Turbobook agent stderr{exited_hint}: {}",
+                            String::from_utf8_lossy(tail.make_contiguous()),
+                            exited_hint =
+                                exited.map_or(String::new(), |status| format!(" ({status})"))
+                        );
+                    }
+                }
+                Err(error)
+            }
             result => result,
         }
     }
@@ -210,7 +289,7 @@ impl Transport {
             }),work)?;
             ensure!(
                 init["protocolVersion"] == 1,
-                "The selected agent must support ACP version 1."
+                UserError("This agent is incompatible. Choose a different agent in Settings.")
             );
             let caps = &init["agentCapabilities"];
             self.reopen = if caps["sessionCapabilities"]["resume"].is_object() {
@@ -247,7 +326,7 @@ impl Transport {
                     Some(Reopen::Load) => "session/load",
                     None => {
                         return Ok(TurnStatus::NeedsNewSession(
-                            "This agent cannot reopen its saved session.".into(),
+                            "This agent cannot load its earlier messages.".into(),
                         ));
                     }
                 }
@@ -268,9 +347,10 @@ impl Transport {
                         && e.downcast_ref::<RpcError>()
                             .is_some_and(|e| e.code != -32000) =>
                 {
-                    return Ok(TurnStatus::NeedsNewSession(format!(
-                        "The agent could not reopen this session. {e}"
-                    )));
+                    eprintln!("Turbobook agent conversation: {e:#}");
+                    return Ok(TurnStatus::NeedsNewSession(
+                        "The agent could not load its earlier messages.".into(),
+                    ));
                 }
                 other => other?,
             };
@@ -296,16 +376,28 @@ impl Transport {
         match stop {
             "end_turn" => Ok(TurnStatus::Complete),
             "cancelled" => Ok(TurnStatus::Cancelled),
-            other => Ok(TurnStatus::Failed(format!(
-                "The agent stopped. Reason: {other}."
-            ))),
+            "max_tokens" => Ok(TurnStatus::Failed(
+                "The agent reached its reply length limit.".into(),
+            )),
+            "max_turn_requests" => Ok(TurnStatus::Failed(
+                "The agent reached its request limit.".into(),
+            )),
+            "refusal" => Ok(TurnStatus::Failed(
+                "The agent declined this request.".into(),
+            )),
+            other => {
+                eprintln!("Turbobook agent stop reason: {other}");
+                Ok(TurnStatus::Failed(
+                    "The agent stopped before it finished the reply.".into(),
+                ))
+            }
         }
     }
 
     fn authenticate(&mut self, work: &mut Work) -> Result<()> {
         ensure!(
             !self.auth.is_empty(),
-            "Authentication required. Sign in with the selected agent, then submit a new request."
+            UserError("Sign in with the selected agent, then send a new message.")
         );
         let request = uuid::Uuid::new_v4().to_string();
         work.send(TurnEvent::Permission {
@@ -368,7 +460,8 @@ impl Transport {
                     if cancelled {
                         return Err(Cancelled.into());
                     }
-                    return Err(anyhow!("The agent did not complete {method} in time."));
+                    return Err(anyhow!("agent request {method} timed out"))
+                        .context(UserError("The agent did not respond in time."));
                 }
                 Some(until) => self
                     .rx
@@ -377,7 +470,9 @@ impl Transport {
                         if cancelled {
                             anyhow!(Cancelled)
                         } else {
-                            anyhow!("The agent did not complete {method}: {e}")
+                            anyhow!(e)
+                                .context(format!("agent request {method}"))
+                                .context(UserError("The agent did not respond in time."))
                         }
                     })?,
                 None => self.rx.recv()?,

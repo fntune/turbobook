@@ -46,6 +46,7 @@ impl CellMutation {
 }
 
 struct Fault {
+    cause: Option<ErrorCause>,
     code: &'static str,
     message: String,
 }
@@ -53,18 +54,27 @@ struct Fault {
 impl Fault {
     fn conflict(message: impl Into<String>) -> Self {
         Self {
+            cause: None,
             code: "conflict",
             message: message.into(),
         }
     }
+    fn changed(cause: ErrorCause, message: impl Into<String>) -> Self {
+        Self {
+            cause: Some(cause),
+            ..Self::conflict(message)
+        }
+    }
     fn missing(message: impl Into<String>) -> Self {
         Self {
+            cause: None,
             code: "not_found",
             message: message.into(),
         }
     }
     fn invalid(message: impl Into<String>) -> Self {
         Self {
+            cause: None,
             code: "invalid",
             message: message.into(),
         }
@@ -74,6 +84,7 @@ impl Fault {
 impl From<anyhow::Error> for Fault {
     fn from(error: anyhow::Error) -> Self {
         Self {
+            cause: ErrorCause::from_error(&error),
             code: "session_error",
             message: format!("{error:#}"),
         }
@@ -168,6 +179,7 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
                 commands.recv_timeout(Duration::from_secs(3))
             {
                 let _ = response.send(Reply::Error {
+                    cause: ErrorCause::from_error(&err),
                     code: "open_failed".into(),
                     message: format!("{err:#}"),
                 });
@@ -344,6 +356,7 @@ impl Session {
                         self.shutdown();
                     }
                     let reply = reply.unwrap_or_else(|fault| Reply::Error {
+                        cause: fault.cause,
                         code: fault.code.into(),
                         message: fault.message,
                     });
@@ -667,6 +680,34 @@ impl Session {
                     revision,
                 }
             }
+            Request::GetCellRevisionAt { number } => {
+                let cell = number
+                    .checked_sub(1)
+                    .and_then(|index| self.notebook.cells.get(index))
+                    .ok_or_else(|| Fault::missing("cell number is out of range"))?;
+                Reply::CellRevision {
+                    session: self.config.id.clone(),
+                    id: cell.id.clone(),
+                    revision: self.revisions[&cell.id],
+                }
+            }
+            Request::NotebookPreviews => Reply::NotebookPreviews(self.notebook_previews()),
+            Request::RunIndex => Reply::RunIndex(
+                self.order
+                    .iter()
+                    .map(|id| {
+                        let run = &self.runs[id];
+                        RunEntry {
+                            id: id.clone(),
+                            cell: run.cell.clone(),
+                            actor: Actor {
+                                id: run.actor.clone(),
+                                kind: self.run_actor_kinds[id],
+                            },
+                        }
+                    })
+                    .collect(),
+            ),
             Request::Runs => {
                 Reply::Runs(self.order.iter().map(|id| self.runs[id].clone()).collect())
             }
@@ -1086,9 +1127,10 @@ impl Session {
             .ok_or_else(|| Fault::missing("cell not found"))?;
         let current = self.revisions[id];
         if current != revision {
-            return Err(Fault::conflict(format!(
-                "cell revision is {current}, expected {revision}"
-            )));
+            return Err(Fault::changed(
+                ErrorCause::CellChanged,
+                format!("cell revision is {current}, expected {revision}"),
+            ));
         }
         Ok(index)
     }
@@ -1386,10 +1428,13 @@ impl Session {
 
     fn save(&mut self, revision: u64, path: Option<&Path>, actor: &str) -> Response {
         if revision != self.revision {
-            return Err(Fault::conflict(format!(
-                "notebook revision is {}, expected {revision}",
-                self.revision
-            )));
+            return Err(Fault::changed(
+                ErrorCause::NotebookChanged,
+                format!(
+                    "notebook revision is {}, expected {revision}",
+                    self.revision
+                ),
+            ));
         }
         let path = path
             .map(storage::absolute)
@@ -1402,7 +1447,8 @@ impl Session {
             .then(|| client::registry_lock(&self.config.root))
             .transpose()?;
         if changed_path && client::lookup(&self.config.root, &path)?.is_some() {
-            return Err(Fault::conflict(
+            return Err(Fault::changed(
+                ErrorCause::DestinationOpen,
                 "destination is already open in another session",
             ));
         }
@@ -1411,7 +1457,8 @@ impl Session {
                 .try_exists()
                 .context("inspect destination recovery")?
         {
-            return Err(Fault::conflict(
+            return Err(Fault::changed(
+                ErrorCause::DestinationRecovery,
                 "destination has unsaved recovery work; open it and resolve recovery first",
             ));
         }
@@ -1421,10 +1468,16 @@ impl Session {
             Err(error) => return Err(anyhow::Error::from(error).into()),
         };
         if changed_path && hash.is_some() {
-            return Err(Fault::conflict("Save As destination already exists"));
+            return Err(Fault::changed(
+                ErrorCause::DestinationExists,
+                "Save As destination already exists",
+            ));
         }
         if !changed_path && hash != self.file_hash {
-            return Err(Fault::conflict("file changed on disk"));
+            return Err(Fault::changed(
+                ErrorCause::FileChanged,
+                "file changed on disk",
+            ));
         }
         let mut updated = self.notebook.clone();
         let bytes = storage::notebook_bytes(&mut updated)?;

@@ -1,18 +1,19 @@
 use super::*;
 use crate::{
-    agent_runtime::{Attachment, NotebookLink, TurnContext, TurnStatus},
+    agent_runtime::{Attachment, NotebookLink, ThreadStore, TurnContext, TurnStatus},
     agent_ui::{Project, ProjectEvent, ThreadId},
     appearance::{Colors, PaneTab},
     preferences::{Preferences, project_for_notebook},
 };
 use gpui_kit::{
-    AnyElement, Div, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity,
+    AnyElement, ClipboardItem, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity,
     base::Root,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Enter, Escape, Textarea, TextareaState},
+        input::{Enter, Escape, InputState, Textarea, TextareaState},
     },
     div,
 };
@@ -22,6 +23,8 @@ mod conversation;
 mod edits;
 mod navigator;
 mod threads;
+
+const REPLY_RUNNING: &str = "Wait for the agent reply to finish, then try again.";
 
 struct Inline {
     cell: String,
@@ -47,6 +50,7 @@ pub(super) struct AgentPanel {
     thread_prompt: Option<Entity<TextareaState>>,
     composer_thread: Option<String>,
     composers: HashMap<String, Entity<TextareaState>>,
+    rename_thread: Option<(ThreadId, Entity<InputState>)>,
     conversations: HashMap<ThreadId, conversation::Conversation>,
     navigation: Option<(NotebookLink, Option<ReviewReturn>)>,
     edits: edits::Edits,
@@ -126,7 +130,21 @@ fn status_text(status: &TurnStatus) -> String {
         TurnStatus::Running => "Working…".into(),
         TurnStatus::Complete => "Completed".into(),
         TurnStatus::Cancelled => "Cancelled".into(),
-        TurnStatus::Failed(msg) | TurnStatus::NeedsNewSession(msg) => msg.clone(),
+        TurnStatus::Failed(msg) | TurnStatus::NeedsNewSession(msg) => {
+            // Older histories stored error chains directly in the reply status.
+            if ["ACP ", "os error ", "closed channel", ": "]
+                .iter()
+                .any(|technical| msg.contains(technical))
+            {
+                if matches!(status, TurnStatus::NeedsNewSession(_)) {
+                    "The agent could not load its earlier messages.".into()
+                } else {
+                    "The agent could not finish its reply.".into()
+                }
+            } else {
+                msg.clone()
+            }
+        }
     }
 }
 
@@ -151,6 +169,12 @@ impl Notebook {
 
     pub(super) fn uses_agent_project(&self) -> bool {
         self.agents.project.is_some() || self.agents.inline.is_some()
+    }
+
+    pub(super) fn agent_sources_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(project) = &self.agents.project {
+            project.update(cx, |_, cx| cx.emit(ProjectEvent::SourceChanged));
+        }
     }
 
     pub(crate) fn bind_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -182,7 +206,10 @@ impl Notebook {
             }
             Err(e) => {
                 self.set_agent_project(None, window, cx);
-                self.message = Some(format!("{e:#}"));
+                self.message = Some(crate::agent_runtime::user_error(
+                    &e,
+                    "Could not open the project folder.",
+                ));
             }
         }
     }
@@ -190,11 +217,34 @@ impl Notebook {
     fn set_agent_project(
         &mut self,
         project: Option<Entity<Project>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agents.project == project || self.closing {
+            return;
+        }
+        self.check_agent_before_leaving(
+            window,
+            cx,
+            Box::new(move |notebook, window, cx| {
+                notebook.replace_agent_project(project, window, cx);
+                cx.notify();
+            }),
+        );
+    }
+
+    fn replace_agent_project(
+        &mut self,
+        project: Option<Entity<Project>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.agents.project == project {
-            return;
+        let id = window.window_handle().window_id();
+        if let Some(old) = &self.agents.project {
+            old.update(cx, |old, _| old.detach_window(id));
+        }
+        if let Some(project) = &project {
+            project.update(cx, |project, _| project.attach_window(id));
         }
         self.agents.observer = project
             .as_ref()
@@ -206,7 +256,107 @@ impl Notebook {
         self.agents.conversations.clear();
         self.agents.composer_thread = None;
         self.agents.thread_prompt = None;
+        self.agents.rename_thread = None;
         self.agents.review = None;
+    }
+
+    pub(super) fn detach_agent_window(&self, window: &Window, cx: &mut App) {
+        if let Some(project) = &self.agents.project {
+            let id = window.window_handle().window_id();
+            project.update(cx, |project, _| project.detach_window(id));
+        }
+    }
+
+    pub(super) fn check_agent_before_leaving(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        leave: LeaveAction,
+    ) {
+        let Some(project) = self.last_agent_project(window, cx) else {
+            leave(self, window, cx);
+            return;
+        };
+        if project.has_running_turn() {
+            self.message = Some(REPLY_RUNNING.into());
+            cx.notify();
+            return;
+        }
+        let Some(store) = project.unprotected_store() else {
+            leave(self, window, cx);
+            return;
+        };
+        self.closing = true;
+        let retry = store.clone();
+        let job = cx.background_spawn(async move { retry.protect_replies() });
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Err(error) = job.await {
+                eprintln!("Turbobook could not save the agent reply: {error:#}");
+            }
+            let _ = weak.update_in(cx, |notebook, window, cx| {
+                notebook.closing = false;
+                if notebook.last_agent_project(window, cx).is_some()
+                    && store.has_unprotected_replies()
+                {
+                    notebook.unsaved_reply_prompt(store, false, window, cx, leave);
+                } else {
+                    notebook.check_agent_before_leaving(window, cx, leave);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn last_agent_project<'a>(&self, window: &Window, cx: &'a App) -> Option<&'a Project> {
+        self.agents
+            .project
+            .as_ref()
+            .map(|project| project.read(cx))
+            .filter(|project| !project.has_other_window(window.window_handle().window_id(), cx))
+    }
+
+    fn unsaved_reply_prompt(
+        &mut self,
+        store: ThreadStore,
+        copied: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        leave: LeaveAction,
+    ) {
+        self.closing = true;
+        let detail = if copied {
+            "Copied the reply text to the clipboard. Try to save again or keep this project open."
+        } else {
+            "Turbobook could not save the reply to thread history or to a recovery file. Try to save again, copy the reply text, or keep this project open."
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Could not save the agent reply",
+            Some(detail),
+            &["Retry Save", "Copy Reply", "Keep Open"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = answer.await;
+            let _ = weak.update_in(cx, |notebook, window, cx| {
+                notebook.closing = false;
+                match answer {
+                    Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
+                    Ok(1) => {
+                        let replies = store.unprotected_replies();
+                        if replies.is_empty() {
+                            notebook.message = Some("The agent reply is saved.".into());
+                            cx.notify();
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
+                            notebook.unsaved_reply_prompt(store, true, window, cx, leave);
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_project_event(
@@ -217,18 +367,37 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let pane_open = self.shell.tab == PaneTab::Threads && self.shell.pane_open;
-        let navigator_open = self.project_picker_open();
+        let navigator_open =
+            self.project_picker_open() || crate::appearance::Shell::navigator_pinned(window);
         let summary_changed = !matches!(
             event,
-            ProjectEvent::Turn {
-                summary_changed: false,
-                ..
-            }
+            ProjectEvent::SourceChanged
+                | ProjectEvent::Turn {
+                    summary_changed: false,
+                    ..
+                }
         );
         if summary_changed && self.refresh_permissions(project.read(cx)) {
             cx.notify();
         }
         match event {
+            ProjectEvent::SourceChanged => {
+                if pane_open
+                    && let Some(detail) = &self.agents.detail
+                    && self.agents.selected.as_ref().is_some_and(|target| {
+                        project
+                            .read(cx)
+                            .attachments
+                            .get(&target.0)
+                            .is_some_and(|attachments| !attachments.is_empty())
+                    })
+                {
+                    detail.update(cx, |_, cx| cx.notify());
+                }
+                if navigator_open {
+                    cx.notify();
+                }
+            }
             ProjectEvent::Created { id, window: owner }
                 if *owner == window.window_handle().window_id() =>
             {
@@ -264,7 +433,49 @@ impl Notebook {
                     cx.notify();
                 }
             }
+            ProjectEvent::Deleted { target, origin } => {
+                self.agents.navigator.remove_target(target);
+                if self.agents.selected.as_ref() == Some(target) {
+                    self.agents.selected = None;
+                    self.agents.receipt_focus = None;
+                }
+                if self.agents.composer_thread.as_deref() == Some(&target.0) {
+                    self.agents.composer_thread = None;
+                    self.agents.thread_prompt = None;
+                }
+                if self
+                    .agents
+                    .rename_thread
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == target)
+                {
+                    self.agents.rename_thread = None;
+                }
+                if self
+                    .agents
+                    .review
+                    .as_ref()
+                    .is_some_and(|review| &review.origin.target == target)
+                {
+                    self.agents.review = None;
+                }
+                self.agents.composers.remove(&target.0);
+                self.agents.conversations.remove(target);
+                if let Some(origin) = origin
+                    && origin.notebook == self.path
+                    && let Some(cell) = &origin.cell
+                {
+                    self.remeasure(cell);
+                }
+                if let Some(detail) = &self.agents.detail {
+                    detail.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            }
             ProjectEvent::Ready | ProjectEvent::Catalog | ProjectEvent::Created { .. } => {
+                if pane_open && let Some(detail) = &self.agents.detail {
+                    detail.update(cx, |_, cx| cx.notify());
+                }
                 if matches!(event, ProjectEvent::Ready) {
                     self.scroll.remeasure_items(0..self.rows.len());
                     cx.notify();
@@ -276,6 +487,12 @@ impl Notebook {
                 target,
                 summary_changed,
             } => {
+                if self.message.as_deref() == Some(REPLY_RUNNING)
+                    && !project.read(cx).has_running_turn()
+                {
+                    self.message = None;
+                    cx.notify();
+                }
                 if *summary_changed {
                     if let Some(origin) =
                         project.read(cx).thread(&target.0).and_then(|t| t.origin())
@@ -313,13 +530,21 @@ impl Notebook {
         match root {
             Ok(root) => {
                 if let Err(error) = Preferences::current(cx).remember_project(&root, cx) {
-                    self.message = Some(error.to_string());
+                    self.message = Some(crate::agent_runtime::user_error(
+                        &error,
+                        "Could not remember the project folder.",
+                    ));
                 }
                 self.agents.explicit_root = Some(root);
                 self.agents.binding_attempted = false;
                 self.bind_project(window, cx);
             }
-            Err(e) => self.message = Some(e.to_string()),
+            Err(e) => {
+                self.message = Some(crate::agent_runtime::user_error(
+                    &e,
+                    "Choose a project folder that contains this notebook.",
+                ))
+            }
         }
         cx.notify();
     }
@@ -337,7 +562,7 @@ impl Notebook {
                 .is_some_and(|f| f.dirty(&self.active, cx))
             {
                 self.message =
-                    Some("Publish the current draft before asking about another cell.".into());
+                    Some("Apply the current edits before asking about another cell.".into());
                 cx.notify();
                 return;
             }
@@ -409,6 +634,7 @@ impl Notebook {
         }
         field.child(
             Textarea::new(input)
+                .bg(Colors::from(cx).panel)
                 .aria_label(label)
                 .h(px(if inline { 52. } else { 62. }))
                 .bordered(!inline),
@@ -418,23 +644,29 @@ impl Notebook {
     fn inline_context(&self, id: &str, selection: Option<String>) -> Option<TurnContext> {
         let path = self.path.as_ref()?;
         let cell = self.cell(id)?;
+        let session = self.state.as_ref()?.id.clone();
         let mut uri = url::Url::from_file_path(path).ok()?;
-        uri.set_fragment(Some(&format!("cell={id}&revision={}", cell.revision)));
+        let fragment = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("cell", id)
+            .append_pair("revision", &cell.revision.to_string())
+            .finish();
+        uri.set_fragment(Some(&fragment));
         let mut attachments = vec![Attachment {
             uri: uri.to_string(),
             title: format!(
-                "{} · Cell {} · r{}",
+                "{} · Cell {}",
                 path.file_name()?.to_string_lossy(),
                 self.row(id) + 1,
-                cell.revision
             ),
             text: cell.source.clone(),
+            session: Some(session.clone()),
         }];
         if let Some(text) = selection {
             attachments.push(Attachment {
                 uri: format!("{uri}&selection"),
-                title: format!("Selection · r{}", cell.revision),
+                title: "Selection".into(),
                 text,
+                session: Some(session.clone()),
             });
         }
         Some(TurnContext {
@@ -442,7 +674,7 @@ impl Notebook {
             cell: Some(id.into()),
             revision: Some(cell.revision),
             attachments,
-            session: Some(self.state.as_ref()?.id.clone()),
+            session: Some(session),
         })
     }
 
@@ -571,7 +803,7 @@ impl Notebook {
             return;
         };
         let Some(context) = self.inline_context(&i.cell, i.selection.clone()) else {
-            self.message = Some("Select a published cell in a saved notebook.".into());
+            self.message = Some("Select an applied cell in a saved notebook.".into());
             cx.notify();
             return;
         };
@@ -624,50 +856,41 @@ impl Notebook {
                 _ => "View reply",
             };
             return Some(
-                action(
-                    (
-                        ElementId::from("cell-agent-reply"),
-                        SharedString::from(id.to_owned()),
-                    ),
-                    label,
-                    move |n, w, cx| n.activate_agent(target.clone(), w, cx),
-                    cx,
-                )
-                .into_any_element(),
+                row()
+                    .child(action(
+                        (
+                            ElementId::from("cell-agent-reply"),
+                            SharedString::from(id.to_owned()),
+                        ),
+                        label,
+                        move |n, w, cx| n.activate_agent(target.clone(), w, cx),
+                        cx,
+                    ))
+                    .into_any_element(),
             );
         };
         let colors = Colors::from(cx);
         let dirty = self.fields.get(id).is_some_and(|f| f.dirty(id, cx));
-        let label = if self.path.is_none() && dirty {
-            "Publish and save notebook…"
-        } else if self.path.is_none() {
+        let label = if self.path.is_none() {
             "Save notebook…"
         } else if Preferences::current(cx).adapter.is_none() {
             "Configure agent…"
         } else if id.is_empty() {
             "Create cell and ask"
         } else if dirty {
-            "Publish draft and ask"
+            "Apply edits and ask"
         } else {
-            "Ask agent"
+            "Ask"
         };
-        let revision = inline
-            .revision
-            .map(|r| format!("r{r}"))
-            .unwrap_or_else(|| "New cell".into());
-        let scope = if inline.selection.is_some() {
-            "Selection"
+        let scope = if id.is_empty() {
+            "New cell".into()
         } else {
-            "Cell"
+            self.agent_cell_label(id)
         };
         let mut controls = row();
         if inline.pending.is_none() {
-            controls = controls.child(action(
-                "inline-send",
-                label,
-                |n, w, cx| n.send_inline(w, cx),
-                cx,
-            ));
+            controls = controls
+                .child(action("inline-send", label, |n, w, cx| n.send_inline(w, cx), cx).primary());
         } else {
             controls = controls.child("Sending…");
         }
@@ -680,15 +903,14 @@ impl Notebook {
                 .rounded(px(6.))
                 .p(px(8.))
                 .child(div().text_xs().text_color(colors.muted).child(format!(
-                    "{scope} {} · {revision}{}",
-                    self.row(id) + 1,
-                    if dirty { " · Local draft" } else { "" }
+                    "{scope}{}",
+                    if dirty { " · Unapplied edits" } else { "" }
                 )))
                 .children(
                     inline
                         .selection
                         .as_ref()
-                        .map(|s| div().truncate().child(s.clone())),
+                        .map(|s| div().truncate().text_xs().child(format!("Selection · {s}"))),
                 )
                 .child(self.composer(&inline.prompt, true, cx))
                 .child(controls.child(action(
@@ -868,13 +1090,8 @@ impl Notebook {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        let revision = review
-            .link
-            .revision
-            .map(|r| format!(" · r{r}"))
-            .unwrap_or_default();
         if review.link.edit.is_some() {
-            pane = pane.child(format!("Applied edit · {name}{revision}"));
+            pane = pane.child(format!("Applied edit · {name}"));
             if let Some(diff) = &review.diff {
                 pane =
                     pane.child(self.diff_view(diff, edits::DiffSurface::Review, review.shown, cx));
@@ -885,17 +1102,17 @@ impl Notebook {
             }
         }
         if let Some(id) = review.link.run.clone() {
-            pane = pane.child(format!("Run · {name}{revision}"));
+            pane = pane.child(format!("Run · {name}"));
             if !self
                 .state
                 .as_ref()
                 .is_some_and(|s| s.id == review.link.session)
             {
-                pane = pane.child(format!("Run {id} belongs to an earlier session."));
+                pane = pane.child("Run from an earlier Python session.");
             } else if self.runs.contains_key(&id) {
                 pane = pane.child(self.run_detail(&id, Colors::from(cx), window, cx));
             } else {
-                pane = pane.child(format!("Waiting for run {id} in this session."));
+                pane = pane.child("Waiting for the run.");
             }
         }
         pane.into_any_element()
@@ -905,6 +1122,148 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_runtime::tests::ReplySaveFailure;
+    use gpui_kit::{TestAppContext, WindowHandle, size};
+
+    fn reply_window(project: Entity<Project>, cx: &mut TestAppContext) -> WindowHandle<Notebook> {
+        cx.open_window(size(px(900.), px(600.)), move |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.set_agent_project(Some(project), window, cx);
+            book.agents.binding_attempted = true;
+            book.focus.focus(window, cx);
+            book
+        })
+    }
+
+    #[gpui_kit::test]
+    fn quit_keeps_the_last_project_window_after_both_writes_fail(cx: &mut TestAppContext) {
+        let fixture = ReplySaveFailure::new(true).unwrap();
+        let store = fixture.store();
+        assert!(store.has_unprotected_replies());
+        cx.update(gpui_kit::init);
+        let project = cx.new(|_| Project::with_store(fixture.project(), store.clone()));
+        let first = reply_window(project.clone(), cx);
+        let second = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1);
+        let kept = if windows.contains(&*first) {
+            first
+        } else {
+            second
+        };
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Could not save the agent reply"
+        );
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+            Some("unwritable history".into())
+        );
+        cx.simulate_prompt_answer("Keep Open");
+        cx.run_until_parked();
+        assert!(kept.update(cx, |_, _, _| ()).is_ok());
+
+        let other = cx.new(|_| Project::with_threads("/other".into(), vec![]));
+        kept.update(cx, |book, window, cx| {
+            book.set_agent_project(Some(other), window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Keep Open");
+        cx.run_until_parked();
+        kept.update(cx, |book, _, _| {
+            assert_eq!(book.agents.project.as_ref(), Some(&project));
+        })
+        .unwrap();
+
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        fixture.restore_recovery().unwrap();
+        cx.simulate_prompt_answer("Retry Save");
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+        assert!(!store.has_unprotected_replies());
+        let rows = fixture.reopen().unwrap().list().unwrap();
+        assert_eq!(rows[0].turns.len(), 1);
+        assert_eq!(rows[0].turns[0].id, fixture.thread);
+        assert_eq!(rows[0].turns[0].response, "unwritable history");
+    }
+
+    #[gpui_kit::test]
+    fn durable_recovery_allows_close_and_project_switch(cx: &mut TestAppContext) {
+        let fixture = ReplySaveFailure::new(false).unwrap();
+        let store = fixture.store();
+        assert!(!store.has_unprotected_replies());
+        assert_eq!(
+            store.read_saved(&fixture.thread).unwrap().turns[0].status,
+            TurnStatus::Running
+        );
+        cx.update(gpui_kit::init);
+        let project = cx.new(|_| Project::with_store(fixture.project(), store));
+        let window = reply_window(project.clone(), cx);
+        let other = cx.new(|_| Project::with_threads("/other".into(), vec![]));
+        window
+            .update(cx, |book, window, cx| {
+                book.set_agent_project(Some(other.clone()), window, cx);
+                assert_eq!(book.agents.project.as_ref(), Some(&other));
+                book.set_agent_project(Some(project), window, cx);
+                book.ask_close(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(window.update(cx, |_, _, _| ()).is_err());
+        let rows = fixture.reopen().unwrap().list().unwrap();
+        assert_eq!(rows[0].turns[0].status, TurnStatus::Complete);
+        assert_eq!(rows[0].turns[0].response, "unwritable history");
+    }
+
+    #[gpui_kit::test]
+    fn a_running_turn_keeps_only_its_last_project_owner(cx: &mut TestAppContext) {
+        use crate::agent_ui::LiveTurn;
+
+        cx.update(gpui_kit::init);
+        let project = cx.new(|_| {
+            let mut project = Project::with_threads("/first".into(), vec![]);
+            project.live.insert(
+                ThreadId("active".into()),
+                LiveTurn::fixture("active", "Inspect"),
+            );
+            project
+        });
+        let other = cx.new(|_| Project::with_threads("/other".into(), vec![]));
+        let first = reply_window(project.clone(), cx);
+        let second = reply_window(project, cx);
+        let unrelated = reply_window(other, cx);
+        cx.run_until_parked();
+        first
+            .update(cx, |book, window, cx| book.ask_close(window, cx))
+            .unwrap();
+        unrelated
+            .update(cx, |book, window, cx| book.ask_close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        second
+            .update(cx, |book, window, cx| book.ask_close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*second]);
+        second
+            .update(cx, |book, _, _| {
+                assert_eq!(book.message.as_deref(), Some(REPLY_RUNNING));
+            })
+            .unwrap();
+    }
 
     #[gpui_kit::test]
     fn accepted_ask_restores_insert_mode_and_links_an_inactive_cell(

@@ -1,6 +1,6 @@
 use crate::{
     CloseNotebook,
-    preferences::{AdapterConfig, Material, Preferences},
+    preferences::{AdapterConfig, EditingMode, Material, Preferences, WorkspaceOpacity},
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, Entity, Global, Hsla, IntoElement,
@@ -11,6 +11,7 @@ use gpui_kit::{
         ActiveTheme as _, Selectable as _, Sizable as _, Theme, TitleBar,
         button::Button,
         input::{Input, InputState},
+        slider::{Slider, SliderEvent, SliderState},
     },
     div, px, rgb, size, transparent_black,
 };
@@ -59,9 +60,25 @@ fn reduced(cx: &App) -> bool {
 }
 
 pub(crate) fn init(cx: &mut App) {
-    Theme::sync_system_appearance(None, cx);
     #[cfg(target_os = "macos")]
     observe_accessibility(cx);
+    Theme::sync_system_appearance(None, cx);
+    init_material(cx);
+}
+
+fn init_material(cx: &mut App) {
+    apply_theme(cx);
+    let mut previous = (Material::current(cx), WorkspaceOpacity::current(cx));
+    cx.observe_global::<Preferences>(move |cx| {
+        let settings = (Material::current(cx), WorkspaceOpacity::current(cx));
+        if settings != previous {
+            previous = settings;
+            apply_theme(cx);
+        }
+    })
+    .detach();
+    cx.observe_global::<ReduceTransparency>(apply_theme)
+        .detach();
 }
 
 #[cfg(target_os = "macos")]
@@ -97,7 +114,6 @@ fn observe_accessibility(cx: &mut App) {
                     return;
                 }
                 cx.set_global(ReduceTransparency(value));
-                cx.refresh_windows();
             });
         }
         // SAFETY: this token came from this notification center.
@@ -126,6 +142,7 @@ pub(crate) fn open_window<V: Render>(
                     );
                     if dark != cx.theme().is_dark() {
                         Theme::sync_system_appearance(Some(window), cx);
+                        apply_theme(cx);
                     }
                 })
                 .detach();
@@ -156,47 +173,90 @@ fn native_background(cx: &App) -> WindowBackgroundAppearance {
 pub(crate) struct Colors {
     pub surface: Hsla,
     pub frame: Hsla,
-    pub background: Hsla,
+    pub overlay: Hsla,
     pub foreground: Hsla,
     pub muted: Hsla,
     pub panel: Hsla,
     pub border: Hsla,
     pub accent: Hsla,
     pub warning: Hsla,
+    pub danger: Hsla,
 }
 
 impl Colors {
     pub fn from(cx: &App) -> Self {
-        Self::material(
-            cx.try_global::<Preferences>()
-                .map(|p| p.material)
-                .unwrap_or_default(),
-            cx,
-        )
+        Self::material(Material::current(cx), cx)
     }
 
     fn material(material: Material, cx: &App) -> Self {
         let dark = cx.theme().is_dark();
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        let paper = color(0xfcfcfb, 0x202122);
-        let chrome = color(0xf3f3f2, 0x262728);
+        let paper = color(0xf7f7f7, 0x171717);
+        let chrome = color(0xf0f0ef, 0x171717);
         let reduce = reduced(cx);
+        let workspace = material == Material::Workspace && !reduce;
+        let tint = if workspace {
+            f32::from(WorkspaceOpacity::current(cx).percent()) / 100.
+        } else {
+            f32::from(WorkspaceOpacity::for_mode(dark).percent()) / 100.
+        };
         Self {
-            surface: paper.opacity(if !reduce && material == Material::Workspace {
-                0.78
-            } else {
-                1.
-            }),
-            frame: chrome.opacity(if reduce { 1. } else { 0.67 }),
-            background: color(0xf5f5f4, 0x28292b),
+            surface: paper.opacity(if workspace { tint } else { 1. }),
+            frame: chrome.opacity(if reduce { 1. } else { tint }),
+            // Floating panes and dialogs cover other text in the same window.
+            overlay: color(0xf5f5f4, 0x28292b).opacity(if workspace { 0.96 } else { 1. }),
             foreground: color(0x29292b, 0xe7e7e6),
             muted: color(0x616165, 0xb0b0b5),
-            panel: color(0xebebea, 0x323335),
+            panel: if workspace {
+                color(0, 0xffffff).opacity(if dark { 0.07 } else { 0.06 })
+            } else {
+                color(0xebebea, 0x323335)
+            },
             border: color(0xd6d6d5, 0x454547),
             accent: color(0x305eb4, 0x9dbffc),
             warning: color(0x974109, 0xf5ad7e),
+            danger: color(0x9b2828, 0xffa3a3),
         }
     }
+}
+
+impl WorkspaceOpacity {
+    fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .and_then(|prefs| prefs.workspace_opacity)
+            .unwrap_or_else(|| Self::for_mode(cx.theme().is_dark()))
+    }
+}
+
+impl Material {
+    fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .map_or_else(Self::default, |prefs| prefs.material)
+    }
+}
+
+// The editor and table paint their own backgrounds inside a workspace region.
+fn apply_theme(cx: &mut App) {
+    let colors = Colors::from(cx);
+    let nested = if colors.surface.a < 1. {
+        transparent_black()
+    } else {
+        colors.surface
+    };
+    Theme::update(cx, |theme| {
+        theme.background = colors.overlay;
+        theme.foreground = colors.foreground;
+        theme.muted_foreground = colors.muted;
+        theme.table = nested;
+        theme.table_even = colors.panel;
+        theme.table_head = colors.panel;
+        theme.table_foot = colors.panel;
+        theme.table_hover = colors.panel;
+        let editor = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
+        editor.editor_background = Some(nested);
+        editor.editor_gutter_background = Some(colors.overlay);
+        editor.editor_active_line = Some(colors.panel);
+    });
 }
 
 pub(crate) fn open_settings(cx: &mut App) {
@@ -248,12 +308,15 @@ fn show_settings(page: Option<SettingsPage>, cx: &mut App) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
     Appearance,
+    Editor,
     LocalAgent,
 }
 
 struct Settings {
     focus: gpui_kit::FocusHandle,
     page: SettingsPage,
+    opacity: Entity<SliderState>,
+    saved_opacity: WorkspaceOpacity,
     executable: Entity<InputState>,
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
     advanced: bool,
@@ -263,6 +326,35 @@ struct Settings {
 impl Settings {
     fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = Preferences::current(cx);
+        let saved_opacity = WorkspaceOpacity::current(cx);
+        let opacity =
+            cx.new(|_| SliderState::new().default_value(f32::from(saved_opacity.percent())));
+        cx.subscribe_in(
+            &opacity,
+            window,
+            |settings, slider, event: &SliderEvent, window, cx| {
+                let percent = match event {
+                    SliderEvent::Change(_) if cx.has_active_drag() => {
+                        cx.notify();
+                        return;
+                    }
+                    SliderEvent::Change(value) | SliderEvent::Release(value) => value.end() as u8,
+                };
+                let opacity =
+                    WorkspaceOpacity::try_from(percent).expect("slider uses 0–100 percent");
+                if opacity != WorkspaceOpacity::current(cx) {
+                    let mut prefs = Preferences::current(cx);
+                    prefs.workspace_opacity = Some(opacity);
+                    settings.notice = prefs.save(cx).err().map(|error| {
+                        let saved = f32::from(WorkspaceOpacity::current(cx).percent());
+                        slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
+                        format!("Could not save opacity. {error:#}")
+                    });
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let (path, args) = prefs.adapter.map_or_else(Default::default, |adapter| {
             (
                 adapter.executable.to_string_lossy().into_owned(),
@@ -274,6 +366,8 @@ impl Settings {
         Self {
             focus,
             page,
+            opacity,
+            saved_opacity,
             executable: cx.new(|cx| InputState::new(window, cx).default_value(path)),
             arguments: args
                 .into_iter()
@@ -305,6 +399,19 @@ impl Settings {
         cx.notify();
     }
 
+    fn set_editing_mode(&mut self, mode: EditingMode, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        if prefs.editing_mode == mode {
+            return;
+        }
+        prefs.editing_mode = mode;
+        self.notice = prefs.save(cx).err().map(|error| {
+            eprintln!("Could not save editing preferences: {error:#}");
+            "Could not save the editing preference.".into()
+        });
+        cx.notify();
+    }
+
     fn choose_executable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
@@ -330,7 +437,10 @@ impl Settings {
                     }
                     Ok(None) => return,
                     Err(error) => {
-                        this.notice = Some(format!("Could not choose an executable. {error:#}"))
+                        this.notice = Some(crate::connection::explain(
+                            turbobook::feedback::Action::ChooseFile,
+                            &error,
+                        ))
                     }
                 }
                 cx.notify();
@@ -385,17 +495,18 @@ impl Settings {
             .flex()
             .flex_col()
             .gap_2()
-            .child("Agent executable")
+            .child("Coding agent program")
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(Input::new(&self.executable).aria_label("Agent executable")),
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.executable)
+                                .bg(colors.panel)
+                                .aria_label("Coding agent program"),
+                        ),
                     )
                     .child(
                         Button::new("choose-agent")
@@ -406,12 +517,9 @@ impl Settings {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(colors.muted)
-                    .child("Choose a local program that supports the Agent Client Protocol (ACP)."),
-            )
+            .child(div().text_sm().text_color(colors.muted).child(
+                "Choose the coding agent that runs on this Mac and works with your notebook.",
+            ))
             .child(
                 div().child(
                     Button::new("advanced-agent-options")
@@ -428,11 +536,11 @@ impl Settings {
                 ),
             );
         if self.advanced {
-            form = form.child("Arguments").child(
+            form = form.child("Launch arguments").child(
                 div()
                     .text_sm()
                     .text_color(colors.muted)
-                    .child("Each row is one argument. A blank row passes an empty argument."),
+                    .child("Use an agent that supports the Agent Client Protocol (ACP). Enter one launch argument per row. A blank row passes an empty argument."),
             );
             for (index, input) in self.arguments.iter().enumerate() {
                 form = form.child(
@@ -443,6 +551,7 @@ impl Settings {
                         .child(
                             div().min_w_0().flex_1().child(
                                 gpui_kit::component::input::Textarea::new(input)
+                                    .bg(colors.panel)
                                     .h(px(36.))
                                     .aria_label(format!("Argument {}", index + 1)),
                             ),
@@ -476,7 +585,7 @@ impl Settings {
             div().mt_2().child(
                 Button::new("save-adapter")
                     .small()
-                    .label("Save Agent")
+                    .label("Save agent settings")
                     .on_click(cx.listener(|this, _, _, cx| this.save_adapter(cx))),
             ),
         )
@@ -542,12 +651,43 @@ impl Settings {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_material(material, cx))),
             )
     }
+
+    fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let current = EditingMode::current(cx);
+        let modes = [
+            (EditingMode::Vim, "Vim"),
+            (EditingMode::Standard, "Standard"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("Cell editing")
+            .child(modes.into_iter().fold(div().flex().gap_2(), |bar, (mode, title)| {
+                bar.child(Button::new(title).small().label(title)
+                    .selected(mode == current)
+                    .toggled(mode == current)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_editing_mode(mode, cx))))
+            }))
+            .child(div().text_sm().text_color(colors.muted).child(
+                "Vim uses Normal and Insert modes. Standard uses regular Mac editing keys. Use Shift–Return or Command–Return to run the selected cell in either mode.",
+            ))
+    }
 }
 
 impl Render for Settings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let material = Preferences::current(cx).material;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let material = Material::current(cx);
         let colors = Colors::from(cx);
+        let saved_opacity = WorkspaceOpacity::current(cx);
+        if self.saved_opacity != saved_opacity && !cx.has_active_drag() {
+            self.saved_opacity = saved_opacity;
+            let value = f32::from(saved_opacity.percent());
+            if self.opacity.read(cx).value().end() != value {
+                self.opacity
+                    .update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+        }
         div()
             .size_full()
             .flex()
@@ -565,12 +705,13 @@ impl Render for Settings {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .bg(colors.frame)
+                    .bg(colors.surface)
                     .child(
                         div()
                             .flex()
                             .gap_2()
                             .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
+                            .child(self.tab(SettingsPage::Editor, "Editor", cx))
                             .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx)),
                     )
                     .child(match self.page {
@@ -579,30 +720,47 @@ impl Render for Settings {
                             .flex_col()
                             .gap_2()
                             .mt_2()
-                            .child("Window material")
+                            .child("Window translucency")
                             .child(
                                 div()
                                     .flex()
                                     .gap_3()
                                     .child(self.choice(
                                         Material::Frame,
-                                        "Translucent Frame",
+                                        "Sidebar & toolbar only",
                                         material == Material::Frame,
                                         cx,
                                     ))
                                     .child(self.choice(
                                         Material::Workspace,
-                                        "Translucent Workspace",
+                                        "Entire window",
                                         material == Material::Workspace,
                                         cx,
                                     )),
                             )
+                            .children((material == Material::Workspace).then(|| {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .mt_2()
+                                    .child(format!(
+                                        "Background opacity · {}%",
+                                        self.opacity.read(cx).value().end()
+                                    ))
+                                    .child(
+                                        Slider::new(&self.opacity)
+                                            .accessibility_label("Background opacity")
+                                            .disabled(reduced(cx)),
+                                    )
+                            }))
                             .children(reduced(cx).then(|| {
                                 div()
                                     .text_sm()
                                     .text_color(colors.muted)
                                     .child("Reduce Transparency is on in macOS.")
                             })),
+                        SettingsPage::Editor => self.editing(colors, cx).mt_2(),
                         SettingsPage::LocalAgent => self.local_agent(colors, cx).mt_2(),
                     })
                     .children(self.notice.clone().map(|text| div().text_sm().child(text))),
@@ -619,6 +777,7 @@ mod tests {
     #[gpui_kit::test]
     fn existing_agent_arguments_keep_each_boundary_in_settings(cx: &mut TestAppContext) {
         let prefs: Preferences = serde_json::from_str(r#"{"material":"frame","adapter":{"executable":"/my programs/agent","arguments":["","  two words ","a\nb","--flag",""]}}"#).unwrap();
+        assert_eq!(prefs.editing_mode, EditingMode::Vim);
         let original = prefs.adapter.clone();
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -663,6 +822,142 @@ mod tests {
         }
     }
 
+    #[test]
+    fn opacity_preferences_validate_percentages_and_keep_saved_material() {
+        let default: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.material, Material::Workspace);
+        assert_eq!(default.workspace_opacity, None);
+        let frame: Preferences = serde_json::from_str(r#"{"material":"frame"}"#).unwrap();
+        assert_eq!(frame.material, Material::Frame);
+        for value in ["-1", "101", "1.5"] {
+            assert!(
+                serde_json::from_str::<Preferences>(&format!(r#"{{"workspace_opacity":{value}}}"#))
+                    .is_err()
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opacity_slider_updates_open_workspaces_and_survives_reduce_transparency(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notebook::Notebook;
+        use gpui_kit::{point, test::TestWindowExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let (notebook, settings) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1200.), px(700.)),
+                ))),
+                ..Default::default()
+            };
+            let notebook = open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut book = Notebook::unconnected(None, cx);
+                    book.shell.pane_open = true;
+                    book.show_project_picker(window, cx);
+                    book
+                })
+            })
+            .unwrap();
+            open_settings(cx);
+            let settings = cx
+                .windows()
+                .into_iter()
+                .find(|handle| *handle != notebook)
+                .unwrap();
+            (notebook, settings)
+        });
+        let paints = |cx: &mut TestAppContext, handle: AnyWindowHandle, points: &[(f32, f32)]| {
+            cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                points
+                    .iter()
+                    .map(|&(x, y)| {
+                        let point = point(px(x), px(y)).scale(window.scale_factor());
+                        quads
+                            .iter()
+                            .filter(|quad| {
+                                quad.bounds.contains(&point)
+                                    && quad.content_mask.bounds.contains(&point)
+                            })
+                            .fold(0.0_f32, |alpha, quad| {
+                                let fill = quad.background.as_solid().unwrap();
+                                fill.a + (1. - fill.a) * alpha
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        // Clear space in the title bar, navigator, notebook and activity pane.
+        let regions = [(500., 18.), (100., 330.), (600., 330.), (1080., 330.)];
+        assert_eq!(paints(cx, notebook, &regions), [0.90; 4]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_at("slider-bar-container", point(px(1.), px(10.)), cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        assert_eq!(paints(cx, settings, &[(250., 420.)]), [0.]);
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.workspace_opacity.unwrap().percent(), 0);
+        cx.update(|cx| {
+            assert_eq!(cx.theme().tokens.table.a, 0.);
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_background
+                    .unwrap()
+                    .a,
+                0.
+            );
+            cx.set_global(ReduceTransparency(true));
+        });
+        assert_eq!(paints(cx, notebook, &regions), [1.; 4]);
+        cx.update(|cx| {
+            assert_eq!(native_background(cx), WindowBackgroundAppearance::Opaque);
+            assert_eq!(cx.theme().tokens.table.a, 1.);
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_background
+                    .unwrap()
+                    .a,
+                1.
+            );
+            cx.set_global(ReduceTransparency(false));
+        });
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Sidebar & toolbar only", cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.90, 0.90, 1., 0.90]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("slider-bar-container").is_none());
+            window.click("Entire window", cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        cx.update(|cx| {
+            crate::preferences::load(path, cx).unwrap();
+            assert_eq!(Material::current(cx), Material::Workspace);
+            assert_eq!(WorkspaceOpacity::current(cx).percent(), 0);
+        });
+    }
+
     #[gpui_kit::test]
     fn system_theme_and_reduce_transparency_apply_to_both_materials(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -674,9 +969,12 @@ mod tests {
                 let workspace = Colors::material(Material::Workspace, cx);
                 assert_eq!(frame.surface.a, 1.);
                 assert!(frame.frame.a < 1.);
-                assert!(workspace.surface.a < 1.);
-                assert_eq!(frame.background.a, 1.);
-                assert_eq!(workspace.background.a, 1.);
+                assert_eq!(
+                    workspace.surface.a,
+                    if mode == ThemeMode::Dark { 0.85 } else { 0.90 }
+                );
+                assert_eq!(frame.overlay.a, 1.);
+                assert!(workspace.overlay.a < 1.);
                 assert_eq!(
                     frame.foreground.l > frame.surface.l,
                     mode == ThemeMode::Dark

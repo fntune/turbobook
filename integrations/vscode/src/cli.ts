@@ -5,6 +5,7 @@ import { z } from "zod";
 
 const output = z.object({
   type: z.string(),
+  name: z.string().optional(),
   data: z.record(z.string(), z.string()).optional(),
   text: z.string().optional(),
   traceback: z.array(z.string()).optional(),
@@ -15,6 +16,11 @@ export const cellIdentity = z.object({
   revision: z.number().int().positive(),
 });
 
+const outputPreview = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("complete"), output }),
+  z.object({ kind: z.literal("reference"), text: z.string() }),
+]);
+
 const outputRange = z.object({ count: z.number().int().nonnegative() });
 
 export const notebookMetadata = z.object({
@@ -23,6 +29,7 @@ export const notebookMetadata = z.object({
   cells: z.array(cellIdentity.extend({
     source: z.string(),
     outputs: outputRange,
+    preview: z.array(outputPreview).optional(),
   })),
 });
 
@@ -33,11 +40,6 @@ const run = z.object({
   outcome: z.enum(["succeeded", "failed", "interrupted", "canceled", "unknown"]).nullable(),
   outputs: outputRange,
 });
-
-const outputPreview = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("complete"), output }),
-  z.object({ kind: z.literal("reference"), text: z.string() }),
-]);
 
 const response = z.discriminatedUnion("type", [
   z.object({ version: z.literal(1), type: z.literal("notebook_metadata"), data: notebookMetadata }),
@@ -57,32 +59,45 @@ const response = z.discriminatedUnion("type", [
   z.object({
     version: z.literal(1),
     type: z.literal("error"),
-    data: z.object({ code: z.string(), message: z.string() }),
+    data: z.object({ code: z.string(), message: z.string(), cause: z.string().optional() }),
   }),
 ]);
 
 export type Output = z.infer<typeof output>;
+export type OutputPreview = z.infer<typeof outputPreview>;
 export type NotebookMetadata = z.infer<typeof notebookMetadata>;
 type CellIdentity = z.infer<typeof cellIdentity>;
 type Selection = { notebook: string } | { session: string };
 
+export class CliError extends Error {
+  constructor(
+    message: string,
+    readonly kind: "source_changed" | "cell_missing" | "session_unavailable" | "other",
+    cause?: unknown,
+  ) {
+    super(message, { cause });
+  }
+}
+
 export class Cli {
   constructor(private readonly executable: string) {}
 
-  async status(selection: Selection): Promise<NotebookMetadata> {
-    const reply = await this.request(selection, ["session", "status", "--metadata"]);
+  async status(selection: Selection, { previews = false } = {}): Promise<NotebookMetadata> {
+    const reply = await this.request(selection, [
+      "session", "status", "--metadata", ...(previews ? ["--previews"] : []),
+    ]);
     if (reply.type !== "notebook_metadata") {
-      throw new Error(`Expected Turbobook notebook metadata. Received ${reply.type}.`);
+      throw new CliError("Could not read the live notebook.", "other", reply.type);
     }
     return reply.data;
   }
 
   async run(session: string, { id, revision }: CellIdentity) {
     const reply = await this.request({ session }, [
-      "cell", "run", id, "--revision", String(revision), "--request-id", randomUUID(), "--metadata",
+      "cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--", id,
     ]);
     if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
-      throw new Error("Turbobook returned a result for a different cell or revision.");
+      throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
     }
     return reply.data;
   }
@@ -90,7 +105,7 @@ export class Cli {
   async preview(session: string, run: string) {
     const reply = await this.request({ session }, ["run", "preview", run]);
     if (reply.type !== "run_preview") {
-      throw new Error(`Expected a Turbobook run preview. Received ${reply.type}.`);
+      throw new CliError("Could not read the result preview.", "other", reply.type);
     }
     return reply.data;
   }
@@ -104,16 +119,55 @@ export class Cli {
       ["--actor", "vscode", ...target, ...command],
       { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
     ).catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        throw new CliError("Turbobook CLI not found. Check the turbobook.executable setting.", "other", error);
+      }
       const completed = z.object({ code: z.number(), stdout: z.string() }).safeParse(error);
       if (completed.success && completed.data.stdout.trim()) {
         return completed.data;
       }
-      throw error;
+      throw new CliError("Could not contact Turbobook. Check the CLI setting and try again.", "other", error);
     });
-    const reply = response.parse(JSON.parse(result.stdout));
+    let value: unknown;
+    try {
+      value = JSON.parse(result.stdout);
+    } catch (error) {
+      throw new CliError("Could not read the reply from Turbobook. Check the CLI version.", "other", error);
+    }
+    const parsed = response.safeParse(value);
+    if (!parsed.success) {
+      throw new CliError("Could not read the reply from Turbobook. Check the CLI version.", "other", parsed.error);
+    }
+    const reply = parsed.data;
     if (reply.type === "error") {
-      throw new Error(`${reply.data.message} (${reply.data.code})`);
+      throw this.refusal(reply.data, command);
     }
     return reply;
+  }
+
+  private refusal(
+    detail: { code: string; message: string; cause?: string },
+    [group, operation]: string[],
+  ): CliError {
+    const { code, cause, message } = detail;
+    if (group === "cell" && operation === "run") {
+      if (cause === "cell_changed" || (code === "conflict" && /^cell revision is \d+, expected \d+$/.test(message))) {
+        return new CliError("This cell changed in Turbobook. Refresh before running it.", "source_changed", detail);
+      }
+      if (code === "not_found" && message === "cell not found") {
+        return new CliError("This cell was deleted in Turbobook. Refresh to see the current notebook.", "cell_missing", detail);
+      }
+    }
+    if (code === "cli_error" && (
+      /^no live session(s| for )/.test(message)
+      || /^session [a-f0-9]{32} is unavailable$/.test(message)
+      || message === "session ended before sending a reply"
+    )) {
+      return new CliError("The Python session is unavailable. Open the Live Notebook again.", "session_unavailable", detail);
+    }
+    if (code === "invalid_arguments" && message.includes("--previews")) {
+      return new CliError("Update the Turbobook CLI to view this Live Notebook.", "other", detail);
+    }
+    return new CliError("Turbobook could not complete the request. See the Turbobook Output panel for details.", "other", detail);
   }
 }
