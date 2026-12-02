@@ -5,6 +5,7 @@ import base64
 import codecs
 import contextlib
 import datetime
+import functools
 import io
 import json
 import math
@@ -17,6 +18,8 @@ import struct
 import sys
 import threading
 import traceback
+import types
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, NoReturn
 
@@ -198,8 +201,31 @@ class _Capture:
         self.display_remaining = MAX_DISPLAY_BYTES
         self.display_events = MAX_DISPLAY_EVENTS
         self.display_truncated = False
+        self.displayed_figures: dict[int, weakref.ref[Any] | None] = {}
         self.active = True
         self.lock = threading.RLock()
+
+    def _record_figure(self, value: Any) -> None:
+        try:
+            ref: weakref.ref[Any] | None = weakref.ref(value)
+        except TypeError:
+            ref = None
+        self.displayed_figures[id(value)] = ref
+
+    def figure_displayed(self, value: Any) -> bool:
+        with self.lock:
+            key = id(value)
+            if key not in self.displayed_figures:
+                return False
+            ref = self.displayed_figures[key]
+            return ref is None or ref() is value
+
+    def forget_figure(self, value: Any) -> None:
+        with self.lock:
+            key = id(value)
+            ref = self.displayed_figures.get(key)
+            if ref is None or ref() is None or ref() is value:
+                self.displayed_figures.pop(key, None)
 
     def output(self, output: dict[str, Any]) -> None:
         with self.lock:
@@ -210,6 +236,9 @@ class _Capture:
         with self.lock:
             if not self.active or self.display_truncated:
                 return
+            figure = sys.modules.get("matplotlib.figure")
+            if isinstance(value, getattr(figure, "Figure", ())):
+                self._record_figure(value)
             data = _representation(value)
             output = {"type": "execute_result", "text": data["text/plain"], "data": data}
             self.display_remaining -= len(_encode(output))
@@ -287,13 +316,71 @@ class _TextStream(io.TextIOBase):
         return len(text)
 
 
+def _is_worker_frame(tb: types.TracebackType) -> bool:
+    frame = tb.tb_frame
+    return frame.f_code.co_filename == _WORKER_FILE and frame.f_globals is _WORKER_GLOBALS
+
+
+def _trim_traceback(tb: types.TracebackType | None) -> types.TracebackType | None:
+    while tb is not None and _is_worker_frame(tb):
+        tb = tb.tb_next
+    frames: list[types.TracebackType] = []
+    current = tb
+    while current is not None:
+        frames.append(current)
+        current = current.tb_next
+    while frames and _is_worker_frame(frames[-1]):
+        frames.pop()
+    if not frames:
+        return None
+    if frames[-1].tb_next is None:
+        return tb
+    trimmed: types.TracebackType | None = None
+    for node in reversed(frames):
+        trimmed = types.TracebackType(trimmed, node.tb_frame, node.tb_lasti, node.tb_lineno)
+    return trimmed
+
+
+def _trim_exception_tracebacks(
+    error: BaseException,
+) -> list[tuple[BaseException, types.TracebackType | None]]:
+    saved: list[tuple[BaseException, types.TracebackType | None]] = []
+    seen: set[int] = set()
+    pending: list[BaseException] = [error]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        original = current.__traceback__
+        trimmed = _trim_traceback(original)
+        if trimmed is not original:
+            saved.append((current, original))
+            current.__traceback__ = trimmed
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+    return saved
+
+
 def _error(error: BaseException) -> dict[str, Any]:
     name = type(error).__name__
     try:
         message, _ = _clip(str(error), 4096)
     except Exception:
         message = "[exception message unavailable]"
-    stack = [_clip(line, 2048)[0] for line in traceback.format_exception(error, limit=16)[-20:]]
+    saved = _trim_exception_tracebacks(error)
+    try:
+        stack = [
+            _clip(line, 2048)[0]
+            for line in traceback.format_exception(error, limit=16)[-20:]
+        ]
+    finally:
+        for exc, original in saved:
+            exc.__traceback__ = original
     return {
         "type": "error",
         "text": f"{name}: {message}" if message else name,
@@ -301,6 +388,57 @@ def _error(error: BaseException) -> dict[str, Any]:
         "evalue": message,
         "traceback": stack,
     }
+
+
+_WORKER_FILE = _error.__code__.co_filename
+_WORKER_GLOBALS = globals()
+
+
+class _PyplotLoader:
+    def __init__(self, loader: Any, hook: Callable[[Any], None]) -> None:
+        self._loader = loader
+        self._hook = hook
+
+    def create_module(self, spec: Any) -> Any:
+        create = getattr(self._loader, "create_module", None)
+        return create(spec) if callable(create) else None
+
+    def exec_module(self, module: Any) -> None:
+        self._loader.exec_module(module)
+        self._hook(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+class _PyplotFinder:
+    def __init__(self, hook: Callable[[Any], None]) -> None:
+        self._hook = hook
+        self._active = False
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None = None,
+        target: Any = None,
+    ) -> Any:
+        if fullname != "matplotlib.pyplot" or self._active:
+            return None
+        self._active = True
+        try:
+            for finder in list(sys.meta_path):
+                if finder is self:
+                    continue
+                find_spec = getattr(finder, "find_spec", None)
+                if not callable(find_spec):
+                    continue
+                spec = find_spec(fullname, path, target)
+                if spec is not None and callable(getattr(spec.loader, "exec_module", None)):
+                    spec.loader = _PyplotLoader(spec.loader, self._hook)
+                    return spec
+            return None
+        finally:
+            self._active = False
 
 
 class _Worker:
@@ -311,13 +449,16 @@ class _Worker:
         self.capture: _Capture | None = None
         self.namespace: dict[str, Any] = {"__name__": "__main__", "display": self._display}
         self.active_run: str | None = None
-        self.interrupt_run: str | None = None
-        self.delivered_interrupt: str | None = None
+        self.pending_interrupt: tuple[str, int] = ("", 0)
+        self._interrupt_seq = 0
+        self.delivered_interrupt_seq = 0
+        self.interrupted_run: str | None = None
 
     def run(self) -> NoReturn:
         main_thread = threading.get_ident()
         signal.signal(signal.SIGUSR1, self._interrupt)
         os.environ.setdefault("MPLBACKEND", "Agg")
+        self._install_pyplot_hook()
         threading.Thread(
             target=self._receive, args=(main_thread,), daemon=True, name="turbobook-commands"
         ).start()
@@ -327,10 +468,53 @@ class _Worker:
             run, source = self.commands.get()
             self._execute(run, source)
 
+    def _install_pyplot_hook(self) -> None:
+        sys.meta_path.insert(0, _PyplotFinder(self._patch_pyplot))
+        pyplot = sys.modules.get("matplotlib.pyplot")
+        if pyplot is not None:
+            self._patch_pyplot(pyplot)
+
+    def _patch_pyplot(self, module: Any) -> None:
+        original = getattr(module, "show", None)
+
+        def show(*_args: Any, **_kwargs: Any) -> None:
+            self._flush_figures()
+
+        if callable(original):
+            functools.update_wrapper(show, original)
+        module.show = show
+
+    def _flush_figures(self) -> None:
+        capture = self.capture
+        if capture is None:
+            return
+        pylab = sys.modules.get("matplotlib._pylab_helpers")
+        if pylab is None:
+            return
+        for manager in list(pylab.Gcf.get_all_fig_managers()):
+            figure = manager.canvas.figure
+            try:
+                if not capture.figure_displayed(figure):
+                    capture.display(figure)
+            finally:
+                pylab.Gcf.destroy(manager.num)
+                capture.forget_figure(figure)
+
+    def _discard_figures(self) -> None:
+        pylab = sys.modules.get("matplotlib._pylab_helpers")
+        if pylab is None:
+            return
+        try:
+            pylab.Gcf.destroy_all()
+        except Exception:
+            pass
+
     def _interrupt(self, _sig: int, _frame: object) -> None:
         run = self.active_run
-        if run is not None and run == self.interrupt_run and run != self.delivered_interrupt:
-            self.delivered_interrupt = run
+        target_run, seq = self.pending_interrupt
+        if run is not None and run == target_run and seq > self.delivered_interrupt_seq:
+            self.delivered_interrupt_seq = seq
+            self.interrupted_run = run
             raise KeyboardInterrupt("Execution interrupted")
 
     def _receive(self, main_thread: int) -> NoReturn:
@@ -343,7 +527,8 @@ class _Worker:
                     if message["command"] == "execute":
                         self.commands.put((message["run"], message["source"]))
                     elif message["command"] == "interrupt":
-                        self.interrupt_run = message["run"]
+                        self._interrupt_seq += 1
+                        self.pending_interrupt = (message["run"], self._interrupt_seq)
                         signal.pthread_kill(main_thread, signal.SIGUSR1)
                     else:
                         break
@@ -367,13 +552,15 @@ class _Worker:
         stderr = _TextStream(capture, "stderr")
 
         outcome = "succeeded"
+        self.interrupted_run = None
         try:
             try:
                 self.active_run = run
                 self.capture = capture
                 self._interrupt(0, None)
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    tree = ast.parse(source, filename="<cell>")
+                    tree = compile(source, "<cell>", "exec", ast.PyCF_ONLY_AST, dont_inherit=True)
+                    assert isinstance(tree, ast.Module)
                     if tree.body and isinstance(tree.body[-1], ast.Expr):
                         final = ast.Expression(tree.body.pop().value)
                         statements = compile(tree, "<cell>", "exec", dont_inherit=True)
@@ -384,14 +571,16 @@ class _Worker:
                             capture.display(value)
                     else:
                         exec(compile(tree, "<cell>", "exec", dont_inherit=True), self.namespace)
+                    self._flush_figures()
             finally:
                 self.active_run = None
         except BaseException as error:
             self.active_run = None
+            self._discard_figures()
             outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             capture.output(_error(error))
         else:
-            if self.delivered_interrupt == run:
+            if self.interrupted_run == run:
                 outcome = "interrupted"
         finally:
             stdout.buffer.finish()
