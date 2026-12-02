@@ -1,0 +1,258 @@
+import { strict as assert } from "node:assert";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+import * as vscode from "vscode";
+import { z } from "zod";
+import { cellIdentity, Cli, notebookMetadata } from "./cli";
+import type { NotebookMetadata } from "./cli";
+import { SessionFiles } from "./extension";
+
+const runs = z.object({
+  version: z.literal(1),
+  type: z.literal("runs"),
+  data: z.array(z.object({
+    id: z.string(),
+    cell: z.string().nullable(),
+    revision: z.number().int().positive().nullable(),
+    source: z.string(),
+    actor: z.string(),
+    outcome: z.string().nullable(),
+  })),
+});
+
+function required(name: string): string {
+  const value = process.env[name];
+  assert.ok(value, `Set ${name} for the extension host smoke test.`);
+  return value;
+}
+
+async function readRuns(executable: string, session: string) {
+  const { stdout } = await promisify(execFile)(executable, ["--session", session, "run", "list"]);
+  return runs.parse(JSON.parse(stdout)).data;
+}
+
+function cellOutput(cell: vscode.NotebookCell): string[] {
+  return cell.outputs.flatMap(({ items }) => items.map((item) => new TextDecoder().decode(item.data)));
+}
+
+async function runCell(cell: vscode.NotebookCell): Promise<void> {
+  await vscode.commands.executeCommand(
+    "notebook.cell.execute", { start: cell.index, end: cell.index + 1 }, cell.notebook.uri,
+  );
+}
+
+async function waitForSource(
+  document: vscode.NotebookDocument, cellId: string, source: string, action: () => Promise<void>,
+): Promise<void> {
+  let subscription: vscode.Disposable | undefined;
+  let timeout: NodeJS.Timeout | undefined;
+  const changed = new Promise<void>((resolve, reject) => {
+    subscription = vscode.workspace.onDidChangeNotebookDocument(({ notebook }) => {
+      if (notebook === document && notebook.getCells().some((cell) =>
+        cell.metadata.id === cellId && cell.document.getText() === source
+      )) {
+        resolve();
+      }
+    });
+    timeout = setTimeout(() => reject(new Error("Refresh did not reload the target notebook.")), 30000);
+  });
+  try {
+    await Promise.all([action(), changed]);
+  } finally {
+    subscription?.dispose();
+    clearTimeout(timeout);
+  }
+}
+
+export async function verifyRefreshOrdering(): Promise<void> {
+  const id = "a".repeat(32);
+  const path = "/refresh-test.tb";
+  const uri = vscode.Uri.file(path).with({
+    scheme: "turbobook",
+    path: "/refresh-test.turbobook-session",
+    query: createHash("sha256").update(id).digest("hex"),
+  });
+  const pending: Array<{ resolve: (metadata: NotebookMetadata) => void; reject: (error: Error) => void }> = [];
+  const files = new SessionFiles(() => ({
+    status: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  }));
+  const takeReply = () => {
+    const reply = pending.shift();
+    assert.ok(reply);
+    return reply;
+  };
+  const metadata = (revision: number): NotebookMetadata => ({
+    id,
+    path,
+    cells: [{ id: "cell", revision, source: String(revision), outputs: { count: 0 } }],
+  });
+  const revision = async () => notebookMetadata.parse(JSON.parse(
+    Buffer.from(await files.readFile(uri)).toString(),
+  )).cells[0]?.revision;
+  const changes: vscode.FileChangeEvent[] = [];
+  const subscription = files.onDidChangeFile((events) => changes.push(...events));
+
+  try {
+    const initial = files.readFile(uri);
+    takeReply().resolve(metadata(1));
+    await initial;
+
+    const earlier = files.refresh(uri);
+    const earlierReply = takeReply();
+    const later = files.refresh(uri);
+    const laterReply = takeReply();
+    earlierReply.resolve(metadata(2));
+    await earlier;
+    assert.equal(await revision(), 2);
+    laterReply.resolve(metadata(3));
+    await later;
+    assert.equal(await revision(), 3);
+
+    const delayed = files.refresh(uri);
+    const delayedReply = takeReply();
+    const newer = files.refresh(uri);
+    takeReply().resolve(metadata(5));
+    await newer;
+    delayedReply.resolve(metadata(4));
+    await delayed;
+    assert.equal(await revision(), 5);
+
+    const recoverable = files.refresh(uri);
+    const recoverableReply = takeReply();
+    const failed = files.refresh(uri);
+    takeReply().reject(new Error("Could not read current metadata."));
+    await assert.rejects(failed, /Could not read current metadata/);
+    assert.equal(await revision(), 5);
+    recoverableReply.resolve(metadata(6));
+    await recoverable;
+    assert.equal(await revision(), 6);
+
+    const closed = files.refresh(uri);
+    const closedReply = takeReply();
+    files.close(uri);
+    const reopened = files.readFile(uri);
+    takeReply().resolve(metadata(7));
+    await reopened;
+    closedReply.resolve(metadata(8));
+    await closed;
+    assert.equal(await revision(), 7);
+    assert.equal(changes.length, 4);
+    assert.ok(changes.every((event) => event.type === vscode.FileChangeType.Changed && event.uri === uri));
+  } finally {
+    subscription.dispose();
+    files.dispose();
+  }
+}
+
+export async function run(): Promise<void> {
+  await verifyRefreshOrdering();
+  const notebook = required("TURBOBOOK_TEST_NOTEBOOK");
+  const cellId = required("TURBOBOOK_TEST_CELL_ID");
+  const executable = required("TURBOBOOK_TEST_BINARY");
+  const proof = required("TURBOBOOK_TEST_PROOF");
+  const python = process.env.TURBOBOOK_TEST_PYTHON;
+  const savedCellId = process.env.TURBOBOOK_TEST_SAVED_CELL_ID;
+  const original = await readFile(notebook);
+  const session = await new Cli(executable).status({ notebook });
+  const before = await readRuns(executable, session.id);
+
+  await vscode.workspace.getConfiguration("turbobook").update(
+    "executable", executable, vscode.ConfigurationTarget.Global,
+  );
+  await vscode.commands.executeCommand("turbobook.openSession", notebook);
+  const editor = vscode.window.activeNotebookEditor;
+  assert.ok(editor);
+  assert.equal(editor.notebook.uri.scheme, "turbobook");
+  assert.match(editor.notebook.uri.query, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(editor.notebook.uri.toString(), new RegExp(session.id));
+  assert.equal(editor.notebook.notebookType, "turbobook-session");
+  assert.equal(vscode.workspace.fs.isWritableFileSystem(editor.notebook.uri.scheme), false);
+  if (savedCellId) {
+    const saved = editor.notebook.getCells().find((candidate) => candidate.metadata.id === savedCellId);
+    assert.ok(saved);
+    assert.deepEqual(cellOutput(saved), ["Saved preview from disk"]);
+  }
+  const cell = editor.notebook.getCells().find((candidate) => candidate.metadata.id === cellId);
+  assert.ok(cell);
+  assert.equal(cell.document.getText(), "x += 1\nx");
+  const identity = cellIdentity.parse(cell.metadata);
+  const selected = await vscode.commands.executeCommand("notebook.selectKernel", {
+    extension: "fntune.turbobook-session",
+    id: "live-session",
+  });
+  assert.equal(selected, true);
+  await runCell(cell);
+
+  const outputs = cellOutput(cell);
+  assert.deepEqual(outputs, ["42"]);
+  assert.equal(cell.executionSummary?.success, true);
+  assert.equal(editor.notebook.isDirty, false);
+
+  const after = await readRuns(executable, session.id);
+  const previousIds = new Set(before.map(({ id }) => id));
+  const added = after.filter(({ id }) => !previousIds.has(id));
+  assert.equal(added.length, 1);
+  const [record] = added;
+  assert.ok(record);
+  assert.equal(record.cell, cellId);
+  assert.equal(record.revision, identity.revision);
+  assert.equal(record.source, cell.document.getText());
+  assert.equal(record.actor, "vscode");
+  assert.equal(record.outcome, "succeeded");
+  assert.deepEqual(await readFile(notebook), original);
+  if (python) {
+    const command = (args: string[], input?: string) => execFileSync(executable, args, { input });
+    const updated = "x + 20";
+    const edit = (id: string) => command([
+      "--session", id, "cell", "edit", cellId, "--revision", "1", "--stdin",
+    ], updated);
+    edit(session.id);
+    await runCell(cell);
+    assert.deepEqual(await readRuns(executable, session.id), after);
+    assert.deepEqual(cellOutput(cell), ["42"]);
+    await waitForSource(editor.notebook, cellId, updated, async () => {
+      if (process.env.TURBOBOOK_TEST_INTERACTIVE_REFRESH === "1") {
+        const other = join(dirname(notebook), "other.tb");
+        command(["session", "start", other, "--python", python, "--metadata"]);
+        await vscode.commands.executeCommand("turbobook.openSession", other);
+        assert.notEqual(vscode.window.activeNotebookEditor?.notebook, editor.notebook);
+        await writeFile(proof + ".ready", "Click Refresh on the stale-cell notification.\n");
+      } else {
+        await vscode.commands.executeCommand("turbobook.refreshSession");
+      }
+    });
+    const fresh = editor.notebook.getCells().find((candidate) => candidate.metadata.id === cellId);
+    assert.ok(fresh);
+    assert.equal(fresh.document.getText(), updated);
+    assert.deepEqual(await readRuns(executable, session.id), after);
+    await vscode.window.showNotebookDocument(editor.notebook);
+    await runCell(fresh);
+    assert.deepEqual(cellOutput(fresh), ["62"]);
+
+    command(["--session", session.id, "session", "stop", "--force"]);
+    command(["session", "start", notebook, "--python", python, "--metadata"]);
+    const replacement = await new Cli(executable).status({ notebook });
+    assert.notEqual(replacement.id, session.id);
+    edit(replacement.id);
+    await runCell(fresh);
+    assert.deepEqual(await readRuns(executable, replacement.id), []);
+    await vscode.commands.executeCommand("turbobook.openSession", notebook);
+    assert.notEqual(vscode.window.activeNotebookEditor?.notebook.uri.toString(), editor.notebook.uri.toString());
+    assert.deepEqual(await readFile(notebook), original);
+  }
+  await writeFile(proof, JSON.stringify({
+    vscodeVersion: vscode.version,
+    notebook: editor.notebook.uri.toString(),
+    session: session.id,
+    readOnly: true,
+    diskUnchanged: true,
+    outputs,
+    run: record,
+    refreshOrdering: true,
+    ...(savedCellId ? { savedPreview: true } : {}),
+    ...(python ? { staleRunRejected: true, refreshed: true, restartIsolated: true } : {}),
+  }, null, 2) + "\n");
+}

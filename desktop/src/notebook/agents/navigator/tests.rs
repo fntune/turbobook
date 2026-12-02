@@ -1,0 +1,706 @@
+use super::*;
+use crate::{ShowProjectAgents, ToggleRightPane, preferences::AdapterConfig};
+use gpui_kit::{
+    KeyBinding, Modifiers, TestAppContext, VisualTestContext, WindowHandle,
+    base::test_support::{find, snapshots},
+    size,
+};
+use std::{cell::Cell as Counter, rc::Rc};
+
+fn thread(index: usize) -> AgentThread {
+    AgentThread {
+        id: format!("thread-{index}"),
+        title: format!("Thread {index}"),
+        title_custom: false,
+        agent: AdapterConfig {
+            executable: "/bin/false".into(),
+            arguments: Vec::new(),
+        },
+        turns: Vec::new(),
+        session: None,
+        updated: 0,
+    }
+}
+
+fn book(
+    width: f32,
+    name: &'static str,
+    project: Entity<Project>,
+    cx: &mut TestAppContext,
+) -> WindowHandle<Notebook> {
+    cx.open_window(size(px(width), px(620.)), move |window, cx| {
+        let path = project.read(cx).root.join(name);
+        let mut notebook = Notebook::unconnected(Some(path.clone()), cx);
+        let mut state = crate::notebook::tests::state(1, "x = 1");
+        state.path = Some(path);
+        let mut second = state.cells[0].clone();
+        second.id = "second".into();
+        state.cells.push(second);
+        notebook.receive(state, window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook.set_agent_project(Some(project), window, cx);
+        notebook.agents.bound_path = notebook.path.clone();
+        notebook.agents.binding_attempted = true;
+        notebook
+    })
+}
+
+fn init(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("cmd-shift-j", ShowProjectAgents, None),
+            KeyBinding::new("cmd-alt-b", ToggleRightPane, None),
+        ]);
+    });
+}
+
+#[gpui_kit::test]
+fn project_picker_builds_rows_for_the_viewport_and_exposes_selection(cx: &mut TestAppContext) {
+    init(cx);
+    let project = cx.update(|cx| {
+        cx.new(|_| Project::with_threads("/project".into(), (0..10_000).map(thread).collect()))
+    });
+    let window = book(1180., "wide.tb", project, cx);
+    cx.run_until_parked();
+    window
+        .update(cx, |notebook, _, _| {
+            assert!(!notebook.project_picker_open());
+            assert!(!notebook.shell.pane_open);
+            assert!(notebook.agents.navigator.catalog.rows.is_empty());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "cmd-shift-j");
+    window
+        .update(cx, |notebook, window, _| {
+            assert_eq!(notebook.agents.navigator.catalog.positions.len(), 10_000);
+            let rows = snapshots(window)
+                .into_iter()
+                .filter(|entry| entry.role() == Some(Role::ListBoxOption))
+                .count();
+            if option_env!("TURBOBOOK_BENCH_EAGER").is_none() {
+                assert!((8..30).contains(&rows), "row elements: {rows}");
+            }
+            let pane = find(window, &[], &"project-navigator".into()).unwrap();
+            assert_eq!(pane.bounds().size.width, px(200.));
+            let list = find(window, &[], &"project-agent-list-focus".into()).unwrap();
+            assert_eq!(list.role(), Some(Role::ListBox));
+            assert_eq!(list.label(), Some("Project agents"));
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(*window, "end enter");
+    window
+        .update(cx, |notebook, window, _| {
+            assert_eq!(notebook.active, "cell");
+            assert_eq!(
+                notebook.agents.selected,
+                Some(ThreadId("thread-9999".into()))
+            );
+            let selection = find(window, &[], &"project-agent-thread-thread-9999".into()).unwrap();
+            assert_eq!(selection.role(), Some(Role::ListBoxOption));
+            assert_eq!(selection.selected(), Some(true));
+            assert_eq!(selection.label(), Some("Thread 9999 · Project thread"));
+            assert_eq!(selection.description(), Some("History"));
+            assert!(selection.visible());
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(*window, "cmd-shift-j cmd-shift-j home");
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let point = visual.update(|window, _| {
+        find(window, &[], &"project-agent-thread-thread-0".into())
+            .unwrap()
+            .bounds()
+            .center()
+    });
+    visual.simulate_click(point, Modifiers::none());
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.agents.selected, Some(ThreadId("thread-0".into())));
+            assert_eq!(notebook.active, "cell");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestAppContext) {
+    init(cx);
+    let inline = ThreadId("thread-1".into());
+    let project =
+        cx.update(|cx| {
+            cx.new(|_| {
+                let mut cell_thread = thread(1);
+                cell_thread.turns.push(serde_json::from_value(serde_json::json!({
+                "id": "inline", "actor": "agent", "prompt": "Review this cell", "response": "",
+                "inline": true, "status": "Running", "links": [], "activity": [],
+                "context": { "notebook": "/project/other.tb", "cell": "second",
+                             "session": "test", "revision": 1, "attachments": [{
+                                 "uri": "file:///project/other.tb#cell=second&revision=1",
+                                 "title": "other.tb · Cell 2 · r1", "text": "x = 1"
+                             }] }
+            })).unwrap());
+                let mut project =
+                    Project::with_threads("/project".into(), vec![thread(0), cell_thread]);
+                let mut awaiting = LiveTurn::fixture("inline", "Review this cell");
+                awaiting.permissions.push(crate::agent_ui::Permission {
+                    id: "grant".into(),
+                    title: "Allow work?".into(),
+                    choices: vec![],
+                });
+                project.live.insert(inline.clone(), awaiting);
+                project
+            })
+        });
+    let narrow = book(850., "main.tb", project.clone(), cx);
+    let other = book(1180., "other.tb", project.clone(), cx);
+    cx.run_until_parked();
+    narrow
+        .update(cx, |notebook, _, _| {
+            assert!(!notebook.project_picker_open());
+            assert!(!notebook.shell.pane_open);
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(*narrow, "cmd-shift-j");
+    narrow
+        .update(cx, |notebook, window, _| {
+            assert!(notebook.project_picker_open());
+            assert!(
+                find(window, &[], &"project-agent-list-focus".into())
+                    .unwrap()
+                    .focused()
+                    .unwrap()
+            );
+            let target = find(window, &[], &"project-agent-thread-thread-1".into()).unwrap();
+            assert_eq!(target.description(), Some("Needs attention"));
+            assert_eq!(target.label(), Some("Review this cell · other.tb · Cell 2"));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*narrow, "escape");
+    narrow
+        .update(cx, |notebook, window, cx| {
+            assert!(!notebook.project_picker_open());
+            assert!(
+                notebook.fields["cell"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(*narrow, "cmd-shift-j down enter");
+    narrow
+        .update(cx, |notebook, window, _| {
+            assert_eq!(notebook.agents.selected, Some(inline.clone()));
+            assert_eq!(notebook.active, "cell");
+            assert!(notebook.shell.tab == PaneTab::Threads);
+            assert!(notebook.shell.pane_open);
+            assert!(!notebook.project_picker_open());
+            assert!(
+                notebook.agents.conversations[&inline]
+                    .focus
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+    other
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.agents.selected, None);
+            assert_eq!(notebook.active, "cell");
+        })
+        .unwrap();
+
+    let owner = other.window_id();
+    cx.update(|cx| {
+        project.update(cx, |_, cx| {
+            cx.emit(ProjectEvent::Created {
+                id: "thread-0".into(),
+                window: owner,
+            });
+        })
+    });
+    other
+        .update(cx, |notebook, window, cx| {
+            assert_eq!(notebook.agents.selected, Some(ThreadId("thread-0".into())));
+            assert!(
+                notebook
+                    .agents
+                    .thread_prompt
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            notebook.follow_link(
+                NotebookLink {
+                    notebook: notebook.path.clone().unwrap(),
+                    session: "test".into(),
+                    cell: Some("second".into()),
+                    revision: Some(1),
+                    edit: None,
+                    run: None,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(notebook.active, "second");
+            assert!(notebook.shell.tab == PaneTab::Threads);
+        })
+        .unwrap();
+    narrow
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.agents.selected, Some(inline));
+            assert_eq!(notebook.active, "cell");
+        })
+        .unwrap();
+
+    cx.simulate_window_resize(*other, size(px(960.), px(620.)));
+    cx.run_until_parked();
+    other
+        .update(cx, |notebook, _, _| {
+            assert!(!notebook.project_picker_open());
+            assert!(notebook.shell.pane_open);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*other, "cmd-shift-j");
+    other
+        .update(cx, |notebook, _, _| {
+            assert!(notebook.project_picker_open());
+        })
+        .unwrap();
+    cx.simulate_window_resize(*other, size(px(1180.), px(620.)));
+    cx.run_until_parked();
+    other
+        .update(cx, |notebook, _, _| {
+            assert!(notebook.project_picker_open());
+            assert!(notebook.agents.navigator.open);
+        })
+        .unwrap();
+    cx.simulate_window_resize(*other, size(px(850.), px(620.)));
+    cx.run_until_parked();
+    other
+        .update(cx, |notebook, _, _| {
+            assert!(notebook.project_picker_open());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*other, "escape");
+    other
+        .update(cx, |notebook, window, cx| {
+            assert!(!notebook.project_picker_open());
+            assert!(
+                notebook.fields["second"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn search_filters_threads_and_enter_opens_the_match(cx: &mut TestAppContext) {
+    init(cx);
+    let project = cx.update(|cx| {
+        cx.new(|_| {
+            let mut named = thread(1);
+            named.title = "Numerical results".into();
+            named.title_custom = true;
+            Project::with_threads("/project".into(), vec![thread(0), named, thread(2)])
+        })
+    });
+    let window = book(850., "book.tb", project, cx);
+    cx.simulate_keystrokes(*window, "cmd-shift-j");
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook
+                .agents
+                .navigator
+                .search
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+    cx.simulate_input(*window, "RESULTS");
+    cx.run_until_parked();
+    let target = ThreadId("thread-1".into());
+    window
+        .update(cx, |notebook, _, _| {
+            let positions = &notebook.agents.navigator.catalog.positions;
+            assert_eq!(positions.len(), 1);
+            assert!(positions.contains_key(&target));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "enter");
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.agents.selected.as_ref(), Some(&target));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn thread_text_updates_only_the_visible_agent_detail(cx: &mut TestAppContext) {
+    init(cx);
+    let visible = ThreadId("thread-0".into());
+    let hidden = ThreadId("thread-1".into());
+    let project = cx.update(|cx| {
+        cx.new(|_| {
+            let mut project = Project::with_threads("/project".into(), vec![thread(0), thread(1)]);
+            project.live.insert(
+                visible.clone(),
+                LiveTurn::fixture("visible", "Visible prompt"),
+            );
+            project
+                .live
+                .insert(hidden.clone(), LiveTurn::fixture("hidden", "Hidden prompt"));
+            project
+        })
+    });
+    let window = book(1180., "book.tb", project.clone(), cx);
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.select_agent(visible.clone(), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let notifications = Rc::new(Counter::new([0; 3]));
+    let _observers = window
+        .update(cx, |notebook, _, cx| {
+            let increment = |index| {
+                let notifications = notifications.clone();
+                move || {
+                    let mut counts = notifications.get();
+                    counts[index] += 1;
+                    notifications.set(counts);
+                }
+            };
+            let shell = increment(0);
+            let cells = increment(1);
+            let detail = increment(2);
+            let entity = cx.entity();
+            [
+                App::observe(cx, &entity, move |_, _| shell()),
+                App::observe(cx, notebook.content_view.as_ref().unwrap(), move |_, _| {
+                    cells()
+                }),
+                App::observe(cx, notebook.agents.detail.as_ref().unwrap(), move |_, _| {
+                    detail()
+                }),
+            ]
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let stream = |target: &ThreadId, cx: &TestAppContext| {
+        cx.update(|cx| {
+            project.update(cx, |project, cx| {
+                project
+                    .live
+                    .get_mut(target)
+                    .unwrap()
+                    .text
+                    .push_str("More text");
+                project.turn_changed(target, false, cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    stream(&visible, cx);
+    assert_eq!(notifications.get(), [0, 0, 1], "visible thread");
+    notifications.set([0; 3]);
+    stream(&hidden, cx);
+    assert_eq!(notifications.get(), [0, 0, 0], "hidden thread");
+}
+
+#[gpui_kit::test]
+fn choosing_a_different_thread_restores_source_focus_and_preserves_draft(cx: &mut TestAppContext) {
+    init(cx);
+    let project = cx.update(|cx| {
+        cx.new(|_| Project::with_threads("/project".into(), vec![thread(0), thread(1)]))
+    });
+    for width in [960., 1180.] {
+        let window = book(width, "book.tb", project.clone(), cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(*window, "l l");
+        let caret = window
+            .update(cx, |notebook, window, cx| {
+                let caret = notebook.fields["cell"].input.read(cx).cursor();
+                assert!(caret > 0);
+                notebook.select_agent(ThreadId("thread-0".into()), window, cx);
+                notebook.focus_thread_composer("thread-0", window, cx);
+                caret
+            })
+            .unwrap();
+        cx.simulate_input(*window, "draft");
+        let (draft, draft_caret) = window
+            .update(cx, |notebook, _, cx| {
+                let input = notebook.agents.thread_prompt.as_ref().unwrap().clone();
+                assert_eq!(input.read(cx).value().as_ref(), "draft");
+                let caret = input.read(cx).cursor();
+                (input, caret)
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes(*window, "cmd-shift-j down enter");
+        if width >= 1100. {
+            cx.simulate_keystrokes(*window, "cmd-shift-j");
+        }
+        window
+            .update(cx, |notebook, window, cx| {
+                assert_eq!(notebook.agents.selected, Some(ThreadId("thread-1".into())));
+                assert_eq!(notebook.active, "cell");
+                let input = notebook.fields["cell"].input.read(cx);
+                assert!(
+                    notebook
+                        .agents
+                        .thread_prompt
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+                assert_eq!(input.cursor(), caret);
+            })
+            .unwrap();
+
+        cx.simulate_keystrokes(*window, "cmd-shift-j up enter");
+        window
+            .update(cx, |notebook, window, cx| {
+                assert_eq!(notebook.agents.selected, Some(ThreadId("thread-0".into())));
+                assert_eq!(notebook.agents.thread_prompt.as_ref(), Some(&draft));
+                notebook.focus_thread_composer("thread-0", window, cx);
+            })
+            .unwrap();
+        if width >= 1100. {
+            cx.simulate_keystrokes(*window, "cmd-shift-j");
+        }
+        cx.simulate_keystrokes(*window, "cmd-shift-j escape");
+        window
+            .update(cx, |_, window, cx| {
+                let input = draft.read(cx);
+                assert_eq!(input.value().as_ref(), "draft");
+                assert_eq!(input.cursor(), draft_caret);
+                assert!(input.focus_handle(cx).is_focused(window));
+            })
+            .unwrap();
+    }
+}
+
+fn click(window: WindowHandle<Notebook>, id: &'static str, cx: &TestAppContext) {
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let point = visual.update(|w, _| find(w, &[], &id.into()).unwrap().bounds().center());
+    visual.simulate_click(point, Modifiers::none());
+}
+
+#[gpui_kit::test]
+fn panels_keep_the_source_width_when_overlaid_and_restore_the_editor(cx: &mut TestAppContext) {
+    init(cx);
+    let project = cx.update(|cx| cx.new(|_| Project::with_threads("/project".into(), vec![])));
+    for width in [850., 960., 1180.] {
+        let window = book(width, "panels.ipynb", project.clone(), cx);
+        cx.run_until_parked();
+        let page = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, w, _| {
+                    find(w, &[], &"notebook-page".into())
+                        .unwrap()
+                        .bounds()
+                        .size
+                        .width
+                })
+                .unwrap()
+        };
+        let full_width = page(cx);
+        cx.simulate_keystrokes(*window, "cmd-shift-j");
+        assert_eq!(
+            full_width - page(cx),
+            if width >= 1100. { px(WIDTH) } else { px(0.) }
+        );
+        cx.simulate_keystrokes(*window, "escape cmd-alt-b");
+        let right_width = window
+            .update(cx, |_, w, _| {
+                find(w, &[], &"right-panel".into())
+                    .unwrap()
+                    .bounds()
+                    .size
+                    .width
+            })
+            .unwrap();
+        assert_eq!(
+            full_width - page(cx),
+            if width >= 900. { right_width } else { px(0.) }
+        );
+        if width >= 1100. {
+            cx.simulate_keystrokes(*window, "cmd-shift-j");
+            assert_eq!(full_width - page(cx), right_width + px(WIDTH));
+            cx.simulate_keystrokes(*window, "escape");
+        }
+        cx.simulate_keystrokes(*window, if width < 900. { "escape" } else { "cmd-alt-b" });
+        assert_eq!(page(cx), full_width);
+        window
+            .update(cx, |n, w, cx| {
+                assert!(!n.project_picker_open());
+                assert!(!n.shell.pane_open);
+                assert!(
+                    n.fields["cell"]
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(w)
+                );
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn closed_panels_expose_permission_and_scratch_decisions(cx: &mut TestAppContext) {
+    use turbobook::protocol::{Pause, PauseReason};
+    init(cx);
+    let project =
+        cx.update(|cx| cx.new(|_| Project::with_threads("/project".into(), vec![thread(0)])));
+    let window = book(850., "attention.ipynb", project.clone(), cx);
+    cx.run_until_parked();
+    let target = ThreadId("thread-0".into());
+    cx.update(|cx| {
+        project.update(cx, |project, cx| {
+            let mut live = LiveTurn::fixture("turn", "Inspect the notebook");
+            live.permissions.push(crate::agent_ui::Permission {
+                id: "ask".into(),
+                title: "Read the file?".into(),
+                choices: vec![],
+            });
+            project.live.insert(target.clone(), live);
+            project.turn_changed(&target, true, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(window, "attention", cx);
+    window
+        .update(cx, |n, _, _| {
+            assert!(n.shell.pane_open);
+            assert!(n.shell.tab == PaneTab::Threads);
+            assert_eq!(n.agents.selected.as_ref(), Some(&target));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "escape");
+    window
+        .update(cx, |n, w, cx| {
+            assert!(!n.shell.pane_open);
+            assert!(
+                n.fields["cell"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+        })
+        .unwrap();
+    cx.update(|cx| {
+        project.update(cx, |p, cx| {
+            p.live.get_mut(&target).unwrap().permissions.clear();
+            p.turn_changed(&target, true, cx);
+        })
+    });
+    window
+        .update(cx, |n, _, cx| {
+            let run = turbobook::protocol::RunState {
+                outcome: Some(turbobook::protocol::Outcome::Failed),
+                ..crate::notebook::tests::scratch("scratch")
+            };
+            n.state.as_mut().unwrap().pause = Some(Pause {
+                id: "pause".into(),
+                run: run.id.clone(),
+                reason: PauseReason::RunFailed,
+                submitted_revision: None,
+                current_revision: None,
+            });
+            n.upsert_run(run, true);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    click(window, "attention", cx);
+    window
+        .update(cx, |n, w, _| {
+            assert!(n.shell.pane_open);
+            assert!(n.shell.tab == PaneTab::Activity);
+            assert_eq!(n.shell.selected_run.as_deref(), Some("scratch"));
+            assert!(find(w, &[], &"resume-activity".into()).is_some());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "escape");
+    window
+        .update(cx, |n, w, cx| {
+            assert!(!n.shell.pane_open);
+            assert!(
+                n.fields["cell"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(w)
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn attention_reveals_a_paused_cell_outside_the_viewport_without_changing_the_draft(
+    cx: &mut TestAppContext,
+) {
+    init(cx);
+    let project = cx.update(|cx| cx.new(|_| Project::with_threads("/project".into(), vec![])));
+    let window = book(850., "offscreen.ipynb", project, cx);
+    window
+        .update(cx, |n, w, cx| {
+            let mut state = n.state.clone().unwrap();
+            let source = state.cells[0].clone();
+            for index in 2..100 {
+                let mut cell = source.clone();
+                cell.id = format!("cell-{index}");
+                state.cells.push(cell);
+            }
+            let paused = "cell-99";
+            let run = turbobook::protocol::RunState {
+                cell: Some(paused.into()),
+                revision: Some(1),
+                started: false,
+                outcome: None,
+                ..crate::notebook::tests::scratch("queued")
+            };
+            state.pause = Some(turbobook::protocol::Pause {
+                id: "pause".into(),
+                run: run.id.clone(),
+                reason: turbobook::protocol::PauseReason::SourceChanged,
+                submitted_revision: Some(1),
+                current_revision: Some(2),
+            });
+            n.receive(state, w, cx);
+            n.upsert_run(run, true);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |n, _, _| assert!(!n.row_visible(99)))
+        .unwrap();
+    click(window, "attention", cx);
+    window
+        .update(cx, |n, w, _| {
+            assert!(!n.shell.pane_open);
+            assert_eq!(n.active, "cell");
+            assert!(n.row_visible(99));
+            assert!(find(w, &[], &"run-current".into()).unwrap().visible());
+        })
+        .unwrap();
+}

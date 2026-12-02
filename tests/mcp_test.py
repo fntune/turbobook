@@ -1,0 +1,246 @@
+"""Check live MCP commands, revision conflicts, and private edit history."""
+
+import fcntl
+import json
+import os
+import select
+import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from regression_test import kill_session
+from session_test import App, BINARY, cli
+from stream_test import call
+
+
+class Mcp:
+    def __init__(self, process: subprocess.Popen[str]) -> None:
+        self.process = process
+        self.sequence = 0
+
+    def request(self, method: str, **params: Any) -> dict[str, Any]:
+        self.sequence += 1
+        request = {"jsonrpc": "2.0", "id": self.sequence, "method": method, "params": params}
+        assert self.process.stdin and self.process.stdout
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+        assert select.select([self.process.stdout], [], [], 10)[0], method
+        result = json.loads(self.process.stdout.readline())
+        assert result["id"] == self.sequence
+        return result["result"]
+
+    def tool(self, name: str, *, rejects: str | None = None, **args: Any) -> dict[str, Any]:
+        result = self.request("tools/call", name=name, arguments=args)
+        if rejects:
+            assert result.get("isError") and rejects in result["content"][0]["text"], result
+            return {}
+        assert not result.get("isError"), result
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+        return result["structuredContent"]
+
+
+@contextmanager
+def mcp(app: App, scope: Path) -> Iterator[Mcp]:
+    command = [str(BINARY), "mcp", "--project", str(app.root), "--scope-file", str(scope)]
+    with subprocess.Popen(command, env=app.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True) as process:
+        client = Mcp(process)
+        result = client.request("initialize", protocolVersion="2025-06-18", capabilities={},
+                                clientInfo={"name": "notebook-test", "version": "1"})
+        assert result["protocolVersion"] == "2025-06-18"
+        try:
+            yield client
+        finally:
+            assert process.stdin
+            process.stdin.close()
+            process.wait(timeout=5)
+
+
+def activate(scope: Path, **fields: Any) -> None:
+    with scope.open("w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        json.dump({"actor": "agent:turn", "turn_id": "turn", **fields}, handle)
+
+
+@contextmanager
+def hold_turn(scope: Path) -> Iterator[None]:
+    lease = scope.with_name(f"{scope.name}.turn.lock")
+    with lease.open("a+b") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
+    first = str(cli.notebook)
+    second = str(cli.root / "other.tb")
+    first_session = cli.start()["id"]
+    cli.call("session", "start", second, "--python", sys.executable, attach=False)
+    scope = cli.root / "scope.json"
+    with hold_turn(scope), mcp(cli, scope) as client:
+        assert len(client.request("tools/list")["tools"]) == 8
+        client.tool("read_notebook", notebook=first, rejects="no active notebook tool scope")
+        activate(scope, notebook=first)
+        args = {"notebook": first, "source": "n = 8", "request_id": "add"}
+        change = client.tool("add_cell", **args)
+        assert change["session"] == first_session
+        assert client.tool("add_cell", **args) == change
+        client.tool("add_cell", **{**args, "source": "bad"}, rejects="different input")
+        cell = change["cell"]
+        assert len(client.tool("read_notebook", notebook=first)["cells"]) == 1
+        assert client.tool("read_notebook", notebook=second)["cells"] == []
+        other = client.tool("add_cell", notebook=second, source="n = 99", request_id="add")
+        assert change["edit"] != other["edit"]
+        assert change["cell"] != other["cell"]
+        assert change["session"] != other["session"]
+
+        run = client.tool("run_cell", notebook=first, cell=cell, revision=1, request_id="run")
+        cli.call("run", "wait", run["run"])
+        scratch = {"notebook": first, "source": "n * 2", "request_id": "scratch"}
+        execution = client.tool("run_scratch", **scratch)
+        cli.call("run", "wait", execution["run"])
+        assert client.tool("run_scratch", **scratch)["run"] == execution["run"]
+        detail = client.tool("get_run", notebook=first, run=execution["run"])
+        assert detail["detail"]["outcome"] == "succeeded"
+        assert detail["outputs"][0]["output"]["text"] == "16"
+        assert detail["detail"]["actor"]["id"] == "agent:turn"
+        client.tool("get_run", notebook=second, run=execution["run"], rejects="not found")
+
+        activate(scope, notebook=first, session=first_session, cell=cell, revision=1)
+        client.tool("add_cell", **args, rejects="inline scope")
+        client.tool("run_scratch", **scratch, rejects="inline scope")
+        client.tool("delete_cell", notebook=first, cell=cell, revision=1,
+                    request_id="delete", rejects="inline scope")
+        client.tool("edit_cell", notebook=second, cell=other["cell"], revision=1,
+                    source="x", request_id="wrong-notebook", rejects="another notebook")
+        first_inline_run = client.tool("run_cell", notebook=first, cell=cell, revision=1, request_id="inline-run-base")
+        cli.call("run", "wait", first_inline_run["run"])
+        edited = {"notebook": first, "cell": cell, "revision": 1, "source": "n = 9", "request_id": "edit"}
+        accepted = client.tool("edit_cell", **edited)
+        assert client.tool("edit_cell", **edited) == accepted
+        client.tool("edit_cell", **{**edited, "request_id": "another"}, rejects="conflict")
+        detail = client.tool("get_edit", notebook=first, edit=accepted["edit"])["detail"]
+        assert (detail["before"], detail["after"]) == ("n = 8", "n = 9")
+        assert detail["change"]["after_revision"] == 2
+        assert detail["change"]["before_revision"] == 1
+        assert detail["change"]["actor"]["id"] == "agent:turn"
+        own_run = client.tool("run_cell", notebook=first, cell=cell, revision=2, request_id="inline-run")
+        cli.call("run", "wait", own_run["run"])
+        activate(scope, notebook=first, session=first_session, cell=cell, revision=2)
+        cli.call("cell", "edit", cell, "--revision", "2", "--stdin", source="n = 11")
+        client.tool("run_cell", notebook=first, cell=cell, revision=3, request_id="foreign", rejects="this turn")
+        client.tool("run_cell", notebook=first, cell=cell, revision=2, request_id="stale", rejects="conflict")
+        scope.unlink()
+        client.tool("edit_cell", **edited, rejects="no active notebook tool scope")
+
+    receipts = scope.with_suffix(".json.turn.jsonl")
+    assert receipts.stat().st_mode & 0o777 == 0o600
+    links = [json.loads(line) for line in receipts.read_text().splitlines()]
+    assert {row["edit"] for row in links if "edit" in row} == {
+        change["edit"], other["edit"], accepted["edit"]
+    }
+    assert {row["run"] for row in links if "run" in row} == {run["run"], execution["run"], first_inline_run["run"], own_run["run"]}
+
+
+def test_history_survives_save_reopen_and_recovery(cli: App) -> None:
+    session = cli.start()["id"]
+    cell = cli.call("cell", "add", "--stdin", source="private-old-value")["id"]
+    cli.call("--actor", "external-editor", "cell", "edit", cell, "--revision", "1",
+             "--stdin", source="new-value")
+    cli.call("cell", "delete", cell, "--revision", "2")
+    refs = call(cli, session, "list_edits", before=None, cell=cell, limit=100)["data"]
+    assert [ref["kind"] for ref in refs] == ["delete", "edit", "add"]
+    assert len({ref["id"] for ref in refs}) == 3
+    assert call(cli, session, "list_edits", before=refs[1]["id"], cell=None, limit=1)["data"] == refs[2:]
+    kill_session(cli, session)
+    session = cli.start()["id"]
+    cli.call("recover", "restore")
+    assert call(cli, session, "list_edits", before=None, cell=cell, limit=100)["data"] == refs
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    assert "private-old-value" not in cli.notebook.read_text()
+    cli.call("session", "stop")
+    session = cli.start()["id"]
+    for reference, values in zip(refs, [("new-value", None), ("private-old-value", "new-value"),
+                                        (None, "private-old-value")], strict=True):
+        detail = call(cli, session, "get_edit", id=reference["id"])["data"]
+        assert detail["change"] == reference
+        assert (detail["before"], detail["after"]) == values
+    assert refs[1]["actor"] == {"kind": "cli", "id": "external-editor"}
+
+
+def test_committed_tool_identity_and_notebook_path_after_save_as(cli: App) -> None:
+    original = str(cli.notebook)
+    session = cli.start()["id"]
+    scope = cli.root / "scope"
+    activate(scope)
+    destination = cli.root / "renamed.tb"
+    with hold_turn(scope), mcp(cli, scope) as client:
+        args = {"notebook": original, "source": "x = 1", "request_id": "one"}
+        change = client.tool("add_cell", **args)
+        cli.call("save", "--revision", str(cli.status()["revision"]))
+        cli.call("save", "--revision", str(cli.status()["revision"]), "--path", str(destination))
+        stale = call(cli, session, "at_notebook", path=original, request={
+            "command": "apply_edit", "request_id": "wrong-path",
+            "operation": {"kind": "add", "source": "unexpected"},
+        })
+        assert stale["data"]["code"] == "conflict"
+        cli.call("--notebook", str(destination), "session", "stop", attach=False)
+        reopened = cli.call("session", "start", str(destination), "--python", sys.executable, attach=False)
+        repeated = client.tool("add_cell", **{**args, "notebook": str(destination)})
+        assert repeated["session"] == reopened["id"] != session
+        assert repeated["edit"] == change["edit"]
+        assert repeated["cell"] == change["cell"]
+        assert len(client.tool("read_notebook", notebook=str(destination))["cells"]) == 1
+        client.tool("add_cell", **{**args, "notebook": str(destination), "source": "y"}, rejects="different input")
+        cli.start()
+        assert client.tool("get_edit", notebook=original, edit=change["edit"])["detail"]["after"] == "x = 1"
+        outside = cli.root.parent / "outside.tb"
+        alias = cli.root / "alias.tb"
+        alias.symlink_to(outside.parent, target_is_directory=True)
+        client.tool("read_notebook", notebook=str(alias / outside.name), rejects="inside the project")
+
+
+def test_inline_scope_rejects_reused_revision_after_session_restart(cli: App) -> None:
+    notebook = str(cli.notebook)
+    first = cli.start()["id"]
+    cell = cli.call("cell", "add", "--stdin", source="x = 1")["id"]
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    cli.call("cell", "edit", cell, "--revision", "1", "--stdin", source="x = 2")
+    scope = cli.root / "scope"
+    activate(scope, notebook=notebook, session=first, cell=cell, revision=2)
+
+    kill_session(cli, first)
+    second = cli.start()["id"]
+    assert second != first
+    cli.call("recover", "discard")
+    replacement = cli.call("cell", "edit", cell, "--revision", "1", "--stdin", source="x = 3")
+    assert replacement["revision"] == 2
+
+    rejected = call(cli, second, "at_notebook", path=notebook, expected_session=first, request={
+        "command": "notebook_cells", "cell": cell,
+    })
+    assert rejected["type"] == "error"
+    assert rejected["data"]["code"] == "conflict"
+
+    args = {"notebook": notebook, "cell": cell, "revision": 2, "request_id": "same-revision"}
+    with hold_turn(scope), mcp(cli, scope) as client:
+        client.tool("edit_cell", **args, source="x = 4", rejects="earlier notebook session")
+        client.tool("run_cell", **args, rejects="earlier notebook session")
+        activate(scope, notebook=notebook, session=second, cell=cell, revision=2)
+        current = client.tool("read_notebook", notebook=notebook, cell=cell)["cells"][0]
+        assert current["source"] == "x = 3"
+        assert current["revision"] == 2
+
+
+def test_managed_scope_requires_a_live_turn_lease(cli: App) -> None:
+    cli.start()
+    scope = cli.root / "scope"
+    activate(scope)
+    with mcp(cli, scope) as client:
+        with hold_turn(scope):
+            assert client.tool("read_notebook", notebook=str(cli.notebook))["cells"] == []
+        assert scope.is_file()
+        client.tool("read_notebook", notebook=str(cli.notebook), rejects="turn is no longer active")

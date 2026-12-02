@@ -6,6 +6,8 @@ It is for you if you work in vim and the terminal and want notebook-style explor
 [![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+The [native Mac notebook and Rust terminal](docs/native-notebook.md) share a live Python session with the agent CLI, VS Code, and Zed. Build the Mac app with `./scripts/bundle-mac.sh`. The release and build instructions below apply to the Go terminal editor.
+
 ![turbobook with three Python cells run, their output shown under each cell, and the last cell open in vim normal mode](docs/hero.svg)
 
 *turbobook on [`examples/demo.tb`](examples/demo.tb) in a 100x22 terminal: all three cells have run in one kernel, so later cells use variables from earlier ones, and the last cell is open in vim normal mode after `3w`. Captured from a real session with tmux; re-render it with [`scripts/hero.sh`](scripts/hero.sh).*

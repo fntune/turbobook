@@ -1,0 +1,1216 @@
+use crate::{
+    CloseNotebook,
+    preferences::{AdapterConfig, EditingMode, Material, Preferences, WorkspaceOpacity},
+};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, Entity, Global, Hsla, IntoElement,
+    ParentElement as _, Render, Styled as _, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions,
+    base::Root,
+    component::{
+        ActiveTheme as _, Selectable as _, Sizable as _, Theme, TitleBar,
+        button::Button,
+        input::{Input, InputState},
+        slider::{Slider, SliderEvent, SliderState},
+    },
+    div, px, rgb, size, transparent_black,
+};
+use gpui_kit::{
+    InteractiveElement as _, StatefulInteractiveElement as _, prelude::FluentBuilder as _,
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PaneTab {
+    #[default]
+    Activity,
+    Threads,
+}
+
+#[derive(Default)]
+pub(crate) struct Shell {
+    pub pane_open: bool,
+    pub pane_focus: Option<gpui_kit::FocusHandle>,
+    pub pane_return_focus: Option<gpui_kit::FocusHandle>,
+    pub tab: PaneTab,
+    pub selected_run: Option<String>,
+}
+
+impl Shell {
+    pub fn navigator_pinned(window: &Window) -> bool {
+        window.viewport_size().width >= px(1100.)
+    }
+
+    pub fn pane_pinned(window: &Window) -> bool {
+        window.viewport_size().width >= px(900.)
+    }
+
+    pub fn pane_width(window: &Window) -> gpui_kit::Pixels {
+        if Self::navigator_pinned(window) {
+            px(320.)
+        } else {
+            (window.viewport_size().width * 0.34).clamp(px(255.), px(320.))
+        }
+    }
+}
+
+struct ReduceTransparency(bool);
+impl Global for ReduceTransparency {}
+
+fn reduced(cx: &App) -> bool {
+    cx.try_global::<ReduceTransparency>()
+        .is_some_and(|setting| setting.0)
+}
+
+pub(crate) fn init(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    observe_accessibility(cx);
+    Theme::sync_system_appearance(None, cx);
+    init_material(cx);
+}
+
+fn init_material(cx: &mut App) {
+    apply_theme(cx);
+    let mut previous = Material::current(cx);
+    cx.observe_global::<Preferences>(move |cx| {
+        let settings = Material::current(cx);
+        if settings != previous {
+            previous = settings;
+            apply_theme(cx);
+        }
+    })
+    .detach();
+    cx.observe_global::<ReduceTransparency>(apply_theme)
+        .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn observe_accessibility(cx: &mut App) {
+    use block2::RcBlock;
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+    use objc2_foundation::NSNotification;
+    use std::ptr::NonNull;
+
+    let workspace = NSWorkspace::sharedWorkspace();
+    cx.set_global(ReduceTransparency(
+        workspace.accessibilityDisplayShouldReduceTransparency(),
+    ));
+    let center = workspace.notificationCenter();
+    let (sender, receiver) = async_channel::bounded(1);
+    let block = RcBlock::new(move |_: NonNull<NSNotification>| {
+        let _ = sender.try_send(());
+    });
+    // SAFETY: the notification center copies the block. Its only capture is a thread-safe sender.
+    let observation = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    cx.spawn(async move |cx| {
+        while receiver.recv().await.is_ok() {
+            cx.update(|cx| {
+                let value = workspace.accessibilityDisplayShouldReduceTransparency();
+                if value == reduced(cx) {
+                    return;
+                }
+                cx.set_global(ReduceTransparency(value));
+            });
+        }
+        // SAFETY: this token came from this notification center.
+        unsafe { center.removeObserver((*observation).as_ref()) };
+    })
+    .detach();
+}
+
+/// Install the standard component host with a clear background above the AppKit material.
+pub(crate) fn open_window<V: Render>(
+    options: WindowOptions,
+    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+) -> anyhow::Result<AnyWindowHandle> {
+    let handle = cx.open_window(
+        WindowOptions {
+            window_background: native_background(cx),
+            ..options
+        },
+        |window, cx| {
+            window
+                .observe_window_appearance(|window, cx| {
+                    let dark = matches!(
+                        window.appearance(),
+                        gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+                    );
+                    if dark != cx.theme().is_dark() {
+                        Theme::sync_system_appearance(Some(window), cx);
+                        apply_theme(cx);
+                    }
+                })
+                .detach();
+            window
+                .observe_global::<ReduceTransparency>(cx, |window, cx| {
+                    window.set_background_appearance(native_background(cx));
+                })
+                .detach();
+            window
+                .observe_global::<Preferences>(cx, |window, _| window.refresh())
+                .detach();
+            let view = build(window, cx);
+            cx.new(|cx| Root::new(view, window, cx).bg(transparent_black()))
+        },
+    )?;
+    Ok(handle.into())
+}
+
+fn native_background(cx: &App) -> WindowBackgroundAppearance {
+    if reduced(cx) {
+        WindowBackgroundAppearance::Opaque
+    } else {
+        WindowBackgroundAppearance::Blurred
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Colors {
+    pub surface: Hsla,
+    pub frame: Hsla,
+    pub overlay: Hsla,
+    pub foreground: Hsla,
+    pub muted: Hsla,
+    pub panel: Hsla,
+    pub border: Hsla,
+    pub accent: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
+}
+
+impl Colors {
+    pub fn from(cx: &App) -> Self {
+        Self::material(Material::current(cx), cx)
+    }
+
+    fn material(material: Material, cx: &App) -> Self {
+        let dark = cx.theme().is_dark();
+        let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
+        let paper = color(0xf7f7f7, 0x171717);
+        let chrome = color(0xf0f0ef, 0x171717);
+        let reduce = reduced(cx);
+        let workspace = material == Material::Workspace && !reduce;
+        let tint = if workspace {
+            f32::from(
+                OpacityPreview::value(cx)
+                    .unwrap_or_else(|| WorkspaceOpacity::current(cx))
+                    .percent(),
+            ) / 100.
+        } else {
+            f32::from(WorkspaceOpacity::for_mode(dark).percent()) / 100.
+        };
+        Self {
+            surface: paper.opacity(if workspace { tint } else { 1. }),
+            frame: chrome.opacity(if reduce { 1. } else { tint }),
+            // Floating panes and dialogs cover other text in the same window.
+            overlay: color(0xf5f5f4, 0x28292b).opacity(if workspace { 0.96 } else { 1. }),
+            foreground: color(0x29292b, 0xe7e7e6),
+            muted: color(0x616165, 0xb0b0b5),
+            panel: if workspace {
+                color(0, 0xffffff).opacity(if dark { 0.07 } else { 0.06 })
+            } else {
+                color(0xebebea, 0x323335)
+            },
+            border: color(0xd6d6d5, 0x454547),
+            accent: color(0x305eb4, 0x9dbffc),
+            warning: color(0x974109, 0xf5ad7e),
+            danger: color(0x9b2828, 0xffa3a3),
+        }
+    }
+}
+
+struct OpacityPreview(Option<WorkspaceOpacity>);
+impl Global for OpacityPreview {}
+
+impl OpacityPreview {
+    fn value(cx: &App) -> Option<WorkspaceOpacity> {
+        cx.try_global::<Self>().and_then(|preview| preview.0)
+    }
+
+    fn set(value: Option<WorkspaceOpacity>, cx: &mut App) {
+        if Self::value(cx) != value {
+            cx.set_global(Self(value));
+            cx.refresh_windows();
+        }
+    }
+}
+
+impl WorkspaceOpacity {
+    fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .and_then(|prefs| prefs.workspace_opacity)
+            .unwrap_or_else(|| Self::for_mode(cx.theme().is_dark()))
+    }
+}
+
+impl Material {
+    fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .map_or_else(Self::default, |prefs| prefs.material)
+    }
+}
+
+// The editor and table paint their own backgrounds inside a workspace region.
+fn apply_theme(cx: &mut App) {
+    let colors = Colors::from(cx);
+    let nested = if !reduced(cx) && Material::current(cx) == Material::Workspace {
+        transparent_black()
+    } else {
+        colors.surface
+    };
+    Theme::update(cx, |theme| {
+        theme.background = colors.overlay;
+        theme.foreground = colors.foreground;
+        theme.muted_foreground = colors.muted;
+        theme.table = nested;
+        theme.table_even = colors.panel;
+        theme.table_head = colors.panel;
+        theme.table_foot = colors.panel;
+        theme.table_hover = colors.panel;
+        let editor = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
+        editor.editor_background = Some(nested);
+        // Wrapped source cannot scroll beneath the line numbers.
+        editor.editor_gutter_background = Some(nested);
+        editor.editor_active_line = Some(colors.panel);
+    });
+}
+
+pub(crate) fn open_settings(cx: &mut App) {
+    show_settings(None, cx);
+}
+
+pub(crate) fn open_agent_settings(cx: &mut App) {
+    show_settings(Some(SettingsPage::LocalAgent), cx);
+}
+
+fn show_settings(page: Option<SettingsPage>, cx: &mut App) {
+    for handle in cx.windows() {
+        if handle
+            .update(cx, |root, window, cx| {
+                let Some(root) = root.downcast::<Root>().ok() else {
+                    return false;
+                };
+                let Ok(settings) = root.read(cx).view().clone().downcast::<Settings>() else {
+                    return false;
+                };
+                if let Some(page) = page {
+                    settings.update(cx, |settings, cx| settings.select_page(page, cx));
+                }
+                window.activate_window();
+                true
+            })
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(500.), px(445.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(430.), px(380.))),
+        ..TitleBar::window_options()
+    };
+    if let Err(error) = open_window(options, cx, |window, cx| {
+        window.set_window_title("Turbobook Settings");
+        cx.new(|cx| Settings::new(page.unwrap_or(SettingsPage::Appearance), window, cx))
+    }) {
+        eprintln!("Turbobook settings: {error:#}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    Appearance,
+    Editor,
+    LocalAgent,
+}
+
+struct Settings {
+    focus: gpui_kit::FocusHandle,
+    page: SettingsPage,
+    opacity: Entity<SliderState>,
+    saved_opacity: WorkspaceOpacity,
+    opacity_pressed: bool,
+    executable: Entity<InputState>,
+    arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
+    advanced: bool,
+    notice: Option<String>,
+}
+
+impl Settings {
+    fn new(page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let prefs = Preferences::current(cx);
+        let saved_opacity = WorkspaceOpacity::current(cx);
+        let opacity =
+            cx.new(|_| SliderState::new().default_value(f32::from(saved_opacity.percent())));
+        cx.subscribe_in(&opacity, window, Self::change_opacity)
+            .detach();
+        cx.on_release(|_, cx| OpacityPreview::set(None, cx))
+            .detach();
+        let (path, args) = prefs.adapter.map_or_else(Default::default, |adapter| {
+            (
+                adapter.executable.to_string_lossy().into_owned(),
+                adapter.arguments,
+            )
+        });
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            focus,
+            page,
+            opacity,
+            saved_opacity,
+            opacity_pressed: false,
+            executable: cx.new(|cx| InputState::new(window, cx).default_value(path)),
+            arguments: args
+                .into_iter()
+                .map(|arg| Self::argument(arg, window, cx))
+                .collect(),
+            advanced: false,
+            notice: None,
+        }
+    }
+
+    fn argument(
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<gpui_kit::component::input::TextareaState> {
+        cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx).default_value(value))
+    }
+
+    fn set_material(&mut self, material: Material, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        if prefs.material == material {
+            return;
+        }
+        prefs.material = material;
+        self.notice = prefs
+            .save(cx)
+            .err()
+            .map(|e| format!("Could not save appearance. {e:#}"));
+        cx.notify();
+    }
+
+    fn set_editing_mode(&mut self, mode: EditingMode, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        if prefs.editing_mode == mode {
+            return;
+        }
+        prefs.editing_mode = mode;
+        self.notice = prefs.save(cx).err().map(|error| {
+            eprintln!("Could not save editing preferences: {error:#}");
+            "Could not save the editing preference.".into()
+        });
+        cx.notify();
+    }
+
+    fn choose_executable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Agent Executable".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(answer) = answer.await else { return };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match answer {
+                    Ok(Some(paths)) => {
+                        let Some(path) = paths.first() else { return };
+                        if let Some(path) = path.to_str() {
+                            this.executable.update(cx, |input, cx| {
+                                input.set_value(path.to_owned(), window, cx)
+                            });
+                            this.notice = None;
+                        } else {
+                            this.notice =
+                                Some("Choose an executable with a UTF-8 file name.".into());
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(error) => {
+                        this.notice = Some(crate::connection::explain(
+                            turbobook::feedback::Action::ChooseFile,
+                            &error,
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn adapter(&self, cx: &App) -> anyhow::Result<Option<AdapterConfig>> {
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|input| input.read(cx).value().to_string())
+            .collect();
+        AdapterConfig::from_fields(self.executable.read(cx).value().as_ref(), arguments)
+    }
+
+    fn save_adapter(&mut self, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        let result = self.adapter(cx).and_then(|adapter| {
+            prefs.adapter = adapter;
+            prefs.save(cx)
+        });
+        self.notice = Some(match result {
+            Ok(()) => "Local agent settings saved.".into(),
+            Err(e) => format!("Could not save local agent settings. {e:#}"),
+        });
+        cx.notify();
+    }
+
+    fn select_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.notice = None;
+            cx.notify();
+        }
+    }
+
+    fn tab(&self, page: SettingsPage, title: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new(title)
+            .label(title)
+            .small()
+            .selected(self.page == page)
+            .toggled(self.page == page)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_page(page, cx);
+            }))
+    }
+
+    fn local_agent(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let mut form = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("Coding agent program")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Input::new(&self.executable)
+                                .bg(colors.panel)
+                                .aria_label("Coding agent program"),
+                        ),
+                    )
+                    .child(
+                        Button::new("choose-agent")
+                            .small()
+                            .label("Choose…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_executable(window, cx)
+                            })),
+                    ),
+            )
+            .child(div().text_sm().text_color(colors.muted).child(
+                "Choose the coding agent that runs on this Mac and works with your notebook.",
+            ))
+            .child(
+                div().child(
+                    Button::new("advanced-agent-options")
+                        .small()
+                        .label(if self.advanced {
+                            "Hide advanced options"
+                        } else {
+                            "Show advanced options"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.advanced = !this.advanced;
+                            cx.notify();
+                        })),
+                ),
+            );
+        if self.advanced {
+            form = form.child("Launch arguments").child(
+                div()
+                    .text_sm()
+                    .text_color(colors.muted)
+                    .child("Use an agent that supports the Agent Client Protocol (ACP). Enter one launch argument per row. A blank row passes an empty argument."),
+            );
+            for (index, input) in self.arguments.iter().enumerate() {
+                form = form.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                gpui_kit::component::input::Textarea::new(input)
+                                    .bg(colors.panel)
+                                    .h(px(36.))
+                                    .aria_label(format!("Argument {}", index + 1)),
+                            ),
+                        )
+                        .child(
+                            Button::new(("remove-argument", index))
+                                .small()
+                                .label("Remove")
+                                .accessibility_label(format!("Remove argument {}", index + 1))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.arguments.remove(index);
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            form = form.child(
+                div().child(
+                    Button::new("add-argument")
+                        .small()
+                        .label("Add argument")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.arguments
+                                .push(Self::argument(String::new(), window, cx));
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        form.child(
+            div().mt_2().child(
+                Button::new("save-adapter")
+                    .small()
+                    .label("Save agent settings")
+                    .on_click(cx.listener(|this, _, _, cx| this.save_adapter(cx))),
+            ),
+        )
+    }
+    fn choice(
+        &self,
+        material: Material,
+        name: &'static str,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = Colors::material(material, cx);
+        let miniature = div()
+            .flex()
+            .flex_col()
+            .h(px(50.))
+            .w_full()
+            .border_1()
+            .rounded(px(5.))
+            .border_color(colors.border)
+            .overflow_hidden()
+            .child(
+                div()
+                    .h(px(12.))
+                    .w_full()
+                    .bg(colors.frame)
+                    .border_b_1()
+                    .border_color(colors.border),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .bg(colors.surface)
+                            .px_2()
+                            .py_1()
+                            .child(div().w(px(46.)).h(px(3.)).bg(colors.muted))
+                            .child(div().mt_1().w(px(32.)).h(px(3.)).bg(colors.muted)),
+                    )
+                    .child(
+                        div()
+                            .w(px(35.))
+                            .bg(colors.frame)
+                            .border_l_1()
+                            .border_color(colors.border),
+                    ),
+            );
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(miniature)
+            .child(
+                Button::new(name)
+                    .small()
+                    .label(name)
+                    .selected(selected)
+                    .toggled(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_material(material, cx))),
+            )
+    }
+
+    fn change_opacity(
+        &mut self,
+        slider: &Entity<SliderState>,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if reduced(cx) || Material::current(cx) != Material::Workspace {
+            return;
+        }
+        let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+        let opacity =
+            WorkspaceOpacity::try_from(value.end() as u8).expect("slider uses 0–100 percent");
+        if matches!(event, SliderEvent::Change(_)) && self.opacity_pressed {
+            OpacityPreview::set(Some(opacity), cx);
+            return;
+        }
+        if opacity != WorkspaceOpacity::current(cx) {
+            let mut prefs = Preferences::current(cx);
+            prefs.workspace_opacity = Some(opacity);
+            self.notice = prefs.save(cx).err().map(|error| {
+                let saved = f32::from(WorkspaceOpacity::current(cx).percent());
+                slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
+                format!("Could not save opacity. {error:#}")
+            });
+            cx.notify();
+        }
+        OpacityPreview::set(None, cx);
+    }
+
+    fn opacity_control(&self, cx: &mut Context<Self>) -> Div {
+        let disabled = reduced(cx);
+        let ring = cx.theme().ring;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mt_2()
+            .child(format!(
+                "Background opacity · {}%",
+                self.opacity.read(cx).value().end()
+            ))
+            .child(
+                div()
+                    // Disabling during a press must discard the track's pending drag.
+                    .id(("opacity-slider", usize::from(disabled)))
+                    .border_1()
+                    .border_color(transparent_black())
+                    .rounded(px(4.))
+                    .when(!disabled, |control| {
+                        control
+                            .tab_index(0)
+                            .capture_any_mouse_down(cx.listener(
+                                |settings, event: &gpui_kit::MouseDownEvent, _, _| {
+                                    if event.button == gpui_kit::MouseButton::Left {
+                                        settings.opacity_pressed = true;
+                                    }
+                                },
+                            ))
+                            .capture_any_mouse_up(cx.listener(
+                                |settings, event: &gpui_kit::MouseUpEvent, _, _| {
+                                    if event.button == gpui_kit::MouseButton::Left {
+                                        settings.opacity_pressed = false;
+                                    }
+                                },
+                            ))
+                            .on_mouse_up_out(
+                                gpui_kit::MouseButton::Left,
+                                cx.listener(|settings, _, _, _| {
+                                    settings.opacity_pressed = false;
+                                }),
+                            )
+                            .focus_visible(|style| style.border_color(ring))
+                            .on_key_down(cx.listener(
+                                |settings, event: &gpui_kit::KeyDownEvent, window, cx| {
+                                    if event.keystroke.modifiers.modified() {
+                                        return;
+                                    }
+                                    let direction = match event.keystroke.key.as_str() {
+                                        "left" | "down" => -1.,
+                                        "right" | "up" => 1.,
+                                        _ => return,
+                                    };
+                                    settings.opacity.update(cx, |slider, cx| {
+                                        slider.step_thumb(
+                                            false,
+                                            direction * slider.step_value(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                },
+                            ))
+                    })
+                    .child(
+                        Slider::new(&self.opacity)
+                            .accessibility_label("Background opacity")
+                            .disabled(disabled),
+                    ),
+            )
+    }
+
+    fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let current = EditingMode::current(cx);
+        let modes = [
+            (EditingMode::Vim, "Vim"),
+            (EditingMode::Standard, "Standard"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("Cell editing")
+            .child(modes.into_iter().fold(div().flex().gap_2(), |bar, (mode, title)| {
+                bar.child(Button::new(title).small().label(title)
+                    .selected(mode == current)
+                    .toggled(mode == current)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_editing_mode(mode, cx))))
+            }))
+            .child(div().text_sm().text_color(colors.muted).child(
+                "Vim uses Normal and Insert modes. Standard uses regular Mac editing keys. Use Shift–Return or Command–Return to run the selected cell in either mode.",
+            ))
+    }
+}
+
+impl Render for Settings {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let material = Material::current(cx);
+        let colors = Colors::from(cx);
+        let saved_opacity = WorkspaceOpacity::current(cx);
+        let cancel_preview = (self.opacity_pressed || OpacityPreview::value(cx).is_some())
+            && (reduced(cx)
+                || material != Material::Workspace
+                || self.page != SettingsPage::Appearance);
+        if cancel_preview {
+            self.opacity_pressed = false;
+            OpacityPreview::set(None, cx);
+        }
+        if cancel_preview || (self.saved_opacity != saved_opacity && !self.opacity_pressed) {
+            self.saved_opacity = saved_opacity;
+            let value = f32::from(saved_opacity.percent());
+            if self.opacity.read(cx).value().end() != value {
+                self.opacity
+                    .update(cx, |slider, cx| slider.set_value(value, window, cx));
+            }
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_color(colors.foreground)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &CloseNotebook, window, _| window.remove_window()))
+            .child(TitleBar::new().bg(colors.frame).child("Settings"))
+            .child(
+                div()
+                    .id("settings-content")
+                    .tab_group()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .bg(colors.surface)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
+                            .child(self.tab(SettingsPage::Editor, "Editor", cx))
+                            .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx)),
+                    )
+                    .child(match self.page {
+                        SettingsPage::Appearance => div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .mt_2()
+                            .child("Window translucency")
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(self.choice(
+                                        Material::Frame,
+                                        "Sidebar & toolbar only",
+                                        material == Material::Frame,
+                                        cx,
+                                    ))
+                                    .child(self.choice(
+                                        Material::Workspace,
+                                        "Entire window",
+                                        material == Material::Workspace,
+                                        cx,
+                                    )),
+                            )
+                            .children(
+                                (material == Material::Workspace).then(|| self.opacity_control(cx)),
+                            )
+                            .children(reduced(cx).then(|| {
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.muted)
+                                    .child("Reduce Transparency is on in macOS.")
+                            })),
+                        SettingsPage::Editor => self.editing(colors, cx).mt_2(),
+                        SettingsPage::LocalAgent => self.local_agent(colors, cx).mt_2(),
+                    })
+                    .children(self.notice.clone().map(|text| div().text_sm().child(text))),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::component::ThemeMode;
+
+    #[gpui_kit::test]
+    fn existing_agent_arguments_keep_each_boundary_in_settings(cx: &mut TestAppContext) {
+        let prefs: Preferences = serde_json::from_str(r#"{"material":"frame","adapter":{"executable":"/my programs/agent","arguments":["","  two words ","a\nb","--flag",""]}}"#).unwrap();
+        assert_eq!(prefs.editing_mode, EditingMode::Vim);
+        let original = prefs.adapter.clone();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(prefs);
+        });
+        let window = cx.open_window(size(px(500.), px(445.)), |window, cx| {
+            Settings::new(SettingsPage::Appearance, window, cx)
+        });
+        window
+            .update(cx, |settings, _, cx| {
+                assert!(!settings.advanced);
+                assert_eq!(settings.adapter(cx).unwrap(), original);
+                settings.arguments.clear();
+                assert_eq!(
+                    settings.adapter(cx).unwrap().unwrap().arguments,
+                    Vec::<String>::new()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_starts_closed_at_both_layout_widths(cx: &mut TestAppContext) {
+        for (width, expected) in [(899., false), (900., true)] {
+            let window = cx.open_window(size(px(width), px(600.)), |_, _| Empty);
+            window
+                .update(cx, |_, window, _| {
+                    let mut shell = Shell::default();
+                    assert!(!shell.pane_open);
+                    assert_eq!(Shell::pane_pinned(window), expected);
+                    shell.pane_open = true;
+                    assert!(shell.pane_open);
+                })
+                .unwrap();
+        }
+    }
+
+    struct Empty;
+    impl Render for Empty {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[test]
+    fn opacity_preferences_validate_percentages_and_keep_saved_material() {
+        let default: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(default.material, Material::Workspace);
+        assert_eq!(default.workspace_opacity, None);
+        let frame: Preferences = serde_json::from_str(r#"{"material":"frame"}"#).unwrap();
+        assert_eq!(frame.material, Material::Frame);
+        for value in ["-1", "101", "1.5"] {
+            assert!(
+                serde_json::from_str::<Preferences>(&format!(r#"{{"workspace_opacity":{value}}}"#))
+                    .is_err()
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn opacity_slider_updates_open_workspaces_and_survives_reduce_transparency(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::notebook::Notebook;
+        use gpui_kit::{
+            MouseButton, point,
+            test::{TestEventExt as _, TestWindowExt as _},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = br#"{"workspace_opacity":100}"#;
+        std::fs::write(&path, original).unwrap();
+        let (notebook, settings) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.), px(0.)),
+                    size(px(1200.), px(700.)),
+                ))),
+                ..Default::default()
+            };
+            let notebook = open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    let mut book = Notebook::unconnected(None, cx);
+                    book.shell.pane_open = true;
+                    book.show_project_picker(window, cx);
+                    book
+                })
+            })
+            .unwrap();
+            open_settings(cx);
+            let settings = cx
+                .windows()
+                .into_iter()
+                .find(|handle| *handle != notebook)
+                .unwrap();
+            (notebook, settings)
+        });
+        let paints = |cx: &mut TestAppContext, handle: AnyWindowHandle, points: &[(f32, f32)]| {
+            cx.update_window(handle, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let quads = window.painted_quads();
+                points
+                    .iter()
+                    .map(|&(x, y)| {
+                        let point = point(px(x), px(y)).scale(window.scale_factor());
+                        quads
+                            .iter()
+                            .filter(|quad| {
+                                quad.bounds.contains(&point)
+                                    && quad.content_mask.bounds.contains(&point)
+                            })
+                            .fold(0.0_f32, |alpha, quad| {
+                                let fill = quad.background.as_solid().unwrap();
+                                fill.a + (1. - fill.a) * alpha
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        // Clear space in the title bar, navigator, notebook and activity pane.
+        let regions = [(500., 18.), (100., 330.), (600., 330.), (1080., 330.)];
+        assert_eq!(paints(cx, notebook, &regions), [1.; 4]);
+        cx.update(|cx| {
+            let editor = &cx.theme().highlight_theme.style;
+            assert_eq!(editor.editor_background.unwrap().a, 0.);
+            assert_eq!(editor.editor_gutter_background.unwrap().a, 0.);
+            assert_eq!(cx.theme().tokens.table.a, 0.);
+        });
+        let track = cx
+            .update_window(settings, |_, window, cx| {
+                window.render_frame(cx);
+                let track = window.find("slider-bar-container").bounds();
+                window.pointer_move(track.center(), None, cx);
+                window.pointer_down(track.center(), MouseButton::Left, cx);
+                track
+            })
+            .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.50; 4]);
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "Pressing the track saved an unfinished gesture"
+        );
+        let end = point(track.left() + px(1.), track.center().y);
+        cx.update_window(settings, |_, window, cx| {
+            window.pointer_move(
+                track.center() + point(px(10.), px(0.)),
+                Some(MouseButton::Left),
+                cx,
+            );
+            window.pointer_move(end, Some(MouseButton::Left), cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "Dragging saved the preview before release"
+        );
+        cx.update_window(settings, |_, window, cx| {
+            window.pointer_up(end, MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        assert_eq!(paints(cx, settings, &[(250., 420.)]), [0.]);
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.workspace_opacity.unwrap().percent(), 0);
+        cx.update_window(settings, |_, window, cx| {
+            window.pointer_move(track.center(), None, cx);
+            window.pointer_down(track.center(), MouseButton::Left, cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.50; 4]);
+        cx.update(|cx| {
+            assert_eq!(cx.theme().tokens.table.a, 0.);
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_background
+                    .unwrap()
+                    .a,
+                0.
+            );
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_gutter_background
+                    .unwrap()
+                    .a,
+                0.
+            );
+            cx.set_global(ReduceTransparency(true));
+        });
+        assert_eq!(paints(cx, notebook, &regions), [1.; 4]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.pointer_up(track.center(), MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(native_background(cx), WindowBackgroundAppearance::Opaque);
+            assert_eq!(cx.theme().tokens.table.a, 1.);
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_background
+                    .unwrap()
+                    .a,
+                1.
+            );
+            assert_eq!(
+                cx.theme()
+                    .highlight_theme
+                    .style
+                    .editor_gutter_background
+                    .unwrap()
+                    .a,
+                1.
+            );
+            cx.set_global(ReduceTransparency(false));
+        });
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Sidebar & toolbar only", cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.90, 0.90, 1., 0.90]);
+        cx.update_window(settings, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("slider-bar-container").is_none());
+            window.click("Entire window", cx);
+        })
+        .unwrap();
+        assert_eq!(paints(cx, notebook, &regions), [0.; 4]);
+        cx.update(|cx| {
+            crate::preferences::load(path, cx).unwrap();
+            assert_eq!(Material::current(cx), Material::Workspace);
+            assert_eq!(WorkspaceOpacity::current(cx).percent(), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tab_reaches_opacity_and_arrow_keys_save_one_percent_steps(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_settings(cx);
+            cx.windows()[0]
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for name in [
+                "Appearance",
+                "Editor",
+                "Local Agent",
+                "Sidebar & toolbar only",
+                "Entire window",
+            ] {
+                window.press("tab", cx);
+                assert_eq!(window.find(name).focused(), Some(true), "{name}");
+            }
+            window.press("tab", cx);
+            window.press("left", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| WorkspaceOpacity::current(cx).percent()), 89);
+        cx.update_window(handle, |_, window, cx| {
+            window.press("up", cx);
+            window.press("right", cx);
+            window.press("down", cx);
+            window.press("shift-tab", cx);
+            assert_eq!(window.find("Entire window").focused(), Some(true));
+            window.press("left", cx);
+        })
+        .unwrap();
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.workspace_opacity.unwrap().percent(), 90);
+        cx.update(|cx| cx.set_global(ReduceTransparency(true)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("tab", cx);
+            assert_eq!(window.find("Appearance").focused(), Some(true));
+            window.press("left", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| WorkspaceOpacity::current(cx).percent()), 90);
+    }
+
+    #[gpui_kit::test]
+    fn system_theme_and_reduce_transparency_apply_to_both_materials(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                cx.set_global(ReduceTransparency(false));
+                let frame = Colors::material(Material::Frame, cx);
+                let workspace = Colors::material(Material::Workspace, cx);
+                assert_eq!(frame.surface.a, 1.);
+                assert!(frame.frame.a < 1.);
+                assert_eq!(
+                    workspace.surface.a,
+                    if mode == ThemeMode::Dark { 0.85 } else { 0.90 }
+                );
+                assert_eq!(frame.overlay.a, 1.);
+                assert!(workspace.overlay.a < 1.);
+                assert_eq!(
+                    frame.foreground.l > frame.surface.l,
+                    mode == ThemeMode::Dark
+                );
+
+                cx.set_global(ReduceTransparency(true));
+                for material in [Material::Frame, Material::Workspace] {
+                    let colors = Colors::material(material, cx);
+                    assert_eq!((colors.surface.a, colors.frame.a), (1., 1.));
+                }
+                assert_eq!(native_background(cx), WindowBackgroundAppearance::Opaque);
+            }
+        });
+    }
+}
