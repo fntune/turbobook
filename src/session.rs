@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::{BufReader, ErrorKind, Read},
     os::unix::net::{UnixListener, UnixStream},
@@ -23,6 +23,52 @@ use std::{
 };
 
 mod stream;
+
+const MAX_COMPLETED_RUNS: usize = 512;
+const MAX_COMPLETED_RUN_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REQUEST_KEYS: usize = 2048;
+
+struct BoundedMap<V> {
+    order: VecDeque<String>,
+    values: HashMap<String, V>,
+    limit: usize,
+}
+
+impl<V> BoundedMap<V> {
+    fn new(limit: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            values: HashMap::new(),
+            limit,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&V> {
+        self.values.get(key)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.values.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if !self.values.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.values.insert(key, value);
+        while self.values.len() > self.limit {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.values.remove(&oldest);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&str, &V) -> bool) {
+        self.values.retain(|key, value| keep(key, value));
+        self.order.retain(|key| self.values.contains_key(key));
+    }
+}
 
 type Response = std::result::Result<Reply, Fault>;
 
@@ -94,7 +140,7 @@ impl From<anyhow::Error> for Fault {
 enum Message {
     Request(Envelope, SyncSender<Reply>, Receiver<()>),
     Detach(String),
-    Worker(WorkerEvent),
+    Worker(u64, WorkerEvent),
     Subscribe {
         id: String,
         after: Option<Cursor>,
@@ -114,9 +160,10 @@ struct LegacyEvent {
 
 struct Session {
     config: Config,
+    python_verified: bool,
     notebook: Notebook,
     edits: History,
-    unchanged_edits: HashMap<String, (String, Reply)>,
+    unchanged_edits: BoundedMap<(String, Reply)>,
     revisions: HashMap<String, u64>,
     results: HashMap<String, u64>,
     cell_output_generations: HashMap<String, u64>,
@@ -126,15 +173,18 @@ struct Session {
     execution_count: usize,
     file_hash: Option<String>,
     worker: Option<Worker>,
-    worker_events: Sender<WorkerEvent>,
+    worker_generation: u64,
+    commands: Sender<Message>,
     active: Option<String>,
     runs: HashMap<String, Run>,
     run_actor_kinds: HashMap<String, ActorKind>,
+    run_started_at: HashMap<String, Instant>,
     order: Vec<String>,
     pending: VecDeque<String>,
     pause: Option<Pause>,
     approved_source: Option<String>,
-    requests: HashMap<String, (Request, String)>,
+    requests: BoundedMap<(Request, String)>,
+    batch_requests: BoundedMap<(Request, Vec<String>)>,
     kept: HashMap<String, String>,
     editors: HashMap<String, ActorKind>,
     was_attached: bool,
@@ -164,15 +214,7 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
             });
         }
     });
-    let (worker_events, events) = mpsc::channel();
-    thread::spawn(move || {
-        for event in events {
-            if sender.send(Message::Worker(event)).is_err() {
-                break;
-            }
-        }
-    });
-    let mut session = match Session::load(config, worker_events) {
+    let mut session = match Session::load(config, sender) {
         Ok(session) => session,
         Err(err) => {
             if let Ok(Message::Request(_, response, sent)) =
@@ -259,7 +301,7 @@ fn recovery_path(config: &Config, path: Option<&Path>) -> Result<PathBuf> {
 }
 
 impl Session {
-    fn load(config: Config, worker_events: Sender<WorkerEvent>) -> Result<Self> {
+    fn load(config: Config, commands: Sender<Message>) -> Result<Self> {
         let (notebook, file_hash) = read_at(config.path.as_deref())?;
         let revisions = notebook
             .cells
@@ -295,9 +337,10 @@ impl Session {
         }
         Ok(Self {
             config,
+            python_verified: false,
             notebook,
             edits: edits.into(),
-            unchanged_edits: HashMap::new(),
+            unchanged_edits: BoundedMap::new(MAX_REQUEST_KEYS),
             revisions,
             results: HashMap::new(),
             cell_output_generations: HashMap::new(),
@@ -307,15 +350,18 @@ impl Session {
             execution_count: 0,
             file_hash,
             worker: None,
-            worker_events,
+            worker_generation: 0,
+            commands,
             active: None,
             runs: HashMap::new(),
             run_actor_kinds: HashMap::new(),
+            run_started_at: HashMap::new(),
             order: vec![],
             pending: VecDeque::new(),
             pause: None,
             approved_source: None,
-            requests: HashMap::new(),
+            requests: BoundedMap::new(MAX_REQUEST_KEYS),
+            batch_requests: BoundedMap::new(MAX_REQUEST_KEYS),
             kept: HashMap::new(),
             editors: HashMap::new(),
             was_attached: false,
@@ -366,8 +412,8 @@ impl Session {
                     }
                     self.advance();
                 }
-                Ok(Message::Worker(event)) => {
-                    self.on_worker(event);
+                Ok(Message::Worker(generation, event)) => {
+                    self.on_worker(generation, event);
                     self.advance();
                 }
                 Ok(Message::Detach(actor)) => {
@@ -444,17 +490,24 @@ impl Session {
             if key.is_empty() || key.len() > 256 {
                 return Err(Fault::invalid("request ID must contain 1 to 256 bytes"));
             }
+            if self.batch_requests.contains_key(key) {
+                return Err(Fault::conflict(
+                    "request ID was already used with different input",
+                ));
+            }
             if let Some((previous, id)) = self.requests.get(key) {
                 if previous != &request {
                     return Err(Fault::conflict(
                         "request ID was already used with different input",
                     ));
                 }
-                return Ok(if metadata {
-                    self.run_reply(id)?
-                } else {
-                    Reply::Run(self.runs[id].clone())
-                });
+                if self.runs.contains_key(id) {
+                    return Ok(if metadata {
+                        self.run_reply(id)?
+                    } else {
+                        Reply::Run(self.runs[id].clone())
+                    });
+                }
             }
         }
 
@@ -467,6 +520,12 @@ impl Session {
                     | Request::Delete { .. }
                     | Request::Run { .. }
                     | Request::Eval { .. }
+                    | Request::RestartKernel { .. }
+                    | Request::ClearOutputs { .. }
+                    | Request::RunRange { .. }
+                    | Request::MoveCell { .. }
+                    | Request::DuplicateCell { .. }
+                    | Request::SetCellKind { .. }
                     | Request::Keep { .. }
                     | Request::Save { .. }
                     | Request::Draft { .. }
@@ -489,7 +548,17 @@ impl Session {
 
     fn submit_cell(&mut self, submission: CellSubmission, actor: &str) -> Response {
         let request = match submission {
-            CellSubmission::Add { source, index, run } => Request::Add { source, index, run },
+            CellSubmission::Add {
+                kind,
+                source,
+                index,
+                run,
+            } => Request::Add {
+                kind,
+                source,
+                index,
+                run,
+            },
             CellSubmission::Edit {
                 cell,
                 revision,
@@ -558,6 +627,12 @@ impl Session {
                         | Request::EvalMetadata { .. }
                         | Request::RunDetails { .. }
                         | Request::GetEdit { .. }
+                        | Request::RestartKernel { .. }
+                        | Request::ClearOutputs { .. }
+                        | Request::RunRange { .. }
+                        | Request::MoveCell { .. }
+                        | Request::DuplicateCell { .. }
+                        | Request::SetCellKind { .. }
                 ) {
                     return Err(Fault::invalid("unsupported notebook tool request"));
                 }
@@ -652,13 +727,6 @@ impl Session {
             Request::SubmitCell { submission } => self.submit_cell(submission, actor)?,
             Request::Ping => Reply::Ok,
             Request::Snapshot => Reply::Snapshot(self.snapshot()),
-            Request::SnapshotIfChanged { event } => {
-                if event == self.sequence {
-                    Reply::Ok
-                } else {
-                    Reply::Snapshot(self.snapshot())
-                }
-            }
             Request::GetCell { id } => {
                 let cell = self
                     .notebook
@@ -712,12 +780,6 @@ impl Session {
                 Reply::Runs(self.order.iter().map(|id| self.runs[id].clone()).collect())
             }
             Request::GetRun { id } => Reply::Run(self.get_run(&id)?.clone()),
-            Request::WaitState { id } => {
-                let run = self.get_run(&id)?.clone();
-                let pause = self.pause_for_run(&run);
-                Reply::WaitState { run, pause }
-            }
-            Request::WaitRunState { id } => self.run_reply(&id)?,
             Request::RunPreview { id } => self.run_preview(&id)?,
             Request::RunMetadata { .. } | Request::EvalMetadata { .. } => {
                 unreachable!("run metadata uses the same submission as a run")
@@ -744,7 +806,11 @@ impl Session {
                         .map(|entry| {
                             let mut event = entry.event.clone();
                             if let (Some(index), Some(run)) = (entry.output_index, &event.run) {
-                                event.output = Some(self.runs[run].outputs[index].clone());
+                                event.output = self
+                                    .runs
+                                    .get(run)
+                                    .and_then(|run| run.outputs.get(index))
+                                    .cloned();
                             }
                             event
                         })
@@ -781,12 +847,20 @@ impl Session {
                 self.detach(actor);
                 Reply::Ok
             }
-            Request::Add { source, index, run } => {
+            Request::Add {
+                kind,
+                source,
+                index,
+                run,
+            } => {
+                if kind == CellKind::Markdown && run.is_some() {
+                    return Err(Fault::invalid("markdown cells cannot be executed"));
+                }
                 let index = index.unwrap_or(self.notebook.cells.len());
                 if index > self.notebook.cells.len() {
                     return Err(Fault::invalid("cell position is out of range"));
                 }
-                let view = self.insert(source, index);
+                let view = self.insert_kind(kind, source, index);
                 if let Err(error) =
                     self.change(CellMutation::Add, actor, &view.id, index, None, edit_key)
                 {
@@ -807,6 +881,9 @@ impl Session {
                 run,
             } => {
                 let index = self.require_cell(&cell, revision)?;
+                if run.is_some() && self.notebook.cells[index].kind == CellKind::Markdown {
+                    return Err(Fault::invalid("markdown cells cannot be executed"));
+                }
                 if self.notebook.cells[index].source != source {
                     let previous =
                         std::mem::replace(&mut self.notebook.cells[index].source, source);
@@ -855,10 +932,33 @@ impl Session {
             }
             Request::Run { cell, revision, .. } => {
                 let index = self.require_cell(&cell, revision)?;
+                if self.notebook.cells[index].kind == CellKind::Markdown {
+                    return Err(Fault::invalid("markdown cells cannot be executed"));
+                }
                 let source = self.notebook.cells[index].source.clone();
                 Reply::Run(self.enqueue(Some(cell), Some(revision), source, actor))
             }
             Request::Eval { source, .. } => Reply::Run(self.enqueue(None, None, source, actor)),
+            Request::RestartKernel { python } => self.restart_kernel(python, actor)?,
+            Request::ClearOutputs { cell } => self.clear_outputs(cell, actor)?,
+            Request::RunRange {
+                scope,
+                cell,
+                request_id,
+            } => self.run_range(scope, cell, request_id, actor)?,
+            Request::MoveCell {
+                cell,
+                revision,
+                target,
+            } => self.move_cell(cell, revision, target, actor)?,
+            Request::DuplicateCell { cell, revision } => {
+                self.duplicate_cell(&cell, revision, actor, edit_key)?
+            }
+            Request::SetCellKind {
+                cell,
+                revision,
+                kind,
+            } => self.set_cell_kind(cell, revision, kind, actor)?,
             Request::Keep { id } => {
                 if let Some(cell) = self.kept.get(&id) {
                     let cell = self
@@ -934,7 +1034,11 @@ impl Session {
                 self.resolve(&pause, choice, revision, actor)?;
                 Reply::Ok
             }
-            Request::Save { revision, path } => self.save(revision, path.as_deref(), actor)?,
+            Request::Save {
+                revision,
+                path,
+                overwrite,
+            } => self.save(revision, path.as_deref(), overwrite, actor)?,
             Request::Draft { draft } => {
                 if !self.editors.contains_key(actor) {
                     return Err(Fault::invalid("editor attachment required"));
@@ -1005,8 +1109,9 @@ impl Session {
             };
         }
         let (request, deleted) = match operation {
-            EditOperation::Add { source } => (
+            EditOperation::Add { kind, source } => (
                 Request::Add {
+                    kind,
                     source,
                     index: None,
                     run: None,
@@ -1102,11 +1207,312 @@ impl Session {
     }
 
     fn insert(&mut self, source: String, index: usize) -> Cell {
-        let cell = StoredCell::new(source);
+        self.insert_kind(CellKind::Code, source, index)
+    }
+
+    fn insert_kind(&mut self, kind: CellKind, source: String, index: usize) -> Cell {
+        let cell = StoredCell::new_with_kind(kind, source);
         self.revisions.insert(cell.id.clone(), 1);
         let view = self.cell_view(&cell);
         self.notebook.cells.insert(index, cell);
         view
+    }
+
+    fn persist_config(&self) -> Result<()> {
+        let path = self.config.root.join(format!("{}.server", self.config.id));
+        storage::write_json(&path, &self.config)
+    }
+
+    fn restart_kernel(&mut self, python: Option<PathBuf>, actor: &str) -> Response {
+        if let Some(path) = python {
+            let resolved = client::resolve_python(Some(&path), &self.config.cwd)?;
+            self.config.explicit_python = Some(resolved.clone());
+            self.config.python = resolved;
+            self.python_verified = true;
+            self.persist_config()?;
+        }
+        self.worker_generation += 1;
+        drop(self.worker.take());
+        if let Some(active) = self.active.clone() {
+            self.finish_run(&active, Outcome::Interrupted, PauseReason::RunFailed, false);
+        }
+        while let Some(pending_id) = self.pending.pop_front() {
+            if let Some(run) = self.runs.get_mut(&pending_id) {
+                run.outcome = Some(Outcome::Canceled);
+            }
+            self.emit("run_canceled", Some(&pending_id), Some(actor), None);
+        }
+        self.pause = None;
+        self.approved_source = None;
+        self.execution_count = 0;
+        self.results.clear();
+        self.prune_runs(None);
+        self.emit("kernel_restarted", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::Ok)
+    }
+
+    fn clear_outputs(&mut self, cell: Option<String>, actor: &str) -> Response {
+        if let Some(id) = cell {
+            let index = self
+                .notebook
+                .cells
+                .iter()
+                .position(|cell| cell.id == id)
+                .ok_or_else(|| Fault::missing("cell not found"))?;
+            let old_outputs = self.notebook.cells[index].outputs.clone();
+            let old_meta = self.notebook.cells[index].meta.clone();
+            self.notebook.cells[index].clear_result();
+            self.revision += 1;
+            if let Err(error) = self.persist(Entry::ClearOutputs {
+                cell: Some(id.clone()),
+            }) {
+                self.notebook.cells[index].outputs = old_outputs;
+                self.notebook.cells[index].meta = old_meta;
+                self.revision -= 1;
+                return Err(error.into());
+            }
+            self.results.remove(&id);
+            self.cell_output_generations.insert(id, self.sequence + 1);
+            let change = self.cell_upsert(index);
+            self.record_event(
+                "outputs_cleared",
+                None,
+                Some(self.actor(actor)),
+                None,
+                Some(change),
+                None,
+            );
+            return Ok(Reply::Ok);
+        }
+        let backup: Vec<_> = self
+            .notebook
+            .cells
+            .iter()
+            .map(|cell| (cell.outputs.clone(), cell.meta.clone()))
+            .collect();
+        for cell in &mut self.notebook.cells {
+            cell.clear_result();
+        }
+        self.revision += 1;
+        if let Err(error) = self.persist(Entry::ClearOutputs { cell: None }) {
+            for (cell, (outputs, meta)) in self.notebook.cells.iter_mut().zip(backup) {
+                cell.outputs = outputs;
+                cell.meta = meta;
+            }
+            self.revision -= 1;
+            return Err(error.into());
+        }
+        self.results.clear();
+        self.loaded_output_generation = self.sequence + 1;
+        self.cell_output_generations.clear();
+        self.emit("outputs_cleared", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::Ok)
+    }
+
+    fn run_range(
+        &mut self,
+        scope: RunScope,
+        cell: Option<String>,
+        request_id: String,
+        actor: &str,
+    ) -> Response {
+        if request_id.is_empty() || request_id.len() > 256 {
+            return Err(Fault::invalid("request ID must contain 1 to 256 bytes"));
+        }
+        let original = Request::RunRange {
+            scope,
+            cell: cell.clone(),
+            request_id: request_id.clone(),
+        };
+        if self.requests.contains_key(&request_id) {
+            return Err(Fault::conflict(
+                "request ID was already used with different input",
+            ));
+        }
+        if let Some((previous, ids)) = self.batch_requests.get(&request_id) {
+            if previous != &original {
+                return Err(Fault::conflict(
+                    "request ID was already used with different input",
+                ));
+            }
+            if ids.iter().all(|id| self.runs.contains_key(id)) {
+                return Ok(Reply::Runs(
+                    ids.iter().map(|id| self.runs[id].clone()).collect(),
+                ));
+            }
+        }
+        let range = match scope {
+            RunScope::All => {
+                if cell.is_some() {
+                    return Err(Fault::invalid("run_all does not accept a cell ID"));
+                }
+                0..self.notebook.cells.len()
+            }
+            RunScope::Above => {
+                let id = cell
+                    .as_deref()
+                    .ok_or_else(|| Fault::invalid("run_above requires a cell ID"))?;
+                let pos = self
+                    .notebook
+                    .cells
+                    .iter()
+                    .position(|cell| cell.id == id)
+                    .ok_or_else(|| Fault::missing("cell not found"))?;
+                0..pos
+            }
+            RunScope::Below => {
+                let id = cell
+                    .as_deref()
+                    .ok_or_else(|| Fault::invalid("run_below requires a cell ID"))?;
+                let pos = self
+                    .notebook
+                    .cells
+                    .iter()
+                    .position(|cell| cell.id == id)
+                    .ok_or_else(|| Fault::missing("cell not found"))?;
+                pos..self.notebook.cells.len()
+            }
+        };
+        let targets: Vec<_> = self.notebook.cells[range]
+            .iter()
+            .filter(|cell| cell.kind == CellKind::Code)
+            .map(|cell| {
+                (
+                    cell.id.clone(),
+                    self.revisions[&cell.id],
+                    cell.source.clone(),
+                )
+            })
+            .collect();
+        let mut queued = Vec::with_capacity(targets.len());
+        let mut ids = Vec::with_capacity(targets.len());
+        for (id, revision, source) in targets {
+            let run = self.enqueue(Some(id), Some(revision), source, actor);
+            ids.push(run.id.clone());
+            queued.push(run);
+        }
+        self.batch_requests.insert(request_id, (original, ids));
+        Ok(Reply::Runs(queued))
+    }
+
+    fn move_cell(
+        &mut self,
+        cell: String,
+        revision: u64,
+        target: MoveTarget,
+        actor: &str,
+    ) -> Response {
+        let pos = self.require_cell(&cell, revision)?;
+        let len = self.notebook.cells.len();
+        let dest = match target {
+            MoveTarget::Up => pos.saturating_sub(1),
+            MoveTarget::Down => (pos + 1).min(len - 1),
+            MoveTarget::Index { index } => {
+                if index >= len {
+                    return Err(Fault::invalid("cell position is out of range"));
+                }
+                index
+            }
+        };
+        if dest == pos {
+            return Ok(Reply::Ok);
+        }
+        let moved = self.notebook.cells.remove(pos);
+        self.notebook.cells.insert(dest, moved);
+        self.revision += 1;
+        if let Err(error) = self.persist(Entry::Move {
+            id: cell.clone(),
+            index: dest,
+        }) {
+            let reverted = self.notebook.cells.remove(dest);
+            self.notebook.cells.insert(pos, reverted);
+            self.revision -= 1;
+            return Err(error.into());
+        }
+        self.record_event(
+            "cell_moved",
+            None,
+            Some(self.actor(actor)),
+            None,
+            Some(CellChange::Move {
+                id: cell,
+                index: dest,
+            }),
+            None,
+        );
+        Ok(Reply::Ok)
+    }
+
+    fn duplicate_cell(
+        &mut self,
+        cell: &str,
+        revision: u64,
+        actor: &str,
+        edit_key: Option<RequestKey>,
+    ) -> Response {
+        let pos = self.require_cell(cell, revision)?;
+        let kind = self.notebook.cells[pos].kind;
+        let source = self.notebook.cells[pos].source.clone();
+        let index = pos + 1;
+        let view = self.insert_kind(kind, source, index);
+        if let Err(error) = self.change(CellMutation::Add, actor, &view.id, index, None, edit_key) {
+            self.notebook.cells.remove(index);
+            self.revisions.remove(&view.id);
+            return Err(error.into());
+        }
+        Ok(Reply::Cell(view))
+    }
+
+    fn set_cell_kind(
+        &mut self,
+        cell: String,
+        revision: u64,
+        kind: CellKind,
+        actor: &str,
+    ) -> Response {
+        let index = self.require_cell(&cell, revision)?;
+        if self.notebook.cells[index].kind == kind {
+            return Ok(Reply::Cell(self.cell_view(&self.notebook.cells[index])));
+        }
+        let old_kind = self.notebook.cells[index].kind;
+        let old_outputs = self.notebook.cells[index].outputs.clone();
+        let old_meta = self.notebook.cells[index].meta.clone();
+        let next_revision = revision + 1;
+        self.notebook.cells[index].kind = kind;
+        if kind == CellKind::Markdown {
+            self.notebook.cells[index].clear_result();
+        }
+        self.notebook.cells[index].set_source_revision(next_revision);
+        self.revisions.insert(cell.clone(), next_revision);
+        self.revision += 1;
+        if let Err(error) = self.persist(Entry::SetKind {
+            id: cell.clone(),
+            kind,
+            revision: next_revision,
+        }) {
+            self.notebook.cells[index].kind = old_kind;
+            self.notebook.cells[index].outputs = old_outputs;
+            self.notebook.cells[index].meta = old_meta;
+            self.revisions.insert(cell, revision);
+            self.revision -= 1;
+            return Err(error.into());
+        }
+        if kind == CellKind::Markdown {
+            self.results.remove(&cell);
+            self.cell_output_generations.insert(cell, self.sequence + 1);
+        }
+        let change = self.cell_upsert(index);
+        self.record_event(
+            "cell_kind_changed",
+            None,
+            Some(self.actor(actor)),
+            None,
+            Some(change),
+            None,
+        );
+        Ok(Reply::Cell(self.cell_view(&self.notebook.cells[index])))
     }
 
     fn cell_view(&self, cell: &StoredCell) -> Cell {
@@ -1175,6 +1581,7 @@ impl Session {
             started: false,
             outcome: None,
             outputs: vec![],
+            duration_ms: None,
         };
         self.runs.insert(id.clone(), run.clone());
         self.run_actor_kinds
@@ -1207,6 +1614,7 @@ impl Session {
             self.pause = None;
         }
         self.emit("run_canceled", Some(id), Some(actor), None);
+        self.prune_runs(Some(id));
         Ok(())
     }
 
@@ -1258,6 +1666,9 @@ impl Session {
                     .iter()
                     .find(|cell| cell.id == id)
                     .expect("revision has cell");
+                if cell.kind == CellKind::Markdown {
+                    return Err(Fault::invalid("markdown cells cannot be executed"));
+                }
                 run.source = cell.source.clone();
                 run.revision = current;
             }
@@ -1304,6 +1715,7 @@ impl Session {
             Ok(()) => {
                 self.runs.get_mut(&id).expect("active run").started = true;
                 self.execution_count += 1;
+                self.run_started_at.insert(id.clone(), Instant::now());
                 self.emit("run_started", Some(&id), None, None);
             }
             Err(error) => {
@@ -1314,12 +1726,26 @@ impl Session {
     }
 
     fn start_run(&mut self, id: &str) -> Result<()> {
+        if !self.python_verified {
+            let resolved =
+                client::resolve_python(self.config.explicit_python.as_deref(), &self.config.cwd)?;
+            self.config.python = resolved;
+            self.python_verified = true;
+            let _ = self.persist_config();
+        }
         if self.worker.is_none() {
-            self.worker = Some(Worker::start(
-                &self.config.python,
-                &self.config.cwd,
-                self.worker_events.clone(),
-            )?);
+            self.worker_generation += 1;
+            let generation = self.worker_generation;
+            let (tx, rx) = mpsc::channel();
+            let commands = self.commands.clone();
+            thread::spawn(move || {
+                for event in rx {
+                    if commands.send(Message::Worker(generation, event)).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.worker = Some(Worker::start(&self.config.python, &self.config.cwd, tx)?);
         }
         let source = &self.runs[id].source;
         self.worker
@@ -1328,7 +1754,10 @@ impl Session {
             .execute(id, source)
     }
 
-    fn on_worker(&mut self, event: WorkerEvent) {
+    fn on_worker(&mut self, generation: u64, event: WorkerEvent) {
+        if generation != self.worker_generation || self.worker.is_none() {
+            return;
+        }
         match event {
             WorkerEvent::Output { run, output } if self.active.as_deref() == Some(&run) => {
                 self.add_output(&run, output)
@@ -1369,19 +1798,35 @@ impl Session {
     }
 
     fn finish(&mut self, id: &str, outcome: Outcome, reason: PauseReason) {
+        self.finish_run(id, outcome, reason, true);
+    }
+
+    fn finish_run(&mut self, id: &str, outcome: Outcome, reason: PauseReason, allow_pause: bool) {
+        let duration_ms = self
+            .run_started_at
+            .remove(id)
+            .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         let run = self.runs.get_mut(id).expect("active run");
         run.outcome = Some(outcome);
+        run.duration_ms = duration_ms;
         self.active = None;
         let updated_cell = self
             .notebook
             .cells
             .iter_mut()
             .enumerate()
-            .find(|(_, cell)| Some(&cell.id) == run.cell.as_ref());
+            .find(|(_, cell)| Some(&cell.id) == run.cell.as_ref() && cell.kind == CellKind::Code);
         let cell_index = updated_cell.map(|(index, cell)| {
             cell.outputs.clone_from(&run.outputs);
-            cell.meta
-                .insert("exec_count".into(), Value::from(self.execution_count));
+            cell.meta.insert(
+                "exec_count".into(),
+                Value::from(self.execution_count as u64),
+            );
+            if let Some(ms) = duration_ms {
+                cell.meta.insert("exec_ms".into(), Value::from(ms));
+            } else {
+                cell.meta.remove("exec_ms");
+            }
             if let Some(revision) = run.revision {
                 cell.record_result(
                     revision,
@@ -1412,9 +1857,10 @@ impl Session {
             self.checkpoint_required = true;
             self.add_output(id, error_output(&format!("recovery: {error:#}")));
         }
-        let cell = cell_index.map(|index| self.cell_upsert(index));
-        self.record_event("run_finished", Some(id), None, None, cell, None);
-        if outcome != Outcome::Succeeded {
+        let should_pause =
+            allow_pause && (matches!(reason, PauseReason::WorkerLost) || !self.pending.is_empty());
+        let will_pause = outcome != Outcome::Succeeded && should_pause;
+        if will_pause {
             self.pause = Some(Pause {
                 id: new_id(),
                 run: id.into(),
@@ -1422,11 +1868,78 @@ impl Session {
                 submitted_revision: None,
                 current_revision: None,
             });
+        }
+        let cell = cell_index.map(|index| self.cell_upsert(index));
+        self.record_event("run_finished", Some(id), None, None, cell, None);
+        if will_pause {
             self.emit("queue_paused", Some(id), None, None);
         }
+        self.prune_runs(Some(id));
     }
 
-    fn save(&mut self, revision: u64, path: Option<&Path>, actor: &str) -> Response {
+    fn prune_runs(&mut self, keep: Option<&str>) {
+        self.prune_runs_with(MAX_COMPLETED_RUNS, MAX_COMPLETED_RUN_BYTES, keep);
+    }
+
+    fn prune_runs_with(&mut self, max_runs: usize, max_bytes: usize, keep: Option<&str>) {
+        let mut completed_count = 0usize;
+        let mut completed_bytes = 0usize;
+        for id in &self.order {
+            if let Some(run) = self.runs.get(id)
+                && run.outcome.is_some()
+            {
+                completed_count += 1;
+                completed_bytes += run_bytes(run);
+            }
+        }
+        if completed_count <= max_runs && (completed_count <= 1 || completed_bytes <= max_bytes) {
+            return;
+        }
+        let pause_run = self.pause.as_ref().map(|pause| pause.run.as_str());
+        let mut evicted = HashSet::new();
+        for id in &self.order {
+            if completed_count <= max_runs && (completed_count <= 1 || completed_bytes <= max_bytes)
+            {
+                break;
+            }
+            let Some(run) = self.runs.get(id) else {
+                continue;
+            };
+            if run.outcome.is_none()
+                || keep == Some(id.as_str())
+                || pause_run == Some(id.as_str())
+                || self.active.as_deref() == Some(id.as_str())
+                || self.unknown_runs.iter().any(|unknown| unknown == id)
+            {
+                continue;
+            }
+            completed_count -= 1;
+            completed_bytes = completed_bytes.saturating_sub(run_bytes(run));
+            evicted.insert(id.clone());
+        }
+        if evicted.is_empty() {
+            return;
+        }
+        self.order.retain(|id| !evicted.contains(id));
+        for id in &evicted {
+            self.runs.remove(id);
+            self.run_actor_kinds.remove(id);
+            self.run_started_at.remove(id);
+            self.kept.remove(id);
+        }
+        self.requests
+            .retain(|_, (_, run_id)| !evicted.contains(run_id));
+        self.batch_requests
+            .retain(|_, (_, ids)| ids.iter().all(|id| !evicted.contains(id)));
+    }
+
+    fn save(
+        &mut self,
+        revision: u64,
+        path: Option<&Path>,
+        overwrite: bool,
+        actor: &str,
+    ) -> Response {
         if revision != self.revision {
             return Err(Fault::changed(
                 ErrorCause::NotebookChanged,
@@ -1467,7 +1980,7 @@ impl Session {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(anyhow::Error::from(error).into()),
         };
-        if changed_path && hash.is_some() {
+        if changed_path && hash.is_some() && !overwrite {
             return Err(Fault::changed(
                 ErrorCause::DestinationExists,
                 "Save As destination already exists",
@@ -1653,7 +2166,7 @@ impl Session {
             base_hash: self.file_hash.clone(),
             next_hash: None,
             notebook: self.notebook.clone(),
-            edits: self.edits.records.clone(),
+            edits: self.edits.records.iter().cloned().collect(),
             revisions: self.revisions.clone(),
             drafts: self
                 .drafts
@@ -1844,6 +2357,7 @@ impl Session {
             self.revision -= 1;
             return Err(error);
         }
+        self.edits.prune();
         let change = match kind {
             CellMutation::Delete => {
                 self.cell_output_generations.remove(cell);
@@ -1869,6 +2383,30 @@ impl Session {
     }
 }
 
+fn output_bytes(output: &Output) -> usize {
+    output.kind.len()
+        + output.name.as_ref().map_or(0, String::len)
+        + output.text.as_ref().map_or(0, String::len)
+        + output
+            .data
+            .iter()
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+        + output.ename.as_ref().map_or(0, String::len)
+        + output.evalue.as_ref().map_or(0, String::len)
+        + output.traceback.iter().map(String::len).sum::<usize>()
+        + 64
+}
+
+fn run_bytes(run: &Run) -> usize {
+    run.id.len()
+        + run.cell.as_ref().map_or(0, String::len)
+        + run.source.len()
+        + run.actor.len()
+        + run.outputs.iter().map(output_bytes).sum::<usize>()
+        + 128
+}
+
 fn error_output(message: &str) -> Output {
     Output {
         kind: "error".into(),
@@ -1887,6 +2425,9 @@ pub(crate) fn verify(path: &Path, python: Option<&Path>) -> Result<Value> {
     let mut outcomes = Vec::new();
     let mut passed = true;
     for cell in notebook.cells {
+        if cell.kind == CellKind::Markdown {
+            continue;
+        }
         let id = new_id();
         worker.execute(&id, &cell.source)?;
         let mut outputs = Vec::new();
@@ -1913,4 +2454,105 @@ pub(crate) fn verify(path: &Path, python: Option<&Path>) -> Result<Value> {
     Ok(
         serde_json::json!({"path": path, "sha256": hash, "python": python, "passed": passed, "cells": outcomes}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_session(root: &Path) -> Session {
+        let (tx, _rx) = mpsc::channel();
+        let config = Config {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            root: root.to_path_buf(),
+            path: None,
+            lifetime: Lifetime::Headless,
+            explicit_python: None,
+            python: PathBuf::new(),
+            cwd: root.to_path_buf(),
+        };
+        Session::load(config, tx).expect("load dummy session")
+    }
+
+    fn insert_completed_run(session: &mut Session, id: &str, payload: &str) {
+        let run = Run {
+            id: id.into(),
+            cell: None,
+            revision: None,
+            source: "1".into(),
+            actor: "cli".into(),
+            started: true,
+            outcome: Some(Outcome::Succeeded),
+            outputs: vec![Output {
+                kind: "stdout".into(),
+                name: Some("stdout".into()),
+                text: Some(payload.into()),
+                ..Default::default()
+            }],
+            duration_ms: Some(1),
+        };
+        session.runs.insert(id.into(), run);
+        session.run_actor_kinds.insert(id.into(), ActorKind::Cli);
+        session.order.push(id.into());
+        session.requests.insert(
+            format!("req-{id}"),
+            (
+                Request::Eval {
+                    source: "1".into(),
+                    request_id: format!("req-{id}"),
+                },
+                id.into(),
+            ),
+        );
+    }
+
+    #[test]
+    fn bounded_map_evicts_oldest_entries_fifo() {
+        let mut map = BoundedMap::new(3);
+        map.insert("a".into(), 1);
+        map.insert("b".into(), 2);
+        map.insert("c".into(), 3);
+        map.insert("d".into(), 4);
+        assert!(map.get("a").is_none());
+        assert_eq!(map.get("b"), Some(&2));
+        assert_eq!(map.get("c"), Some(&3));
+        assert_eq!(map.get("d"), Some(&4));
+    }
+
+    #[test]
+    fn prune_runs_evicts_oldest_completed_and_protects_paused_unknown_and_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        for i in 0..6 {
+            insert_completed_run(&mut session, &format!("r{i}"), "ok");
+        }
+        session.pause = Some(Pause {
+            id: "p1".into(),
+            run: "r0".into(),
+            reason: PauseReason::RunFailed,
+            submitted_revision: None,
+            current_revision: None,
+        });
+        session.unknown_runs.push("r1".into());
+
+        // Cap to 3 completed runs: r0 (paused) and r1 (unknown) must stay,
+        // r2..r4 are evicted oldest-first until 3 completed runs remain (r0, r1, r5).
+        session.prune_runs_with(3, MAX_COMPLETED_RUN_BYTES, Some("r5"));
+        assert!(session.runs.contains_key("r0"));
+        assert!(session.runs.contains_key("r1"));
+        assert!(!session.runs.contains_key("r2"));
+        assert!(!session.runs.contains_key("r3"));
+        assert!(!session.runs.contains_key("r4"));
+        assert!(session.runs.contains_key("r5"));
+        assert!(!session.requests.contains_key("req-r2"));
+        assert!(session.requests.contains_key("req-r5"));
+
+        // Byte cap keeps newest run even if it exceeds the cap alone.
+        insert_completed_run(&mut session, "r6", &"x".repeat(4096));
+        session.pause = None;
+        session.unknown_runs.clear();
+        session.prune_runs_with(10, 512, Some("r6"));
+        assert_eq!(session.order, vec!["r6"]);
+        assert!(session.runs.contains_key("r6"));
+    }
 }

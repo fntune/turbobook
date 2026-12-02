@@ -174,12 +174,32 @@ while not Path("release").exists() and time.monotonic() < deadline:
     assert updated["revision"] == current["revision"]
     assert result_text(updated) == "123"
 
-    failure = cli.call("eval", "--stdin", "--request-id", "fail", source="raise ValueError('stop')", code=1)
+    # Solo failure does not pause the queue when nothing else is pending (FNT-246a).
+    solo_failure = cli.call("eval", "--stdin", "--request-id", "solo-fail", source="raise ValueError('solo')", code=1)
+    assert solo_failure["run"]["outcome"] == "failed"
+    assert solo_failure["pause"] is None
+    assert cli.call("queue")["pause"] is None
+
+    # Failure WITH a pending run in the queue pauses with run_failed.
+    gate = cli.root / "fail-gate"
+    gated_fail = cli.call(
+        "eval", "--stdin", "--request-id", "fail", "--detach",
+        source="""from pathlib import Path
+import time
+Path("fail-started").touch()
+deadline = time.monotonic() + 10
+while not Path("fail-gate").exists() and time.monotonic() < deadline:
+    time.sleep(0.025)
+raise ValueError('stop')""",
+    )
+    cli.wait_for(lambda: (cli.root / "fail-started").is_file())
+    pending = cli.call("eval", "--stdin", "--request-id", "pending", "--detach", source="124")
+    canceled = cli.call("eval", "--stdin", "--request-id", "cancel-me", "--detach", source="raise Exception('never')")
+    gate.touch()
+    failure = cli.call("run", "wait", gated_fail["id"], code=1)
     assert failure["run"]["outcome"] == "failed"
     pause = cli.wait_for(lambda: cli.call("queue")["pause"])
     assert pause["reason"] == "run_failed"
-    pending = cli.call("eval", "--stdin", "--request-id", "pending", "--detach", source="124")
-    canceled = cli.call("eval", "--stdin", "--request-id", "cancel-me", "--detach", source="raise Exception('never')")
     cli.call("run", "cancel", canceled["id"])
     assert cli.call("run", "get", canceled["id"])["outcome"] == "canceled"
     cli.call("queue", "resume", pause["id"])
@@ -224,10 +244,10 @@ time.sleep(20)""",
     )
     cli.wait_for(lambda: (cli.root / "sleeping").is_file())
     cli.call("run", "interrupt", active["id"])
-    interrupted = cli.call("run", "wait", active["id"], code=1)["run"]
-    assert interrupted["outcome"] == "interrupted"
-    pause = cli.wait_for(lambda: cli.call("queue")["pause"])
-    cli.call("queue", "resume", pause["id"])
+    interrupted = cli.call("run", "wait", active["id"], code=1)
+    assert interrupted["run"]["outcome"] == "interrupted"
+    assert interrupted["pause"] is None
+    assert cli.call("queue")["pause"] is None
     assert result_text(cli.call("eval", "--stdin", "--request-id", "next", source="x + 1")["run"]) == "42"
 
 
@@ -322,3 +342,237 @@ Plot()"""
     saved = cli.root / "saved.png"
     cli.call("cell", "export", cell["id"], str(saved))
     assert saved.read_bytes() == destination.read_bytes()
+
+
+def test_core_notebook_operations_via_cli(cli: App) -> None:
+    cli.start()
+    c1 = cli.call("cell", "add", "--stdin", source="a = 10\na")
+    md = cli.call("cell", "add", "--stdin", "--type", "markdown", source="# Notes")
+    c2 = cli.call("cell", "add", "--stdin", source="b = a + 5\nb")
+    c3 = cli.call("cell", "add", "--stdin", source="c = b * 2\nc")
+    assert md["type"] == "markdown"
+
+    # Run All skips markdown cells and executes code cells in order.
+    ran_all = cli.call("cell", "run-all", "--request-id", "all-1")
+    assert ran_all["pause"] is None
+    assert [r["cell"] for r in ran_all["runs"]] == [c1["id"], c2["id"], c3["id"]]
+    assert [result_text(r) for r in ran_all["runs"]] == ["10", "15", "30"]
+    assert all(r.get("duration_ms") is not None for r in ran_all["runs"])
+
+    # Deduplication of RunRange returns identical run IDs; different scope conflicts.
+    again = cli.call("cell", "run-all", "--request-id", "all-1")
+    assert [r["id"] for r in again["runs"]] == [r["id"] for r in ran_all["runs"]]
+    conflict = cli.call("cell", "run-below", c2["id"], "--request-id", "all-1", code=2)
+    assert conflict["code"] == "conflict"
+
+    # Check exec telemetry on cells.
+    c3_view = cli.call("cell", "get", c3["id"])
+    assert c3_view["exec_count"] == 3
+    assert c3_view["exec_ms"] is not None
+
+    # Run Above / Run Below target exact slices (skipping markdown).
+    above = cli.call("cell", "run-above", c2["id"], "--request-id", "above-1")
+    assert [r["cell"] for r in above["runs"]] == [c1["id"]]
+    below = cli.call("cell", "run-below", c2["id"], "--request-id", "below-1")
+    assert [r["cell"] for r in below["runs"]] == [c2["id"], c3["id"]]
+
+    # Clear single cell output, then clear all outputs.
+    cli.call("cell", "clear", c2["id"])
+    c2_cleared = cli.call("cell", "get", c2["id"])
+    assert c2_cleared["outputs"] == []
+    assert "exec_count" not in c2_cleared
+    assert cli.call("cell", "get", c3["id"])["outputs"] != []
+
+    cli.call("cell", "clear", "--all")
+    for cid in (c1["id"], c2["id"], c3["id"]):
+        assert cli.call("cell", "get", cid)["outputs"] == []
+
+    # Move cells up, down, and to explicit index.
+    cli.call("cell", "move", c3["id"], "--revision", "1", "--up")
+    assert [c["id"] for c in cli.call("cell", "list")["cells"]] == [c1["id"], md["id"], c3["id"], c2["id"]]
+    cli.call("cell", "move", c3["id"], "--revision", "1", "--down")
+    assert [c["id"] for c in cli.call("cell", "list")["cells"]] == [c1["id"], md["id"], c2["id"], c3["id"]]
+    cli.call("cell", "move", c3["id"], "--revision", "1", "--to", "0")
+    assert [c["id"] for c in cli.call("cell", "list")["cells"]] == [c3["id"], c1["id"], md["id"], c2["id"]]
+    assert cli.call("cell", "move", c3["id"], "--revision", "1", "--to", "99", code=2)["code"] == "invalid"
+
+    # Duplicate code and markdown cells right below original.
+    dup = cli.call("cell", "duplicate", md["id"], "--revision", "1")
+    assert dup["id"] != md["id"]
+    assert dup["type"] == "markdown"
+    assert dup["source"] == "# Notes"
+    ids = [c["id"] for c in cli.call("cell", "list")["cells"]]
+    assert ids.index(dup["id"]) == ids.index(md["id"]) + 1
+
+    # Restart kernel: invalid python fails without destroying running kernel globals.
+    bad = cli.call("session", "restart", "--python", str(cli.root / "missing-py"), code=2)
+    assert bad["code"] == "session_error"
+    assert result_text(cli.call("eval", "--stdin", "--request-id", "still-alive", source="a")["run"]) == "10"
+
+    # Valid restart kills worker, resets globals & exec_count, marks existing outputs previous_session.
+    cli.call("cell", "run", c1["id"], "--revision", "1", "--request-id", "before-restart")
+    cli.call("session", "restart", "--python", sys.executable)
+    assert cli.call("cell", "get", c1["id"])["previous_session"] is True
+    missing_global = cli.call("eval", "--stdin", "--request-id", "after-restart", source="a", code=1)
+    assert missing_global["run"]["outcome"] == "failed"
+    assert missing_global["run"]["outputs"][-1]["ename"] == "NameError"
+
+    # Restart during an active + queued run interrupts active and cancels pending without pausing.
+    blocker = cli.call(
+        "eval", "--stdin", "--request-id", "block-restart", "--detach",
+        source="from pathlib import Path\nimport time\nPath('r-active').touch()\ntime.sleep(20)",
+    )
+    cli.wait_for(lambda: (cli.root / "r-active").is_file())
+    queued = cli.call("eval", "--stdin", "--request-id", "queued-restart", "--detach", source="99")
+    cli.call("session", "restart")
+    assert cli.call("run", "get", blocker["id"])["outcome"] == "interrupted"
+    assert cli.call("run", "get", queued["id"])["outcome"] == "canceled"
+    assert cli.call("queue")["pause"] is None
+    assert result_text(cli.call("eval", "--stdin", "--request-id", "post-restart", source="1 + 1")["run"]) == "2"
+
+
+def test_deferred_python_probe_allows_fast_open_and_late_interpreter_switch(cli: App) -> None:
+    missing_py = cli.root / "does-not-exist-python"
+    started = cli.call(
+        "session", "start", str(cli.notebook), "--python", str(missing_py), attach=False,
+    )
+    assert started["id"]
+    # Editing and saving work with zero Python subprocesses.
+    cell = cli.call("cell", "add", "--stdin", source="40 + 2")
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    # First execution probes Python and fails cleanly without crashing the session.
+    failed = cli.call(
+        "cell", "run", cell["id"], "--revision", "1", "--request-id", "bad-py", code=1,
+    )
+    assert failed["run"]["outcome"] == "failed"
+    assert failed["pause"] is None
+    # Switching interpreter via session restart unlocks execution.
+    cli.call("session", "restart", "--python", sys.executable)
+    ok = cli.call("cell", "run", cell["id"], "--revision", "1", "--request-id", "good-py")
+    assert ok["run"]["outcome"] == "succeeded"
+    assert result_text(ok["run"]) == "42"
+
+
+def test_markdown_cells_and_ipynb_import_export_round_trip(cli: App) -> None:
+    cli.start()
+    # Reject running a markdown cell on add or run.
+    rejected = cli.call(
+        "cell", "add", "--stdin", "--type", "markdown", "--run", "--request-id", "bad-md",
+        source="# Heading", code=2,
+    )
+    assert rejected["code"] == "invalid"
+    md = cli.call("cell", "add", "--stdin", "--type", "markdown", source="# Heading\n\nBody")
+    assert md["type"] == "markdown"
+    run_md = cli.call("cell", "run", md["id"], "--revision", "1", "--request-id", "run-md", code=2)
+    assert run_md["code"] == "invalid"
+
+    code_cell = cli.call("cell", "add", "--stdin", source="x = 21\nx * 2")
+    cli.call("cell", "run", code_cell["id"], "--revision", "1", "--request-id", "run-code")
+    assert cli.call("cell", "get", code_cell["id"])["outputs"][0]["text"] == "42"
+
+    # Converting code -> markdown clears outputs and bumps revision; converting back works.
+    as_md = cli.call("cell", "set-type", code_cell["id"], "--revision", "1", "markdown")
+    assert as_md["type"] == "markdown"
+    assert as_md["revision"] == 2
+    assert as_md["outputs"] == []
+    as_code = cli.call("cell", "set-type", code_cell["id"], "--revision", "2", "code")
+    assert as_code["type"] == "code"
+    assert as_code["revision"] == 3
+    cli.call("cell", "run", code_cell["id"], "--revision", "3", "--request-id", "run-code-2")
+
+    # Save and verify skips markdown cells cleanly.
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    report = cli.call("verify", str(cli.notebook), "--python", sys.executable, attach=False)
+    assert report["passed"] is True
+    assert [c["cell"] for c in report["cells"]] == [code_cell["id"]]
+
+    # Export .tb -> .ipynb, check noclobber & --force, then re-import -> .tb.
+    ipynb_path = cli.root / "exported.ipynb"
+    exported = cli.call("export", str(cli.notebook), "-o", str(ipynb_path), attach=False)
+    assert exported["cells"] == 2
+    assert Path(exported["path"]) == ipynb_path
+    # Noclobber refuses overwrite without --force.
+    cli.call("export", str(cli.notebook), "-o", str(ipynb_path), code=4, attach=False)
+    cli.call("export", str(cli.notebook), "-o", str(ipynb_path), "--force", attach=False)
+
+    doc = json.loads(ipynb_path.read_text(encoding="utf-8"))
+    assert doc["nbformat"] == 4
+    assert doc["nbformat_minor"] == 5
+    assert doc["cells"][0]["cell_type"] == "markdown"
+    assert doc["cells"][0]["source"] == ["# Heading\n", "\n", "Body"]
+    assert doc["cells"][1]["cell_type"] == "code"
+    assert doc["cells"][1]["outputs"][0]["data"]["text/plain"] == ["42"]
+
+    reimported_tb = cli.root / "reimported.tb"
+    imported = cli.call("import", str(ipynb_path), "-o", str(reimported_tb), attach=False)
+    assert imported["cells"] == 2
+    cli.call("import", str(ipynb_path), "-o", str(reimported_tb), code=4, attach=False)
+
+    reopened = cli.call("session", "start", str(reimported_tb), "--python", sys.executable, attach=False)
+    assert len(reopened["cells"]) == 2
+    assert reopened["cells"][0]["type"] == "markdown"
+    assert reopened["cells"][0]["source"] == "# Heading\n\nBody"
+    assert reopened["cells"][1]["type"] == "code"
+    assert reopened["cells"][1]["outputs"][0]["text"] == "42"
+    cli.call("--notebook", str(reimported_tb), "session", "stop", "--force", attach=False)
+
+
+def test_converting_cell_to_markdown_blocks_current_resolve_and_output_leak(cli: App) -> None:
+    cli.start()
+    c1 = cli.call("cell", "add", "--stdin", source="123")
+    # Hold the worker busy so c1's run stays queued while we convert c1 to markdown.
+    gate = cli.root / "md-gate"
+    cli.call(
+        "eval", "--stdin", "--request-id", "md-block", "--detach",
+        source="""from pathlib import Path
+import time
+Path("md-blocked").touch()
+deadline = time.monotonic() + 10
+while not Path("md-gate").exists() and time.monotonic() < deadline:
+    time.sleep(0.025)""",
+    )
+    cli.wait_for(lambda: (cli.root / "md-blocked").is_file())
+    queued = cli.call(
+        "cell", "run", c1["id"], "--revision", "1", "--request-id", "queued-before-md", "--detach",
+    )
+    converted = cli.call("cell", "set-type", c1["id"], "--revision", "1", "markdown")
+    assert converted["revision"] == 2
+    gate.touch()
+
+    pause = cli.wait_for(lambda: cli.call("queue")["pause"])
+    assert pause["reason"] == "source_changed"
+    assert pause["run"] == queued["id"]
+    # Resolving with `current` must refuse to execute Markdown as Python.
+    rejected = cli.call(
+        "run", "resolve", pause["id"], "current", "--revision", "2", code=2,
+    )
+    assert rejected["code"] == "invalid"
+    # Resolving with `submitted` executes the originally submitted Python code,
+    # but MUST NOT leak Python outputs or exec telemetry onto the now-Markdown cell.
+    cli.call("run", "resolve", pause["id"], "submitted")
+    finished = cli.call("run", "wait", queued["id"])["run"]
+    assert finished["outcome"] == "succeeded"
+    assert result_text(finished) == "123"
+    cell_after = cli.call("cell", "get", c1["id"])
+    assert cell_after["type"] == "markdown"
+    assert cell_after["outputs"] == []
+    assert "exec_count" not in cell_after
+    assert "exec_ms" not in cell_after
+
+
+def test_restart_kernel_resolves_relative_python_against_caller_cwd(cli: App) -> None:
+    cli.start()
+    caller_dir = cli.root / "caller-subdir"
+    caller_dir.mkdir()
+    rel_py = caller_dir / "rel-python"
+    rel_py.symlink_to(sys.executable)
+    completed = subprocess.run(
+        [str(BINARY), "--notebook", str(cli.notebook), "session", "restart", "--python", "./rel-python"],
+        cwd=caller_dir,
+        env=cli.env,
+        text=True,
+        capture_output=True,
+        timeout=12,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert result_text(cli.call("eval", "--stdin", "--request-id", "rel-ok", source="6 * 7")["run"]) == "42"

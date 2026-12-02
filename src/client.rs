@@ -73,6 +73,11 @@ impl SessionSubscription {
     pub fn shutdown_handle(&self) -> Result<UnixStream> {
         Ok(self.reader.get_ref().try_clone()?)
     }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)?;
+        Ok(())
+    }
 }
 
 struct ProjectionFragments<'a> {
@@ -133,6 +138,10 @@ impl Drop for Attachment {
 
 pub fn recent() -> Result<Vec<PathBuf>> {
     storage::recent()
+}
+
+pub fn record_recent(path: &Path) -> Result<()> {
+    storage::add_recent(&storage::absolute(path)?)
 }
 
 impl Client {
@@ -430,6 +439,8 @@ pub(crate) struct Config {
     pub root: PathBuf,
     pub path: Option<PathBuf>,
     pub lifetime: Lifetime,
+    #[serde(default)]
+    pub explicit_python: Option<PathBuf>,
     pub python: PathBuf,
     pub cwd: PathBuf,
 }
@@ -446,21 +457,59 @@ impl Config {
         } else {
             std::env::current_dir()?
         };
-        let python = resolve_python(python, &cwd)?;
+        let explicit_python = python.map(std::path::absolute).transpose()?;
+        let python = find_python_candidate(explicit_python.as_deref(), &cwd).unwrap_or_default();
         Ok(Self {
             id: client.id.clone(),
             root: client.root.clone(),
             path,
             lifetime,
+            explicit_python,
             python,
             cwd,
         })
     }
 }
 
+fn resolve_relative(path: &Path, base: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    Ok(std::path::absolute(joined)?)
+}
+
+pub fn find_python_candidate(python: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    if let Some(python) = python {
+        return resolve_relative(python, cwd).ok();
+    }
+    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
+        let python = PathBuf::from(venv).join("bin/python");
+        if python.is_file() {
+            return Some(python);
+        }
+    }
+    let local = cwd.join(".venv/bin/python");
+    if local.is_file() {
+        return Some(local);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            for name in ["python3", "python"] {
+                let candidate = directory.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(python) = python {
-        return require_python(&std::path::absolute(python)?, cwd);
+        return require_python(&resolve_relative(python, cwd)?, cwd);
     }
     if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
         let python = PathBuf::from(venv).join("bin/python");
@@ -691,47 +740,371 @@ fn receive_with_limit<T: DeserializeOwned>(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-pub fn wait_for_run(client: &Client, id: &str) -> Result<(Run, Option<Pause>)> {
-    wait_for_run_reply(client, Request::WaitState { id: id.into() }, |reply| {
-        let Reply::WaitState { run, pause } = reply else {
-            bail!("invalid run reply");
-        };
-        Ok((run.outcome, run, pause))
+fn pause_for_run(run: &RunState, pause: Option<&Pause>) -> Option<Pause> {
+    pause
+        .filter(|pause| run.outcome.is_none() || pause.run == run.id)
+        .cloned()
+}
+
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
     })
+}
+
+fn wait_for_run_state(client: &Client, id: &str) -> Result<(RunState, Option<Pause>)> {
+    let mut subscription = client.subscribe(None)?;
+    wait_for_run_state_on(&mut subscription, id)
+}
+
+fn wait_for_run_state_on(
+    subscription: &mut SessionSubscription,
+    id: &str,
+) -> Result<(RunState, Option<Pause>)> {
+    let Some(StreamFrame::Projection(projection)) = subscription.recv()? else {
+        bail!("session ended before returning initial state");
+    };
+    let mut current_run = projection
+        .runs
+        .into_iter()
+        .find(|run| run.id == id)
+        .ok_or_else(|| SessionRefusal {
+            cause: None,
+            code: "not_found".into(),
+            message: "run not found".into(),
+        })?;
+    let mut current_pause = projection.state.pause;
+    if current_run.outcome.is_some()
+        || pause_for_run(&current_run, current_pause.as_ref()).is_some()
+    {
+        let pause = pause_for_run(&current_run, current_pause.as_ref());
+        return Ok((current_run, pause));
+    }
+    while let Some(frame) = subscription.recv()? {
+        match frame {
+            StreamFrame::Projection(projection) => {
+                current_pause = projection.state.pause;
+                if let Some(run) = projection.runs.into_iter().find(|run| run.id == id) {
+                    current_run = run;
+                } else {
+                    return Err(SessionRefusal {
+                        cause: None,
+                        code: "not_found".into(),
+                        message: "run not found".into(),
+                    }
+                    .into());
+                }
+            }
+            StreamFrame::Change(change) => {
+                let SessionChange { state, run, .. } = *change;
+                if let Some(state) = state {
+                    current_pause = state.pause;
+                }
+                match run {
+                    Some(RunChange::Upsert { run }) if run.id == id => {
+                        current_run = run;
+                    }
+                    Some(RunChange::Output {
+                        id: run_id,
+                        outputs,
+                    }) if run_id == id => {
+                        current_run.outputs = outputs;
+                    }
+                    _ => {}
+                }
+            }
+            StreamFrame::Resumed(_) => {}
+        }
+        if current_run.outcome.is_some()
+            || pause_for_run(&current_run, current_pause.as_ref()).is_some()
+        {
+            let pause = pause_for_run(&current_run, current_pause.as_ref());
+            return Ok((current_run, pause));
+        }
+    }
+    bail!("session ended before run finished")
+}
+
+pub fn wait_for_run(client: &Client, id: &str) -> Result<(Run, Option<Pause>)> {
+    let (_, pause) = wait_for_run_state(client, id)?;
+    let Reply::Run(run) = client.call(Request::GetRun { id: id.into() })?.checked()? else {
+        bail!("invalid run reply");
+    };
+    Ok((run, pause))
 }
 
 pub fn wait_for_run_status(client: &Client, id: &str) -> Result<(RunStatus, Option<Pause>)> {
-    wait_for_run_reply(client, Request::WaitRunState { id: id.into() }, |reply| {
-        let Reply::RunState { run, pause } = reply else {
-            bail!("invalid run metadata reply");
-        };
-        Ok((run.outcome, run, pause))
-    })
+    let (run, pause) = wait_for_run_state(client, id)?;
+    Ok((
+        RunStatus {
+            id: run.id,
+            cell: run.cell,
+            revision: run.revision,
+            actor: run.actor.id,
+            started: run.started,
+            outcome: run.outcome,
+            outputs: run.outputs,
+        },
+        pause,
+    ))
 }
 
-fn wait_for_run_reply<T>(
-    client: &Client,
-    request: Request,
-    decode: impl Fn(Reply) -> Result<(Option<Outcome>, T, Option<Pause>)>,
-) -> Result<(T, Option<Pause>)> {
-    loop {
-        let (outcome, run, pause) = decode(client.call(request.clone())?.checked()?)?;
-        if outcome.is_some() || pause.is_some() {
-            return Ok((run, pause));
+fn wait_for_runs_on(
+    subscription: &mut SessionSubscription,
+    ids: &[String],
+) -> Result<Option<Pause>> {
+    let Some(StreamFrame::Projection(projection)) = subscription.recv()? else {
+        bail!("session ended before returning initial state");
+    };
+    let mut tracked = std::collections::HashMap::with_capacity(ids.len());
+    for run in projection.runs {
+        if ids.iter().any(|id| id == &run.id) {
+            tracked.insert(run.id.clone(), run);
         }
-        thread::sleep(Duration::from_millis(35));
     }
+    for id in ids {
+        if !tracked.contains_key(id) {
+            return Err(SessionRefusal {
+                cause: None,
+                code: "not_found".into(),
+                message: "run not found".into(),
+            }
+            .into());
+        }
+    }
+    let mut current_pause = projection.state.pause;
+    let relevant_pause = |tracked: &std::collections::HashMap<String, RunState>,
+                          pause: Option<&Pause>| {
+        pause
+            .filter(|pause| {
+                ids.iter().any(|id| {
+                    tracked
+                        .get(id)
+                        .is_some_and(|run| run.outcome.is_none() || pause.run == run.id)
+                })
+            })
+            .cloned()
+    };
+    let is_settled = |tracked: &std::collections::HashMap<String, RunState>,
+                      pause: Option<&Pause>| {
+        ids.iter()
+            .all(|id| tracked.get(id).is_some_and(|run| run.outcome.is_some()))
+            || relevant_pause(tracked, pause).is_some()
+    };
+    if !is_settled(&tracked, current_pause.as_ref()) {
+        while let Some(frame) = subscription.recv()? {
+            match frame {
+                StreamFrame::Projection(projection) => {
+                    current_pause = projection.state.pause;
+                    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                    for run in projection.runs {
+                        if tracked.contains_key(&run.id) {
+                            seen.insert(run.id.clone());
+                            tracked.insert(run.id.clone(), run);
+                        }
+                    }
+                    for id in ids {
+                        if !seen.contains(id)
+                            && tracked.get(id).is_some_and(|run| run.outcome.is_none())
+                        {
+                            return Err(SessionRefusal {
+                                cause: None,
+                                code: "not_found".into(),
+                                message: "run not found".into(),
+                            }
+                            .into());
+                        }
+                    }
+                }
+                StreamFrame::Change(change) => {
+                    let SessionChange { state, run, .. } = *change;
+                    if let Some(state) = state {
+                        current_pause = state.pause;
+                    }
+                    match run {
+                        Some(RunChange::Upsert { run }) if tracked.contains_key(&run.id) => {
+                            tracked.insert(run.id.clone(), run);
+                        }
+                        Some(RunChange::Output { id, outputs }) => {
+                            if let Some(run) = tracked.get_mut(&id) {
+                                run.outputs = outputs;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                StreamFrame::Resumed(_) => {}
+            }
+            if is_settled(&tracked, current_pause.as_ref()) {
+                break;
+            }
+        }
+        if !is_settled(&tracked, current_pause.as_ref()) {
+            bail!("session ended before runs finished");
+        }
+    }
+    Ok(relevant_pause(&tracked, current_pause.as_ref()))
+}
+
+pub fn wait_for_runs(client: &Client, ids: &[String]) -> Result<(Vec<Run>, Option<Pause>)> {
+    if ids.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let mut subscription = client.subscribe(None)?;
+    let pause = wait_for_runs_on(&mut subscription, ids)?;
+    drop(subscription);
+    let mut runs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Reply::Run(run) = client.call(Request::GetRun { id: id.clone() })?.checked()? else {
+            bail!("invalid run reply");
+        };
+        runs.push(run);
+    }
+    Ok((runs, pause))
 }
 
 pub fn wait_for_event(client: &Client, after: u64, timeout: Duration) -> Result<Vec<Event>> {
+    let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
+        bail!("invalid events reply");
+    };
+    if !events.is_empty() || timeout.is_zero() {
+        return Ok(events);
+    }
     let deadline = Instant::now() + timeout;
-    loop {
-        let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
-            bail!("invalid events reply");
-        };
-        if !events.is_empty() || Instant::now() >= deadline {
-            return Ok(events);
+    let mut subscription = client.subscribe(Some(Cursor {
+        session: client.id().into(),
+        sequence: after,
+    }))?;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
         }
-        thread::sleep(Duration::from_millis(50));
+        subscription.set_read_timeout(Some(remaining))?;
+        match subscription.recv() {
+            Ok(Some(StreamFrame::Resumed(_))) => continue,
+            Ok(Some(StreamFrame::Projection(projection)))
+                if projection.cursor.sequence <= after =>
+            {
+                continue;
+            }
+            Ok(Some(StreamFrame::Projection(_))) | Ok(Some(StreamFrame::Change(_))) => break,
+            Ok(None) => break,
+            Err(error) if is_timeout(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+    }
+    drop(subscription);
+    let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
+        bail!("invalid events reply");
+    };
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_python_candidate_prefers_explicit_and_local_venv_without_spawning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let explicit = dir.path().join("custom-py");
+        assert_eq!(
+            find_python_candidate(Some(&explicit), dir.path()),
+            Some(std::path::absolute(&explicit)?)
+        );
+        assert_eq!(
+            find_python_candidate(Some(Path::new("rel/python")), dir.path()),
+            Some(std::path::absolute(dir.path().join("rel/python"))?)
+        );
+        let venv_python = dir.path().join(".venv/bin/python");
+        fs::create_dir_all(venv_python.parent().unwrap())?;
+        fs::write(&venv_python, b"not even executable")?;
+        // Only check .venv preference when VIRTUAL_ENV is not overriding it in the test env.
+        if std::env::var_os("VIRTUAL_ENV").is_none() {
+            assert_eq!(find_python_candidate(None, dir.path()), Some(venv_python));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_projection_missing_unfinished_run_returns_not_found() -> Result<()> {
+        let state = SessionState {
+            path: None,
+            lifetime: Lifetime::Headless,
+            python: PathBuf::new(),
+            revision: 1,
+            saved_revision: 1,
+            active: Some("r1".into()),
+            pending: vec![],
+            pause: None,
+            drafts: vec![],
+            editor_count: 0,
+            recovery_available: false,
+            recovered_drafts: vec![],
+            unknown_runs: vec![],
+        };
+        let initial = SubscriptionFrame::Projection(Box::new(Projection {
+            cursor: Cursor {
+                session: "s".into(),
+                sequence: 1,
+            },
+            state: state.clone(),
+            cells: vec![],
+            runs: vec![RunState {
+                id: "r1".into(),
+                cell: None,
+                revision: None,
+                source: "1".into(),
+                actor: Actor {
+                    id: "cli".into(),
+                    kind: ActorKind::Cli,
+                },
+                started: true,
+                outcome: None,
+                outputs: OutputRange {
+                    owner: OutputOwner::Run { id: "r1".into() },
+                    count: 0,
+                },
+                duration_ms: None,
+            }],
+        }));
+        let replacement = SubscriptionFrame::Projection(Box::new(Projection {
+            cursor: Cursor {
+                session: "s".into(),
+                sequence: 2,
+            },
+            state: SessionState {
+                active: None,
+                ..state
+            },
+            cells: vec![],
+            runs: vec![],
+        }));
+
+        // Single-run waiter
+        {
+            let (reader, mut writer) = UnixStream::pair()?;
+            send(&mut writer, &initial)?;
+            send(&mut writer, &replacement)?;
+            let mut sub = SessionSubscription::from_stream(reader);
+            let err = wait_for_run_state_on(&mut sub, "r1").unwrap_err();
+            let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
+            assert_eq!(refusal.code, "not_found");
+        }
+
+        // Batch-run waiter
+        {
+            let (reader, mut writer) = UnixStream::pair()?;
+            send(&mut writer, &initial)?;
+            send(&mut writer, &replacement)?;
+            let mut sub = SessionSubscription::from_stream(reader);
+            let err = wait_for_runs_on(&mut sub, &["r1".into()]).unwrap_err();
+            let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
+            assert_eq!(refusal.code, "not_found");
+        }
+        Ok(())
     }
 }

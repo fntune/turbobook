@@ -529,12 +529,15 @@ impl Session {
         let result = self.results.get(&cell.id).copied();
         CellState {
             id: cell.id.clone(),
+            kind: cell.kind,
             source: cell.source.clone(),
             revision: self.revisions[&cell.id],
             outputs: self.cell_output_range(cell),
             result_revision: result.or_else(|| cell.result_revision()),
             result_actor: cell.result_actor(),
             previous_session: result.is_none() && !cell.outputs.is_empty(),
+            exec_count: cell.exec_count(),
+            exec_ms: cell.exec_ms(),
         }
     }
 
@@ -561,6 +564,7 @@ impl Session {
             started: run.started,
             outcome: run.outcome,
             outputs: Self::run_output_range(run),
+            duration_ms: run.duration_ms,
         }
     }
 
@@ -747,6 +751,7 @@ mod tests {
             },
             cells: vec![CellState {
                 id: "cell".into(),
+                kind: CellKind::Code,
                 source: "🐈".repeat(source_bytes / 4),
                 revision: 1,
                 outputs: OutputRange {
@@ -759,6 +764,8 @@ mod tests {
                 result_revision: None,
                 result_actor: None,
                 previous_session: false,
+                exec_count: None,
+                exec_ms: None,
             }],
             runs: vec![],
         };

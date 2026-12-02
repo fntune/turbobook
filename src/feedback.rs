@@ -23,11 +23,19 @@ impl Action {
         match request {
             Request::Save { .. } => Self::Save,
             Request::Draft { .. } => Self::StoreDraft,
-            Request::Add { .. } | Request::Edit { .. } | Request::Keep { .. } => Self::Edit,
+            Request::Add { .. }
+            | Request::Edit { .. }
+            | Request::Keep { .. }
+            | Request::ClearOutputs { .. }
+            | Request::MoveCell { .. }
+            | Request::DuplicateCell { .. }
+            | Request::SetCellKind { .. } => Self::Edit,
             Request::Delete { .. } => Self::Delete,
             Request::Recover { .. } => Self::Recover,
-            Request::Run { .. } | Request::Eval { .. } => Self::Run,
-            Request::Resume { .. }
+            Request::Run { .. } | Request::Eval { .. } | Request::RunRange { .. } => Self::Run,
+            Request::RestartKernel { python: Some(_) } => Self::Connect,
+            Request::RestartKernel { python: None }
+            | Request::Resume { .. }
             | Request::Resolve { .. }
             | Request::Cancel { .. }
             | Request::Interrupt { .. } => Self::ChangeQueue,

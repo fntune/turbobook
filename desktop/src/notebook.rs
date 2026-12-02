@@ -20,9 +20,9 @@ use turbobook::{
     client::Client,
     editor::{Editor, Mode, merge_sources},
     protocol::{
-        AcceptedCell, ActorKind, Cell, CellChange, CellSubmission, Draft, Lifetime, OutputOwner,
-        OutputRange, Projection, Reply, Request, Run, RunChange, RunState, SessionChange, Snapshot,
-        StreamFrame,
+        AcceptedCell, ActorKind, Cell, CellChange, CellKind, CellSubmission, Draft, Lifetime,
+        OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange, RunState,
+        SessionChange, Snapshot, StreamFrame,
     },
 };
 
@@ -461,6 +461,15 @@ impl Notebook {
                     {
                         state.cells.remove(index);
                         self.retain_deleted_field(&id, cx);
+                        topology_changed = true;
+                    }
+                }
+                CellChange::Move { id, index } => {
+                    if let Some(current) = self.positions.get(&id).copied()
+                        && state.cells.get(current).is_some_and(|cell| cell.id == id)
+                    {
+                        let cell = state.cells.remove(current);
+                        state.cells.insert(index.min(state.cells.len()), cell);
                         topology_changed = true;
                     }
                 }
@@ -1325,6 +1334,7 @@ impl Notebook {
                 request_id: run_id.expect("run requested"),
             },
             None if id.is_empty() => CellSubmission::Add {
+                kind: CellKind::Code,
                 source: draft.clone(),
                 index: None,
                 run: run_id,
@@ -1520,6 +1530,7 @@ impl Notebook {
                 let id = id.to_owned();
                 self.submit_cell(
                     CellSubmission::Add {
+                        kind: CellKind::Code,
                         source,
                         index: None,
                         run: None,
@@ -1692,6 +1703,7 @@ impl Notebook {
                 }
                 this.submit_cell(
                     CellSubmission::Add {
+                        kind: CellKind::Code,
                         source: String::new(),
                         index,
                         run: None,
@@ -2001,7 +2013,16 @@ impl Notebook {
             return;
         };
         self.remote(
-            move |client| request(&client, Request::Save { revision, path }),
+            move |client| {
+                request(
+                    &client,
+                    Request::Save {
+                        revision,
+                        path,
+                        overwrite: false,
+                    },
+                )
+            },
             move |this, result, window, cx| this.saved(result, close, window, cx),
             window,
             cx,

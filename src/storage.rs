@@ -1,4 +1,4 @@
-use crate::protocol::{Actor, Cell, Draft, Output};
+use crate::protocol::{Actor, Cell, CellKind, Draft, Output};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -47,14 +47,26 @@ fn version_one<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error>
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct StoredCell {
     pub id: String,
-    #[serde(rename = "type")]
-    kind: String,
+    #[serde(default, rename = "type", deserialize_with = "cell_kind")]
+    pub kind: CellKind,
     pub source: String,
-    #[serde(deserialize_with = "nullable_outputs")]
+    #[serde(default, deserialize_with = "nullable_outputs")]
     pub outputs: Vec<Output>,
+    #[serde(default)]
     pub meta: Map<String, Value>,
     #[serde(flatten)]
-    extra: Map<String, Value>,
+    pub extra: Map<String, Value>,
+}
+
+fn cell_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<CellKind, D::Error> {
+    let kind = String::deserialize(de)?;
+    match kind.as_str() {
+        "" | "code" => Ok(CellKind::Code),
+        "markdown" => Ok(CellKind::Markdown),
+        other => Err(serde::de::Error::custom(format!(
+            "unsupported cell type {other}"
+        ))),
+    }
 }
 
 fn nullable_outputs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Output>, D::Error> {
@@ -62,10 +74,15 @@ fn nullable_outputs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Outpu
 }
 
 impl StoredCell {
+    #[cfg(test)]
     pub fn new(source: String) -> Self {
+        Self::new_with_kind(CellKind::Code, source)
+    }
+
+    pub fn new_with_kind(kind: CellKind, source: String) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
-            kind: "code".into(),
+            kind,
             source,
             outputs: vec![],
             meta: Map::new(),
@@ -104,35 +121,48 @@ impl StoredCell {
             .and_then(Value::as_u64)
     }
 
+    pub fn exec_count(&self) -> Option<u64> {
+        self.meta.get("exec_count").and_then(Value::as_u64)
+    }
+
+    pub fn exec_ms(&self) -> Option<u64> {
+        self.meta.get("exec_ms").and_then(Value::as_u64)
+    }
+
+    pub fn clear_result(&mut self) {
+        self.outputs.clear();
+        self.meta.remove("exec_count");
+        self.meta.remove("exec_ms");
+        self.meta.remove("turbobook_result_actor");
+        self.meta.remove("turbobook_result_revision");
+    }
+
     pub fn view(&self, revision: u64, result: Option<u64>, previous: bool) -> Cell {
         Cell {
             id: self.id.clone(),
+            kind: self.kind,
             source: self.source.clone(),
             revision,
             outputs: self.outputs.clone(),
             result_revision: result.or_else(|| self.result_revision()),
             result_actor: self.result_actor(),
             previous_session: previous,
+            exec_count: self.exec_count(),
+            exec_ms: self.exec_ms(),
         }
     }
 }
 
 pub(crate) fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
     let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let mut notebook: Notebook =
+    let notebook: Notebook =
         serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
     let mut ids = HashSet::new();
-    for cell in &mut notebook.cells {
+    for cell in &notebook.cells {
         ensure!(
             !cell.id.is_empty() && ids.insert(&cell.id),
             "invalid or duplicate cell ID"
         );
-        ensure!(
-            cell.kind == "code" || cell.kind.is_empty(),
-            "unsupported cell type {}",
-            cell.kind
-        );
-        cell.kind = "code".into();
     }
     Ok((notebook, digest(&data)))
 }
@@ -347,4 +377,31 @@ pub(crate) fn recent() -> Result<Vec<PathBuf>> {
 pub(crate) fn add_recent(path: &Path) -> Result<()> {
     update_recent(&state_dir()?, Some(path))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_recent_moves_existing_entry_to_front() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("state");
+        let first = absolute(&dir.path().join("first.tb"))?;
+        let second = absolute(&dir.path().join("second.tb"))?;
+        update_recent(&state, Some(&first))?;
+        update_recent(&state, Some(&second))?;
+        let listed: Vec<_> = update_recent(&state, None)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(listed, vec![second.clone(), first.clone()]);
+        update_recent(&state, Some(&first))?;
+        let reordered: Vec<_> = update_recent(&state, None)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(reordered, vec![first, second]);
+        Ok(())
+    }
 }

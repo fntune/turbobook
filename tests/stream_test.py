@@ -347,10 +347,9 @@ def test_zed_uses_explicit_selection_and_displays_outputs_in_order(cli: App) -> 
         "Standard error", "second-err",
         "Result", "'third-result'",
         "Python error", "ValueError: fourth-error",
-        "Turbobook: Run failed. Open Turbobook to resume the queue.",
+        "Turbobook: Run failed.",
     ]
-    pause = cli.status()["pause"]
-    cli.call("queue", "resume", pause["id"])
+    assert cli.status()["pause"] is None
 
     numbered = zed_task(cli, selection={"TURBOBOOK_TASK_CELL_NUMBER": "2"})
     assert numbered.returncode == 0
@@ -413,3 +412,62 @@ for _ in range(9):
     assert zed_run["preview_limited"]
     assert len(zed_run["outputs"]) == 8
     assert zed_run["outputs"][0]["text"] == "large image\nOpen Turbobook to view the full output."
+
+
+def test_push_stream_watch_cell_move_and_removed_poll_variants(cli: App) -> None:
+    session = cli.start()["id"]
+    c1 = cli.call("cell", "add", "--stdin", source="1")["id"]
+    c2 = cli.call("cell", "add", "--stdin", source="2")["id"]
+
+    # Subscribe receives cell_moved delta cleanly.
+    with connect_socket(cli, session) as sub, sub.makefile("rb") as stream:
+        send(sub, "subscribe", version=2, after=None)
+        initial = frame(stream)
+        assert initial["type"] == "projection"
+        cli.call("cell", "move", c2, "--revision", "1", "--up")
+        moved = frame(stream)
+        assert moved["type"] == "change"
+        assert moved["data"]["kind"] == "cell_moved"
+        assert moved["data"]["cell"] == {"kind": "move", "id": c2, "index": 0}
+
+    # Removed unused v1 poll variants are no longer accepted.
+    for removed in ("snapshot_if_changed", "wait_state", "wait_run_state"):
+        with connect_socket(cli, session) as conn, conn.makefile("rb") as stream:
+            payload = {"event": 0} if removed == "snapshot_if_changed" else {"id": "x"}
+            send(conn, removed, **payload)
+            assert stream.readline() == b""
+
+    # `turbobook watch` streams events live over a persistent subscription.
+    watcher = subprocess.Popen(
+        [str(BINARY), "--notebook", str(cli.notebook), "watch", "--after", str(cli.status()["event"])],
+        cwd=cli.root,
+        env=cli.env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        cli.call("eval", "--stdin", "--request-id", "watch-run", source="40 + 2")
+        assert watcher.stdout is not None
+        seen = []
+        for _ in range(10):
+            line = watcher.stdout.readline()
+            assert line
+            event = json.loads(line)
+            assert event["version"] == 1
+            assert event["type"] == "event"
+            seen.append(event["data"]["kind"])
+            if event["data"]["kind"] == "run_finished":
+                break
+        assert "run_queued" in seen and "run_finished" in seen
+    finally:
+        watcher.terminate()
+        watcher.wait(timeout=5)
+
+    # Push-based wait completes consecutive fast runs without polling stalls.
+    import time
+    start = time.monotonic()
+    for i in range(5):
+        res = cli.call("eval", "--stdin", "--request-id", f"fast-{i}", source=f"{i} + 1")
+        assert res["run"]["outcome"] == "succeeded"
+    assert time.monotonic() - start < 3.0

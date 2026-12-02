@@ -1,7 +1,7 @@
 //! Private crash recovery. One atomic base record followed by synced JSON lines.
 use crate::{
     history::{JournalEdit, StoredEdit},
-    protocol::{Draft, Output},
+    protocol::{CellKind, Draft, Output},
     storage::{self, Notebook, Recovery, StoredCell},
 };
 use anyhow::{Context, Result, ensure};
@@ -56,6 +56,18 @@ pub(crate) enum Entry {
         #[serde(default)]
         history: Option<JournalEdit>,
         id: String,
+    },
+    ClearOutputs {
+        cell: Option<String>,
+    },
+    Move {
+        id: String,
+        index: usize,
+    },
+    SetKind {
+        id: String,
+        kind: CellKind,
+        revision: u64,
     },
     Start {
         run: String,
@@ -236,7 +248,13 @@ pub(crate) fn read(
         }
         match entry {
             // Execution intent still matters when an external edit prevents notebook restoration.
-            Entry::Insert { .. } | Entry::Edit { .. } | Entry::Delete { .. } if base_changed => {}
+            Entry::Insert { .. }
+            | Entry::Edit { .. }
+            | Entry::Delete { .. }
+            | Entry::ClearOutputs { .. }
+            | Entry::Move { .. }
+            | Entry::SetKind { .. }
+                if base_changed => {}
             Entry::Draft {
                 actor,
                 value,
@@ -300,6 +318,49 @@ pub(crate) fn read(
                     .edits
                     .extend(history.map(|entry| entry.with_sources(Some(&cell.source), None)));
                 state.revisions.remove(&id);
+            }
+            Entry::ClearOutputs { cell } => {
+                if let Some(id) = cell {
+                    let target = state
+                        .notebook
+                        .cells
+                        .iter_mut()
+                        .find(|cell| cell.id == id)
+                        .context("unknown cleared cell")?;
+                    target.clear_result();
+                } else {
+                    for target in &mut state.notebook.cells {
+                        target.clear_result();
+                    }
+                }
+            }
+            Entry::Move { id, index } => {
+                let current = state
+                    .notebook
+                    .cells
+                    .iter()
+                    .position(|cell| cell.id == id)
+                    .context("unknown moved cell")?;
+                ensure!(
+                    index < state.notebook.cells.len(),
+                    "invalid recovery cell move"
+                );
+                let cell = state.notebook.cells.remove(current);
+                state.notebook.cells.insert(index, cell);
+            }
+            Entry::SetKind { id, kind, revision } => {
+                let cell = state
+                    .notebook
+                    .cells
+                    .iter_mut()
+                    .find(|cell| cell.id == id)
+                    .context("unknown cell for type change")?;
+                cell.kind = kind;
+                if kind == CellKind::Markdown {
+                    cell.clear_result();
+                }
+                cell.set_source_revision(revision);
+                state.revisions.insert(id, revision);
             }
             Entry::Start { run } => state.active = Some(run),
             Entry::Finish { result, unknown } => {

@@ -35,8 +35,8 @@ use turbobook::{
     editor::{Editor, Mode, merge_sources},
     feedback::Action,
     protocol::{
-        Actor, ActorKind, Cell, Draft, Lifetime, Output, Pause, PauseReason, Reply, Request,
-        Resolution, Run, RunEntry, Snapshot,
+        Actor, ActorKind, Cell, CellKind, Draft, Lifetime, Output, Pause, PauseReason, Reply,
+        Request, Resolution, Run, RunEntry, Snapshot,
     },
 };
 
@@ -515,6 +515,7 @@ impl Notebook {
                 return Ok(None);
             }
             Request::Add {
+                kind: CellKind::Code,
                 source,
                 index: self.insert_at,
                 run: request_id,
@@ -534,12 +535,13 @@ impl Notebook {
         Ok(id)
     }
 
-    fn save(&mut self, path: Option<PathBuf>) -> Result<()> {
+    fn save(&mut self, path: Option<PathBuf>, overwrite: bool) -> Result<()> {
         self.publish(false)?;
         self.state = snapshot(&self.client)?;
         let Reply::Saved { path, .. } = self.request(Request::Save {
             revision: self.state.revision,
             path,
+            overwrite,
         })?
         else {
             bail!("Could not confirm the save. Keep the notebook open.");
@@ -604,9 +606,13 @@ impl Notebook {
         let argument = argument.trim();
         match name {
             "" => {}
-            "w" | "wq" => {
-                self.save((!argument.is_empty()).then(|| PathBuf::from(argument)))?;
-                if name == "wq" {
+            "w" | "w!" | "wq" | "wq!" => {
+                let overwrite = name.ends_with('!');
+                self.save(
+                    (!argument.is_empty()).then(|| PathBuf::from(argument)),
+                    overwrite,
+                )?;
+                if name.starts_with("wq") {
                     self.require_close()?;
                     return Ok(true);
                 }

@@ -36,9 +36,35 @@ pub struct Output {
     pub traceback: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellKind {
+    #[default]
+    Code,
+    Markdown,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunScope {
+    All,
+    Above,
+    Below,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MoveTarget {
+    Index { index: usize },
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Cell {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: CellKind,
     pub source: String,
     pub revision: u64,
     pub outputs: Vec<Output>,
@@ -46,6 +72,10 @@ pub struct Cell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_actor: Option<Actor>,
     pub previous_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -58,6 +88,8 @@ pub struct Run {
     pub started: bool,
     pub outcome: Option<Outcome>,
     pub outputs: Vec<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -144,6 +176,8 @@ pub struct Cursor {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CellSubmission {
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
         index: Option<usize>,
         run: Option<String>,
@@ -199,6 +233,8 @@ pub struct OutputChunk {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CellState {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: CellKind,
     pub source: String,
     pub revision: u64,
     pub outputs: OutputRange,
@@ -206,18 +242,25 @@ pub struct CellState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_actor: Option<Actor>,
     pub previous_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
 }
 
 impl CellState {
     pub fn into_cell(self, outputs: Vec<Output>) -> Cell {
         Cell {
             id: self.id,
+            kind: self.kind,
             source: self.source,
             revision: self.revision,
             outputs,
             result_revision: self.result_revision,
             result_actor: self.result_actor,
             previous_session: self.previous_session,
+            exec_count: self.exec_count,
+            exec_ms: self.exec_ms,
         }
     }
 }
@@ -232,6 +275,8 @@ pub struct RunState {
     pub started: bool,
     pub outcome: Option<Outcome>,
     pub outputs: OutputRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -276,6 +321,7 @@ impl RunState {
             started: self.started,
             outcome: self.outcome,
             outputs,
+            duration_ms: self.duration_ms,
         }
     }
 }
@@ -333,6 +379,7 @@ pub struct Projection {
 pub enum CellChange {
     Upsert { index: usize, cell: CellState },
     Delete { id: String },
+    Move { id: String, index: usize },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -371,6 +418,8 @@ pub struct EditDetail {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOperation {
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
     },
     Edit {
@@ -448,9 +497,6 @@ pub enum Request {
     },
     Ping,
     Snapshot,
-    SnapshotIfChanged {
-        event: u64,
-    },
     GetCell {
         id: String,
     },
@@ -466,12 +512,6 @@ pub enum Request {
     GetRun {
         id: String,
     },
-    WaitState {
-        id: String,
-    },
-    WaitRunState {
-        id: String,
-    },
     RunPreview {
         id: String,
     },
@@ -479,6 +519,8 @@ pub enum Request {
         submission: CellSubmission,
     },
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
         index: Option<usize>,
         run: Option<String>,
@@ -517,6 +559,32 @@ pub enum Request {
         source: String,
         request_id: String,
     },
+    RestartKernel {
+        #[serde(default)]
+        python: Option<PathBuf>,
+    },
+    ClearOutputs {
+        cell: Option<String>,
+    },
+    RunRange {
+        scope: RunScope,
+        cell: Option<String>,
+        request_id: String,
+    },
+    MoveCell {
+        cell: String,
+        revision: u64,
+        target: MoveTarget,
+    },
+    DuplicateCell {
+        cell: String,
+        revision: u64,
+    },
+    SetCellKind {
+        cell: String,
+        revision: u64,
+        kind: CellKind,
+    },
     Keep {
         id: String,
     },
@@ -537,6 +605,8 @@ pub enum Request {
     Save {
         revision: u64,
         path: Option<PathBuf>,
+        #[serde(default)]
+        overwrite: bool,
     },
     Draft {
         draft: Option<Draft>,
@@ -620,10 +690,6 @@ pub enum Reply {
     RunPreview {
         count: usize,
         outputs: Vec<OutputPreview>,
-    },
-    WaitState {
-        run: Run,
-        pause: Option<Pause>,
     },
     Events(Vec<Event>),
     OutputRange(OutputRange),

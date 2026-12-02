@@ -296,3 +296,71 @@ def test_worker_loss_stays_unknown_if_the_idle_session_also_crashes(cli: App) ->
     assert reopened["recovery_available"]
     assert run["id"] in reopened["unknown_runs"]
     assert cli.call("recover", "restore")["active"] is None
+
+
+def test_save_as_overwrite_replaces_existing_file_but_still_protects_open_and_recovery(cli: App) -> None:
+    # Prepare a destination with pending recovery before starting other sessions.
+    rec = App(cli.root)
+    rec.notebook = cli.root / "has-recovery.tb"
+    rec_session = rec.start()["id"]
+    rec.call("cell", "add", "--stdin", source="unsaved")
+    kill_session(rec, rec_session)
+
+    cli.start()
+    cli.call("cell", "add", "--stdin", source="new_value = 1")
+    existing = cli.root / "existing.tb"
+    existing.write_text(json.dumps({"version": 1, "metadata": {}, "cells": []}))
+
+    # Without --overwrite, Save As refuses with destination_exists.
+    refused = cli.call("save", "--revision", str(cli.status()["revision"]), "--path", str(existing), code=2)
+    assert refused["code"] == "conflict"
+    assert refused["cause"] == "destination_exists"
+
+    # With --overwrite, Save As atomically replaces the existing file.
+    saved = cli.call("save", "--revision", str(cli.status()["revision"]), "--path", str(existing), "--overwrite")
+    assert saved["path"] == str(existing)
+    on_disk = json.loads(existing.read_text())
+    assert [cell["source"] for cell in on_disk["cells"]] == ["new_value = 1"]
+
+    # Even with --overwrite, destination open in another session is refused.
+    other = App(cli.root)
+    other.notebook = cli.root / "open-elsewhere.tb"
+    other.start()
+    existing_rev = cli.call("--notebook", str(existing), "session", "status", attach=False)["revision"]
+    refused_open = cli.call(
+        "--notebook", str(existing), "save", "--revision", str(existing_rev),
+        "--path", str(other.notebook), "--overwrite", code=2, attach=False,
+    )
+    assert refused_open["code"] == "conflict"
+    assert refused_open["cause"] == "destination_open"
+
+    # Even with --overwrite, destination with pending recovery is refused.
+    refused_rec = cli.call(
+        "--notebook", str(existing), "save", "--revision", str(existing_rev),
+        "--path", str(rec.notebook), "--overwrite", code=2, attach=False,
+    )
+    assert refused_rec["code"] == "conflict"
+    assert refused_rec["cause"] == "destination_recovery"
+
+
+def test_recovery_replays_clear_outputs_move_and_set_type(cli: App) -> None:
+    session = cli.start()["id"]
+    c1 = cli.call("cell", "add", "--stdin", source="10")
+    c2 = cli.call("cell", "add", "--stdin", source="20")
+    cli.call("cell", "run", c1["id"], "--revision", "1", "--request-id", "r1")
+    cli.call("cell", "run", c2["id"], "--revision", "1", "--request-id", "r2")
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+
+    cli.call("cell", "clear", c1["id"])
+    cli.call("cell", "move", c2["id"], "--revision", "1", "--up")
+    cli.call("cell", "set-type", c1["id"], "--revision", "1", "markdown")
+    kill_session(cli, session)
+
+    reopened = cli.start()
+    assert reopened["recovery_available"]
+    restored = cli.call("recover", "restore")
+    assert [c["id"] for c in restored["cells"]] == [c2["id"], c1["id"]]
+    assert restored["cells"][0]["outputs"][0]["text"] == "20"
+    assert restored["cells"][1]["type"] == "markdown"
+    assert restored["cells"][1]["outputs"] == []
+    assert restored["cells"][1]["revision"] == 2

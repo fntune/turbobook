@@ -13,12 +13,15 @@ pub(super) fn state(revision: u64, source: &str) -> Snapshot {
         saved_revision: 0,
         cells: vec![Cell {
             id: "cell".into(),
+            kind: CellKind::Code,
             source: source.into(),
             revision,
             outputs: Vec::new(),
             result_revision: None,
             result_actor: None,
             previous_session: false,
+            exec_count: None,
+            exec_ms: None,
         }],
         active: None,
         pending: Vec::new(),
@@ -431,12 +434,15 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
         fixture.cells = (0..160)
             .map(|index| Cell {
                 id: format!("cell-{index}"),
+                kind: CellKind::Code,
                 source: "value = 10".into(),
                 revision: 1,
                 outputs: Vec::new(),
                 result_revision: None,
                 result_actor: None,
                 previous_session: false,
+                exec_count: None,
+                exec_ms: None,
             })
             .collect();
         notebook.receive(fixture, window, cx);
@@ -505,12 +511,15 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                         index: 12,
                         cell: CellState {
                             id: "cell-12".into(),
+                            kind: CellKind::Code,
                             source: "value = 10".into(),
                             revision: 1,
                             outputs: range,
                             result_revision: Some(1),
                             result_actor: None,
                             previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
                         },
                     }),
                     run: None,
@@ -790,6 +799,7 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                     index: 0,
                     cell: CellState {
                         id: "cell".into(),
+                        kind: CellKind::Code,
                         source: "value = 10".into(),
                         revision: 1,
                         outputs: OutputRange {
@@ -802,6 +812,8 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                         result_revision: Some(1),
                         result_actor: None,
                         previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
                     },
                 }),
                 run: None,
@@ -843,6 +855,7 @@ pub(super) fn scratch(id: &str) -> RunState {
             owner: OutputOwner::Run { id: id.into() },
             count: 0,
         },
+        duration_ms: None,
     }
 }
 

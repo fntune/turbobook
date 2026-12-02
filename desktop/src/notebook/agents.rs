@@ -731,6 +731,7 @@ impl Notebook {
                 return;
             }
             let submission = CellSubmission::Add {
+                kind: CellKind::Code,
                 source: source.clone(),
                 index: None,
                 run: None,
