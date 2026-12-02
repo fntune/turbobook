@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Focusable as _, FontWeight,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Render, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, StyledText, WeakEntity, Window,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, FontWeight, HighlightStyle, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Render,
+    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    StyledText, WeakEntity, Window,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
@@ -16,6 +16,7 @@ use gpui_kit::{
         input::Editor as NativeEditor,
         menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
+        text::TextView,
     },
     div, img, list,
     prelude::FluentBuilder as _,
@@ -24,17 +25,18 @@ use gpui_kit::{
 use turbobook::{
     editor::Mode,
     protocol::{
-        ActorKind, Outcome, OutputOwner, OutputRange, Pause, PauseReason, Request, Resolution, Run,
+        ActorKind, CellKind, MoveTarget, Outcome, OutputOwner, OutputRange, Pause, PauseReason,
+        Request, Resolution, Run, RunScope,
     },
 };
 
 use crate::{
-    AskActiveAgent, CloseNotebook, OpenProject, SaveNotebook, SaveNotebookAs, ShowProjectAgents,
-    ShowSessionDetails, ToggleRightPane,
+    AskActiveAgent, ClearAllOutputs, CloseNotebook, OpenProject, RestartKernel, RunAllCells,
+    SaveNotebook, SaveNotebookAs, ShowProjectAgents, ShowSessionDetails, ToggleRightPane,
     agent_ui::ThreadId,
     appearance::{Colors, PaneTab, Shell},
     notebook::{EMPTY_CELL, Notebook, OutputItem, OutputView, RunView},
-    output::{PresentedOutput, Preview},
+    output::{PresentedOutput, Preview, StreamChannel, highlight_traceback, parse_ansi},
     preferences::EditingMode,
     transcript::{Pane, Transcript},
 };
@@ -43,7 +45,7 @@ const CONTENT_WIDTH: f32 = 900.;
 const MAX_OUTPUT_HEIGHT: f32 = 300.;
 const COLUMN_WIDTH: f32 = 156.;
 const TABLE_HEADER_HEIGHT: f32 = 42.;
-const GUTTER_WIDTH: f32 = 36.;
+const GUTTER_WIDTH: f32 = 46.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
 const RADIUS: f32 = 8.;
@@ -256,12 +258,93 @@ fn preview_table(
         )
 }
 
+fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else if ms < 60_000 {
+        let tenths = (ms + 50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {}s", secs / 60, secs % 60)
+    }
+}
+
+fn interpreter_label(path: &std::path::Path) -> String {
+    if path.as_os_str().is_empty() {
+        return "Python".into();
+    }
+    let env_name = path
+        .parent()
+        .filter(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == "bin" || name == "Scripts")
+        })
+        .and_then(|bin| bin.parent())
+        .and_then(|env| env.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| {
+            !matches!(
+                name.as_str(),
+                "usr" | "local" | "opt" | "Library" | "System"
+            )
+        });
+    if let Some(env) = env_name {
+        format!("Python · {env}")
+    } else if let Some(name) = path.file_name() {
+        format!("Python · {}", name.to_string_lossy())
+    } else {
+        "Python".into()
+    }
+}
+
 fn output_text(text: impl Into<SharedString>, colors: Colors, cx: &App) -> AnyElement {
+    output_text_colored(text, colors.foreground, colors, cx)
+}
+
+fn output_text_colored(
+    text: impl Into<SharedString>,
+    base_color: Hsla,
+    colors: Colors,
+    cx: &App,
+) -> AnyElement {
     let text: SharedString = text.into();
-    code_region("text-output", colors, cx)
-        .role(gpui_kit::Role::Label)
-        .aria_label(text.clone())
-        .child(text)
+    if text.contains('\x1b') {
+        let (plain, highlights) = parse_ansi(&text, base_color, cx.theme().is_dark());
+        code_region("text-output", colors, cx)
+            .text_color(base_color)
+            .role(gpui_kit::Role::Label)
+            .aria_label(plain.clone())
+            .child(StyledText::new(plain).with_highlights(highlights))
+            .into_any_element()
+    } else {
+        code_region("text-output", colors, cx)
+            .text_color(base_color)
+            .role(gpui_kit::Role::Label)
+            .aria_label(text.clone())
+            .child(text)
+            .into_any_element()
+    }
+}
+
+fn stderr_section(content: AnyElement, colors: Colors) -> AnyElement {
+    column()
+        .gap_1()
+        .pl_3()
+        .pr_2()
+        .py_1()
+        .border_l_2()
+        .border_color(colors.danger)
+        .bg(colors.danger.opacity(0.06))
+        .rounded_r(px(6.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.danger)
+                .child("stderr"),
+        )
+        .child(content)
         .into_any_element()
 }
 
@@ -307,8 +390,53 @@ pub(crate) fn technical_details(
 
 fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
     match data.as_ref() {
-        PresentedOutput::Stream(_, text) | PresentedOutput::Text(text) => {
+        PresentedOutput::Stream(StreamChannel::Stderr, text) => stderr_section(
+            output_text_colored(text.clone(), colors.danger, colors, cx),
+            colors,
+        ),
+        PresentedOutput::Stream(StreamChannel::Stdout, text) | PresentedOutput::Text(text) => {
             output_text(text.clone(), colors, cx)
+        }
+        PresentedOutput::Error { summary, traceback } => {
+            let (plain, highlights) = highlight_traceback(
+                traceback,
+                colors.foreground,
+                colors.muted,
+                colors.accent,
+                colors.danger,
+                cx.theme().is_dark(),
+            );
+            let show_body = !plain.trim().is_empty() && plain.trim() != summary.as_ref();
+            column()
+                .id("error-output")
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_l_2()
+                .border_color(colors.danger)
+                .bg(colors.danger.opacity(0.08))
+                .rounded_r(px(6.))
+                .child(
+                    div()
+                        .id("error-summary")
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(summary.clone())
+                        .test_support()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.danger)
+                        .child(summary.clone()),
+                )
+                .when(show_body, |box_el| {
+                    box_el.child(
+                        code_region("error-traceback", colors, cx)
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(plain.clone())
+                            .child(StyledText::new(plain).with_highlights(highlights)),
+                    )
+                })
+                .into_any_element()
         }
         PresentedOutput::Table(preview) => TableOutput {
             preview: preview.clone(),
@@ -354,7 +482,11 @@ fn output_list(
         .children(view.values.into_iter().enumerate().map(|(index, data)| {
             let element = match data {
                 OutputItem::Result(value) => output(value, colors, cx),
-                OutputItem::Stream(_, transcript) => {
+                OutputItem::Stream(StreamChannel::Stderr, transcript) => stderr_section(
+                    Transcript::pane(&transcript, pane, cx).into_any_element(),
+                    colors,
+                ),
+                OutputItem::Stream(StreamChannel::Stdout, transcript) => {
                     Transcript::pane(&transcript, pane, cx).into_any_element()
                 }
             };
@@ -517,11 +649,7 @@ impl Notebook {
         if !Shell::navigator_pinned(window) && self.project_picker_open() {
             self.show_project_picker(window, cx);
         }
-        self.shell.pane_return_focus = self
-            .fields
-            .get(&self.active)
-            .map(|field| field.input.read(cx).focus_handle(cx))
-            .or_else(|| Some(self.focus.clone()));
+        self.shell.pane_return_focus = Some(self.active_cell_focus_handle(cx));
         self.shell.pane_open = true;
         self.shell
             .pane_focus
@@ -545,10 +673,8 @@ impl Notebook {
         {
             if let Some(focus) = previous {
                 focus.focus(window, cx);
-            } else if let Some(field) = self.fields.get(&self.active) {
-                field.input.read(cx).focus_handle(cx).focus(window, cx);
             } else {
-                self.focus.focus(window, cx);
+                self.focus_active_cell(window, cx);
             }
         }
         cx.notify();
@@ -792,15 +918,24 @@ impl Notebook {
             Some(Outcome::Interrupted | Outcome::Unknown) => colors.warning,
             _ => colors.muted,
         };
-        let mut summary = row().child(label(status, color)).children(by.map(|by| {
-            div()
-                .rounded_full()
-                .px_2()
-                .bg(colors.panel)
-                .text_xs()
-                .text_color(colors.muted)
-                .child(by)
-        }));
+        let mut summary = row()
+            .child(label(status, color))
+            .children(run.duration_ms.map(|ms| {
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child(format_duration(ms))
+            }))
+            .children(by.map(|by| {
+                div()
+                    .rounded_full()
+                    .px_2()
+                    .bg(colors.panel)
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child(by)
+            }));
         if matches!(pane, Pane::Activity) {
             summary = summary.child(div().flex_1()).child(self.details_button(
                 "run-result-details",
@@ -840,13 +975,22 @@ impl Notebook {
     ) -> AnyElement {
         let id = self.rows[index].clone();
         self.ensure_field(&id, window, cx);
-        let field = &self.fields[&id];
         let active = self.active == id;
-        let lines = field.lines;
         let position = index + 1;
+        let cell_count = self.state.as_ref().map_or(0, |state| state.cells.len());
+        let is_markdown = self
+            .cell(&id)
+            .is_some_and(|cell| cell.kind == CellKind::Markdown);
+        let markdown_editing = is_markdown && self.is_markdown_editing(&id);
+        let lines = if !is_markdown || markdown_editing {
+            self.sync_visual_lines(&id, window, cx)
+        } else {
+            self.fields[&id].lines
+        };
+        let field = &self.fields[&id];
         let cell = self.cell(&id);
         let deleted = !id.is_empty() && cell.is_none();
-        let mode = match self.editor.mode() {
+        let mode = match field.editor.mode() {
             Mode::Normal => "Normal",
             Mode::Insert => "Insert",
             Mode::Visual => "Visual",
@@ -862,19 +1006,61 @@ impl Notebook {
             })
         };
         let mut tools = column().items_center().gap_0();
-        let hint = if field.conflict.is_some() || deleted {
-            "My edits"
+        let hint: SharedString = if active && self.pending_delete {
+            "Press d again to delete cell".into()
+        } else if field.conflict.is_some() || deleted {
+            "Unsaved edits".into()
         } else if id == EMPTY_CELL {
-            "New cell"
-        } else if active && self.editing_mode == EditingMode::Vim {
-            mode
+            "New cell".into()
+        } else if markdown_editing {
+            if self.editing_mode == EditingMode::Vim {
+                format!("Markdown · {mode} · ⇧↩ preview").into()
+            } else {
+                "Markdown · ⇧↩ preview".into()
+            }
+        } else if active && self.editing_mode == EditingMode::Vim && !is_markdown {
+            mode.into()
         } else {
-            ""
+            "".into()
         };
         if let Some(cell) = cell {
             let target = cell.id.clone();
             let revision = cell.revision;
+            let cell_kind = cell.kind;
+            let can_move_up = index > 0;
+            let can_move_down = index + 1 < cell_count;
             let weak = cx.weak_entity();
+            let toggle_id = target.clone();
+            let next_kind = if cell_kind == CellKind::Markdown {
+                CellKind::Code
+            } else {
+                CellKind::Markdown
+            };
+            tools = tools.child(
+                secondary(
+                    Button::new("toggle-cell-kind")
+                        .small()
+                        .ghost()
+                        .label(if cell_kind == CellKind::Markdown {
+                            "MD"
+                        } else {
+                            "Py"
+                        })
+                        .accessibility_label(if cell_kind == CellKind::Markdown {
+                            "Convert to Code"
+                        } else {
+                            "Convert to Markdown"
+                        })
+                        .tooltip(if cell_kind == CellKind::Markdown {
+                            "Convert to Code (y)"
+                        } else {
+                            "Convert to Markdown (m)"
+                        }),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_cell_kind(&toggle_id, next_kind, window, cx);
+                })),
+            );
             tools = tools.child(
                 secondary(icon_button(
                     "cell-actions",
@@ -884,52 +1070,222 @@ impl Notebook {
                 .dropdown_menu_with_anchor(
                     gpui_kit::Anchor::TopRight,
                     move |menu, _, _| {
+                        let insert_above = target.clone();
+                        let insert_below = target.clone();
+                        let move_up = target.clone();
+                        let move_down = target.clone();
+                        let duplicate = target.clone();
+                        let convert = target.clone();
+                        let run_above = target.clone();
+                        let run_below = target.clone();
+                        let clear = target.clone();
                         let ask = target.clone();
                         let delete = target.clone();
-                        let ask_weak = weak.clone();
-                        let delete_weak = weak.clone();
-                        menu.item(PopupMenuItem::new("Ask Agent…").on_click(
-                            move |_, window, cx| {
-                                let _ = ask_weak
-                                    .update(cx, |this, cx| this.open_inline(&ask, window, cx));
-                            },
-                        ))
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("Delete Cell…").on_click(move |_, window, cx| {
-                                let _ = delete_weak.update(cx, |this, cx| {
-                                    this.delete_cell(delete.clone(), revision, window, cx)
-                                });
-                            }),
-                        )
+                        let w1 = weak.clone();
+                        let w2 = weak.clone();
+                        let w3 = weak.clone();
+                        let w4 = weak.clone();
+                        let w5 = weak.clone();
+                        let w6 = weak.clone();
+                        let w7 = weak.clone();
+                        let w8 = weak.clone();
+                        let w9 = weak.clone();
+                        let w10 = weak.clone();
+                        let w11 = weak.clone();
+                        let convert_label = if cell_kind == CellKind::Markdown {
+                            "Convert to Code"
+                        } else {
+                            "Convert to Markdown"
+                        };
+                        let menu = menu
+                            .item(PopupMenuItem::new("Insert Cell Above").on_click(
+                                move |_, window, cx| {
+                                    let _ = w1.update(cx, |this, cx| {
+                                        this.insert_cell_above(&insert_above, window, cx)
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new("Insert Cell Below").on_click(
+                                move |_, window, cx| {
+                                    let _ = w2.update(cx, |this, cx| {
+                                        this.insert_cell_below(&insert_below, window, cx)
+                                    });
+                                },
+                            ))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Move Cell Up")
+                                    .disabled(!can_move_up)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w3.update(cx, |this, cx| {
+                                            this.move_cell(
+                                                move_up.clone(),
+                                                MoveTarget::Up,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Move Cell Down")
+                                    .disabled(!can_move_down)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w4.update(cx, |this, cx| {
+                                            this.move_cell(
+                                                move_down.clone(),
+                                                MoveTarget::Down,
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .item(PopupMenuItem::new("Duplicate Cell").on_click(
+                                move |_, window, cx| {
+                                    let _ = w5.update(cx, |this, cx| {
+                                        this.duplicate_cell(duplicate.clone(), window, cx)
+                                    });
+                                },
+                            ))
+                            .separator()
+                            .item(PopupMenuItem::new(convert_label).on_click(
+                                move |_, window, cx| {
+                                    let _ = w6.update(cx, |this, cx| {
+                                        this.set_cell_kind(&convert, next_kind, window, cx)
+                                    });
+                                },
+                            ));
+                        let menu = if cell_kind == CellKind::Code {
+                            menu.separator()
+                                .item(PopupMenuItem::new("Run Above").on_click(
+                                    move |_, window, cx| {
+                                        let _ = w7.update(cx, |this, cx| {
+                                            this.run_range(
+                                                RunScope::Above,
+                                                Some(run_above.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Run Below").on_click(
+                                    move |_, window, cx| {
+                                        let _ = w8.update(cx, |this, cx| {
+                                            this.run_range(
+                                                RunScope::Below,
+                                                Some(run_below.clone()),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ))
+                                .item(PopupMenuItem::new("Clear Output").on_click(
+                                    move |_, window, cx| {
+                                        let _ = w9.update(cx, |this, cx| {
+                                            this.clear_outputs(Some(clear.clone()), window, cx)
+                                        });
+                                    },
+                                ))
+                        } else {
+                            menu
+                        };
+                        menu.separator()
+                            .item(PopupMenuItem::new("Ask Agent…").on_click(
+                                move |_, window, cx| {
+                                    let _ = w10
+                                        .update(cx, |this, cx| this.open_inline(&ask, window, cx));
+                                },
+                            ))
+                            .separator()
+                            .item(PopupMenuItem::new("Delete Cell…").on_click(
+                                move |_, window, cx| {
+                                    let _ = w11.update(cx, |this, cx| {
+                                        this.delete_cell(delete.clone(), revision, window, cx)
+                                    });
+                                },
+                            ))
                     },
                 ),
             );
         }
         let click_target = id.clone();
-        let code = div()
-            .min_w_0()
-            .overflow_hidden()
-            .flex_1()
-            .capture_any_mouse_down(cx.listener(
-                move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
-                    if event.button == MouseButton::Left {
-                        this.click_source(&click_target, window, cx);
-                    }
-                },
-            ))
-            .child(
-                NativeEditor::new(&field.input)
-                    .appearance(false)
-                    .bordered(false)
-                    .readonly(self.source_readonly(&id))
-                    .h(px((lines as f32) * 21. + 18.))
-                    .aria_label(format!("Python source for cell {position}")),
-            );
+        let code = if is_markdown && !markdown_editing {
+            let source = field.input.read(cx).value();
+            let preview: AnyElement = if source.trim().is_empty() {
+                div()
+                    .text_sm()
+                    .text_color(colors.muted)
+                    .child("Empty Markdown cell — click or press Return to write")
+                    .into_any_element()
+            } else {
+                TextView::markdown(
+                    (
+                        ElementId::from("md-preview"),
+                        SharedString::from(id.clone()),
+                    ),
+                    source,
+                )
+                .selectable(false)
+                .into_any_element()
+            };
+            div()
+                .id((
+                    ElementId::from("md-preview-box"),
+                    SharedString::from(id.clone()),
+                ))
+                .min_w_0()
+                .flex_1()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.edit_markdown(&click_target, true, window, cx);
+                    }),
+                )
+                .child(preview)
+                .into_any_element()
+        } else {
+            let line_height = field
+                .input
+                .read(cx)
+                .line_height()
+                .unwrap_or(cx.theme().mono_font_size * 1.5);
+            let editor_height = line_height * (lines as f32) + px(18.);
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .flex_1()
+                .capture_any_mouse_down(cx.listener(
+                    move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                        if event.button == MouseButton::Left {
+                            this.click_source(&click_target, window, cx);
+                        }
+                    },
+                ))
+                .child(
+                    NativeEditor::new(&field.input)
+                        .appearance(false)
+                        .bordered(false)
+                        .readonly(self.source_readonly(&id))
+                        .h(editor_height)
+                        .aria_label(if is_markdown {
+                            format!("Markdown source for cell {position}")
+                        } else {
+                            format!("Python source for cell {position}")
+                        }),
+                )
+                .into_any_element()
+        };
         let mut body = column().min_w_0();
         if active
             && self.editing_mode == EditingMode::Vim
-            && let Some((prompt, search)) = self.editor.prompt()
+            && let Some((prompt, search)) = field.editor.prompt()
         {
             body = body.child(label(format!("{prompt}{search}"), colors.foreground).px_2());
         }
@@ -1053,20 +1409,43 @@ impl Notebook {
                 cx,
             )));
         }
-        let result_status = result.filter(|_| running.is_none()).and_then(|cell| {
-            match (cell.previous_session, earlier_source) {
-                (true, true) => Some("From previous session · Edited since last run"),
-                (true, false) => Some("From previous session"),
-                (false, true) => Some("Edited since last run"),
-                (false, false) => None,
-            }
-        });
-        let run_summary = run.map(|run| self.run_summary(run, Pane::Cell, colors, cx));
-        let range = running
-            .or(matching_run)
-            .map(|run| &run.outputs)
-            .or_else(|| self.cell_outputs.get(&id))
-            .cloned();
+        let result_status = (!is_markdown)
+            .then(|| {
+                let status = result.filter(|_| running.is_none()).and_then(|cell| {
+                    match (cell.previous_session, earlier_source) {
+                        (true, true) => Some("Saved output · Source edited"),
+                        (true, false) => Some("Saved output"),
+                        (false, true) => Some("Source edited"),
+                        (false, false) => None,
+                    }
+                });
+                let elapsed = if running.is_none() {
+                    cell.and_then(|c| c.exec_ms)
+                        .or_else(|| matching_run.and_then(|view| view.run.duration_ms))
+                        .map(format_duration)
+                } else {
+                    None
+                };
+                match (status, elapsed) {
+                    (Some(s), Some(ms)) => Some(format!("{s} · {ms}")),
+                    (Some(s), None) => Some(s.to_owned()),
+                    (None, Some(ms)) => Some(ms),
+                    (None, None) => None,
+                }
+            })
+            .flatten();
+        let run_summary = (!is_markdown)
+            .then(|| run.map(|run| self.run_summary(run, Pane::Cell, colors, cx)))
+            .flatten();
+        let range = (!is_markdown)
+            .then(|| {
+                running
+                    .or(matching_run)
+                    .map(|run| &run.outputs)
+                    .or_else(|| self.cell_outputs.get(&id))
+                    .cloned()
+            })
+            .flatten();
         let mut activity = column();
         for run in indexed
             .into_iter()
@@ -1110,6 +1489,7 @@ impl Notebook {
             }
         }
         let interrupt = running.map(|view| view.run.id.clone());
+        let exec_count = cell.and_then(|c| c.exec_count);
         let output = range.filter(|range| range.count != 0).map(|range| {
             output_list(
                 &range,
@@ -1119,19 +1499,50 @@ impl Notebook {
                 cx,
             )
         });
+        let gutter_label = if is_markdown {
+            format!("{position:02}")
+        } else if interrupt.is_some() {
+            "[*]".into()
+        } else if let Some(count) = exec_count {
+            format!("[{count}]")
+        } else {
+            format!("{position:02}")
+        };
+        let gutter_target = id.clone();
         let mut gutter = column()
             .items_center()
             .w(px(GUTTER_WIDTH))
             .flex_shrink_0()
             .pt_1()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.select_cell_command_mode(&gutter_target, window, cx);
+                }),
+            )
             .child(
                 div()
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_xs()
-                    .text_color(colors.muted)
-                    .child(format!("{position:02}")),
+                    .text_color(if interrupt.is_some() {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    })
+                    .child(gutter_label),
             );
-        if !deleted {
+        if is_markdown {
+            gutter = gutter.child(
+                div()
+                    .px_1()
+                    .rounded(px(4.))
+                    .bg(colors.panel)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("MD"),
+            );
+        } else if !deleted {
             let run = id.clone();
             let (icon, title) = if interrupt.is_some() {
                 (IconName::Square, "Interrupt cell")
@@ -1153,12 +1564,14 @@ impl Notebook {
             .gap(px(TIGHT_SPACE))
             .py_2()
             .pr_3()
+            .rounded(px(RADIUS))
             .border_l_2()
             .border_color(if active {
                 colors.accent
             } else {
                 gpui_kit::transparent_black()
             })
+            .when(active, |row| row.bg(colors.panel.opacity(0.45)))
             .child(gutter)
             .child(
                 column()
@@ -1187,7 +1600,7 @@ impl Notebook {
             .px(px(SPACE))
             .py_1()
             .when(index != 0, |cell| {
-                cell.border_t_1().border_color(colors.border.opacity(0.45))
+                cell.border_t_1().border_color(colors.border.opacity(0.55))
             })
             .child(row_content)
             .into_any_element()
@@ -1276,7 +1689,7 @@ impl Notebook {
 
     fn run_title(&self, run: &Run) -> String {
         match run.cell.as_ref() {
-            None => "Run outside a cell".into(),
+            None => "Scratch run".into(),
             Some(id) => {
                 if self.cell(id).is_some() {
                     format!("Cell {}", self.row(id) + 1)
@@ -1454,6 +1867,116 @@ impl Notebook {
         .detach();
     }
 
+    fn kernel_pill(&self, colors: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let connected = self.state.is_some() && self.connected();
+        let active_cell = self.cell(&self.active).map(|cell| cell.id.clone());
+        let (dot_color, text) = if self.connecting {
+            (colors.warning, "Connecting…".to_owned())
+        } else if !connected {
+            (colors.danger, "Disconnected".to_owned())
+        } else if let Some(state) = &self.state {
+            let dot = if state.pause.is_some() {
+                colors.warning
+            } else if state.active.is_some() {
+                colors.accent
+            } else {
+                colors.success
+            };
+            let mut label = interpreter_label(&state.python);
+            if state.active.is_some() {
+                label.push_str(" · Running");
+            }
+            (dot, label)
+        } else {
+            (colors.danger, "Disconnected".to_owned())
+        };
+        let weak = cx.weak_entity();
+        Button::new("kernel-pill")
+            .accessibility_id("kernel-pill")
+            .small()
+            .ghost()
+            .dropdown_caret(true)
+            .accessibility_label(format!("Kernel status: {text}"))
+            .tooltip("Kernel & interpreter actions")
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(div().size(px(7.)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.foreground)
+                            .max_w(px(160.))
+                            .truncate()
+                            .child(text),
+                    ),
+            )
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                let w1 = weak.clone();
+                let w2 = weak.clone();
+                let w3 = weak.clone();
+                let w4 = weak.clone();
+                let w5 = weak.clone();
+                let w6 = weak.clone();
+                let w7 = weak.clone();
+                let above_cell = active_cell.clone();
+                let below_cell = active_cell.clone();
+                let has_cell = active_cell.is_some();
+                menu.item(PopupMenuItem::new("Run All").disabled(!connected).on_click(
+                    move |_, window, cx| {
+                        let _ = w1.update(cx, |this, cx| {
+                            this.run_range(RunScope::All, None, window, cx)
+                        });
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new("Run Above")
+                        .disabled(!connected || !has_cell)
+                        .on_click(move |_, window, cx| {
+                            let _ = w2.update(cx, |this, cx| {
+                                this.run_range(RunScope::Above, above_cell.clone(), window, cx)
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Run Below")
+                        .disabled(!connected || !has_cell)
+                        .on_click(move |_, window, cx| {
+                            let _ = w3.update(cx, |this, cx| {
+                                this.run_range(RunScope::Below, below_cell.clone(), window, cx)
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Restart Kernel")
+                        .disabled(!connected)
+                        .on_click(move |_, window, cx| {
+                            let _ = w4.update(cx, |this, cx| this.restart_kernel(None, window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Clear Outputs")
+                        .disabled(!connected)
+                        .on_click(move |_, window, cx| {
+                            let _ = w5.update(cx, |this, cx| this.clear_outputs(None, window, cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Switch Interpreter…").on_click(move |_, window, cx| {
+                        let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new("Session Details…").on_click(move |_, window, cx| {
+                        let _ = w7.update(cx, |this, cx| this.session_details(window, cx));
+                    }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = Colors::from(cx);
         if self.state.is_some() {
@@ -1477,7 +2000,7 @@ impl Notebook {
             column()
                 .size_full()
                 .p_6()
-                .child(label("Python session is unavailable.", colors.foreground))
+                .child(label("No Python interpreter selected", colors.foreground))
                 .child(
                     row()
                         .child(make_button(
@@ -1523,6 +2046,7 @@ impl Render for NotebookContent {
 impl Render for Notebook {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh_editing_mode(cx);
+        self.check_layout_metrics(window, cx);
         self.bind_project(window, cx);
         let colors = Colors::from(cx);
         let connected = self.state.is_some() && self.connected();
@@ -1546,6 +2070,7 @@ impl Render for Notebook {
                     .on_click(cx.listener(|this, _, window, cx| this.add_cell(None, window, cx))),
             );
         }
+        controls = controls.child(self.kernel_pill(colors, cx));
         if let Some(attention) = self.attention_control(cx) {
             controls = controls.child(attention);
         }
@@ -1573,11 +2098,11 @@ impl Render for Notebook {
                     } else {
                         IconName::PanelRightOpen
                     },
-                    "Activity and threads",
+                    "Activity & Threads",
                 )
                 .accessibility_id("toggle-sidebar")
                 .toggled(pane_open)
-                .tooltip("Activity and threads (⌘⌥B)")
+                .tooltip("Activity & Threads (⌘⌥B)")
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
             );
         let bar = TitleBar::new()
@@ -1645,7 +2170,7 @@ impl Render for Notebook {
                 .id("right-panel")
                 .accessibility_id("right-panel")
                 .role(gpui_kit::Role::Region)
-                .aria_label("Activity and threads")
+                .aria_label("Activity & Threads")
                 .test_support()
                 .track_focus(focus)
                 .capture_key_down(cx.listener(
@@ -1708,6 +2233,15 @@ impl Render for Notebook {
             )
             .on_action(cx.listener(|this, _: &ShowSessionDetails, window, cx| {
                 this.session_details(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RunAllCells, window, cx| {
+                this.run_range(RunScope::All, None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RestartKernel, window, cx| {
+                this.restart_kernel(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearAllOutputs, window, cx| {
+                this.clear_outputs(None, window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleRightPane, window, cx| this.toggle_pane(window, cx)),
@@ -1818,7 +2352,7 @@ impl Render for Notebook {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Entity, TestAppContext, size};
+    use gpui_kit::{Entity, Focusable as _, TestAppContext, size};
 
     use super::*;
     use crate::output::PreviewColumn;
@@ -1871,5 +2405,23 @@ mod tests {
                 assert!(state.visible_range().rows().end < 100);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn formats_execution_durations_and_interpreter_labels_concisely() {
+        assert_eq!(format_duration(0), "0 ms");
+        assert_eq!(format_duration(42), "42 ms");
+        assert_eq!(format_duration(1450), "1.5 s");
+        assert_eq!(format_duration(125_000), "2m 5s");
+
+        assert_eq!(
+            interpreter_label(std::path::Path::new("/Users/dev/app/.venv/bin/python")),
+            "Python · .venv"
+        );
+        assert_eq!(
+            interpreter_label(std::path::Path::new("/usr/local/bin/python3")),
+            "Python · python3"
+        );
+        assert_eq!(interpreter_label(std::path::Path::new("")), "Python");
     }
 }

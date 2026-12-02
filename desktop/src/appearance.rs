@@ -1,6 +1,9 @@
 use crate::{
     CloseNotebook,
-    preferences::{AdapterConfig, EditingMode, Material, Preferences, WorkspaceOpacity},
+    preferences::{
+        AdapterConfig, DEFAULT_FONT_SIZE, EditingMode, FontSize, MAX_FONT_SIZE, MIN_FONT_SIZE,
+        Material, Preferences, ThemePreference, WorkspaceOpacity,
+    },
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Div, Entity, Global, Hsla, IntoElement,
@@ -8,7 +11,8 @@ use gpui_kit::{
     WindowOptions,
     base::Root,
     component::{
-        ActiveTheme as _, Selectable as _, Sizable as _, Theme, TitleBar,
+        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode,
+        TitleBar,
         button::Button,
         input::{Input, InputState},
         slider::{Slider, SliderEvent, SliderState},
@@ -64,17 +68,37 @@ fn reduced(cx: &App) -> bool {
 pub(crate) fn init(cx: &mut App) {
     #[cfg(target_os = "macos")]
     observe_accessibility(cx);
-    Theme::sync_system_appearance(None, cx);
+    apply_theme_preference(ThemePreference::current(cx), cx);
     init_material(cx);
 }
 
+fn apply_theme_preference(preference: ThemePreference, cx: &mut App) {
+    match preference {
+        ThemePreference::System => Theme::sync_system_appearance(None, cx),
+        ThemePreference::Light => Theme::change(ThemeMode::Light, None, cx),
+        ThemePreference::Dark => Theme::change(ThemeMode::Dark, None, cx),
+    }
+}
+
 fn init_material(cx: &mut App) {
+    let initial_theme = ThemePreference::current(cx);
+    if initial_theme != ThemePreference::System {
+        apply_theme_preference(initial_theme, cx);
+    }
     apply_theme(cx);
-    let mut previous = Material::current(cx);
+    let mut previous = (Material::current(cx), initial_theme, FontSize::current(cx));
     cx.observe_global::<Preferences>(move |cx| {
-        let settings = Material::current(cx);
-        if settings != previous {
-            previous = settings;
+        let current = (
+            Material::current(cx),
+            ThemePreference::current(cx),
+            FontSize::current(cx),
+        );
+        if current != previous {
+            let theme_changed = current.1 != previous.1;
+            previous = current;
+            if theme_changed {
+                apply_theme_preference(current.1, cx);
+            }
             apply_theme(cx);
         }
     })
@@ -138,6 +162,9 @@ pub(crate) fn open_window<V: Render>(
         |window, cx| {
             window
                 .observe_window_appearance(|window, cx| {
+                    if ThemePreference::current(cx) != ThemePreference::System {
+                        return;
+                    }
                     let dark = matches!(
                         window.appearance(),
                         gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
@@ -181,6 +208,7 @@ pub(crate) struct Colors {
     pub panel: Hsla,
     pub border: Hsla,
     pub accent: Hsla,
+    pub success: Hsla,
     pub warning: Hsla,
     pub danger: Hsla,
 }
@@ -193,8 +221,8 @@ impl Colors {
     fn material(material: Material, cx: &App) -> Self {
         let dark = cx.theme().is_dark();
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        let paper = color(0xf7f7f7, 0x171717);
-        let chrome = color(0xf0f0ef, 0x171717);
+        let paper = color(0xf7f7f7, 0x1c1c1e);
+        let chrome = color(0xf0f0ef, 0x141416);
         let reduce = reduced(cx);
         let workspace = material == Material::Workspace && !reduce;
         let tint = if workspace {
@@ -210,16 +238,18 @@ impl Colors {
             surface: paper.opacity(if workspace { tint } else { 1. }),
             frame: chrome.opacity(if reduce { 1. } else { tint }),
             // Floating panes and dialogs cover other text in the same window.
-            overlay: color(0xf5f5f4, 0x28292b).opacity(if workspace { 0.96 } else { 1. }),
-            foreground: color(0x29292b, 0xe7e7e6),
-            muted: color(0x616165, 0xb0b0b5),
+            overlay: color(0xf5f5f4, 0x26272a).opacity(if workspace { 0.96 } else { 1. }),
+            foreground: color(0x222225, 0xebebea),
+            muted: color(0x5c5c61, 0xa8a8b0),
             panel: if workspace {
-                color(0, 0xffffff).opacity(if dark { 0.07 } else { 0.06 })
+                let boost = (1.0 - tint).clamp(0.0, 1.0) * 0.14;
+                color(0xf2f2f2, 0x262629).opacity((if dark { 0.16 } else { 0.14 }) + boost)
             } else {
-                color(0xebebea, 0x323335)
+                color(0xebebea, 0x2c2c2f)
             },
-            border: color(0xd6d6d5, 0x454547),
+            border: color(0xd2d2d1, 0x45454a),
             accent: color(0x305eb4, 0x9dbffc),
+            success: color(0x1f7a3f, 0x6ee7a0),
             warning: color(0x974109, 0xf5ad7e),
             danger: color(0x9b2828, 0xffa3a3),
         }
@@ -260,6 +290,7 @@ impl Material {
 // The editor and table paint their own backgrounds inside a workspace region.
 fn apply_theme(cx: &mut App) {
     let colors = Colors::from(cx);
+    let font_size = FontSize::current(cx).px();
     let nested = if !reduced(cx) && Material::current(cx) == Material::Workspace {
         transparent_black()
     } else {
@@ -269,6 +300,7 @@ fn apply_theme(cx: &mut App) {
         theme.background = colors.overlay;
         theme.foreground = colors.foreground;
         theme.muted_foreground = colors.muted;
+        theme.mono_font_size = font_size;
         theme.table = nested;
         theme.table_even = colors.panel;
         theme.table_head = colors.panel;
@@ -399,6 +431,33 @@ impl Settings {
             .save(cx)
             .err()
             .map(|e| format!("Could not save appearance. {e:#}"));
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, theme: ThemePreference, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        if prefs.theme == theme {
+            return;
+        }
+        prefs.theme = theme;
+        self.notice = prefs
+            .save(cx)
+            .err()
+            .map(|e| format!("Could not save theme. {e:#}"));
+        cx.notify();
+    }
+
+    fn set_font_size(&mut self, size: FontSize, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        let next = (size.points() != DEFAULT_FONT_SIZE).then_some(size);
+        if prefs.font_size == next {
+            return;
+        }
+        prefs.font_size = next;
+        self.notice = prefs
+            .save(cx)
+            .err()
+            .map(|e| format!("Could not save font size. {e:#}"));
         cx.notify();
     }
 
@@ -759,8 +818,40 @@ impl Settings {
             )
     }
 
+    fn theme_control(&self, cx: &mut Context<Self>) -> Div {
+        let current = ThemePreference::current(cx);
+        let themes = [
+            (ThemePreference::System, "System"),
+            (ThemePreference::Light, "Light"),
+            (ThemePreference::Dark, "Dark"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mt_2()
+            .child("Theme")
+            .child(
+                themes
+                    .into_iter()
+                    .fold(div().flex().gap_2(), |bar, (theme, title)| {
+                        bar.child(
+                            Button::new(title)
+                                .small()
+                                .label(title)
+                                .selected(theme == current)
+                                .toggled(theme == current)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_theme(theme, cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
     fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let current = EditingMode::current(cx);
+        let font_size = FontSize::current(cx);
         let modes = [
             (EditingMode::Vim, "Vim"),
             (EditingMode::Standard, "Standard"),
@@ -779,6 +870,55 @@ impl Settings {
             .child(div().text_sm().text_color(colors.muted).child(
                 "Vim uses Normal and Insert modes. Standard uses regular Mac editing keys. Use Shift–Return or Command–Return to run the selected cell in either mode.",
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .mt_3()
+                    .child(format!("Code font size · {} px", font_size.points()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("font-size-decrease")
+                                    .small()
+                                    .label("−")
+                                    .accessibility_label("Decrease font size")
+                                    .disabled(font_size.points() <= MIN_FONT_SIZE)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_font_size(font_size.stepped(-1), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("font-size-increase")
+                                    .small()
+                                    .label("+")
+                                    .accessibility_label("Increase font size")
+                                    .disabled(font_size.points() >= MAX_FONT_SIZE)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_font_size(font_size.stepped(1), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("font-size-reset")
+                                    .small()
+                                    .label("Default")
+                                    .disabled(font_size.points() == DEFAULT_FONT_SIZE)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_font_size(FontSize::default(), cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(colors.muted)
+                            .child("Adjusts the monospace font size used in code cells."),
+                    ),
+            )
     }
 }
 
@@ -862,7 +1002,8 @@ impl Render for Settings {
                                     .text_sm()
                                     .text_color(colors.muted)
                                     .child("Reduce Transparency is on in macOS.")
-                            })),
+                            }))
+                            .child(self.theme_control(cx)),
                         SettingsPage::Editor => self.editing(colors, cx).mt_2(),
                         SettingsPage::LocalAgent => self.local_agent(colors, cx).mt_2(),
                     })
@@ -875,7 +1016,6 @@ impl Render for Settings {
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
-    use gpui_kit::component::ThemeMode;
 
     #[gpui_kit::test]
     fn existing_agent_arguments_keep_each_boundary_in_settings(cx: &mut TestAppContext) {
@@ -1174,8 +1314,10 @@ mod tests {
         cx.update(|cx| cx.set_global(ReduceTransparency(true)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            window.press("tab", cx);
-            assert_eq!(window.find("Appearance").focused(), Some(true));
+            for name in ["System", "Light", "Dark", "Appearance"] {
+                window.press("tab", cx);
+                assert_eq!(window.find(name).focused(), Some(true), "{name}");
+            }
             window.press("left", cx);
         })
         .unwrap();
@@ -1211,6 +1353,111 @@ mod tests {
                 }
                 assert_eq!(native_background(cx), WindowBackgroundAppearance::Opaque);
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn theme_and_font_size_preferences_persist_and_apply(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_settings(cx);
+            cx.windows()[0]
+        });
+        // Switch Theme to Dark, then Light in Appearance tab.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Dark", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(ThemePreference::current(cx), ThemePreference::Dark);
+            assert!(cx.theme().is_dark());
+        });
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Light", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(ThemePreference::current(cx), ThemePreference::Light);
+            assert!(!cx.theme().is_dark());
+        });
+
+        // Switch to Editor tab and adjust Font Size.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Editor", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("font-size-increase", cx);
+            window.click("font-size-increase", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(FontSize::current(cx).points(), DEFAULT_FONT_SIZE + 2);
+            assert_eq!(
+                cx.theme().mono_font_size,
+                px((DEFAULT_FONT_SIZE + 2) as f32)
+            );
+        });
+
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.theme, ThemePreference::Light);
+        assert_eq!(saved.font_size.unwrap().points(), DEFAULT_FONT_SIZE + 2);
+
+        // Validate FontSize deserialization bounds.
+        assert!(serde_json::from_str::<Preferences>(r#"{"font_size":10}"#).is_err());
+        assert!(serde_json::from_str::<Preferences>(r#"{"font_size":25}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<Preferences>(r#"{"font_size":16}"#)
+                .unwrap()
+                .font_size
+                .unwrap()
+                .points(),
+            16
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dark_mode_separates_chrome_from_surface_and_boosts_low_opacity_panel(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.set_global(ReduceTransparency(false));
+
+            cx.set_global(Preferences {
+                material: Material::Workspace,
+                workspace_opacity: Some(WorkspaceOpacity::try_from(90).unwrap()),
+                ..Default::default()
+            });
+            let high = Colors::material(Material::Workspace, cx);
+            assert!(
+                high.surface.l > high.frame.l,
+                "dark cell surface should be lighter than chrome"
+            );
+
+            cx.set_global(Preferences {
+                material: Material::Workspace,
+                workspace_opacity: Some(WorkspaceOpacity::try_from(20).unwrap()),
+                ..Default::default()
+            });
+            let low = Colors::material(Material::Workspace, cx);
+            assert_eq!(low.surface.a, 0.20);
+            assert_eq!(low.frame.a, 0.20);
+            assert!(
+                low.panel.a > high.panel.a,
+                "panel alpha should increase at lower window opacity for legibility"
+            );
         });
     }
 }

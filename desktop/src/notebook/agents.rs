@@ -62,6 +62,13 @@ impl AgentPanel {
     pub(super) fn inline_cell(&self) -> Option<&str> {
         self.inline.as_ref().map(|form| form.cell.as_str())
     }
+
+    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.inline
+            .as_ref()
+            .is_some_and(|form| form.focus.contains_focused(window, cx))
+            || self.navigator.has_focus(window, cx)
+    }
 }
 
 #[derive(Clone)]
@@ -604,9 +611,7 @@ impl Notebook {
         if let Some(i) = self.agents.inline.take() {
             self.remeasure(&i.cell);
         }
-        if let Some(f) = self.fields.get(&self.active) {
-            f.input.read(cx).focus_handle(cx).focus(window, cx);
-        }
+        self.focus_active_cell(window, cx);
         cx.notify();
     }
 
@@ -725,7 +730,7 @@ impl Notebook {
         let input = i.prompt.clone();
         if id.is_empty() {
             let source = i.source.clone();
-            let insert = self.editor.mode() == Mode::Insert;
+            let insert = self.active_mode() == Mode::Insert;
             if save_first && source.trim().is_empty() {
                 self.choose_save(true, false, window, cx);
                 return;
@@ -1336,7 +1341,7 @@ mod tests {
                         .is_focused(w)
                 );
                 assert_eq!(n.fields["cell"].input.read(cx).selected_range(), 9..11);
-                assert_eq!(n.editor.mode(), Mode::Insert);
+                assert_eq!(n.active_mode(), Mode::Insert);
                 n.open_inline("cell", w, cx);
             })
             .unwrap();
@@ -1414,7 +1419,7 @@ mod tests {
                         .focus_handle(cx)
                         .is_focused(w)
                 );
-                assert_eq!(notebook.editor.mode(), Mode::Normal);
+                assert_eq!(notebook.active_mode(), Mode::Normal);
             })
             .unwrap();
     }

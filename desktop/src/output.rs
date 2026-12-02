@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui_kit::{RenderImage, SharedString};
+use gpui_kit::{
+    FontStyle, FontWeight, HighlightStyle, Hsla, RenderImage, SharedString, UnderlineStyle, px, rgb,
+};
 use image::{Frame, ImageFormat};
 use serde::Deserialize;
 use turbobook::protocol::Output;
@@ -9,7 +11,7 @@ use turbobook::protocol::Output;
 const TABLE_MIME: &str = "application/vnd.turbobook.table+json";
 const PNG_MIME: &str = "image/png";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamChannel {
     Stdout,
     Stderr,
@@ -18,6 +20,10 @@ pub(crate) enum StreamChannel {
 pub(crate) enum PresentedOutput {
     Stream(StreamChannel, SharedString),
     Text(SharedString),
+    Error {
+        summary: SharedString,
+        traceback: SharedString,
+    },
     Table(Arc<Preview>),
     Plot(Plot),
 }
@@ -63,19 +69,35 @@ impl PresentedOutput {
         {
             return Self::Plot(plot);
         }
-        let text = if output.traceback.is_empty() {
-            output
-                .text
-                .or_else(|| output.data.remove("text/plain"))
-                .or_else(|| {
-                    output
-                        .ename
-                        .map(|name| format!("{name}: {}", output.evalue.unwrap_or_default()))
-                })
-                .unwrap_or_default()
-        } else {
-            output.traceback.concat()
-        };
+        if output.kind == "error" || !output.traceback.is_empty() || output.ename.is_some() {
+            let traceback = if !output.traceback.is_empty() {
+                output.traceback.concat()
+            } else {
+                output.text.clone().unwrap_or_default()
+            };
+            let summary = match (output.ename, output.evalue) {
+                (Some(name), Some(value)) if !value.is_empty() => format!("{name}: {value}"),
+                (Some(name), _) => name,
+                (None, _) => {
+                    let stripped = strip_ansi(&traceback);
+                    stripped
+                        .lines()
+                        .rev()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or("Error")
+                        .trim()
+                        .to_owned()
+                }
+            };
+            return Self::Error {
+                summary: summary.into(),
+                traceback: traceback.into(),
+            };
+        }
+        let text = output
+            .text
+            .or_else(|| output.data.remove("text/plain"))
+            .unwrap_or_default();
         let channel = match (output.kind.as_str(), output.name.as_deref()) {
             ("stdout", _) | ("stream", Some("stdout")) => Some(StreamChannel::Stdout),
             ("stderr", _) | ("stream", Some("stderr")) => Some(StreamChannel::Stderr),
@@ -84,6 +106,307 @@ impl PresentedOutput {
         match channel {
             Some(channel) => Self::Stream(channel, text.into()),
             None => Self::Text(text.into()),
+        }
+    }
+}
+
+pub(crate) fn strip_ansi(text: &str) -> String {
+    if !text.contains('\x1b') {
+        return text.to_owned();
+    }
+    let (plain, _) = parse_ansi(text, Hsla::default(), false);
+    plain.into()
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct AnsiState {
+    fg: Option<Hsla>,
+    bg: Option<Hsla>,
+    bold: bool,
+    dim: bool,
+    italic: bool,
+    underline: bool,
+}
+
+impl AnsiState {
+    fn is_plain(self) -> bool {
+        self.fg.is_none()
+            && self.bg.is_none()
+            && !self.bold
+            && !self.dim
+            && !self.italic
+            && !self.underline
+    }
+
+    fn style(self, base: Hsla) -> HighlightStyle {
+        let mut color = self.fg;
+        if self.dim {
+            color = Some(color.unwrap_or(base).opacity(0.65));
+        }
+        HighlightStyle {
+            color,
+            background_color: self.bg,
+            font_weight: self.bold.then_some(FontWeight::BOLD),
+            font_style: self.italic.then_some(FontStyle::Italic),
+            underline: self.underline.then(|| UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn parse_ansi(
+    text: &str,
+    base: Hsla,
+    dark: bool,
+) -> (SharedString, Vec<(Range<usize>, HighlightStyle)>) {
+    if !text.contains('\x1b') {
+        return (SharedString::from(text.to_owned()), Vec::new());
+    }
+    let bytes = text.as_bytes();
+    let mut plain = String::with_capacity(text.len());
+    let mut highlights = Vec::new();
+    let mut state = AnsiState::default();
+    let mut index = 0;
+
+    while index < bytes.len() {
+        let Some(offset) = text[index..].find('\x1b') else {
+            let chunk = &text[index..];
+            let start = plain.len();
+            plain.push_str(chunk);
+            if !state.is_plain() && start < plain.len() {
+                highlights.push((start..plain.len(), state.style(base)));
+            }
+            break;
+        };
+        if offset > 0 {
+            let chunk = &text[index..index + offset];
+            let start = plain.len();
+            plain.push_str(chunk);
+            if !state.is_plain() && start < plain.len() {
+                highlights.push((start..plain.len(), state.style(base)));
+            }
+        }
+        let esc = index + offset;
+        if bytes.get(esc + 1) == Some(&b'[') {
+            let mut end = esc + 2;
+            while end < bytes.len() && !(0x40..=0x7e).contains(&bytes[end]) {
+                end += 1;
+            }
+            if end < bytes.len() {
+                if bytes[end] == b'm' {
+                    apply_sgr(&text[esc + 2..end], &mut state, dark);
+                }
+                index = end + 1;
+            } else {
+                index = bytes.len();
+            }
+        } else {
+            // Skip stray ESC and optional single-byte sequence introducer.
+            index = (esc + 2).min(bytes.len());
+            while index < bytes.len() && !text.is_char_boundary(index) {
+                index += 1;
+            }
+        }
+    }
+
+    (SharedString::from(plain), highlights)
+}
+
+/// Produce highlighted traceback text, honoring ANSI escape codes when present
+/// and applying readable Python traceback syntax accents otherwise.
+pub(crate) fn highlight_traceback(
+    text: &str,
+    foreground: Hsla,
+    muted: Hsla,
+    accent: Hsla,
+    danger: Hsla,
+    dark: bool,
+) -> (SharedString, Vec<(Range<usize>, HighlightStyle)>) {
+    if text.contains('\x1b') {
+        return parse_ansi(text, foreground, dark);
+    }
+    let mut highlights = Vec::new();
+    let mut offset = 0;
+    let total_lines = text.lines().count();
+    let last_non_empty = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, _)| index)
+        .last();
+
+    for (line_index, raw_line) in text.split_inclusive('\n').enumerate() {
+        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let end = offset + line.len();
+        let trimmed = line.trim();
+        if trimmed.starts_with("Traceback (most recent call last):") {
+            highlights.push((
+                offset..end,
+                HighlightStyle {
+                    color: Some(muted),
+                    ..Default::default()
+                },
+            ));
+        } else if trimmed.starts_with("File \"") {
+            highlights.push((
+                offset..end,
+                HighlightStyle {
+                    color: Some(accent),
+                    ..Default::default()
+                },
+            ));
+        } else if (!trimmed.is_empty()
+            && trimmed
+                .chars()
+                .all(|ch| ch == '^' || ch == '~' || ch == ' ')
+            && (trimmed.contains('^') || trimmed.contains('~')))
+            || (Some(line_index) == last_non_empty && total_lines > 0 && !trimmed.is_empty())
+        {
+            highlights.push((
+                offset..end,
+                HighlightStyle {
+                    color: Some(danger),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+            ));
+        }
+        offset += raw_line.len();
+    }
+
+    (SharedString::from(text.to_owned()), highlights)
+}
+
+fn apply_sgr(params: &str, state: &mut AnsiState, dark: bool) {
+    if params.is_empty() {
+        *state = AnsiState::default();
+        return;
+    }
+    let codes: Vec<u16> = params
+        .split(';')
+        .map(|part| part.parse::<u16>().unwrap_or(0))
+        .collect();
+    let mut i = 0;
+    while i < codes.len() {
+        match codes[i] {
+            0 => *state = AnsiState::default(),
+            1 => state.bold = true,
+            2 => state.dim = true,
+            3 => state.italic = true,
+            4 => state.underline = true,
+            22 => {
+                state.bold = false;
+                state.dim = false;
+            }
+            23 => state.italic = false,
+            24 => state.underline = false,
+            30..=37 => state.fg = Some(ansi_basic_color((codes[i] - 30) as u8, false, dark)),
+            39 => state.fg = None,
+            40..=47 => {
+                state.bg = Some(ansi_basic_color((codes[i] - 40) as u8, false, dark).opacity(0.24))
+            }
+            49 => state.bg = None,
+            90..=97 => state.fg = Some(ansi_basic_color((codes[i] - 90) as u8, true, dark)),
+            100..=107 => {
+                state.bg = Some(ansi_basic_color((codes[i] - 100) as u8, true, dark).opacity(0.24))
+            }
+            38 | 48 => {
+                let foreground = codes[i] == 38;
+                let parsed = match codes.get(i + 1).copied() {
+                    Some(5) => {
+                        let color = codes.get(i + 2).map(|&n| ansi_256_color(n as u8, dark));
+                        i += 2;
+                        color
+                    }
+                    Some(2) => {
+                        let color = match (codes.get(i + 2), codes.get(i + 3), codes.get(i + 4)) {
+                            (Some(&r), Some(&g), Some(&b)) => {
+                                Some(rgb_u8(r as u8, g as u8, b as u8))
+                            }
+                            _ => None,
+                        };
+                        i += 4;
+                        color
+                    }
+                    _ => None,
+                };
+                if let Some(color) = parsed {
+                    if foreground {
+                        state.fg = Some(color);
+                    } else {
+                        state.bg = Some(color.opacity(0.24));
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn rgb_u8(r: u8, g: u8, b: u8) -> Hsla {
+    Hsla::from(rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)))
+}
+
+fn ansi_basic_color(index: u8, bright: bool, dark: bool) -> Hsla {
+    let hex = match (dark, bright, index) {
+        // Dark mode palette: readable high-contrast ANSI colors
+        (true, false, 0) => 0x5c5c66,
+        (true, false, 1) => 0xff7b72,
+        (true, false, 2) => 0x7ee787,
+        (true, false, 3) => 0xf2cc60,
+        (true, false, 4) => 0x79c0ff,
+        (true, false, 5) => 0xd2a8ff,
+        (true, false, 6) => 0x76e3ea,
+        (true, false, 7) => 0xd4d4d8,
+        (true, true, 0) => 0x8e8e98,
+        (true, true, 1) => 0xffa198,
+        (true, true, 2) => 0x9ef5a7,
+        (true, true, 3) => 0xfae17d,
+        (true, true, 4) => 0xa5d6ff,
+        (true, true, 5) => 0xe2c5ff,
+        (true, true, 6) => 0xa0f0f5,
+        (true, true, 7) => 0xf4f4f5,
+        // Light mode palette: crisp readable ANSI colors
+        (false, false, 0) => 0x24292f,
+        (false, false, 1) => 0xb42318,
+        (false, false, 2) => 0x116329,
+        (false, false, 3) => 0x9a6700,
+        (false, false, 4) => 0x0969da,
+        (false, false, 5) => 0x8250df,
+        (false, false, 6) => 0x1b7c83,
+        (false, false, 7) => 0x57606a,
+        (false, true, 0) => 0x57606a,
+        (false, true, 1) => 0xd92d20,
+        (false, true, 2) => 0x1a7f37,
+        (false, true, 3) => 0xbf8700,
+        (false, true, 4) => 0x218bff,
+        (false, true, 5) => 0xa475f9,
+        (false, true, 6) => 0x3192aa,
+        (false, true, 7) => 0x6e7781,
+        _ => 0x888888,
+    };
+    Hsla::from(rgb(hex))
+}
+
+fn ansi_256_color(code: u8, dark: bool) -> Hsla {
+    match code {
+        0..=7 => ansi_basic_color(code, false, dark),
+        8..=15 => ansi_basic_color(code - 8, true, dark),
+        16..=231 => {
+            let n = code - 16;
+            let r = n / 36;
+            let g = (n % 36) / 6;
+            let b = n % 6;
+            let channel = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            rgb_u8(channel(r), channel(g), channel(b))
+        }
+        232..=255 => {
+            let level = 8 + (code - 232) * 10;
+            rgb_u8(level, level, level)
         }
     }
 }
@@ -182,5 +505,59 @@ mod tests {
             preview.caption(),
             "1 of 104 rows shown · 1 of 2 columns shown"
         );
+    }
+
+    #[test]
+    fn error_output_extracts_summary_and_traceback() {
+        let output = Output {
+            kind: "error".into(),
+            ename: Some("ZeroDivisionError".into()),
+            evalue: Some("division by zero".into()),
+            traceback: vec![
+                "Traceback (most recent call last):\n".into(),
+                "  File \"<cell>\", line 1, in <module>\n".into(),
+                "ZeroDivisionError: division by zero\n".into(),
+            ],
+            ..Output::default()
+        };
+        let PresentedOutput::Error { summary, traceback } = PresentedOutput::prepare(output) else {
+            panic!("expected error output")
+        };
+        assert_eq!(summary.as_ref(), "ZeroDivisionError: division by zero");
+        assert!(traceback.contains("File \"<cell>\""));
+    }
+
+    #[test]
+    fn ansi_parser_strips_escapes_and_records_highlights() {
+        let base = Hsla::from(rgb(0xffffff));
+        let (plain, spans) = parse_ansi(
+            "plain \x1b[1;31mbold red\x1b[0m and \x1b[38;2;10;20;30mrgb\x1b[m",
+            base,
+            true,
+        );
+        assert_eq!(plain.as_ref(), "plain bold red and rgb");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&plain[spans[0].0.clone()], "bold red");
+        assert_eq!(spans[0].1.font_weight, Some(FontWeight::BOLD));
+        assert!(spans[0].1.color.is_some());
+        assert_eq!(&plain[spans[1].0.clone()], "rgb");
+        assert!(spans[1].1.color.is_some());
+    }
+
+    #[test]
+    fn plain_traceback_highlights_file_and_exception_lines() {
+        let fg = Hsla::from(rgb(0xe7e7e6));
+        let muted = Hsla::from(rgb(0xb0b0b5));
+        let accent = Hsla::from(rgb(0x9dbffc));
+        let danger = Hsla::from(rgb(0xffa3a3));
+        let tb = "Traceback (most recent call last):\n  File \"<cell>\", line 2, in <module>\n    1 / 0\n    ~~^~~\nZeroDivisionError: division by zero\n";
+        let (plain, spans) = highlight_traceback(tb, fg, muted, accent, danger, true);
+        assert_eq!(plain.as_ref(), tb);
+        assert_eq!(spans.len(), 4);
+        assert_eq!(spans[0].1.color, Some(muted));
+        assert_eq!(spans[1].1.color, Some(accent));
+        assert_eq!(spans[2].1.color, Some(danger));
+        assert_eq!(spans[3].1.color, Some(danger));
+        assert_eq!(spans[3].1.font_weight, Some(FontWeight::BOLD));
     }
 }

@@ -1,10 +1,15 @@
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FollowMode, InteractiveElement as _, IntoElement,
     ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Render, Role, ScrollEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, WeakEntity, Window,
     base::{ElementExt as _, Scrollbar, SelectableText, TextSelectionScopeId},
     component::ActiveTheme as _,
     div, list, px,
+};
+
+use crate::{
+    appearance::Colors,
+    output::{StreamChannel, parse_ansi},
 };
 
 const LINE_HEIGHT: f32 = 20.;
@@ -18,6 +23,7 @@ pub(crate) enum Pane {
 }
 
 pub(crate) struct Transcript {
+    channel: StreamChannel,
     lines: Vec<SharedString>,
     partial: String,
     live: bool,
@@ -25,13 +31,23 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
+    #[cfg(test)]
     pub(crate) fn new(live: bool) -> Self {
+        Self::with_channel(StreamChannel::Stdout, live)
+    }
+
+    pub(crate) fn with_channel(channel: StreamChannel, live: bool) -> Self {
         Self {
+            channel,
             lines: Vec::new(),
             partial: String::new(),
             live,
             panes: [None, None],
         }
+    }
+
+    pub(crate) fn channel(&self) -> StreamChannel {
+        self.channel
     }
 
     pub(crate) fn pane(source: &Entity<Self>, pane: Pane, cx: &mut App) -> Entity<TranscriptPane> {
@@ -103,18 +119,45 @@ pub(crate) struct TranscriptPane {
 }
 
 impl TranscriptPane {
-    fn line(&self, index: usize, text: SharedString, cx: &Context<Self>) -> impl IntoElement {
+    fn line(
+        &self,
+        index: usize,
+        channel: StreamChannel,
+        text: SharedString,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Colors::from(cx);
+        let text_color = match channel {
+            StreamChannel::Stdout => cx.theme().foreground,
+            StreamChannel::Stderr => colors.danger,
+        };
+        let (aria, content) = if text.contains('\x1b') {
+            let (plain, highlights) = parse_ansi(&text, text_color, cx.theme().is_dark());
+            (
+                plain.clone(),
+                StyledText::new(plain)
+                    .with_highlights(highlights)
+                    .into_any_element(),
+            )
+        } else {
+            (
+                text.clone(),
+                SelectableText::new("transcript-line", text)
+                    .document_order(index as u64)
+                    .into_any_element(),
+            )
+        };
         div()
             .id(index)
             .role(Role::Label)
-            .aria_label(text.clone())
+            .aria_label(aria)
             .on_scroll(cx.listener(Self::scroll_line))
             .min_h(px(LINE_HEIGHT))
             .line_height(px(LINE_HEIGHT))
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
-            .text_color(cx.theme().foreground)
-            .child(SelectableText::new("transcript-line", text).document_order(index as u64))
+            .text_color(text_color)
+            .child(content)
     }
 
     fn scroll_line(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -137,8 +180,12 @@ impl Render for TranscriptPane {
             let Some(source) = &source else {
                 return div().into_any_element();
             };
-            let text = source.read(cx).line(index);
-            view.update(cx, |pane, cx| pane.line(index, text, cx).into_any_element())
+            let transcript = source.read(cx);
+            let channel = transcript.channel();
+            let text = transcript.line(index);
+            view.update(cx, |pane, cx| {
+                pane.line(index, channel, text, cx).into_any_element()
+            })
         })
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .w_full()
@@ -274,5 +321,28 @@ mod tests {
         );
         assert_eq!(log.partial, "最後");
         assert_eq!(log.count(), 4);
+    }
+
+    #[gpui_kit::test]
+    fn stderr_and_ansi_transcript_preserves_line_height(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{point, size};
+
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        let (_source, pane) = cx.update(|_, cx| {
+            let source = cx.new(|_| {
+                let mut transcript = Transcript::with_channel(StreamChannel::Stderr, false);
+                transcript.append("\x1b[31mwarning:\x1b[0m failed\nplain line\n");
+                transcript
+            });
+            assert_eq!(source.read(cx).channel(), StreamChannel::Stderr);
+            let pane = Transcript::pane(&source, Pane::Cell, cx);
+            (source, pane)
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(400.), px(300.)), |_, _| {
+            div().size_full().child(pane.clone()).into_any_element()
+        });
+        let height = cx.update(|_, cx| pane.read(cx).scroll.viewport_bounds().size.height);
+        assert_eq!(height, px(2. * LINE_HEIGHT));
     }
 }

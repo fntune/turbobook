@@ -210,6 +210,12 @@ impl Navigator {
         self.focus.get_or_insert_with(|| cx.focus_handle()).clone()
     }
 
+    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus
+            .as_ref()
+            .is_some_and(|focus| focus.contains_focused(window, cx))
+    }
+
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Notebook>) {
         let focus = self.focus_handle(cx);
         if !focus.is_focused(window) {
@@ -299,10 +305,8 @@ impl Notebook {
         }
         if let Some(focus) = navigator.return_focus.take() {
             focus.focus(window, cx);
-        } else if let Some(field) = self.fields.get(&self.active) {
-            field.input.read(cx).focus_handle(cx).focus(window, cx);
         } else {
-            self.focus.focus(window, cx);
+            self.focus_active_cell(window, cx);
         }
         cx.notify();
     }

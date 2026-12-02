@@ -34,6 +34,9 @@ actions!(
         ShowProjectAgents,
         ToggleRightPane,
         ShowSessionDetails,
+        RunAllCells,
+        RestartKernel,
+        ClearAllOutputs,
         Quit
     ]
 );
@@ -62,6 +65,22 @@ pub(crate) fn notebook_windows(cx: &App) -> impl Iterator<Item = (AnyWindowHandl
 }
 
 pub(crate) fn focus_notebook(handle: AnyWindowHandle, cx: &mut App) {
+    if let Some(path) = cx
+        .try_global::<Documents>()
+        .and_then(|documents| {
+            documents
+                .windows
+                .iter()
+                .find(|(window, _)| *window == handle)
+                .and_then(|(_, path)| path.clone())
+        })
+        .filter(|path| path.is_file())
+    {
+        if let Err(error) = turbobook::client::record_recent(&path) {
+            eprintln!("Turbobook recent notebooks: {error:#}");
+        }
+        refresh_recent(cx);
+    }
     cx.defer(move |cx| {
         if handle
             .update(cx, |_, window, _| window.activate_window())
@@ -325,6 +344,11 @@ fn install_menus(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
+        Menu::new("Kernel").items([
+            MenuItem::action("Run All Cells", RunAllCells),
+            MenuItem::action("Restart Kernel", RestartKernel),
+            MenuItem::action("Clear All Outputs", ClearAllOutputs),
+        ]),
         Menu::new("View").items([
             MenuItem::action("Project Navigator", ShowProjectAgents),
             MenuItem::action("Activity & Threads", ToggleRightPane),
@@ -408,10 +432,44 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static STATE_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StateDirGuard {
+        _lock: MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl StateDirGuard {
+        fn new(dir: &Path) -> Self {
+            let lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var_os("TURBOBOOK_STATE_DIR");
+            // SAFETY: serialized by STATE_DIR_LOCK across unit tests in this module.
+            unsafe { std::env::set_var("TURBOBOOK_STATE_DIR", dir) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for StateDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by STATE_DIR_LOCK across unit tests in this module.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("TURBOBOOK_STATE_DIR", value),
+                    None => std::env::remove_var("TURBOBOOK_STATE_DIR"),
+                }
+            }
+        }
+    }
 
     #[gpui_kit::test]
     fn opening_a_path_alias_raises_the_existing_document(cx: &mut gpui_kit::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&directory.path().join("state"));
         let path = directory.path().join("First.tb");
         std::fs::write(&path, b"").unwrap();
         let alias = directory.path().join("Alias.tb");
@@ -426,6 +484,57 @@ mod tests {
             open_notebook(alias, cx);
         });
         assert_eq!(cx.windows(), vec![window.into()]);
+    }
+
+    #[gpui_kit::test]
+    fn reusing_an_open_notebook_window_moves_it_to_top_of_open_recent(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&directory.path().join("state"));
+        let first = directory.path().join("First.tb");
+        let second = directory.path().join("Second.tb");
+        std::fs::write(&first, b"").unwrap();
+        std::fs::write(&second, b"").unwrap();
+        let first = turbobook::absolute(&first).unwrap();
+        let second = turbobook::absolute(&second).unwrap();
+        turbobook::client::record_recent(&first).unwrap();
+        turbobook::client::record_recent(&second).unwrap();
+        assert_eq!(
+            turbobook::client::recent().unwrap(),
+            vec![second.clone(), first.clone()]
+        );
+
+        cx.update(gpui_kit::init);
+        let first_window = cx.add_window(|_, _| gpui_kit::Empty);
+        let second_window = cx.add_window(|_, _| gpui_kit::Empty);
+        cx.update(|cx| {
+            cx.set_global(Documents {
+                windows: vec![
+                    (first_window.into(), Some(first.clone())),
+                    (second_window.into(), Some(second.clone())),
+                ],
+                recent: vec![second.clone(), first.clone()],
+            });
+            open_notebook(first.clone(), cx);
+            assert_eq!(
+                cx.global::<Documents>().recent,
+                vec![first.clone(), second.clone()]
+            );
+        });
+        assert_eq!(
+            turbobook::client::recent().unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(cx.windows().len(), 2);
+
+        cx.update(|cx| {
+            focus_notebook(second_window.into(), cx);
+            assert_eq!(
+                cx.global::<Documents>().recent,
+                vec![second.clone(), first.clone()]
+            );
+        });
     }
 
     #[test]
