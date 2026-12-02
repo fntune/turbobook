@@ -1,15 +1,18 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{IsTerminal, Stdout, stdout},
+    io::{IsTerminal, Stdout, Write, stdout},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, Mutex, OnceLock,
+        mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use crossterm::{
     cursor::{MoveTo, Show},
     event::{
@@ -17,8 +20,8 @@ use crossterm::{
         KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
         PushKeyboardEnhancementFlags,
     },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode},
+    execute, queue,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
 };
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
@@ -31,24 +34,105 @@ use ratatui::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use turbobook::{
-    client::{self, Attachment, Client},
+    client::{self, Attachment, Client, SessionSubscription},
     editor::{Editor, Mode, merge_sources},
     feedback::Action,
+    ipynb,
     protocol::{
-        Actor, ActorKind, Cell, CellKind, Draft, Lifetime, Output, Pause, PauseReason, Reply,
-        Request, Resolution, Run, RunEntry, Snapshot,
+        Actor, ActorKind, Cell, CellChange, CellKind, CellState, Cursor, Draft, ErrorCause,
+        Lifetime, MoveTarget, Outcome, Output, OutputRange, Pause, PauseReason, Projection, Reply,
+        Request, Resolution, RunChange, RunScope, RunState, SessionChange, SessionRefusal,
+        SessionState, StreamFrame,
     },
 };
 
+mod highlight;
 mod output;
+mod palette;
+
+use palette::PaletteCommand;
 
 type Screen = Terminal<CrosstermBackend<Stdout>>;
-const HEIGHT: u16 = 7;
-const POLL: Duration = Duration::from_millis(100);
-const EMPHASIS: Style = Style::new().add_modifier(Modifier::BOLD);
-const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
-const ACTION: Style = Style::new().fg(Color::Cyan);
-const WARNING: Style = Style::new().fg(Color::Yellow);
+
+const INITIAL_HEIGHT: u16 = 3;
+const IDLE_POLL: Duration = Duration::from_millis(40);
+const ACTIVE_POLL: Duration = Duration::from_millis(20);
+const DRAFT_DEBOUNCE: Duration = Duration::from_millis(100);
+const SPINNER_INTERVAL: Duration = Duration::from_millis(90);
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn color_enabled() -> bool {
+    static COLOR: OnceLock<bool> = OnceLock::new();
+    *COLOR.get_or_init(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()))
+}
+
+fn style_emphasis() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+fn style_muted() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::DarkGray)
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    }
+}
+
+fn style_action() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Cyan)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn style_warning() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Yellow)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn style_error() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Red)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn style_green() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Green)
+    } else {
+        Style::default()
+    }
+}
+
+fn style_markdown_header() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Green).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn style_code_header() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD)
+    }
+}
+
+fn style_out_label() -> Style {
+    if color_enabled() {
+        Style::new().fg(Color::DarkGray)
+    } else {
+        Style::new().add_modifier(Modifier::DIM)
+    }
+}
 
 struct TerminalGuard;
 
@@ -77,17 +161,141 @@ impl Drop for TerminalGuard {
     }
 }
 
+struct InlineScreen {
+    terminal: Screen,
+    height: u16,
+}
+
+impl InlineScreen {
+    fn new(height: u16) -> Result<Self> {
+        let (_, term_h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let height = height.clamp(1, term_h.max(1));
+        let terminal = Terminal::with_options(
+            CrosstermBackend::new(stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(height),
+            },
+        )?;
+        Ok(Self { terminal, height })
+    }
+
+    fn size(&self) -> (u16, u16) {
+        crossterm::terminal::size().unwrap_or_else(|_| {
+            self.terminal
+                .size()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((80, 24))
+        })
+    }
+
+    fn on_resize(&mut self) -> Result<()> {
+        self.terminal.autoresize()?;
+        Ok(())
+    }
+
+    fn ensure_height(&mut self, desired: u16) -> Result<()> {
+        let (_, term_h) = self.size();
+        let target = desired.clamp(1, term_h.max(1));
+        if target == self.height {
+            return Ok(());
+        }
+        let y = self
+            .terminal
+            .get_frame()
+            .area()
+            .y
+            .min(term_h.saturating_sub(1));
+        let end = y.saturating_add(self.height).min(term_h);
+        // Clear line-by-line rather than ED 0 (`\x1b[J`) from (0,0), which causes
+        // tmux and some terminal emulators to push the old chrome into scrollback.
+        let mut out = stdout();
+        for row in y..end {
+            queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine))?;
+        }
+        queue!(out, MoveTo(0, y))?;
+        out.flush()?;
+        self.terminal = Terminal::with_options(
+            CrosstermBackend::new(stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(target),
+            },
+        )?;
+        self.height = target;
+        Ok(())
+    }
+
+    fn insert_before(&mut self, lines: Vec<Line<'static>>) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        self.terminal.autoresize()?;
+        let width = self.terminal.size()?.width.max(1) as usize;
+        let mut wrapped = Vec::new();
+        for line in lines {
+            let mut output = Vec::new();
+            let mut column = 0;
+            for span in line.spans {
+                let style = line.style.patch(span.style);
+                let mut text = String::new();
+                for character in span.content.chars() {
+                    let cells = character.width().unwrap_or(0);
+                    if column > 0 && column + cells > width {
+                        output.push(Span::styled(std::mem::take(&mut text), style));
+                        wrapped.push(Line::from(std::mem::take(&mut output)));
+                        column = 0;
+                    }
+                    text.push(character);
+                    column += cells;
+                }
+                output.push(Span::styled(text, style));
+            }
+            wrapped.push(Line::from(output));
+        }
+        for batch in wrapped.chunks(256) {
+            self.terminal.insert_before(batch.len() as u16, |buffer| {
+                Paragraph::new(batch.to_vec()).render(buffer.area, buffer);
+            })?;
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self) {
+        let area = self.terminal.get_frame().area();
+        let (_, term_h) = self.size();
+        let end = area.y.saturating_add(area.height).min(term_h);
+        let mut out = stdout();
+        for row in area.y..end {
+            let _ = queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine));
+        }
+        let _ = queue!(out, MoveTo(area.x, area.y), Show);
+        let _ = out.flush();
+    }
+}
+
 #[derive(Clone)]
 struct Target {
     id: String,
+    kind: CellKind,
     revision: u64,
     base: String,
+}
+
+impl From<&CellState> for Target {
+    fn from(cell: &CellState) -> Self {
+        Self {
+            id: cell.id.clone(),
+            kind: cell.kind,
+            revision: cell.revision,
+            base: cell.source.clone(),
+        }
+    }
 }
 
 impl From<&Cell> for Target {
     fn from(cell: &Cell) -> Self {
         Self {
             id: cell.id.clone(),
+            kind: cell.kind,
             revision: cell.revision,
             base: cell.source.clone(),
         }
@@ -96,79 +304,220 @@ impl From<&Cell> for Target {
 
 enum Focus {
     Input,
-    Cells { id: Option<String>, deleting: bool },
+    Cells {
+        id: Option<String>,
+        deleting: bool,
+    },
     Command(String, Box<Focus>),
-    Recent { paths: Vec<PathBuf>, index: usize },
+    Palette {
+        query: String,
+        selected: usize,
+        previous: Box<Focus>,
+    },
+    Recent {
+        paths: Vec<PathBuf>,
+        index: usize,
+    },
     Recovery,
 }
 
-/// Coalesce subscription notifications while a person types. The event cursor
-/// still controls which output records enter terminal scrollback.
-struct Updates {
-    socket: UnixStream,
-    signal: Receiver<()>,
+struct StreamHandle {
+    socket: Option<UnixStream>,
     closed: bool,
 }
 
-impl Updates {
-    fn open(client: &Client) -> Result<Self> {
-        let mut frames = client.subscribe(None)?;
-        let socket = frames.shutdown_handle()?;
-        let (sender, signal) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("terminal-updates".into())
-            .spawn(move || {
-                while let Ok(Some(_)) = frames.recv() {
-                    if let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(()) {
-                        break;
-                    }
+/// Persistent Subscribe delta stream reader with automatic cursor-based reconnect and resync.
+struct StreamReader {
+    handle: Arc<Mutex<StreamHandle>>,
+    frames: Receiver<Result<StreamFrame>>,
+    disconnected: bool,
+}
+
+impl StreamReader {
+    fn open(client: Client) -> Result<(Self, Projection)> {
+        let mut subscription = client.subscribe(None)?;
+        let initial = loop {
+            match subscription.recv()? {
+                Some(StreamFrame::Projection(projection)) => break *projection,
+                Some(StreamFrame::Resumed(_)) => continue,
+                Some(StreamFrame::Change(_)) => {
+                    bail!("Session sent a delta before initial projection.");
                 }
-            })?;
-        Ok(Self {
-            socket,
-            signal,
+                None => bail!("The notebook connection closed before sending initial state."),
+            }
+        };
+        let initial_cursor = initial.cursor.clone();
+        let handle = Arc::new(Mutex::new(StreamHandle {
+            socket: Some(subscription.shutdown_handle()?),
             closed: false,
-        })
+        }));
+        let (sender, frames) = mpsc::channel();
+        let reader_handle = handle.clone();
+        thread::Builder::new()
+            .name("terminal-stream".into())
+            .spawn(move || {
+                stream_reader_loop(
+                    client,
+                    subscription,
+                    initial_cursor,
+                    &reader_handle,
+                    &sender,
+                );
+            })?;
+        Ok((
+            Self {
+                handle,
+                frames,
+                disconnected: false,
+            },
+            initial,
+        ))
     }
 
-    fn changed(&mut self) -> Result<bool> {
-        if self.closed {
-            return Ok(false);
+    fn try_recv(&mut self) -> Result<Option<StreamFrame>> {
+        if self.disconnected {
+            return Ok(None);
         }
-        match self.signal.try_recv() {
-            Ok(()) => Ok(true),
-            Err(TryRecvError::Empty) => Ok(false),
+        match self.frames.try_recv() {
+            Ok(Ok(frame)) => Ok(Some(frame)),
+            Ok(Err(error)) => {
+                self.disconnected = true;
+                Err(error)
+            }
+            Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => {
-                self.closed = true;
+                self.disconnected = true;
+                bail!("The notebook connection closed. Reopen the notebook to reconnect.");
+            }
+        }
+    }
+
+    fn recv_timeout(&mut self, timeout: Duration) -> Result<Option<StreamFrame>> {
+        if self.disconnected {
+            return Ok(None);
+        }
+        match self.frames.recv_timeout(timeout) {
+            Ok(Ok(frame)) => Ok(Some(frame)),
+            Ok(Err(error)) => {
+                self.disconnected = true;
+                Err(error)
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.disconnected = true;
                 bail!("The notebook connection closed. Reopen the notebook to reconnect.");
             }
         }
     }
 }
 
-impl Drop for Updates {
+impl Drop for StreamReader {
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
+        let mut handle = self.handle.lock().expect("stream handle lock");
+        handle.closed = true;
+        if let Some(socket) = handle.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn stream_reader_loop(
+    client: Client,
+    mut subscription: SessionSubscription,
+    initial_cursor: Cursor,
+    handle: &Mutex<StreamHandle>,
+    sender: &mpsc::Sender<Result<StreamFrame>>,
+) {
+    let mut cursor = Some(initial_cursor);
+    let mut reconnect_attempts = 0usize;
+    loop {
+        let failure = match subscription.recv() {
+            Ok(Some(frame)) => {
+                match &frame {
+                    StreamFrame::Projection(projection) => {
+                        cursor = Some(projection.cursor.clone());
+                        reconnect_attempts = 0;
+                    }
+                    StreamFrame::Change(change) => {
+                        cursor = Some(change.cursor.clone());
+                        reconnect_attempts = 0;
+                    }
+                    StreamFrame::Resumed(_) => {
+                        reconnect_attempts = 0;
+                    }
+                }
+                if sender.send(Ok(frame)).is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ok(None) => {
+                anyhow!("The notebook connection closed. Reopen the notebook to reconnect.")
+            }
+            Err(error) => error,
+        };
+        if handle.lock().expect("stream handle lock").closed {
+            return;
+        }
+        if reconnect_attempts >= 3 {
+            let _ = sender.send(Err(failure));
+            return;
+        }
+        reconnect_attempts += 1;
+        if reconnect_attempts > 1 {
+            thread::sleep(Duration::from_millis(50 * reconnect_attempts as u64));
+        }
+        if handle.lock().expect("stream handle lock").closed {
+            return;
+        }
+        match client
+            .subscribe(cursor.clone())
+            .and_then(|next| Ok((next.shutdown_handle()?, next)))
+        {
+            Ok((socket, next)) => {
+                let mut state = handle.lock().expect("stream handle lock");
+                if state.closed {
+                    return;
+                }
+                state.socket = Some(socket);
+                subscription = next;
+            }
+            Err(_) if reconnect_attempts < 3 => continue,
+            Err(_) => {
+                let _ = sender.send(Err(failure));
+                return;
+            }
+        }
     }
 }
 
 struct Notebook {
     client: Client,
     attachment: Attachment,
-    updates: Updates,
-    state: Snapshot,
+    stream: StreamReader,
+    cursor: Cursor,
+    state: SessionState,
+    cells: Vec<CellState>,
+    runs: HashMap<String, RunState>,
+    run_order: Vec<String>,
+    fetched_run_outputs: HashMap<String, usize>,
+    cell_previews: HashMap<String, (bool, String)>,
     editor: Editor,
     target: Option<Target>,
+    draft_kind: CellKind,
     insert_at: Option<usize>,
     focus: Focus,
     notice: String,
     last_draft: Option<Draft>,
     conflict: Option<Target>,
     reviewed_pause: Option<Pause>,
-    latest_event: u64,
     started: HashSet<String>,
+    finished_runs: HashSet<String>,
     streams: BTreeMap<String, (Option<String>, String, Style)>,
-    last_activity: Instant,
+    has_scrollback: bool,
+    spinner_index: usize,
+    last_spin: Instant,
+    draft_dirty_since: Option<Instant>,
 }
 
 struct KeyResult {
@@ -180,31 +529,54 @@ impl Notebook {
     fn open(path: Option<&Path>, python: Option<&Path>) -> Result<Self> {
         let client = Client::open(path, Lifetime::Editor, python)?;
         let attachment = client.attach_as(ActorKind::Terminal)?;
-        let updates = Updates::open(&client)?;
-        let state = snapshot(&client)?;
-        let focus = if state.recovery_available {
+        let client = client.named(attachment.id().to_owned());
+        let (stream, projection) = StreamReader::open(client.clone())?;
+        let focus = if projection.state.recovery_available {
             Focus::Recovery
         } else {
             Focus::Input
         };
-        Ok(Self {
+        let mut notebook = Self {
             client,
             attachment,
-            updates,
-            latest_event: state.event,
-            state,
-            focus,
+            stream,
+            cursor: projection.cursor.clone(),
+            state: projection.state.clone(),
+            cells: Vec::new(),
+            runs: HashMap::new(),
+            run_order: Vec::new(),
+            fetched_run_outputs: HashMap::new(),
+            cell_previews: HashMap::new(),
             editor: Editor::new("", true),
             target: None,
+            draft_kind: CellKind::Code,
             insert_at: None,
+            focus,
             notice: String::new(),
             last_draft: None,
             conflict: None,
             reviewed_pause: None,
             started: HashSet::new(),
+            finished_runs: HashSet::new(),
             streams: BTreeMap::new(),
-            last_activity: Instant::now(),
-        })
+            has_scrollback: false,
+            spinner_index: 0,
+            last_spin: Instant::now(),
+            draft_dirty_since: None,
+        };
+        let mut ignored = Vec::new();
+        notebook.apply_projection(projection, true, &mut ignored);
+        Ok(notebook)
+    }
+
+    fn dirty(&self) -> bool {
+        self.state.revision != self.state.saved_revision
+    }
+
+    fn active_kind(&self) -> CellKind {
+        self.target
+            .as_ref()
+            .map_or(self.draft_kind, |target| target.kind)
     }
 
     fn request(&self, request: Request) -> Result<Reply> {
@@ -215,122 +587,363 @@ impl Notebook {
             .map_err(|error| anyhow::anyhow!(action.message(&error)))
     }
 
-    fn show_existing(&self, screen: &mut Screen) -> Result<()> {
-        let mut lines = Vec::new();
-        for (index, cell) in self.state.cells.iter().enumerate() {
-            let suffix = if cell.previous_session {
-                " · saved result"
-            } else {
-                ""
-            };
-            lines.push(Line::styled(
-                format!("In [{}]{suffix}", index + 1),
-                EMPHASIS,
-            ));
-            lines.extend(text_lines(&cell.source, Style::default()));
-            for output in &cell.outputs {
-                lines.extend(output_lines(output));
-            }
-        }
-        insert_before(screen, lines)
+    fn request_raw(&self, request: Request) -> Result<Reply> {
+        self.client
+            .call_as(request, self.attachment.id())
+            .and_then(Reply::checked)
     }
 
-    fn refresh(&mut self, screen: &mut Screen) -> Result<bool> {
-        if !self.updates.changed()? && self.latest_event >= self.state.event {
-            return Ok(false);
+    fn apply_frame(&mut self, frame: StreamFrame, lines: &mut Vec<Line<'static>>) -> bool {
+        match frame {
+            StreamFrame::Projection(projection) => {
+                self.apply_projection(*projection, false, lines);
+                true
+            }
+            StreamFrame::Change(change) => self.apply_change(*change, lines),
+            StreamFrame::Resumed(_) => false,
         }
-        let Reply::Events(events) = self.request(Request::Events {
-            after: self.latest_event,
-        })?
-        else {
-            bail!("Could not read notebook activity.");
-        };
-        if events.is_empty() {
-            return Ok(false);
+    }
+
+    fn apply_projection(
+        &mut self,
+        projection: Projection,
+        is_initial: bool,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let new_session = is_initial || projection.cursor.session != self.cursor.session;
+        self.cursor = projection.cursor;
+        self.state = projection.state;
+        self.cells = projection.cells;
+
+        let valid_cells: HashSet<&str> = self
+            .cells
+            .iter()
+            .filter(|cell| cell.outputs.count > 0)
+            .map(|cell| cell.id.as_str())
+            .collect();
+        self.cell_previews
+            .retain(|id, _| valid_cells.contains(id.as_str()));
+
+        if new_session {
+            self.runs.clear();
+            self.run_order.clear();
+            self.fetched_run_outputs.clear();
+            self.started.clear();
+            self.finished_runs.clear();
+            self.streams.clear();
+            for run in projection.runs {
+                let id = run.id.clone();
+                let count = run.outputs.count;
+                let started = run.started;
+                let finished = run.outcome.is_some();
+                self.run_order.push(id.clone());
+                self.runs.insert(id.clone(), run);
+                self.fetched_run_outputs.insert(id.clone(), count);
+                if started || finished {
+                    self.started.insert(id.clone());
+                }
+                if finished {
+                    self.finished_runs.insert(id);
+                }
+            }
+            return;
         }
-        self.state = snapshot(&self.client)?;
-        let mut lines = Vec::new();
-        for event in events {
-            self.latest_event = self.latest_event.max(event.sequence);
-            if event.kind == "resync" {
-                lines.push(Line::styled(
-                    "Some output was missed. Use :history to read the recorded results.",
-                    WARNING,
-                ));
-                self.started.clear();
-                self.streams.clear();
+
+        // Mid-session Projection (replay invalidation or reconnect resync).
+        let mut live_ids = HashSet::with_capacity(projection.runs.len());
+        self.run_order.clear();
+        self.runs.clear();
+        for run in projection.runs {
+            let id = run.id.clone();
+            live_ids.insert(id.clone());
+            self.run_order.push(id.clone());
+            self.runs.insert(id, run);
+        }
+        self.fetched_run_outputs
+            .retain(|id, _| live_ids.contains(id));
+        self.started.retain(|id| live_ids.contains(id));
+        self.finished_runs.retain(|id| live_ids.contains(id));
+
+        let ordered_ids = self.run_order.clone();
+        for id in ordered_ids {
+            let Some(run) = self.runs.get(&id).cloned() else {
+                continue;
+            };
+            let fetched = self.fetched_run_outputs.get(&id).copied().unwrap_or(0);
+            let needs_outputs = run.outputs.count > fetched;
+            let newly_started = run.started && !self.started.contains(&id);
+            let newly_finished = run.outcome.is_some()
+                && self.started.contains(&id)
+                && !self.finished_runs.contains(&id);
+            if newly_started || needs_outputs {
+                self.ensure_run_header(&id, lines);
             }
-            let Some(id) = event.run else { continue };
-            if event.kind == "run_started" {
-                self.run_header(&id, &mut lines)?;
+            if needs_outputs {
+                self.fetch_new_run_outputs(&id, &run.outputs, lines);
             }
-            if let Some(output) = event.output {
-                self.run_header(&id, &mut lines)?;
-                self.stream(&id, &output, &mut lines);
-            }
-            if event.kind == "run_finished" {
-                self.flush_stream(&id, &mut lines);
-                self.started.remove(&id);
+            if newly_finished
+                || (run.outcome.is_some() && needs_outputs && !self.finished_runs.contains(&id))
+            {
+                self.finish_run_display(&id, lines);
             }
         }
+        self.flush_idle_streams(lines);
+    }
+
+    fn apply_change(&mut self, change: SessionChange, lines: &mut Vec<Line<'static>>) -> bool {
+        if change.cursor.session == self.cursor.session
+            && change.cursor.sequence <= self.cursor.sequence
+        {
+            return false;
+        }
+        self.cursor = change.cursor;
+        if let Some(state) = change.state {
+            self.state = state;
+        }
+        if let Some(cell_change) = change.cell {
+            match cell_change {
+                CellChange::Upsert { index, cell } => {
+                    if cell.outputs.count == 0 {
+                        self.cell_previews.remove(&cell.id);
+                    }
+                    if let Some(current) = self
+                        .cells
+                        .get_mut(index)
+                        .filter(|existing| existing.id == cell.id)
+                    {
+                        *current = cell;
+                    } else if let Some(pos) = self.cells.iter().position(|c| c.id == cell.id) {
+                        self.cells.remove(pos);
+                        let target_index = index.min(self.cells.len());
+                        self.cells.insert(target_index, cell);
+                    } else {
+                        let target_index = index.min(self.cells.len());
+                        self.cells.insert(target_index, cell);
+                    }
+                }
+                CellChange::Delete { id } => {
+                    self.cells.retain(|cell| cell.id != id);
+                    self.cell_previews.remove(&id);
+                }
+                CellChange::Move { id, index } => {
+                    if let Some(pos) = self.cells.iter().position(|cell| cell.id == id) {
+                        let cell = self.cells.remove(pos);
+                        let target_index = index.min(self.cells.len());
+                        self.cells.insert(target_index, cell);
+                    }
+                }
+            }
+        }
+        if let Some(run_change) = change.run {
+            match run_change {
+                RunChange::Upsert { run } => {
+                    let id = run.id.clone();
+                    let outputs = run.outputs.clone();
+                    let outcome = run.outcome;
+                    if !self.runs.contains_key(&id) {
+                        self.run_order.push(id.clone());
+                    }
+                    self.runs.insert(id.clone(), run);
+                    if change.kind == "run_started" {
+                        self.ensure_run_header(&id, lines);
+                    }
+                    let fetched = self.fetched_run_outputs.get(&id).copied().unwrap_or(0);
+                    if outputs.count > fetched {
+                        self.ensure_run_header(&id, lines);
+                        self.fetch_new_run_outputs(&id, &outputs, lines);
+                    }
+                    if change.kind == "run_finished"
+                        || (outcome.is_some()
+                            && self.started.contains(&id)
+                            && !self.finished_runs.contains(&id))
+                    {
+                        self.finish_run_display(&id, lines);
+                    } else if change.kind == "worker_lost" && self.state.active.is_none() {
+                        lines.push(Line::styled(
+                            "Python process ended. Queue paused.",
+                            style_warning(),
+                        ));
+                    }
+                }
+                RunChange::Output { id, outputs } => {
+                    if let Some(run) = self.runs.get_mut(&id) {
+                        run.outputs = outputs.clone();
+                    }
+                    self.ensure_run_header(&id, lines);
+                    self.fetch_new_run_outputs(&id, &outputs, lines);
+                }
+            }
+        }
+        self.flush_idle_streams(lines);
+        true
+    }
+
+    fn flush_idle_streams(&mut self, lines: &mut Vec<Line<'static>>) {
         if self.state.active.is_none() {
+            let colored = color_enabled();
             let streams = std::mem::take(&mut self.streams);
             for (_, (name, text, mut style)) in streams {
-                lines.extend(output::styled_lines(
+                lines.extend(output::styled_lines_colored(
                     &text,
                     stream_style(name.as_deref()),
                     &mut style,
+                    colored,
                 ));
             }
         }
-        analyze_focus(self);
-        insert_before(screen, lines)?;
-        self.review_pause(screen)?;
-        Ok(true)
     }
 
-    fn review_pause(&mut self, screen: &mut Screen) -> Result<()> {
-        let pause = self
-            .state
-            .pause
-            .as_ref()
-            .filter(|pause| pause.reason == PauseReason::SourceChanged);
-        if pause == self.reviewed_pause.as_ref() {
-            return Ok(());
+    fn drain_stream(&mut self, screen: &mut InlineScreen) -> Result<bool> {
+        let mut lines = Vec::new();
+        let mut changed = false;
+        while let Some(frame) = self.stream.try_recv()? {
+            changed |= self.apply_frame(frame, &mut lines);
         }
-        if let Some(pause) = pause {
-            let Reply::Run(run) = self.request(Request::GetRun {
-                id: pause.run.clone(),
-            })?
-            else {
-                bail!("Could not read the queued code.");
-            };
-            let current = self
-                .state
-                .cells
-                .iter()
-                .find(|cell| Some(&cell.id) == run.cell.as_ref());
-            let mut lines = source_choice(
-                "Original code",
-                &run.source,
-                "Updated code",
-                current.map_or("(cell deleted)", |cell| cell.source.as_str()),
-            );
-            lines.push(Line::styled(
-                "Choose :resolve submitted, :resolve current, or :resolve cancel.",
-                ACTION,
-            ));
-            insert_before(screen, lines)?;
+        if changed {
+            analyze_focus(self);
+            self.emit_lines(screen, lines)?;
+            self.review_pause(screen)?;
         }
-        self.reviewed_pause = pause.cloned();
+        Ok(changed)
+    }
+
+    fn sync_stream_until<F>(
+        &mut self,
+        screen: &mut InlineScreen,
+        timeout: Duration,
+        mut ready: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Self) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        let mut lines = Vec::new();
+        let mut changed = false;
+        while !ready(self) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match self.stream.recv_timeout(remaining)? {
+                Some(frame) => {
+                    changed |= self.apply_frame(frame, &mut lines);
+                }
+                None => break,
+            }
+        }
+        if changed {
+            analyze_focus(self);
+            self.emit_lines(screen, lines)?;
+            self.review_pause(screen)?;
+        }
         Ok(())
     }
 
-    fn run_index(&self) -> Result<Vec<RunEntry>> {
-        match self.request(Request::RunIndex)? {
-            Reply::RunIndex(entries) => Ok(entries),
-            _ => bail!("Could not read the run list."),
+    fn emit_lines(&mut self, screen: &mut InlineScreen, lines: Vec<Line<'static>>) -> Result<()> {
+        if !lines.is_empty() {
+            screen.insert_before(lines)?;
+            self.has_scrollback = true;
         }
+        Ok(())
+    }
+
+    fn push_cell_separator(&mut self, lines: &mut Vec<Line<'static>>) {
+        if self.has_scrollback || !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+    }
+
+    fn show_existing(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        let colored = color_enabled();
+        let cells = self.cells.clone();
+        let mut lines = Vec::new();
+        for (index, cell) in cells.iter().enumerate() {
+            self.push_cell_separator(&mut lines);
+            match cell.kind {
+                CellKind::Markdown => {
+                    lines.push(Line::styled(
+                        format!("Md [{}]", index + 1),
+                        style_markdown_header(),
+                    ));
+                    lines.extend(highlight::render_markdown_lines(&cell.source, colored));
+                }
+                CellKind::Code => {
+                    let mut header = vec![Span::styled(
+                        format!("In [{}]:", index + 1),
+                        style_code_header(),
+                    )];
+                    if cell.previous_session {
+                        header.push(Span::styled(" · saved result", style_muted()));
+                    }
+                    if let Some(ms) = cell.exec_ms {
+                        header.push(Span::styled(
+                            format!(" · {}", output::format_duration(ms)),
+                            style_muted(),
+                        ));
+                    }
+                    lines.push(Line::from(header));
+                    lines.extend(highlight::highlight_python_lines(&cell.source, colored));
+                    let out_label = format!("Out [{}]:", index + 1);
+                    let mut last_preview = None;
+                    for output_idx in 0..cell.outputs.count {
+                        if let Ok(item) = self.client.fetch_output(&cell.outputs, output_idx) {
+                            if let Some(summary) = output::summarize_output(&item) {
+                                last_preview = Some(summary);
+                            }
+                            lines.extend(output_lines(&item, Some(&out_label), colored));
+                        }
+                    }
+                    if let Some(summary) = last_preview {
+                        self.cell_previews.insert(cell.id.clone(), summary);
+                    }
+                }
+            }
+        }
+        self.emit_lines(screen, lines)
+    }
+
+    fn review_pause(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        let pause = self
+            .state
+            .pause
+            .clone()
+            .filter(|pause| pause.reason == PauseReason::SourceChanged);
+        if pause == self.reviewed_pause {
+            return Ok(());
+        }
+        if let Some(ref pause) = pause {
+            let (run_source, run_cell) = if let Some(run) = self.runs.get(&pause.run) {
+                (run.source.clone(), run.cell.clone())
+            } else {
+                let Reply::Run(run) = self.request(Request::GetRun {
+                    id: pause.run.clone(),
+                })?
+                else {
+                    bail!("Could not read the queued code.");
+                };
+                (run.source, run.cell)
+            };
+            let current_source = self
+                .cells
+                .iter()
+                .find(|cell| Some(&cell.id) == run_cell.as_ref())
+                .map_or_else(|| "(cell deleted)".to_owned(), |cell| cell.source.clone());
+            let mut lines = Vec::new();
+            self.push_cell_separator(&mut lines);
+            lines.extend(source_choice(
+                "Original code",
+                &run_source,
+                "Updated code",
+                &current_source,
+            ));
+            lines.push(Line::styled(
+                "Choose :resolve submitted, :resolve current, or :resolve cancel.",
+                style_action(),
+            ));
+            self.emit_lines(screen, lines)?;
+        }
+        self.reviewed_pause = pause;
+        Ok(())
     }
 
     fn resolve_run(&self, value: &str) -> Result<String> {
@@ -338,42 +951,124 @@ impl Notebook {
             return Ok(value.to_owned());
         };
         let entry = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-        let index = self.run_index()?;
         entry
-            .and_then(|n| index.get(n))
-            .map(|row| row.id.clone())
+            .and_then(|n| self.run_order.get(n))
+            .cloned()
             .ok_or_else(|| anyhow::anyhow!("Choose a run number from :history."))
     }
 
-    fn run_header(&mut self, id: &str, lines: &mut Vec<Line<'static>>) -> Result<()> {
+    fn ensure_run_header(&mut self, id: &str, lines: &mut Vec<Line<'static>>) {
         if !self.started.insert(id.into()) {
-            return Ok(());
+            return;
         }
-        let Reply::Run(Run { cell, source, .. }) =
-            self.request(Request::GetRun { id: id.into() })?
-        else {
-            bail!("Could not read the run.");
+        let Some(run) = self.runs.get(id).cloned() else {
+            return;
         };
-        let title = if let Some(index) = cell
+        let colored = color_enabled();
+        self.push_cell_separator(lines);
+        let (title, header_style) = if let Some(index) = run
+            .cell
             .as_ref()
-            .and_then(|id| self.state.cells.iter().position(|c| c.id == *id))
+            .and_then(|cell_id| self.cells.iter().position(|c| c.id == *cell_id))
         {
-            format!("In [{}]", index + 1)
-        } else if cell.is_some() {
-            "In [deleted cell]".into()
+            (format!("In [{}]:", index + 1), style_code_header())
+        } else if run.cell.is_some() {
+            ("In [deleted cell]:".into(), style_warning())
         } else {
-            "Scratch run".into()
+            ("Scratch run:".into(), style_code_header())
         };
-        lines.push(Line::styled(title, EMPHASIS));
-        lines.extend(text_lines(&source, Style::default()));
-        Ok(())
+        lines.push(Line::styled(title, header_style));
+        lines.extend(highlight::highlight_python_lines(&run.source, colored));
     }
 
-    fn stream(&mut self, id: &str, output: &Output, lines: &mut Vec<Line<'static>>) {
+    fn run_out_label(&self, id: &str) -> String {
+        self.runs
+            .get(id)
+            .and_then(|run| run.cell.as_ref())
+            .and_then(|cell_id| self.cells.iter().position(|c| c.id == *cell_id))
+            .map_or_else(|| "Out:".into(), |index| format!("Out [{}]:", index + 1))
+    }
+
+    fn fetch_new_run_outputs(
+        &mut self,
+        id: &str,
+        outputs: &OutputRange,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let fetched = self.fetched_run_outputs.get(id).copied().unwrap_or(0);
+        if outputs.count <= fetched {
+            return;
+        }
+        let cell_id = self.runs.get(id).and_then(|run| run.cell.clone());
+        let out_label = self.run_out_label(id);
+        for index in fetched..outputs.count {
+            match self.client.fetch_output(outputs, index) {
+                Ok(item) => {
+                    if let (Some(cid), Some(summary)) = (&cell_id, output::summarize_output(&item))
+                    {
+                        self.cell_previews.insert(cid.clone(), summary);
+                    }
+                    self.stream_output(id, &item, &out_label, lines);
+                }
+                Err(_) => {
+                    // Output may have been pruned or cell cleared; stop fetching stale indices.
+                    break;
+                }
+            }
+        }
+        self.fetched_run_outputs.insert(id.into(), outputs.count);
+    }
+
+    fn finish_run_display(&mut self, id: &str, lines: &mut Vec<Line<'static>>) {
+        if !self.finished_runs.insert(id.into()) {
+            return;
+        }
+        self.flush_stream(id, lines);
+        let Some(run) = self.runs.get(id) else {
+            return;
+        };
+        let duration = run.duration_ms.map(output::format_duration);
+        match (run.outcome, duration) {
+            (Some(Outcome::Succeeded), Some(dur)) => {
+                lines.push(Line::styled(format!("✓ {dur}"), style_muted()));
+            }
+            (Some(Outcome::Failed), Some(dur)) => {
+                lines.push(Line::styled(format!("✗ failed · {dur}"), style_error()));
+            }
+            (Some(Outcome::Failed), None) => {
+                lines.push(Line::styled("✗ failed", style_error()));
+            }
+            (Some(Outcome::Interrupted), Some(dur)) => {
+                lines.push(Line::styled(
+                    format!("⊘ interrupted · {dur}"),
+                    style_warning(),
+                ));
+            }
+            (Some(Outcome::Interrupted), None) => {
+                lines.push(Line::styled("⊘ interrupted", style_warning()));
+            }
+            (Some(Outcome::Canceled), _) => {
+                lines.push(Line::styled("⊘ canceled", style_muted()));
+            }
+            (Some(Outcome::Unknown), _) => {
+                lines.push(Line::styled("? unknown outcome", style_warning()));
+            }
+            _ => {}
+        }
+    }
+
+    fn stream_output(
+        &mut self,
+        id: &str,
+        output: &Output,
+        out_label: &str,
+        lines: &mut Vec<Line<'static>>,
+    ) {
+        let colored = color_enabled();
         let is_stream = matches!(output.kind.as_str(), "stream" | "stdout" | "stderr");
         if !is_stream {
             self.flush_stream(id, lines);
-            lines.extend(output_lines(output));
+            lines.extend(output_lines(output, Some(out_label), colored));
             return;
         }
         let name = output.name.clone().or_else(|| Some(output.kind.clone()));
@@ -389,10 +1084,11 @@ impl Notebook {
         }
         if let Some(end) = buffer.rfind('\n') {
             let complete = &buffer[..=end];
-            lines.extend(output::styled_lines(
+            lines.extend(output::styled_lines_colored(
                 complete,
                 stream_style(name.as_deref()),
                 style,
+                colored,
             ));
             buffer.drain(..=end);
         }
@@ -400,10 +1096,11 @@ impl Notebook {
 
     fn flush_stream(&mut self, id: &str, lines: &mut Vec<Line<'static>>) {
         if let Some((name, text, mut style)) = self.streams.remove(id) {
-            lines.extend(output::styled_lines(
+            lines.extend(output::styled_lines_colored(
                 &text,
                 stream_style(name.as_deref()),
                 &mut style,
+                color_enabled(),
             ));
         }
     }
@@ -433,6 +1130,7 @@ impl Notebook {
             })?;
             self.last_draft = draft;
         }
+        self.draft_dirty_since = None;
         Ok(())
     }
 
@@ -441,6 +1139,7 @@ impl Notebook {
             target.as_ref().map_or("", |target| target.base.as_str()),
             insert,
         );
+        self.draft_kind = target.as_ref().map_or(CellKind::Code, |target| target.kind);
         self.target = target;
         self.insert_at = insert_at;
         self.focus = Focus::Input;
@@ -448,10 +1147,10 @@ impl Notebook {
     }
 
     fn navigate(&mut self, id: Option<String>) {
-        let id = id.or_else(|| self.state.cells.last().map(|cell| cell.id.clone()));
+        let id = id.or_else(|| self.cells.last().map(|cell| cell.id.clone()));
         let target = id
             .as_ref()
-            .and_then(|id| self.state.cells.iter().find(|cell| cell.id == *id))
+            .and_then(|id| self.cells.iter().find(|cell| cell.id == *id))
             .map(Target::from);
         self.activate(target, false, None);
         self.focus = Focus::Cells {
@@ -460,96 +1159,243 @@ impl Notebook {
         };
     }
 
-    fn publish(&mut self, run: bool) -> Result<Option<String>> {
+    fn resolve_target_merge(
+        &mut self,
+        target: &Target,
+        source: &mut String,
+        published: Target,
+    ) -> Result<()> {
+        if published.revision != target.revision {
+            if *source == target.base {
+                *source = published.base.clone();
+            } else {
+                *source = match merge_sources(&target.base, source, &published.base) {
+                    Ok(merged) => merged,
+                    Err(_) => {
+                        self.conflict = Some(published);
+                        bail!(
+                            "Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
+                        );
+                    }
+                };
+            }
+            self.draft_kind = published.kind;
+            self.target = Some(published);
+            self.editor.sync(
+                source,
+                self.editor.cursor(),
+                self.editor.mode() == Mode::Insert,
+            );
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, run: bool, screen: &mut InlineScreen) -> Result<Option<String>> {
+        self.drain_stream(screen)?;
         let mut source = self.editor.source();
         let expected = self.target.clone();
         if let Some(target) = &expected {
-            self.state = snapshot(&self.client)?;
-            let Some(cell) = self.state.cells.iter().find(|cell| cell.id == target.id) else {
+            let Some(cell) = self.cells.iter().find(|cell| cell.id == target.id) else {
                 bail!("This cell was deleted. Use :keep to copy your draft into a new cell.");
             };
             let published = Target::from(cell);
-            if published.revision != target.revision {
-                if source == target.base {
-                    source = published.base.clone();
-                } else {
-                    source = match merge_sources(&target.base, &source, &published.base) {
-                        Ok(merged) => merged,
-                        Err(_) => {
-                            self.conflict = Some(published);
-                            bail!(
-                                "Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
-                            );
-                        }
-                    };
-                }
-                self.target = Some(published.clone());
-                self.editor.sync(
-                    &source,
-                    self.editor.cursor(),
-                    self.editor.mode() == Mode::Insert,
-                );
-            }
+            self.resolve_target_merge(target, &mut source, published)?;
         }
-        let request_id = run.then(|| uuid::Uuid::new_v4().simple().to_string());
-        let request = if let Some(target) = self.target.clone() {
-            if source == target.base {
-                let Some(request_id) = request_id else {
-                    return Ok(Some(target.id));
-                };
-                Request::Run {
-                    cell: target.id,
-                    revision: target.revision,
-                    request_id,
+
+        let mut attempt = 0;
+        let (id, expect_cell_rev, mutated_seq, is_markdown_submit) = loop {
+            let kind = self.active_kind();
+            let should_execute = run && kind == CellKind::Code;
+            let is_markdown_submit = run && kind == CellKind::Markdown;
+            let before_seq = self.cursor.sequence;
+            let request_id = should_execute.then(|| uuid::Uuid::new_v4().simple().to_string());
+            let request = if let Some(target) = self.target.clone() {
+                if source == target.base {
+                    let Some(request_id) = request_id else {
+                        break (Some(target.id), None, None, is_markdown_submit);
+                    };
+                    Request::Run {
+                        cell: target.id,
+                        revision: target.revision,
+                        request_id,
+                    }
+                } else {
+                    Request::Edit {
+                        cell: target.id,
+                        revision: target.revision,
+                        source: source.clone(),
+                        run: request_id,
+                    }
                 }
             } else {
-                Request::Edit {
-                    cell: target.id,
-                    revision: target.revision,
-                    source,
+                if source.trim().is_empty() {
+                    return Ok(None);
+                }
+                Request::Add {
+                    kind,
+                    source: source.clone(),
+                    index: self.insert_at,
                     run: request_id,
                 }
-            }
-        } else {
-            if source.trim().is_empty() {
-                return Ok(None);
-            }
-            Request::Add {
-                kind: CellKind::Code,
-                source,
-                index: self.insert_at,
-                run: request_id,
+            };
+
+            let action = Action::for_request(&request);
+            match self.request_raw(request) {
+                Ok(Reply::Cell(cell)) => {
+                    let id = cell.id.clone();
+                    let rev = cell.revision;
+                    let md_submit = run && cell.kind == CellKind::Markdown;
+                    self.target = Some(Target::from(&cell));
+                    break (
+                        Some(id.clone()),
+                        Some((id, rev)),
+                        Some(before_seq),
+                        md_submit,
+                    );
+                }
+                Ok(Reply::Run(run_reply)) => {
+                    break (run_reply.cell, None, Some(before_seq), false);
+                }
+                Ok(_) => bail!("Could not confirm the cell edit."),
+                Err(error)
+                    if attempt == 0
+                        && is_cause(&error, ErrorCause::CellChanged)
+                        && self.target.is_some() =>
+                {
+                    attempt += 1;
+                    let target = self.target.clone().expect("target checked");
+                    match self.request_raw(Request::GetCell {
+                        id: target.id.clone(),
+                    }) {
+                        Ok(Reply::Cell(cell)) => {
+                            let published = Target::from(&cell);
+                            self.resolve_target_merge(&target, &mut source, published)?;
+                        }
+                        _ => bail!(
+                            "This cell was deleted. Use :keep to copy your draft into a new cell."
+                        ),
+                    }
+                }
+                Err(error) => return Err(anyhow!(action.message(&error))),
             }
         };
-        let id = match self.request(request)? {
-            Reply::Cell(cell) => Some(cell.id),
-            Reply::Run(run) => run.cell,
-            _ => bail!("Could not confirm the cell edit."),
-        };
-        self.state = snapshot(&self.client)?;
-        self.target = id
-            .as_ref()
-            .and_then(|id| self.state.cells.iter().find(|cell| cell.id == *id))
-            .map(Target::from);
+
+        if let Some(before_seq) = mutated_seq {
+            self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+                if nb.cursor.sequence <= before_seq {
+                    return false;
+                }
+                if let Some((ref cid, rev)) = expect_cell_rev {
+                    nb.cells
+                        .iter()
+                        .any(|cell| cell.id == *cid && cell.revision >= rev)
+                } else {
+                    true
+                }
+            })?;
+        }
+        if let Some(ref cid) = id
+            && let Some(cell) = self.cells.iter().find(|cell| cell.id == *cid)
+        {
+            self.target = Some(Target::from(cell));
+        }
         self.send_draft()?;
+
+        if is_markdown_submit && let Some(ref cid) = id {
+            self.print_markdown_cell(cid, screen)?;
+        }
         Ok(id)
     }
 
-    fn save(&mut self, path: Option<PathBuf>, overwrite: bool) -> Result<()> {
-        self.publish(false)?;
-        self.state = snapshot(&self.client)?;
-        let Reply::Saved { path, .. } = self.request(Request::Save {
-            revision: self.state.revision,
-            path,
-            overwrite,
-        })?
+    fn print_markdown_cell(&mut self, cell_id: &str, screen: &mut InlineScreen) -> Result<()> {
+        let Some((index, cell)) = self
+            .cells
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.id == cell_id)
+            .map(|(i, c)| (i, c.clone()))
         else {
-            bail!("Could not confirm the save. Keep the notebook open.");
+            return Ok(());
         };
-        self.state = snapshot(&self.client)?;
+        let mut lines = Vec::new();
+        self.push_cell_separator(&mut lines);
+        lines.push(Line::styled(
+            format!("Md [{}]", index + 1),
+            style_markdown_header(),
+        ));
+        lines.extend(highlight::render_markdown_lines(
+            &cell.source,
+            color_enabled(),
+        ));
+        self.emit_lines(screen, lines)
+    }
+
+    fn save(
+        &mut self,
+        path: Option<PathBuf>,
+        overwrite: bool,
+        screen: &mut InlineScreen,
+    ) -> Result<()> {
+        self.publish(false, screen)?;
+        self.drain_stream(screen)?;
+        let mut attempts = 0;
+        let (revision, saved_path, drafts) = loop {
+            let request = Request::Save {
+                revision: self.state.revision,
+                path: path.clone(),
+                overwrite,
+            };
+            let action = Action::for_request(&request);
+            match self.request_raw(request) {
+                Ok(Reply::Saved {
+                    revision,
+                    path,
+                    drafts,
+                }) => break (revision, path, drafts),
+                Ok(_) => bail!("Could not confirm the save. Keep the notebook open."),
+                Err(error) if attempts == 0 && is_cause(&error, ErrorCause::NotebookChanged) => {
+                    attempts += 1;
+                    let before_seq = self.cursor.sequence;
+                    self.sync_stream_until(screen, Duration::from_millis(150), |nb| {
+                        nb.cursor.sequence > before_seq
+                    })?;
+                }
+                Err(error) => return Err(anyhow!(action.message(&error))),
+            }
+        };
+        self.state.revision = revision;
+        self.state.saved_revision = revision;
+        self.state.path = Some(saved_path.clone());
+        self.state.drafts = drafts;
         self.notice = format!(
             "Saved {}",
-            path.file_name().unwrap_or_default().to_string_lossy()
+            saved_path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        Ok(())
+    }
+
+    fn export_ipynb(
+        &mut self,
+        argument: &str,
+        force: bool,
+        screen: &mut InlineScreen,
+    ) -> Result<()> {
+        let Some(notebook_path) = self.state.path.clone() else {
+            bail!("Save the notebook first with /save <path.tb> before exporting.");
+        };
+        if self.dirty() || self.draft().is_some() || !notebook_path.is_file() {
+            self.save(None, false, screen)?;
+        }
+        let destination = (!argument.is_empty()).then(|| PathBuf::from(argument));
+        let report = ipynb::export_ipynb(&notebook_path, destination.as_deref(), force)?;
+        self.notice = format!(
+            "Exported {} ({} cells)",
+            report
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            report.cells
         );
         Ok(())
     }
@@ -557,7 +1403,7 @@ impl Notebook {
     fn require_close(&self) -> Result<()> {
         ensure!(self.draft().is_none(), "Unsaved draft. Use :w or :q!.");
         if self.state.lifetime == Lifetime::Editor && self.state.editor_count <= 1 {
-            ensure!(!self.state.dirty(), "Unsaved changes. Use :w or :q!.");
+            ensure!(!self.dirty(), "Unsaved changes. Use :w or :q!.");
             ensure!(
                 self.state.recovered_drafts.is_empty(),
                 "Recovered drafts are available. Use :draft or :q!."
@@ -579,14 +1425,21 @@ impl Notebook {
             self.notice = "No recovered drafts".into();
             return Ok(());
         };
+        let kind = draft
+            .cell
+            .as_ref()
+            .and_then(|id| self.cells.iter().find(|cell| cell.id == *id))
+            .map_or(CellKind::Code, |cell| cell.kind);
         self.target = draft
             .cell
             .zip(draft.base_revision)
             .map(|(id, revision)| Target {
                 id,
+                kind,
                 revision,
                 base: draft.base,
             });
+        self.draft_kind = kind;
         self.editor = Editor::new(&draft.source, true);
         self.focus = Focus::Input;
         self.notice = "Recovered draft".into();
@@ -598,7 +1451,355 @@ impl Notebook {
         self.focus = Focus::Command(String::new(), Box::new(previous));
     }
 
-    fn command(&mut self, command: String, screen: &mut Screen) -> Result<bool> {
+    fn open_palette(&mut self) {
+        let previous = std::mem::replace(&mut self.focus, Focus::Input);
+        self.focus = Focus::Palette {
+            query: String::new(),
+            selected: 0,
+            previous: Box::new(previous),
+        };
+    }
+
+    fn current_cell_for_op(&self) -> Option<CellState> {
+        if let Some(target) = &self.target
+            && let Some(cell) = self.cells.iter().find(|cell| cell.id == target.id)
+        {
+            return Some(cell.clone());
+        }
+        if let Focus::Cells { id: Some(id), .. } = &self.focus
+            && let Some(cell) = self.cells.iter().find(|cell| cell.id == *id)
+        {
+            return Some(cell.clone());
+        }
+        None
+    }
+
+    fn set_cell_kind(&mut self, kind: CellKind, screen: &mut InlineScreen) -> Result<()> {
+        let label = match kind {
+            CellKind::Code => "Code",
+            CellKind::Markdown => "Markdown",
+        };
+        if let Some(target) = self.target.clone() {
+            if target.kind == kind {
+                self.notice = format!("Already a {label} cell");
+                return Ok(());
+            }
+            if matches!(self.focus, Focus::Input) {
+                self.publish(false, screen)?;
+            }
+            let current = self
+                .cells
+                .iter()
+                .find(|cell| cell.id == target.id)
+                .ok_or_else(|| anyhow!("The selected cell is no longer available."))?
+                .clone();
+            let before_seq = self.cursor.sequence;
+            let Reply::Cell(updated) = self.request(Request::SetCellKind {
+                cell: current.id.clone(),
+                revision: current.revision,
+                kind,
+            })?
+            else {
+                bail!("Could not change the cell type.");
+            };
+            self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+                nb.cursor.sequence > before_seq
+                    && nb
+                        .cells
+                        .iter()
+                        .any(|c| c.id == updated.id && c.revision >= updated.revision)
+            })?;
+            self.target = Some(Target::from(&updated));
+            self.draft_kind = kind;
+            self.notice = format!("Switched to {label} cell");
+        } else {
+            self.draft_kind = kind;
+            self.notice = format!("New {label} cell");
+        }
+        Ok(())
+    }
+
+    fn move_current_cell(
+        &mut self,
+        target_move: MoveTarget,
+        screen: &mut InlineScreen,
+    ) -> Result<()> {
+        let cell = self
+            .current_cell_for_op()
+            .ok_or_else(|| anyhow!("Select a cell first (Ctrl+D or Up) to move it."))?;
+        let Some(pos) = self.cells.iter().position(|c| c.id == cell.id) else {
+            bail!("Cell not found.");
+        };
+        let len = self.cells.len();
+        let (dest, wire_target) = match target_move {
+            MoveTarget::Up => {
+                if pos == 0 {
+                    self.notice = "Already at top".into();
+                    return Ok(());
+                }
+                (pos - 1, MoveTarget::Up)
+            }
+            MoveTarget::Down => {
+                if pos + 1 >= len {
+                    self.notice = "Already at bottom".into();
+                    return Ok(());
+                }
+                (pos + 1, MoveTarget::Down)
+            }
+            MoveTarget::Index { index } => {
+                let clamped = index.min(len.saturating_sub(1));
+                if clamped == pos {
+                    self.notice = format!("Already at Cell {}", pos + 1);
+                    return Ok(());
+                }
+                (clamped, MoveTarget::Index { index: clamped })
+            }
+        };
+        let before_seq = self.cursor.sequence;
+        self.request(Request::MoveCell {
+            cell: cell.id.clone(),
+            revision: cell.revision,
+            target: wire_target,
+        })?;
+        self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+            nb.cursor.sequence > before_seq
+        })?;
+        if matches!(self.focus, Focus::Cells { .. }) {
+            self.navigate(Some(cell.id));
+        }
+        self.notice = format!("Moved to Cell {}", dest + 1);
+        Ok(())
+    }
+
+    fn duplicate_current_cell(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        if matches!(self.focus, Focus::Input) && self.target.is_some() {
+            self.publish(false, screen)?;
+        }
+        let cell = self
+            .current_cell_for_op()
+            .ok_or_else(|| anyhow!("Select a cell first to duplicate it."))?;
+        let before_seq = self.cursor.sequence;
+        let Reply::Cell(copy) = self.request(Request::DuplicateCell {
+            cell: cell.id,
+            revision: cell.revision,
+        })?
+        else {
+            bail!("Could not duplicate cell.");
+        };
+        self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+            nb.cursor.sequence > before_seq && nb.cells.iter().any(|c| c.id == copy.id)
+        })?;
+        if matches!(self.focus, Focus::Cells { .. }) {
+            self.navigate(Some(copy.id));
+        } else {
+            self.activate(Some(Target::from(&copy)), true, None);
+        }
+        self.notice = "Duplicated cell".into();
+        Ok(())
+    }
+
+    fn delete_current_cell(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        let cell = self
+            .current_cell_for_op()
+            .ok_or_else(|| anyhow!("No cell selected to delete."))?;
+        let pos = self.cells.iter().position(|c| c.id == cell.id).unwrap_or(0);
+        let before_seq = self.cursor.sequence;
+        self.request(Request::Delete {
+            cell: cell.id.clone(),
+            revision: cell.revision,
+        })?;
+        self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+            nb.cursor.sequence > before_seq && !nb.cells.iter().any(|c| c.id == cell.id)
+        })?;
+        if matches!(self.focus, Focus::Cells { .. }) {
+            let next_id = self
+                .cells
+                .get(pos.min(self.cells.len().saturating_sub(1)))
+                .map(|c| c.id.clone());
+            self.navigate(next_id);
+        } else {
+            self.activate(None, true, None);
+        }
+        self.notice = "Deleted cell".into();
+        Ok(())
+    }
+
+    fn clear_outputs(&mut self, cell: Option<String>, screen: &mut InlineScreen) -> Result<()> {
+        let before_seq = self.cursor.sequence;
+        let single = cell.is_some();
+        self.request(Request::ClearOutputs { cell: cell.clone() })?;
+        self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+            nb.cursor.sequence > before_seq
+        })?;
+        if let Some(id) = cell {
+            self.cell_previews.remove(&id);
+        } else {
+            self.cell_previews.clear();
+        }
+        self.notice = if single {
+            "Cleared cell outputs".into()
+        } else {
+            "Cleared all outputs".into()
+        };
+        Ok(())
+    }
+
+    fn restart_kernel(&mut self, python: Option<PathBuf>, screen: &mut InlineScreen) -> Result<()> {
+        let python = python.as_deref().map(std::path::absolute).transpose()?;
+        let before_seq = self.cursor.sequence;
+        self.request(Request::RestartKernel { python })?;
+        self.sync_stream_until(screen, Duration::from_millis(400), |nb| {
+            nb.cursor.sequence > before_seq
+        })?;
+        let mut lines = Vec::new();
+        self.push_cell_separator(&mut lines);
+        lines.push(Line::styled("── Kernel restarted ──", style_muted()));
+        self.emit_lines(screen, lines)?;
+        self.notice = "Kernel restarted".into();
+        Ok(())
+    }
+
+    fn run_range(&mut self, scope: RunScope, screen: &mut InlineScreen) -> Result<()> {
+        if matches!(self.focus, Focus::Input) && self.draft().is_some() {
+            self.publish(false, screen)?;
+        }
+        let cell = match scope {
+            RunScope::All => None,
+            RunScope::Above | RunScope::Below => Some(
+                self.current_cell_for_op()
+                    .or_else(|| self.cells.last().cloned())
+                    .ok_or_else(|| anyhow!("No cells in this notebook."))?
+                    .id,
+            ),
+        };
+        let request_id = uuid::Uuid::new_v4().simple().to_string();
+        let Reply::Runs(runs) = self.request(Request::RunRange {
+            scope,
+            cell,
+            request_id,
+        })?
+        else {
+            bail!("Could not start cell runs.");
+        };
+        self.notice = if runs.is_empty() {
+            "No code cells to run".into()
+        } else if runs.len() == 1 {
+            "Queued 1 cell".into()
+        } else {
+            format!("Queued {} cells", runs.len())
+        };
+        Ok(())
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        arg: &str,
+        raw_query: &str,
+        screen: &mut InlineScreen,
+    ) -> Result<bool> {
+        match command {
+            PaletteCommand::Run => {
+                if self.publish(true, screen)?.is_some() && matches!(self.focus, Focus::Input) {
+                    self.activate(None, true, None);
+                }
+            }
+            PaletteCommand::RunAll => self.run_range(RunScope::All, screen)?,
+            PaletteCommand::RunAbove => self.run_range(RunScope::Above, screen)?,
+            PaletteCommand::RunBelow => self.run_range(RunScope::Below, screen)?,
+            PaletteCommand::Restart => {
+                let python = (!arg.is_empty()).then(|| PathBuf::from(arg));
+                self.restart_kernel(python, screen)?;
+            }
+            PaletteCommand::ClearAll => self.clear_outputs(None, screen)?,
+            PaletteCommand::ClearCell => {
+                let cell = self
+                    .current_cell_for_op()
+                    .ok_or_else(|| anyhow!("Select a cell first to clear its outputs."))?;
+                self.clear_outputs(Some(cell.id), screen)?;
+            }
+            PaletteCommand::Markdown => self.set_cell_kind(CellKind::Markdown, screen)?,
+            PaletteCommand::Code => self.set_cell_kind(CellKind::Code, screen)?,
+            PaletteCommand::NewBelow => {
+                let pos = self
+                    .current_cell_for_op()
+                    .and_then(|c| self.cells.iter().position(|x| x.id == c.id));
+                if matches!(self.focus, Focus::Input) && self.draft().is_some() {
+                    self.publish(false, screen)?;
+                }
+                self.activate(None, true, pos.map(|index| index + 1));
+            }
+            PaletteCommand::NewAbove => {
+                let pos = self
+                    .current_cell_for_op()
+                    .and_then(|c| self.cells.iter().position(|x| x.id == c.id));
+                if matches!(self.focus, Focus::Input) && self.draft().is_some() {
+                    self.publish(false, screen)?;
+                }
+                self.activate(None, true, Some(pos.unwrap_or(0)));
+            }
+            PaletteCommand::Duplicate => self.duplicate_current_cell(screen)?,
+            PaletteCommand::Move => {
+                let (head, _) = palette::split_query(raw_query);
+                let target_move = if head.eq_ignore_ascii_case("move-up")
+                    || arg.eq_ignore_ascii_case("up")
+                {
+                    MoveTarget::Up
+                } else if head.eq_ignore_ascii_case("move-down") || arg.eq_ignore_ascii_case("down")
+                {
+                    MoveTarget::Down
+                } else if !arg.is_empty() {
+                    let one_based: usize = arg
+                        .parse()
+                        .map_err(|_| anyhow!("Use /move up, /move down, or /move <number>."))?;
+                    ensure!(one_based >= 1, "Cell numbers start at 1.");
+                    MoveTarget::Index {
+                        index: one_based - 1,
+                    }
+                } else {
+                    let pos = self
+                        .current_cell_for_op()
+                        .and_then(|c| self.cells.iter().position(|x| x.id == c.id))
+                        .unwrap_or(0);
+                    if pos > 0 {
+                        MoveTarget::Up
+                    } else {
+                        MoveTarget::Down
+                    }
+                };
+                self.move_current_cell(target_move, screen)?;
+            }
+            PaletteCommand::Delete => self.delete_current_cell(screen)?,
+            PaletteCommand::Save => {
+                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)), false, screen)?;
+            }
+            PaletteCommand::SaveOverwrite => {
+                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)), true, screen)?;
+            }
+            PaletteCommand::Export => {
+                let (path_arg, force) = if let Some(rest) = arg.strip_prefix("--force") {
+                    (rest.trim(), true)
+                } else if let Some(rest) = arg.strip_suffix("--force") {
+                    (rest.trim(), true)
+                } else {
+                    (arg, false)
+                };
+                self.export_ipynb(path_arg, force, screen)?;
+            }
+            PaletteCommand::Recent => return self.command("recent".into(), screen),
+            PaletteCommand::History => return self.command("history".into(), screen),
+            PaletteCommand::Queue => return self.command("queue".into(), screen),
+            PaletteCommand::Resume => return self.command("resume".into(), screen),
+            PaletteCommand::Help => return self.command("help".into(), screen),
+            PaletteCommand::Quit => {
+                let cmd = if arg == "!" { "q!" } else { "q" };
+                return self.command(cmd.into(), screen);
+            }
+        }
+        Ok(false)
+    }
+
+    fn command(&mut self, command: String, screen: &mut InlineScreen) -> Result<bool> {
         let (name, argument) = command
             .trim()
             .split_once(char::is_whitespace)
@@ -611,6 +1812,7 @@ impl Notebook {
                 self.save(
                     (!argument.is_empty()).then(|| PathBuf::from(argument)),
                     overwrite,
+                    screen,
                 )?;
                 if name.starts_with("wq") {
                     self.require_close()?;
@@ -618,7 +1820,7 @@ impl Notebook {
                 }
             }
             "q" => {
-                self.state = snapshot(&self.client)?;
+                self.drain_stream(screen)?;
                 self.require_close()?;
                 return Ok(true);
             }
@@ -628,9 +1830,11 @@ impl Notebook {
             }
             "e" | "new" => {
                 ensure!(name == "new" || !argument.is_empty(), "Use :e path.tb");
+                self.drain_stream(screen)?;
                 self.require_close()?;
                 let path = (!argument.is_empty()).then(|| Path::new(argument));
                 let mut notebook = Self::open(path, None)?;
+                notebook.has_scrollback = self.has_scrollback;
                 notebook.show_existing(screen)?;
                 std::mem::swap(self, &mut notebook);
             }
@@ -647,19 +1851,41 @@ impl Notebook {
                     self.draft().is_none(),
                     "Apply or discard your edits before opening recovered edits."
                 );
-                self.state = snapshot(&self.client)?;
+                self.drain_stream(screen)?;
                 self.activate_recovered()?;
             }
+            "md" | "markdown" => {
+                self.set_cell_kind(CellKind::Markdown, screen)?;
+            }
+            "code" => {
+                self.set_cell_kind(CellKind::Code, screen)?;
+            }
+            "restart" => {
+                let python = (!argument.is_empty()).then(|| PathBuf::from(argument));
+                self.restart_kernel(python, screen)?;
+            }
+            "clear" => {
+                self.clear_outputs(None, screen)?;
+            }
+            "export" | "export!" => {
+                self.export_ipynb(argument, name.ends_with('!'), screen)?;
+            }
             "history" => {
-                let Reply::Runs(runs) = self.request(Request::Runs)? else {
-                    bail!("Could not load run history.");
-                };
+                self.drain_stream(screen)?;
+                let colored = color_enabled();
                 let mut lines = Vec::new();
-                let catalog = self.run_index()?;
-                let numbers = cell_numbers(&self.state);
-                for (index, run) in runs.iter().enumerate() {
-                    let entry = &catalog[index];
-                    let label = run_label(entry, &numbers, self.attachment.id());
+                let numbers = cell_numbers(&self.cells);
+                let ordered = self.run_order.clone();
+                for (index, id) in ordered.iter().enumerate() {
+                    let Some(run) = self.runs.get(id).cloned() else {
+                        continue;
+                    };
+                    let label = run_label(
+                        run.cell.as_deref(),
+                        &run.actor,
+                        &numbers,
+                        self.attachment.id(),
+                    );
                     let state = run.outcome.map_or_else(
                         || {
                             if run.started {
@@ -670,54 +1896,69 @@ impl Notebook {
                         },
                         |outcome| format!("{outcome:?}").to_lowercase(),
                     );
+                    let dur = run
+                        .duration_ms
+                        .map(|ms| format!(" · {}", output::format_duration(ms)))
+                        .unwrap_or_default();
                     lines.push(Line::styled(
-                        format!("#{} · {label} · {state}", index + 1),
-                        EMPHASIS,
+                        format!("#{} · {label} · {state}{dur}", index + 1),
+                        style_emphasis(),
                     ));
-                    lines.extend(text_lines(&run.source, Style::default()));
-                    for output in &run.outputs {
-                        lines.extend(output_lines(output));
+                    lines.extend(highlight::highlight_python_lines(&run.source, colored));
+                    for idx in 0..run.outputs.count {
+                        if let Ok(item) = self.client.fetch_output(&run.outputs, idx) {
+                            lines.extend(output_lines(&item, None, colored));
+                        }
                     }
                 }
                 for (index, _) in self.state.unknown_runs.iter().enumerate() {
                     lines.push(Line::styled(
                         format!("Unconfirmed run {} · Unknown outcome", index + 1),
-                        WARNING,
+                        style_warning(),
                     ));
                 }
                 if lines.is_empty() {
                     lines.push(Line::raw("No runs in this session"));
                 }
-                insert_before(screen, lines)?;
+                self.emit_lines(screen, lines)?;
             }
             "queue" => {
-                let entries = self.run_index()?;
-                let numbers = cell_numbers(&self.state);
+                self.drain_stream(screen)?;
+                let numbers = cell_numbers(&self.cells);
                 let mut lines = Vec::new();
                 if let Some(pause) = &self.state.pause {
                     lines.push(Line::styled(
                         format!("Queue paused · {}", pause_label(pause.reason)),
-                        WARNING,
+                        style_warning(),
                     ));
                 }
                 let pending: HashSet<_> = self.state.pending.iter().collect();
-                for (index, entry) in entries.iter().enumerate() {
-                    let status = if self.state.active.as_ref() == Some(&entry.id) {
+                for (index, id) in self.run_order.iter().enumerate() {
+                    let Some(run) = self.runs.get(id) else {
+                        continue;
+                    };
+                    let status = if self.state.active.as_ref() == Some(id) {
                         "Running"
-                    } else if pending.contains(&entry.id) {
+                    } else if pending.contains(id) {
                         "Queued"
                     } else {
                         continue;
                     };
-                    let label = run_label(entry, &numbers, self.attachment.id());
+                    let label = run_label(
+                        run.cell.as_deref(),
+                        &run.actor,
+                        &numbers,
+                        self.attachment.id(),
+                    );
                     lines.push(Line::raw(format!("#{} · {status} · {label}", index + 1)));
                 }
                 if lines.is_empty() {
                     lines.push(Line::raw("No active or queued runs"));
                 }
-                insert_before(screen, lines)?;
+                self.emit_lines(screen, lines)?;
             }
             "resume" | "resolve" => {
+                self.drain_stream(screen)?;
                 let pause = self
                     .state
                     .pause
@@ -746,6 +1987,7 @@ impl Notebook {
                 self.notice.clear();
             }
             "cancel" => {
+                self.drain_stream(screen)?;
                 ensure!(
                     !argument.is_empty(),
                     "Use :cancel #N. See :queue for run numbers."
@@ -755,11 +1997,11 @@ impl Notebook {
                 })?;
             }
             "discard" => {
-                self.state = snapshot(&self.client)?;
+                self.drain_stream(screen)?;
                 let target = self
                     .target
                     .as_ref()
-                    .and_then(|target| self.state.cells.iter().find(|cell| cell.id == target.id))
+                    .and_then(|target| self.cells.iter().find(|cell| cell.id == target.id))
                     .map(Target::from);
                 self.activate(target, false, None);
                 self.send_draft()?;
@@ -774,33 +2016,43 @@ impl Notebook {
                     self.activate(Some(published), false, None);
                 } else {
                     self.target = Some(published);
-                    self.publish(false)?;
+                    self.publish(false, screen)?;
                 }
             }
             "keep" => {
+                self.drain_stream(screen)?;
                 if argument.is_empty() {
                     let source = self.editor.source();
+                    let kind = self.active_kind();
                     self.activate(None, true, None);
+                    self.draft_kind = kind;
                     self.editor.sync(&source, source.len(), true);
-                    self.publish(false)?;
+                    self.publish(false, screen)?;
                 } else {
+                    let before_seq = self.cursor.sequence;
                     self.request(Request::Keep {
                         id: self.resolve_run(argument)?,
+                    })?;
+                    self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+                        nb.cursor.sequence > before_seq
                     })?;
                 }
             }
             "help" => {
-                insert_before(
+                self.emit_lines(
                     screen,
                     vec![
                         Line::raw(
-                            "Ctrl+Enter / Ctrl+J  Run · Ctrl+C  Interrupt · Ctrl+D  Navigate",
+                            "Ctrl+Enter / Ctrl+J  Run · Ctrl+C  Interrupt · Ctrl+D  Navigate · /  Command palette",
                         ),
                         Line::raw(
-                            "j/k  Select · Enter  Edit · a/b  Insert below/above · dd  Delete",
+                            "Cells: j/k Select · Enter Edit · a/b Below/Above · J/K Move · c Dup · m/y Md/Code · x Clear · dd Delete",
                         ),
                         Line::raw(
-                            ":w [path]  Save · :wq  Save and quit · :q  Quit · :q!  Force quit",
+                            "Palette: /run /all /above /below /restart /clear /md /code /dup /move /delete /save /save! /export /quit",
+                        ),
+                        Line::raw(
+                            ":w [path]  Save · :w!  Overwrite · :wq  Save and quit · :q  Quit · :q!  Force quit",
                         ),
                         Line::raw(":e path  Open · :new  New notebook · :recent  Recent notebooks"),
                         Line::raw(
@@ -817,12 +2069,60 @@ impl Notebook {
                     ],
                 )?;
             }
-            _ => bail!("Unknown command :{name}. Use :help."),
+            _ => bail!("Unknown command :{name}. Use :help or /help."),
         }
         Ok(false)
     }
 
-    fn key(&mut self, key: KeyEvent, screen: &mut Screen) -> Result<KeyResult> {
+    fn recall_cell(&mut self, up: bool) -> bool {
+        if self.draft().is_some() {
+            return false;
+        }
+        let source = self.editor.source();
+        let cursor = self.editor.cursor().min(source.len());
+        let insert = self.editor.mode() == Mode::Insert;
+        if up {
+            if source[..cursor].contains('\n') || self.cells.is_empty() {
+                return false;
+            }
+            let next_pos = match &self.target {
+                None => self.cells.len() - 1,
+                Some(target) => {
+                    let Some(pos) = self.cells.iter().position(|c| c.id == target.id) else {
+                        return false;
+                    };
+                    if pos == 0 {
+                        return false;
+                    }
+                    pos - 1
+                }
+            };
+            let cell = Target::from(&self.cells[next_pos]);
+            self.activate(Some(cell), insert, None);
+            self.editor.position(0, insert);
+            return true;
+        }
+        if source[cursor..].contains('\n') {
+            return false;
+        }
+        let Some(target) = &self.target else {
+            return false;
+        };
+        let Some(pos) = self.cells.iter().position(|c| c.id == target.id) else {
+            return false;
+        };
+        if pos + 1 < self.cells.len() {
+            let cell = Target::from(&self.cells[pos + 1]);
+            let end = cell.base.len();
+            self.activate(Some(cell), insert, None);
+            self.editor.position(end, insert);
+        } else {
+            self.activate(None, insert, None);
+        }
+        true
+    }
+
+    fn key(&mut self, key: KeyEvent, screen: &mut InlineScreen) -> Result<KeyResult> {
         if key.kind == KeyEventKind::Release {
             return Ok(KeyResult {
                 exit: false,
@@ -837,7 +2137,10 @@ impl Notebook {
                 redraw: true,
             });
         }
-        if ctrl && key.code == KeyCode::Char('c') && !matches!(self.focus, Focus::Command(..)) {
+        if ctrl
+            && key.code == KeyCode::Char('c')
+            && !matches!(self.focus, Focus::Command(..) | Focus::Palette { .. })
+        {
             if let Some(id) = self.state.active.clone() {
                 self.request(Request::Interrupt { id })?;
                 self.notice = "Interrupt requested".into();
@@ -861,16 +2164,43 @@ impl Notebook {
             Focus::Input => {
                 match (key.code, ctrl, self.editor.mode()) {
                     (KeyCode::Enter | KeyCode::Char('j'), true, _) => {
-                        if self.publish(true)?.is_some() {
+                        if self.publish(true, screen)?.is_some() {
                             self.activate(None, true, None);
                         }
                     }
+                    (KeyCode::Enter, false, Mode::Normal)
+                        if self.active_kind() == CellKind::Markdown =>
+                    {
+                        if self.publish(true, screen)?.is_some() {
+                            self.activate(None, true, None);
+                        }
+                    }
+                    (KeyCode::Char('p'), true, _) => {
+                        self.focus = Focus::Input;
+                        self.open_palette();
+                    }
+                    (KeyCode::Char('/'), false, Mode::Insert)
+                        if self.editor.source().is_empty() =>
+                    {
+                        self.focus = Focus::Input;
+                        self.open_palette();
+                    }
                     (KeyCode::Char('d'), true, Mode::Normal) => {
-                        let id = self.publish(false)?;
+                        let id = self.publish(false, screen)?;
                         self.navigate(id);
                     }
                     (KeyCode::Char(':'), false, Mode::Normal) => {
                         self.open_command();
+                    }
+                    (KeyCode::Up, false, Mode::Insert | Mode::Normal) => {
+                        if !self.recall_cell(true) {
+                            self.editor.key(key)?;
+                        }
+                    }
+                    (KeyCode::Down, false, Mode::Insert | Mode::Normal) => {
+                        if !self.recall_cell(false) {
+                            self.editor.key(key)?;
+                        }
                     }
                     _ => self.editor.key(key)?,
                 }
@@ -883,46 +2213,60 @@ impl Notebook {
                 };
                 let at = id
                     .as_ref()
-                    .and_then(|id| self.state.cells.iter().position(|c| c.id == *id));
+                    .and_then(|id| self.cells.iter().position(|c| c.id == *id));
                 match (key.code, ctrl) {
                     (KeyCode::Char(':'), false) => self.open_command(),
+                    (KeyCode::Char('/'), false) | (KeyCode::Char('p'), true) => {
+                        self.open_palette();
+                    }
                     (KeyCode::Enter | KeyCode::Char('j'), true) => {
-                        self.publish(true)?;
+                        self.publish(true, screen)?;
                     }
                     (KeyCode::Enter, false) => {
-                        self.activate(self.target.clone(), id.is_none(), None)
+                        self.activate(self.target.clone(), id.is_none(), None);
                     }
                     (KeyCode::Char('a' | 'b'), false) => {
                         let after = usize::from(key.code == KeyCode::Char('a'));
                         self.activate(None, true, Some(at.map_or(0, |index| index + after)));
                     }
-                    (KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'G'), false) => {
-                        let last = self.state.cells.len().saturating_sub(1);
+                    (KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k' | 'g' | 'G'), false) => {
+                        let last = self.cells.len().saturating_sub(1);
                         let next = match key.code {
                             KeyCode::Up | KeyCode::Char('k') => {
                                 at.unwrap_or(last).saturating_sub(1)
                             }
+                            KeyCode::Char('g') => 0,
                             KeyCode::Char('G') => last,
                             _ => at.map_or(0, |index| (index + 1).min(last)),
                         };
-                        self.navigate(self.state.cells.get(next).map(|cell| cell.id.clone()));
+                        self.navigate(self.cells.get(next).map(|cell| cell.id.clone()));
                     }
-                    (KeyCode::Char('d'), false) if deleting => {
-                        if let Some(target) = &self.target {
-                            self.request(Request::Delete {
-                                cell: target.id.clone(),
-                                revision: target.revision,
-                            })?;
-                            self.state = snapshot(&self.client)?;
-                            self.navigate(
-                                self.state
-                                    .cells
-                                    .get(at.unwrap_or(0))
-                                    .map(|cell| cell.id.clone()),
-                            );
+                    (KeyCode::Char('J'), false) => {
+                        self.move_current_cell(MoveTarget::Down, screen)?;
+                    }
+                    (KeyCode::Char('K'), false) => {
+                        self.move_current_cell(MoveTarget::Up, screen)?;
+                    }
+                    (KeyCode::Char('c'), false) => {
+                        self.duplicate_current_cell(screen)?;
+                    }
+                    (KeyCode::Char('m'), false) => {
+                        self.set_cell_kind(CellKind::Markdown, screen)?;
+                    }
+                    (KeyCode::Char('y'), false) => {
+                        self.set_cell_kind(CellKind::Code, screen)?;
+                    }
+                    (KeyCode::Char('x'), false) => {
+                        if let Some(cell) = self.current_cell_for_op() {
+                            self.clear_outputs(Some(cell.id), screen)?;
                         }
                     }
-                    (KeyCode::Char('d'), false) => self.focus = Focus::Cells { id, deleting: true },
+                    (KeyCode::Char('d'), false) if deleting => {
+                        self.delete_current_cell(screen)?;
+                    }
+                    (KeyCode::Char('d'), false) => {
+                        self.focus = Focus::Cells { id, deleting: true };
+                    }
                     (KeyCode::Esc | KeyCode::Char('i'), false) => self.activate(None, true, None),
                     _ => {}
                 }
@@ -952,6 +2296,84 @@ impl Notebook {
                 self.focus = Focus::Command(command, previous);
                 false
             }
+            Focus::Palette {
+                mut query,
+                mut selected,
+                previous,
+            } => {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.focus = *previous;
+                        return Ok(KeyResult {
+                            exit: false,
+                            redraw: true,
+                        });
+                    }
+                    KeyCode::Char('c') if ctrl => {
+                        self.focus = *previous;
+                        return Ok(KeyResult {
+                            exit: false,
+                            redraw: true,
+                        });
+                    }
+                    KeyCode::Backspace => {
+                        if query.is_empty() {
+                            self.focus = *previous;
+                            return Ok(KeyResult {
+                                exit: false,
+                                redraw: true,
+                            });
+                        }
+                        query.pop();
+                        selected = 0;
+                    }
+                    KeyCode::Up => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('k' | 'p') if ctrl => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down => {
+                        let count = palette::filter_commands(&query).len();
+                        if count > 0 {
+                            selected = (selected + 1).min(count - 1);
+                        }
+                    }
+                    KeyCode::Char('j' | 'n') if ctrl => {
+                        let count = palette::filter_commands(&query).len();
+                        if count > 0 {
+                            selected = (selected + 1).min(count - 1);
+                        }
+                    }
+                    KeyCode::Enter | KeyCode::Tab => {
+                        let matches = palette::filter_commands(&query);
+                        self.focus = *previous;
+                        if matches.is_empty() {
+                            self.notice = format!("Unknown command /{query}. Use /help.");
+                            return Ok(KeyResult {
+                                exit: false,
+                                redraw: true,
+                            });
+                        }
+                        let entry = matches[selected.min(matches.len() - 1)];
+                        let (_, arg) = palette::split_query(&query);
+                        return self
+                            .run_palette_command(entry.command, arg, &query, screen)
+                            .map(|exit| KeyResult { exit, redraw: true });
+                    }
+                    KeyCode::Char(character) if !ctrl => {
+                        query.push(character);
+                        selected = 0;
+                    }
+                    _ => {}
+                }
+                self.focus = Focus::Palette {
+                    query,
+                    selected,
+                    previous,
+                };
+                false
+            }
             Focus::Recent { paths, mut index } => {
                 match key.code {
                     KeyCode::Esc => {
@@ -963,8 +2385,10 @@ impl Notebook {
                     KeyCode::Up | KeyCode::Char('k') => index = index.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => index = (index + 1).min(paths.len() - 1),
                     KeyCode::Enter => {
+                        self.drain_stream(screen)?;
                         self.require_close()?;
                         let mut notebook = Self::open(Some(&paths[index]), None)?;
+                        notebook.has_scrollback = self.has_scrollback;
                         notebook.show_existing(screen)?;
                         std::mem::swap(self, &mut notebook);
                         return Ok(KeyResult {
@@ -995,8 +2419,11 @@ impl Notebook {
                         });
                     }
                 };
+                let before_seq = self.cursor.sequence;
                 self.request(Request::Recover { restore })?;
-                self.state = snapshot(&self.client)?;
+                self.sync_stream_until(screen, Duration::from_millis(400), |nb| {
+                    nb.cursor.sequence > before_seq && !nb.state.recovery_available
+                })?;
                 if restore && !self.state.recovered_drafts.is_empty() {
                     self.activate_recovered()?;
                 } else if restore {
@@ -1004,11 +2431,11 @@ impl Notebook {
                 }
                 self.show_existing(screen)?;
                 if restore && !self.state.unknown_runs.is_empty() {
-                    insert_before(
+                    self.emit_lines(
                         screen,
                         vec![Line::styled(
                             "A previous run has an unknown outcome. Use :history for details.",
-                            WARNING,
+                            style_warning(),
                         )],
                     )?;
                 }
@@ -1019,63 +2446,60 @@ impl Notebook {
     }
 }
 
+fn is_cause(error: &anyhow::Error, expected: ErrorCause) -> bool {
+    error
+        .downcast_ref::<SessionRefusal>()
+        .and_then(|refusal| refusal.cause)
+        == Some(expected)
+}
+
 fn analyze_focus(notebook: &mut Notebook) {
     if let Focus::Cells { id, .. } = &notebook.focus {
         let current = id
             .as_ref()
-            .and_then(|id| notebook.state.cells.iter().find(|cell| cell.id == *id));
+            .and_then(|id| notebook.cells.iter().find(|cell| cell.id == *id));
         if current.is_none_or(|cell| {
             notebook
                 .target
                 .as_ref()
-                .is_none_or(|target| target.revision != cell.revision)
+                .is_none_or(|target| target.revision != cell.revision || target.kind != cell.kind)
         }) {
             notebook.navigate(current.map(|cell| cell.id.clone()));
         }
     }
 }
 
-fn snapshot(client: &Client) -> Result<Snapshot> {
-    let Reply::Snapshot(snapshot) = client
-        .call(Request::Snapshot)
-        .and_then(Reply::checked)
-        .map_err(|error| anyhow::anyhow!(Action::Open.message(&error)))?
-    else {
-        bail!("Could not read the notebook.");
-    };
-    Ok(snapshot)
-}
-
 fn source_choice(first: &str, original: &str, second: &str, updated: &str) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(first.to_owned(), EMPHASIS)];
-    lines.extend(text_lines(original, MUTED));
-    lines.push(Line::styled(second.to_owned(), EMPHASIS));
-    lines.extend(text_lines(updated, Style::default()));
+    let mut lines = vec![Line::styled(first.to_owned(), style_emphasis())];
+    lines.extend(text_lines(original, style_muted()));
+    lines.push(Line::styled(second.to_owned(), style_emphasis()));
+    lines.extend(highlight::highlight_python_lines(updated, color_enabled()));
     lines
 }
 
-fn cell_numbers(state: &Snapshot) -> HashMap<&str, usize> {
-    state
-        .cells
+fn cell_numbers(cells: &[CellState]) -> HashMap<&str, usize> {
+    cells
         .iter()
         .enumerate()
         .map(|(index, cell)| (cell.id.as_str(), index + 1))
         .collect()
 }
 
-fn run_label(entry: &RunEntry, numbers: &HashMap<&str, usize>, own_id: &str) -> String {
-    let target = entry.cell.as_ref().map_or_else(
+fn run_label(
+    cell: Option<&str>,
+    actor: &Actor,
+    numbers: &HashMap<&str, usize>,
+    own_id: &str,
+) -> String {
+    let target = cell.map_or_else(
         || "Scratch".into(),
         |id| {
             numbers
-                .get(id.as_str())
+                .get(id)
                 .map_or_else(|| "Deleted cell".into(), |index| format!("Cell {index}"))
         },
     );
-    format!(
-        "{target} · {}",
-        visible_text(actor_label(&entry.actor, own_id))
-    )
+    format!("{target} · {}", visible_text(actor_label(actor, own_id)))
 }
 
 fn actor_label<'a>(actor: &'a Actor, own_id: &str) -> &'a str {
@@ -1105,7 +2529,31 @@ fn pause_label(reason: PauseReason) -> &'static str {
     }
 }
 
-fn visible_text(text: &str) -> String {
+fn python_label(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return "no python".into();
+    }
+    if let Some(parent) = path.parent()
+        && parent.file_name().is_some_and(|name| name == "bin")
+        && let Some(env_name) = parent.parent().and_then(Path::file_name)
+    {
+        let text = env_name.to_string_lossy();
+        if text.contains("venv")
+            || text.starts_with('.')
+            || parent
+                .parent()
+                .is_some_and(|dir| dir.join("pyvenv.cfg").is_file())
+        {
+            return format!("py · {text}");
+        }
+    }
+    path.file_name().map_or_else(
+        || "python".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+pub(crate) fn visible_text(text: &str) -> String {
     use std::fmt::Write;
     let mut output = String::with_capacity(text.len());
     for character in text.chars() {
@@ -1131,86 +2579,106 @@ fn text_lines(text: &str, style: Style) -> Vec<Line<'static>> {
 
 fn stream_style(name: Option<&str>) -> Style {
     if name == Some("stderr") {
-        WARNING
+        style_error()
     } else {
         Style::default()
     }
 }
 
-fn stream_lines(name: Option<&str>, text: &str) -> Vec<Line<'static>> {
+fn stream_lines(name: Option<&str>, text: &str, colored: bool) -> Vec<Line<'static>> {
     let base = stream_style(name);
     let mut style = base;
-    output::styled_lines(text, base, &mut style)
+    output::styled_lines_colored(text, base, &mut style, colored)
 }
 
-fn output_lines(output: &Output) -> Vec<Line<'static>> {
-    let mut lines = if !output.traceback.is_empty() {
-        stream_lines(Some("stderr"), &output.traceback.join(""))
-    } else if let Some(text) = output
+fn output_lines(output: &Output, out_label: Option<&str>, colored: bool) -> Vec<Line<'static>> {
+    if output.kind == "error" || !output.traceback.is_empty() {
+        return output::traceback_lines(
+            &output.traceback,
+            output.ename.as_deref(),
+            output.evalue.as_deref(),
+            colored,
+        );
+    }
+    let mut lines = Vec::new();
+    let text = output
         .text
         .as_deref()
-        .or_else(|| output.data.get("text/plain").map(String::as_str))
+        .or_else(|| output.data.get("text/plain").map(String::as_str));
+    if output.kind == "execute_result"
+        && let Some(label) = out_label
+        && (text.is_some() || output.data.contains_key("image/png"))
     {
-        stream_lines(output.name.as_deref().or(Some(&output.kind)), text)
-    } else {
-        Vec::new()
-    };
+        lines.push(Line::styled(label.to_owned(), style_out_label()));
+    }
+    if let Some(text) = text {
+        lines.extend(stream_lines(
+            output.name.as_deref().or(Some(&output.kind)),
+            text,
+            colored,
+        ));
+    }
     if output.data.contains_key("image/png") {
         lines.push(Line::styled(
             "PNG image · inspect in the Mac app or export from the CLI",
-            MUTED,
+            style_muted(),
         ));
     }
     lines
 }
 
-fn insert_before(screen: &mut Screen, lines: Vec<Line<'static>>) -> Result<()> {
-    if lines.is_empty() {
-        return Ok(());
+fn rail_style(notebook: &Notebook) -> Style {
+    if !color_enabled() {
+        return Style::new().add_modifier(Modifier::DIM);
     }
-    screen.autoresize()?;
-    let width = screen.size()?.width.max(1) as usize;
-    let mut wrapped = Vec::new();
-    for line in lines {
-        let mut output = Vec::new();
-        let mut column = 0;
-        for span in line.spans {
-            let style = line.style.patch(span.style);
-            let mut text = String::new();
-            for character in span.content.chars() {
-                let cells = character.width().unwrap_or(0);
-                if column > 0 && column + cells > width {
-                    output.push(Span::styled(std::mem::take(&mut text), style));
-                    wrapped.push(Line::from(std::mem::take(&mut output)));
-                    column = 0;
-                }
-                text.push(character);
-                column += cells;
-            }
-            output.push(Span::styled(text, style));
-        }
-        wrapped.push(Line::from(output));
+    if notebook.conflict.is_some() || notebook.state.pause.is_some() {
+        return Style::new().fg(Color::Yellow);
     }
-    for batch in wrapped.chunks(256) {
-        screen.insert_before(batch.len() as u16, |buffer| {
-            Paragraph::new(batch.to_vec()).render(buffer.area, buffer);
-        })?;
+    if matches!(notebook.focus, Focus::Palette { .. }) {
+        return Style::new().fg(Color::Cyan);
     }
-    Ok(())
+    if notebook.active_kind() == CellKind::Markdown {
+        return Style::new().fg(Color::Green);
+    }
+    match (&notebook.focus, notebook.editor.mode()) {
+        (Focus::Cells { .. }, _) => Style::new().fg(Color::Blue),
+        (_, Mode::Visual) => Style::new().fg(Color::Magenta),
+        (_, Mode::Insert) => Style::new().fg(Color::Cyan),
+        _ => Style::new().fg(Color::Blue),
+    }
 }
 
-fn editor_lines(editor: &Editor, width: u16) -> (Vec<Line<'static>>, usize, usize) {
+fn editor_lines(
+    editor: &Editor,
+    kind: CellKind,
+    width: u16,
+    colored: bool,
+) -> (Vec<Line<'static>>, usize, usize) {
     let source = editor.source();
     let selection = editor.selection();
+    let highlights = match kind {
+        CellKind::Code => highlight::highlight_python_spans(&source, colored),
+        CellKind::Markdown => highlight::highlight_markdown_spans(&source, colored),
+    };
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
     let mut spans = Vec::<Span<'static>>::new();
     let (mut column, mut row) = (0, 0);
     let mut cursor = (0, 0);
+    let mut span_idx = 0usize;
+
     for (offset, character) in source
         .char_indices()
         .chain(std::iter::once((source.len(), '\n')))
     {
+        while span_idx < highlights.len() && highlights[span_idx].0.end <= offset {
+            span_idx += 1;
+        }
+        let base_style = highlights
+            .get(span_idx)
+            .filter(|(range, _)| range.contains(&offset))
+            .map_or(Style::default(), |(_, style)| *style);
+
         let display = visible_text(&character.to_string());
         let cells = display.width();
         if character != '\n' && column > 0 && column + cells > width {
@@ -1230,9 +2698,9 @@ fn editor_lines(editor: &Editor, width: u16) -> (Vec<Line<'static>>, usize, usiz
                 .as_ref()
                 .is_some_and(|range| range.contains(&offset));
             let style = if selected {
-                Style::new().add_modifier(Modifier::REVERSED)
+                base_style.add_modifier(Modifier::REVERSED)
             } else {
-                Style::default()
+                base_style
             };
             if let Some(last) = spans.last_mut().filter(|last| last.style == style) {
                 last.content.to_mut().push_str(&display);
@@ -1245,12 +2713,50 @@ fn editor_lines(editor: &Editor, width: u16) -> (Vec<Line<'static>>, usize, usiz
     (lines, cursor.0, cursor.1)
 }
 
-fn draw(screen: &mut Screen, notebook: &mut Notebook) -> Result<Rect> {
-    let frame = screen.draw(|frame| {
+fn desired_viewport_height(notebook: &Notebook, term_w: u16, term_h: u16) -> u16 {
+    let max_body = (usize::from(term_h) / 2)
+        .clamp(3, 12)
+        .min(usize::from(term_h).saturating_sub(2).max(1));
+    let content_w = term_w.saturating_sub(2).max(1);
+    let body_rows = match &notebook.focus {
+        Focus::Palette { query, .. } => {
+            let matches = palette::filter_commands(query).len();
+            let list_rows = matches.clamp(1, palette::MAX_VISIBLE_ROWS);
+            (1 + list_rows).min(usize::from(term_h).saturating_sub(2).max(1))
+        }
+        Focus::Recent { paths, .. } => paths.len().clamp(1, 6.min(max_body)),
+        Focus::Recovery => 1,
+        Focus::Cells { id, .. } => {
+            let (lines, _, _) =
+                editor_lines(&notebook.editor, notebook.active_kind(), content_w, false);
+            let has_preview = id
+                .as_ref()
+                .is_some_and(|cid| notebook.cell_previews.contains_key(cid));
+            let rows = lines.len().clamp(1, max_body.min(6)) + usize::from(has_preview);
+            rows.clamp(1, max_body)
+        }
+        Focus::Input | Focus::Command(..) => {
+            let (lines, _, _) =
+                editor_lines(&notebook.editor, notebook.active_kind(), content_w, false);
+            lines.len().clamp(1, max_body)
+        }
+    };
+    let total = 1 + body_rows + 1;
+    (total as u16).clamp(1, term_h.max(1))
+}
+
+fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
+    let (term_w, term_h) = screen.size();
+    let desired = desired_viewport_height(notebook, term_w, term_h);
+    screen.ensure_height(desired)?;
+    let colored = color_enabled();
+
+    let frame = screen.terminal.draw(|frame| {
         let area = frame.area();
         if area.height == 0 || area.width == 0 {
             return;
         }
+        // Top status strip
         let name = notebook
             .state
             .path
@@ -1260,59 +2766,111 @@ fn draw(screen: &mut Screen, notebook: &mut Notebook) -> Result<Rect> {
                 || "Untitled".into(),
                 |name| name.to_string_lossy().into_owned(),
             );
-        let mark = if notebook.state.dirty() || notebook.draft().is_some() {
+        let mark = if notebook.dirty() || notebook.draft().is_some() {
             " *"
         } else {
             ""
         };
-        let activity = if let Some(pause) = &notebook.state.pause {
-            format!(
-                "  ·  Queue paused: {}  ·  :queue",
-                pause_label(pause.reason)
-            )
+        let mut header_spans = vec![Span::styled(
+            visible_text(&format!("{name}{mark}")),
+            style_emphasis(),
+        )];
+        header_spans.push(Span::styled("  ·  ", style_muted()));
+        if notebook.stream.disconnected {
+            header_spans.push(Span::styled("● Disconnected", style_error()));
+        } else if let Some(pause) = &notebook.state.pause {
+            header_spans.push(Span::styled(
+                format!("▲ Queue paused: {} · :queue", pause_label(pause.reason)),
+                style_warning(),
+            ));
         } else if notebook.state.active.is_some() {
-            format!("  ·  Running  ·  {} waiting", notebook.state.pending.len())
+            let spinner = SPINNER_FRAMES[notebook.spinner_index % SPINNER_FRAMES.len()];
+            let suffix = if notebook.state.pending.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} waiting", notebook.state.pending.len())
+            };
+            header_spans.push(Span::styled(
+                format!("{spinner} Running{suffix}"),
+                style_action(),
+            ));
         } else if !notebook.state.pending.is_empty() {
-            format!("  ·  {} waiting", notebook.state.pending.len())
+            header_spans.push(Span::styled(
+                format!("● {} waiting", notebook.state.pending.len()),
+                style_muted(),
+            ));
         } else {
-            String::new()
-        };
+            let py = python_label(&notebook.state.python);
+            let dot_style = if notebook.state.python.as_os_str().is_empty() {
+                style_warning()
+            } else {
+                style_green()
+            };
+            header_spans.push(Span::styled("● ", dot_style));
+            header_spans.push(Span::styled(visible_text(&py), style_muted()));
+        }
         frame.render_widget(
-            Line::from(vec![
-                Span::styled(visible_text(&format!("{name}{mark}")), EMPHASIS),
-                Span::styled(
-                    activity,
-                    if notebook.state.pause.is_some() {
-                        WARNING
-                    } else {
-                        MUTED
-                    },
-                ),
-            ]),
+            Line::from(header_spans),
             Rect::new(area.x, area.y, area.width, 1),
         );
         if area.height == 1 {
             return;
         }
-        let edit = Rect::new(
+        let body = Rect::new(
             area.x,
             area.y + 1,
             area.width,
             area.height.saturating_sub(2),
         );
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
-        let (mut lines, cursor_x, cursor_y) = editor_lines(&notebook.editor, edit.width);
-        if edit.height > 0 {
+
+        if body.height > 0 {
             match &notebook.focus {
+                Focus::Palette {
+                    query, selected, ..
+                } => {
+                    let rail = rail_style(notebook);
+                    let query_text = visible_text(query);
+                    let prompt_line = Line::from(vec![
+                        Span::styled("┃ ", rail),
+                        Span::styled("/", style_action().add_modifier(Modifier::BOLD)),
+                        Span::styled(query_text.clone(), Style::default()),
+                    ]);
+                    frame.render_widget(prompt_line, Rect::new(body.x, body.y, body.width, 1));
+                    let cursor_x = (body.x
+                        + 3
+                        + query_text
+                            .width()
+                            .min(usize::from(body.width.saturating_sub(4)))
+                            as u16)
+                        .min(body.x + body.width.saturating_sub(1));
+                    frame.set_cursor_position(Position::new(cursor_x, body.y));
+
+                    let list_height = body.height.saturating_sub(1);
+                    if list_height > 0 {
+                        let matches = palette::filter_commands(query);
+                        let rows = palette::render_rows(
+                            &matches,
+                            *selected,
+                            usize::from(list_height),
+                            body.width,
+                            colored,
+                        );
+                        frame.render_widget(
+                            Paragraph::new(rows),
+                            Rect::new(body.x, body.y + 1, body.width, list_height),
+                        );
+                    }
+                }
                 Focus::Recent { paths, index } => {
-                    let start = index.saturating_sub(usize::from(edit.height).saturating_sub(1));
-                    lines = paths
+                    let start = index.saturating_sub(usize::from(body.height).saturating_sub(1));
+                    let lines: Vec<Line<'static>> = paths
                         .iter()
                         .enumerate()
                         .skip(start)
                         .map(|(position, path)| {
                             let style = if position == *index {
-                                ACTION
+                                style_action()
                             } else {
                                 Style::default()
                             };
@@ -1326,98 +2884,270 @@ fn draw(screen: &mut Screen, notebook: &mut Notebook) -> Result<Rect> {
                             )
                         })
                         .collect();
-                    frame.render_widget(Paragraph::new(lines), edit);
+                    frame.render_widget(Paragraph::new(lines), body);
                 }
                 Focus::Recovery => frame.render_widget(
                     Paragraph::new("Restore the unsaved notebook from the previous session?"),
-                    edit,
+                    body,
                 ),
-                _ => {
+                Focus::Cells { id, .. } => {
+                    let preview = id
+                        .as_ref()
+                        .and_then(|cid| notebook.cell_previews.get(cid))
+                        .cloned();
+                    let code_height = if preview.is_some() && body.height > 1 {
+                        body.height - 1
+                    } else {
+                        body.height
+                    };
+                    let content_w = body.width.saturating_sub(2).max(1);
+                    let rail = rail_style(notebook);
+                    if id.is_none() {
+                        frame.render_widget(
+                            Line::from(vec![
+                                Span::styled("┃ ", rail),
+                                Span::styled(
+                                    "No cells yet — press i to write a cell",
+                                    style_muted(),
+                                ),
+                            ]),
+                            Rect::new(body.x, body.y, body.width, 1),
+                        );
+                    } else {
+                        let (raw_lines, _, _) = editor_lines(
+                            &notebook.editor,
+                            notebook.active_kind(),
+                            content_w,
+                            colored,
+                        );
+                        let railed = add_left_rail(raw_lines, rail);
+                        frame.render_widget(
+                            Paragraph::new(railed),
+                            Rect::new(body.x, body.y, body.width, code_height),
+                        );
+                    }
+                    if let Some((is_err, text)) = preview
+                        && body.height > 1
+                    {
+                        let preview_style = if is_err { style_error() } else { style_muted() };
+                        frame.render_widget(
+                            Line::from(vec![
+                                Span::styled("  ↳ ", style_muted()),
+                                Span::styled(text, preview_style),
+                            ]),
+                            Rect::new(body.x, body.y + code_height, body.width, 1),
+                        );
+                    }
+                }
+                Focus::Input | Focus::Command(..) => {
+                    let content_w = body.width.saturating_sub(2).max(1);
+                    let rail = rail_style(notebook);
+                    let (raw_lines, cursor_x, cursor_y) =
+                        editor_lines(&notebook.editor, notebook.active_kind(), content_w, colored);
                     notebook
                         .editor
-                        .set_viewport(edit.width as usize, edit.height as usize);
-                    let offset = cursor_y.saturating_sub(edit.height as usize - 1);
-                    frame.render_widget(Paragraph::new(lines).scroll((offset as u16, 0)), edit);
+                        .set_viewport(content_w as usize, body.height as usize);
+                    let offset = cursor_y.saturating_sub(body.height as usize - 1);
+                    let show_placeholder = matches!(notebook.focus, Focus::Input)
+                        && notebook.editor.source().is_empty()
+                        && notebook.editor.mode() == Mode::Insert
+                        && notebook.editor.prompt().is_none();
+                    let railed = if show_placeholder {
+                        let placeholder = match notebook.active_kind() {
+                            CellKind::Code => "Write Python… (/ for commands)",
+                            CellKind::Markdown => "Write Markdown… (Ctrl+Enter to render)",
+                        };
+                        vec![Line::from(vec![
+                            Span::styled("┃ ", rail),
+                            Span::styled(placeholder, style_muted()),
+                        ])]
+                    } else {
+                        add_left_rail(raw_lines, rail)
+                    };
+                    frame.render_widget(Paragraph::new(railed).scroll((offset as u16, 0)), body);
                     if matches!(notebook.focus, Focus::Input) && notebook.editor.prompt().is_none()
                     {
+                        let rail_offset = if body.width >= 2 { 2 } else { 0 };
                         frame.set_cursor_position(Position::new(
-                            edit.x + cursor_x as u16,
-                            edit.y + (cursor_y - offset) as u16,
+                            (body.x + rail_offset + cursor_x as u16)
+                                .min(body.x + body.width.saturating_sub(1)),
+                            body.y + (cursor_y - offset) as u16,
                         ));
                     }
                 }
             }
         }
-        let (text, style, show_cursor) = match &notebook.focus {
-            Focus::Command(text, _) => (format!(":{text}"), ACTION, true),
-            Focus::Recovery => ("y Restore  n Discard  Esc Close".into(), ACTION, false),
-            _ if !notebook.notice.is_empty() => (notebook.notice.clone(), WARNING, false),
-            Focus::Recent { .. } => ("↑/↓ Select  Enter Open  Esc Close".into(), MUTED, false),
+
+        // Bottom footer strip
+        let mut footer_cursor_x: Option<u16> = None;
+        let footer_line: Line<'static> = match &notebook.focus {
+            Focus::Command(text, _) => {
+                let rendered = visible_text(&format!(":{text}"));
+                footer_cursor_x = Some(
+                    footer.x
+                        + rendered
+                            .width()
+                            .min(usize::from(footer.width.saturating_sub(1)))
+                            as u16,
+                );
+                Line::styled(rendered, style_action())
+            }
+            Focus::Palette { .. } => {
+                Line::styled("↑/↓ Select · Tab/Enter Run · Esc Close", style_muted())
+            }
+            Focus::Recovery => Line::styled("y Restore  n Discard  Esc Close", style_action()),
             Focus::Cells { id, deleting } => {
-                let label = id
-                    .as_ref()
-                    .and_then(|id| notebook.state.cells.iter().position(|cell| cell.id == *id))
-                    .map_or_else(
-                        || "No cells".into(),
-                        |position| {
-                            format!("Cell {} of {}", position + 1, notebook.state.cells.len())
-                        },
-                    );
-                let keys = if *deleting {
-                    "d Delete cell"
+                let selected_cell = id.as_ref().and_then(|cid| {
+                    notebook
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.id == *cid)
+                });
+                let mut spans = Vec::new();
+                if let Some((position, cell)) = selected_cell {
+                    spans.push(Span::styled(
+                        format!("Cell {} of {}", position + 1, notebook.cells.len()),
+                        style_emphasis(),
+                    ));
+                    spans.push(Span::styled(" · ", style_muted()));
+                    let (kind_label, kind_style) = match cell.kind {
+                        CellKind::Code => ("code", style_muted()),
+                        CellKind::Markdown => ("md", style_green()),
+                    };
+                    spans.push(Span::styled(kind_label, kind_style));
                 } else {
-                    "j/k Select  Enter Edit  a/b Add  :help"
-                };
-                (format!("{label}  ·  {keys}"), MUTED, false)
+                    spans.push(Span::styled("No cells", style_muted()));
+                }
+                if !notebook.notice.is_empty() {
+                    spans.push(Span::styled("  ·  ", style_muted()));
+                    spans.push(Span::styled(
+                        visible_text(&notebook.notice),
+                        style_warning(),
+                    ));
+                } else {
+                    let keys = if *deleting {
+                        "  ·  d Delete cell"
+                    } else if footer.width >= 72 {
+                        "  ·  j/k Enter a/b J/K Move c Dup m/y Md/Code / Cmd"
+                    } else {
+                        "  ·  Enter Edit · a/b · / Cmd"
+                    };
+                    spans.push(Span::styled(
+                        keys,
+                        if *deleting {
+                            style_warning()
+                        } else {
+                            style_muted()
+                        },
+                    ));
+                }
+                Line::from(spans)
+            }
+            _ if !notebook.notice.is_empty() => {
+                Line::styled(visible_text(&notebook.notice), style_warning())
+            }
+            Focus::Recent { .. } => {
+                Line::styled("↑/↓ Select  Enter Open  Esc Close", style_muted())
             }
             Focus::Input => {
                 if let Some((label, text)) = notebook.editor.prompt() {
-                    (format!("{label}{text}"), ACTION, true)
+                    let rendered = visible_text(&format!("{label}{text}"));
+                    footer_cursor_x = Some(
+                        footer.x
+                            + rendered
+                                .width()
+                                .min(usize::from(footer.width.saturating_sub(1)))
+                                as u16,
+                    );
+                    Line::styled(rendered, style_action())
                 } else {
-                    let label = match notebook.editor.mode() {
-                        Mode::Insert => "Insert",
-                        Mode::Visual => "Visual",
-                        _ => "Normal",
+                    let (mode_label, mode_style) = match notebook.editor.mode() {
+                        Mode::Insert => (
+                            "Insert",
+                            if colored {
+                                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                            } else {
+                                style_emphasis()
+                            },
+                        ),
+                        Mode::Visual => (
+                            "Visual",
+                            if colored {
+                                Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+                            } else {
+                                style_emphasis()
+                            },
+                        ),
+                        _ => (
+                            "Normal",
+                            if colored {
+                                Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)
+                            } else {
+                                style_emphasis()
+                            },
+                        ),
                     };
                     let target = notebook
                         .target
                         .as_ref()
                         .and_then(|target| {
-                            notebook
-                                .state
-                                .cells
-                                .iter()
-                                .position(|cell| cell.id == target.id)
+                            notebook.cells.iter().position(|cell| cell.id == target.id)
                         })
                         .map_or_else(
                             || "New cell".into(),
                             |position| format!("Cell {}", position + 1),
                         );
-                    (
-                        format!(
-                            "{label}  ·  {target}  ·  Ctrl+Enter Run  ·  {}",
-                            if notebook.editor.mode() == Mode::Normal {
-                                "Ctrl+D Cells"
+                    let run_hint = if notebook.active_kind() == CellKind::Markdown {
+                        "Ctrl+Enter Render"
+                    } else {
+                        "Ctrl+Enter Run"
+                    };
+                    let mut spans = vec![Span::styled(mode_label, mode_style)];
+                    if notebook.active_kind() == CellKind::Markdown {
+                        spans.push(Span::styled(" · ", style_muted()));
+                        spans.push(Span::styled("md", style_green()));
+                    }
+                    let rest = match notebook.editor.mode() {
+                        Mode::Normal => {
+                            if footer.width < 52 {
+                                format!(" · {target} · Ctrl+D Cells")
                             } else {
-                                "Esc Normal"
+                                format!(" · {target} · {run_hint} · Ctrl+D Cells")
                             }
-                        ),
-                        MUTED,
-                        false,
-                    )
+                        }
+                        Mode::Visual => format!(" · {target} · Esc Normal"),
+                        _ => {
+                            if footer.width >= 66 {
+                                format!(" · {target} · / Cmd · {run_hint} · Esc Normal")
+                            } else {
+                                format!(" · {target} · {run_hint} · Esc Normal")
+                            }
+                        }
+                    };
+                    spans.push(Span::styled(rest, style_muted()));
+                    Line::from(spans)
                 }
             }
         };
-        let text = visible_text(&text);
-        if show_cursor {
-            frame.set_cursor_position(Position::new(
-                footer.x + text.width().min(usize::from(footer.width - 1)) as u16,
-                footer.y,
-            ));
+        if let Some(cx) = footer_cursor_x {
+            frame.set_cursor_position(Position::new(cx, footer.y));
         }
-        frame.render_widget(Line::styled(text, style), footer);
+        frame.render_widget(footer_line, footer);
     })?;
     Ok(frame.area)
+}
+
+fn add_left_rail(lines: Vec<Line<'static>>, rail: Style) -> Vec<Line<'static>> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled("┃ ", rail));
+            spans.extend(line.spans);
+            Line::from(spans)
+        })
+        .collect()
 }
 
 pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
@@ -1427,66 +3157,72 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
     );
     let mut notebook = Notebook::open(path.as_deref(), python.as_deref())?;
     let _guard = TerminalGuard::enter()?;
-    let mut screen = Terminal::with_options(
-        CrosstermBackend::new(stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(HEIGHT),
-        },
-    )?;
+    let mut screen = InlineScreen::new(INITIAL_HEIGHT)?;
     if !notebook.state.recovery_available {
         notebook.show_existing(&mut screen)?;
         notebook.review_pause(&mut screen)?;
     }
     let mut dirty = true;
-    let mut check_draft = false;
     let result = (|| -> Result<()> {
         loop {
-            if notebook.last_activity.elapsed() >= POLL {
-                notebook.last_activity = Instant::now();
-                match notebook.refresh(&mut screen).and_then(|updated| {
-                    if std::mem::take(&mut check_draft) {
-                        notebook.send_draft()?;
-                    }
-                    Ok(updated)
-                }) {
-                    Ok(updated) => dirty |= updated,
-                    Err(error) if notebook.notice != error.to_string() => {
-                        notebook.notice = error.to_string();
-                        dirty = true;
-                    }
-                    Err(_) => {}
+            match notebook.drain_stream(&mut screen) {
+                Ok(updated) => dirty |= updated,
+                Err(error) if notebook.notice != error.to_string() => {
+                    notebook.notice = error.to_string();
+                    dirty = true;
                 }
+                Err(_) => {}
+            }
+            if notebook
+                .draft_dirty_since
+                .is_some_and(|since| since.elapsed() >= DRAFT_DEBOUNCE)
+                && let Err(error) = notebook.send_draft()
+                && notebook.notice != error.to_string()
+            {
+                notebook.notice = error.to_string();
+                dirty = true;
+            }
+            if notebook.state.active.is_some() && notebook.last_spin.elapsed() >= SPINNER_INTERVAL {
+                notebook.spinner_index = (notebook.spinner_index + 1) % SPINNER_FRAMES.len();
+                notebook.last_spin = Instant::now();
+                dirty = true;
             }
             if dirty {
                 draw(&mut screen, &mut notebook)?;
                 dirty = false;
             }
-            if !event::poll(POLL.saturating_sub(notebook.last_activity.elapsed()))? {
+            let wait = if notebook.state.active.is_some() {
+                ACTIVE_POLL
+            } else {
+                IDLE_POLL
+            };
+            if !event::poll(wait)? {
                 continue;
             }
             let input = event::read()?;
-            check_draft |= matches!(input, Event::Key(_) | Event::Paste(_));
+            if matches!(input, Event::Key(_) | Event::Paste(_)) {
+                notebook.draft_dirty_since.get_or_insert_with(Instant::now);
+            }
             match input {
                 Event::Key(key) => match notebook.key(key, &mut screen) {
                     Ok(result) if result.exit => break,
                     Ok(result) => dirty |= result.redraw,
                     Err(error) => {
                         if let Some(latest) = &notebook.conflict {
-                            insert_before(
-                                &mut screen,
-                                source_choice(
-                                    "Your edits",
-                                    &notebook.editor.source(),
-                                    "Latest code",
-                                    &latest.base,
-                                ),
-                            )?;
+                            let choice = source_choice(
+                                "Your edits",
+                                &notebook.editor.source(),
+                                "Latest code",
+                                &latest.base,
+                            );
+                            notebook.emit_lines(&mut screen, choice)?;
                         }
                         notebook.notice = error.to_string();
                         dirty = true;
                     }
                 },
                 Event::Paste(text) => {
+                    notebook.notice.clear();
                     match &mut notebook.focus {
                         Focus::Input => {
                             if notebook.editor.insert_text(&text).is_err() {
@@ -1494,18 +3230,76 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
                             }
                         }
                         Focus::Command(command, _) => command.push_str(text.trim()),
+                        Focus::Palette {
+                            query, selected, ..
+                        } => {
+                            query.push_str(text.trim());
+                            *selected = 0;
+                        }
                         _ => {}
                     }
                     dirty = true;
                 }
-                Event::Resize(_, _) => dirty = true,
+                Event::Resize(_, _) => {
+                    let _ = screen.on_resize();
+                    dirty = true;
+                }
                 _ => {}
             }
         }
         Ok(())
     })();
-    let area = screen.get_frame().area();
-    let _ = screen.clear();
-    let _ = execute!(screen.backend_mut(), MoveTo(area.x, area.y), Show);
+    screen.cleanup();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_label_formats_venv_and_binary_names() {
+        assert_eq!(python_label(Path::new("")), "no python");
+        assert_eq!(python_label(Path::new("/usr/bin/python3")), "python3");
+        assert_eq!(
+            python_label(Path::new("/tmp/project/.venv/bin/python")),
+            "py · .venv"
+        );
+    }
+
+    #[test]
+    fn editor_lines_preserves_syntax_selection_and_unicode_cursor() {
+        let mut editor = Editor::new("def f():\n    print('🙂')", false);
+        editor
+            .key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE))
+            .unwrap();
+        editor
+            .key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE))
+            .unwrap();
+        let (lines, _, _) = editor_lines(&editor, CellKind::Code, 40, true);
+        assert_eq!(lines.len(), 2);
+        assert!(
+            lines[0].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
+        assert_eq!(lines[1].to_string(), "    print('🙂')");
+    }
+
+    #[test]
+    fn output_lines_labels_execute_result_and_preserves_col_zero_value() {
+        let mut data = BTreeMap::new();
+        data.insert("text/plain".into(), "42".into());
+        let out = Output {
+            kind: "execute_result".into(),
+            text: Some("42".into()),
+            data,
+            ..Default::default()
+        };
+        let lines = output_lines(&out, Some("Out [1]:"), true);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].to_string(), "Out [1]:");
+        assert_eq!(lines[1].to_string(), "42");
+    }
 }

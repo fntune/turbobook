@@ -215,6 +215,197 @@ class TerminalTest(unittest.TestCase):
         self.keys(":", "q", "Enter")
         self.assert_visible("TERM_RESTORED:0", history=True)
 
+    def test_markdown_cell_toggle_render_and_reopen(self) -> None:
+        self.assert_visible("Insert")
+        self.keys("/")
+        self.assert_visible("/run")
+        self.keys("m", "d", "Enter")
+        self.assert_visible("New Markdown cell")
+        self.paste("# Section Notes\n- **bold** with `inline_code`\n> quoted insight")
+        self.assert_visible("quoted insight")
+        self.assert_visible("md")
+        self.keys("C-j")
+        transcript = self.assert_visible("Md [1]", history=True)
+        self.assertIn("Section Notes", transcript)
+        self.assertIn("• bold with inline_code", transcript)
+        self.assertIn("│ quoted insight", transcript)
+        # Markdown submission must never attempt Python execution.
+        self.assertEqual(self.cli("run", "list")["data"], [])
+        cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertEqual(len(cells), 1)
+        self.assertEqual(cells[0]["type"], "markdown")
+
+        # Toggle existing cell Markdown -> Code -> Markdown via Cells navigation (y / m).
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys("C-d")
+        self.assert_visible("Cell 1 of 1")
+        self.keys("y")
+        self.assert_visible("Switched to Code cell")
+        self.assertEqual(self.cli("cell", "list")["data"]["cells"][0]["type"], "code")
+        self.keys("m")
+        self.assert_visible("Switched to Markdown cell")
+        self.assertEqual(self.cli("cell", "list")["data"]["cells"][0]["type"], "markdown")
+
+        self.keys(":", "w", "Enter")
+        self.assert_visible("Saved")
+        self.keys(":", "q", "Enter")
+        self.assert_visible("TERM_RESTORED:0", history=True)
+
+        self.tmux("respawn-pane", "-k", "-t", "notebook", self.command)
+        restored = self.assert_visible("Md [1]", history=True)
+        self.assertIn("Section Notes", restored)
+        self.assertIn("│ quoted insight", restored)
+
+    def test_slash_palette_restart_clear_run_all_and_export(self) -> None:
+        self.assert_visible("Insert")
+        self.paste("a = 10")
+        self.keys("C-j")
+        self.assert_visible("In [1]:", history=True)
+        self.paste("a + 5")
+        self.keys("C-j")
+        self.assert_visible("Out [2]:", history=True)
+        self.assert_visible("\n15", history=True)
+
+        # /clear via palette clears all stored cell outputs.
+        self.keys("/")
+        self.assert_visible("/clear")
+        self.paste("clear")
+        self.keys("Enter")
+        self.assert_visible("Cleared all outputs")
+        cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertEqual(cells[1]["outputs"], [])
+
+        # /restart via palette restarts the Python kernel (drops `a`).
+        self.keys("/", "r", "e", "s", "t", "a", "r", "t", "Tab")
+        self.assert_visible("Kernel restarted", history=True)
+        probe = self.cli(
+            "eval", "--stdin", "--request-id", "after-restart", check=False, source="a"
+        )
+        self.assertEqual(probe["data"]["run"]["outcome"], "failed")
+
+        # /all via palette runs all code cells and recomputes 15.
+        self.keys("/", "a", "l", "l", "Enter")
+        self.assert_visible("Queued 2 cells")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            cells = self.cli("cell", "list")["data"]["cells"]
+            if cells[1]["outputs"] and cells[1]["outputs"][-1]["data"].get("text/plain") == "15":
+                break
+            time.sleep(0.05)
+        self.assertEqual(cells[1]["outputs"][-1]["data"]["text/plain"], "15")
+
+        # /export via palette exports a valid .ipynb file.
+        export_path = self.root / "exported.ipynb"
+        self.keys("/")
+        self.paste(f"export {export_path}")
+        self.keys("Enter")
+        self.assert_visible("Exported exported.ipynb")
+        exported = json.loads(export_path.read_text(encoding="utf-8"))
+        self.assertEqual(exported["nbformat"], 4)
+        self.assertEqual(len(exported["cells"]), 2)
+
+        # /quit via palette exits cleanly.
+        self.keys("/", "q", "u", "i", "t", "Enter")
+        self.assert_visible("TERM_RESTORED:0", history=True)
+
+    def test_dynamic_height_growth_syntax_highlight_and_error_styling(self) -> None:
+        self.assert_visible("Insert")
+        initial_pane = self.tmux("capture-pane", "-p", "-t", "notebook")
+        self.assertEqual(
+            sum(1 for line in initial_pane.splitlines() if line.startswith("┃ ")),
+            1,
+        )
+
+        self.paste("def double(n):\n    # comment\n    return n * 2\ndouble(21)")
+        self.assert_visible("double(21)")
+        grown_plain = self.tmux("capture-pane", "-p", "-t", "notebook")
+        self.assertEqual(
+            sum(1 for line in grown_plain.splitlines() if line.startswith("┃ ")),
+            4,
+        )
+        grown_ansi = self.tmux("capture-pane", "-e", "-p", "-t", "notebook")
+        self.assertIn("\x1b[", grown_ansi)
+        # Keyword `def` and comment `# comment` must be styled distinctly.
+        self.assertRegex(grown_ansi, r"\x1b\[[0-9;]*mdef")
+        self.assertRegex(grown_ansi, r"\x1b\[[0-9;]*m# comment")
+
+        self.keys("C-j")
+        self.assert_visible("\n42", history=True)
+        self.assert_visible("Out [1]:", history=True)
+        self.assert_visible("✓ ", history=True)
+        # Dynamic growth/shrink must never leak ghost prompt chrome into scrollback history.
+        history_after_exec = self.tmux("capture-pane", "-p", "-S", "-", "-t", "notebook")
+        self.assertEqual(history_after_exec.count("Write Python…"), 1)
+
+        # Prompt shrinks back to 1 rail line after submission.
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            shrunk = self.tmux("capture-pane", "-p", "-t", "notebook")
+            if sum(1 for line in shrunk.splitlines() if line.startswith("┃ ")) == 1:
+                break
+            time.sleep(0.05)
+        self.assertEqual(
+            sum(1 for line in shrunk.splitlines() if line.startswith("┃ ")),
+            1,
+        )
+
+        # Stderr and traceback render with red styling.
+        self.paste("import sys\nprint('err-line', file=sys.stderr)\n1 / 0")
+        self.keys("C-j")
+        self.assert_visible("ZeroDivisionError", history=True)
+        ansi_hist = self.tmux("capture-pane", "-e", "-p", "-S", "-", "-t", "notebook")
+        self.assertIn("err-line", ansi_hist)
+        self.assertRegex(ansi_hist, r"\x1b\[[0-9;]*38;5;1merr-line")
+        self.assertRegex(ansi_hist, r"\x1b\[[0-9;]*38;5;1mZeroDivisionError")
+
+    def test_delta_stream_cell_ops_and_recall_navigation(self) -> None:
+        self.assert_visible("Insert")
+        c1 = self.cli("cell", "add", "--stdin", source="first = 100\nfirst")["data"]
+        c2 = self.cli("cell", "add", "--stdin", source="second = 200\nsecond")["data"]
+        self.cli("cell", "run", c1["id"], "--revision", str(c1["revision"]), "--request-id", "d1")
+        self.assert_visible("\n100", history=True)
+
+        # Recall previous cells with Up/Down from an empty Insert prompt.
+        self.keys("Up")
+        self.assert_visible("second = 200")
+        self.keys("Up")
+        self.assert_visible("first = 100")
+        self.keys("Down", "Down")
+        self.assert_visible("second = 200")
+
+        # Cells mode: duplicate (c), move up (K), clear single cell output (x).
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys("C-d")
+        self.assert_visible("Cell 2 of 2")
+        self.keys("c")
+        self.assert_visible("Cell 3 of 3")
+        self.assertEqual(len(self.cli("cell", "list")["data"]["cells"]), 3)
+
+        self.keys("K")
+        self.assert_visible("Moved to Cell 2")
+        self.keys("k")
+        self.assert_visible("Cell 1 of 3")
+        self.keys("x")
+        self.assert_visible("Cleared cell outputs")
+        cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertEqual(cells[0]["id"], c1["id"])
+        self.assertEqual(cells[0]["outputs"], [])
+        self.assertEqual(cells[2]["id"], c2["id"])
+
+        # /move with out-of-range index clamps cleanly to last cell and reports already-there on repeat.
+        self.keys("/")
+        self.paste("move 99")
+        self.keys("Enter")
+        self.assert_visible("Moved to Cell 3")
+        cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertEqual(cells[2]["id"], c1["id"])
+        self.keys("/")
+        self.paste("move 99")
+        self.keys("Enter")
+        self.assert_visible("Already at Cell 3")
+
 
 if __name__ == "__main__":
     unittest.main()
