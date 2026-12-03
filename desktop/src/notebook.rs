@@ -13,8 +13,8 @@ use gpui_kit::{
     App, AppContext as _, Context, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
     KeyDownEvent, ListAlignment, ListOffset, ListState, Pixels, PromptLevel, Subscription, Task,
     Window,
-    base::input::{Enter, Rope, RopeExt as _},
-    component::input::{EditorState, InputEvent},
+    base::input::{Enter, Escape, IndentInline, MoveDown, MoveUp, Rope, RopeExt as _},
+    component::input::{EditorState, InputEvent, InputState},
     px,
 };
 use turbobook::{
@@ -211,6 +211,13 @@ pub(crate) struct Notebook {
     pub content_view: Option<Entity<crate::view::NotebookContent>>,
     pub palette: Option<crate::command_palette::CommandPalette>,
     pub find_bar: Option<crate::find_bar::FindBar>,
+    pub variables_panel: crate::variables_panel::VariablesPanelState,
+    pub schema_panel: crate::schema_panel::SchemaPanelState,
+    pub lsp: crate::completion::LspManager,
+    pub widgets: crate::widgets::WidgetHost,
+    pub plot_lightbox: Option<crate::output::Plot>,
+    pub stdin_input: Option<(String, Entity<InputState>)>,
+    pub sql_into_edit: Option<(String, Entity<InputState>)>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
     pub rows: Vec<String>,
@@ -228,6 +235,8 @@ pub(crate) struct Notebook {
     font_size: Pixels,
     viewport_width: Pixels,
     outputs: HashMap<OutputOwner, LoadedOutput>,
+    stream_lines: HashMap<OutputOwner, usize>,
+    stream_text: HashMap<OutputOwner, String>,
     pending_draft: Option<LocalDraft>,
     draft_saved: Option<LocalDraft>,
     draft_timer: Option<Task<()>>,
@@ -344,6 +353,13 @@ impl Notebook {
             content_view: None,
             palette: None,
             find_bar: None,
+            variables_panel: Default::default(),
+            schema_panel: Default::default(),
+            lsp: Default::default(),
+            widgets: Default::default(),
+            plot_lightbox: None,
+            stdin_input: None,
+            sql_into_edit: None,
             agents: Default::default(),
             scroll: ListState::new(0, ListAlignment::Top, px(260.)),
             rows: Vec::new(),
@@ -361,6 +377,8 @@ impl Notebook {
             font_size: crate::preferences::FontSize::current(cx).px(),
             viewport_width: px(0.),
             outputs: HashMap::new(),
+            stream_lines: HashMap::new(),
+            stream_text: HashMap::new(),
             pending_draft: None,
             draft_saved: None,
             #[cfg(target_os = "macos")]
@@ -497,6 +515,17 @@ impl Notebook {
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
         self.outputs.clear();
+        self.stream_lines.clear();
+        self.stream_text.clear();
+        self.widgets.clear();
+        self.stdin_input = None;
+        self.plot_lightbox = None;
+        self.lsp.clear_popups();
+        if new_session {
+            self.variables_panel.reset();
+        } else {
+            self.variables_panel.invalidate();
+        }
         for run in projection.runs {
             self.upsert_run(run, false);
         }
@@ -546,6 +575,8 @@ impl Notebook {
             self.choose_recovered_draft(0, window, cx);
         }
         self.finish_published(window, cx);
+        self.maybe_refresh_variables(window, cx);
+        self.schedule_lsp_sync(window, cx);
     }
 
     fn apply(
@@ -579,6 +610,8 @@ impl Notebook {
                         && old.owner != cell.outputs.owner
                     {
                         self.outputs.remove(&old.owner);
+                        self.stream_lines.remove(&old.owner);
+                        self.stream_text.remove(&old.owner);
                     }
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
@@ -598,6 +631,8 @@ impl Notebook {
                     self.collapsed_outputs.remove(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
                         self.outputs.remove(&output.owner);
+                        self.stream_lines.remove(&output.owner);
+                        self.stream_text.remove(&output.owner);
                     }
                     if let Some(index) = self.positions.get(&id).copied()
                         && state.cells.get(index).is_some_and(|cell| cell.id == id)
@@ -635,9 +670,14 @@ impl Notebook {
                 }
             }
         }
+        let mut vars_generation_changed = false;
         if let Some(meta) = change.state {
             // Session Details, save and close read the current snapshot when invoked.
             // Only changes displayed in the notebook need a render here.
+            vars_generation_changed = state.vars_generation != meta.vars_generation;
+            let stdin_changed = state.stdin_prompt != meta.stdin_prompt;
+            let telemetry_changed = state.kernel_rss_bytes != meta.kernel_rss_bytes
+                || state.python_version != meta.python_version;
             redraw |= state.path != meta.path
                 || (change.kind != "draft_changed" && state.python != meta.python)
                 || (!self.has_draft() && state.dirty() != (meta.revision != meta.saved_revision))
@@ -646,10 +686,22 @@ impl Notebook {
                 || state.pause != meta.pause
                 || state.unknown_runs != meta.unknown_runs
                 || state.recovery_available != meta.recovery_available
-                || state.recovered_drafts.len() != meta.recovered_drafts.len();
+                || state.recovered_drafts.len() != meta.recovered_drafts.len()
+                || stdin_changed
+                || telemetry_changed;
             if state.pause != meta.pause {
                 for pause in state.pause.iter().chain(&meta.pause) {
                     if let Some(run) = self.runs.get(&pause.run) {
+                        changed_rows.extend(run.run.cell.clone());
+                    }
+                }
+            }
+            if stdin_changed {
+                if meta.stdin_prompt.is_none() {
+                    self.stdin_input = None;
+                }
+                for prompt in state.stdin_prompt.iter().chain(&meta.stdin_prompt) {
+                    if let Some(run) = self.runs.get(&prompt.run) {
                         changed_rows.extend(run.run.cell.clone());
                     }
                 }
@@ -681,12 +733,21 @@ impl Notebook {
         }
         if source_changed || topology_changed || path_changed {
             self.agent_sources_changed(cx);
+            self.schedule_lsp_sync(window, cx);
+        }
+        if vars_generation_changed {
+            self.variables_panel.invalidate();
+            self.maybe_refresh_variables(window, cx);
         }
         if let Some(id) = output_changed
             && !self.hydrate_visible_stream(&id, window, cx)
         {
             let run = &self.runs[&id].run;
-            redraw |= run.cell.is_some() || self.activity || self.reviewing_run(&id, window);
+            let cell_visible = run
+                .cell
+                .as_deref()
+                .is_some_and(|cell| self.cell_maybe_visible(cell));
+            redraw |= cell_visible || self.activity || self.reviewing_run(&id, window);
             changed_rows.extend(run.cell.clone());
             self.remeasure_activity(&id);
         }
@@ -839,6 +900,17 @@ impl Notebook {
         }
     }
 
+    fn cell_maybe_visible(&self, id: &str) -> bool {
+        let viewport = self.scroll.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return true;
+        }
+        self.positions
+            .get(id)
+            .and_then(|&index| self.scroll.bounds_for_item(index))
+            .is_some_and(|bounds| bounds.intersects(&viewport))
+    }
+
     fn complete_output(
         &mut self,
         owner: &OutputOwner,
@@ -847,6 +919,9 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        const MAX_CACHED_STREAM_BYTES: usize = 256 * 1024;
+        const TRANSCRIPT_CAPPED_LINES: usize = 12;
+
         let Some(entry) = self.outputs.get_mut(owner) else {
             return;
         };
@@ -858,12 +933,57 @@ impl Notebook {
             return;
         }
         entry.pending = None;
+        let before_items = entry.values.len();
+        let was_loading = entry.error.is_none() && entry.received == 0;
+        let had_error = entry.error.is_some();
+        let prev_lines = self.stream_lines.get(owner).copied().unwrap_or(0);
+        let mut all_stream = false;
         match result {
             Ok(outputs) => {
+                all_stream = !outputs.is_empty()
+                    && outputs
+                        .iter()
+                        .all(|out| matches!(out, PresentedOutput::Stream(..)));
+                for out in &outputs {
+                    if let PresentedOutput::Stream(_, text) = out {
+                        let line_entry = self.stream_lines.entry(owner.clone()).or_insert(0);
+                        let newlines = text.bytes().filter(|&b| b == b'\n').count();
+                        if *line_entry == 0 && !text.is_empty() {
+                            *line_entry = 1 + newlines;
+                        } else {
+                            *line_entry = line_entry.saturating_add(newlines);
+                        }
+                        let cache = self.stream_text.entry(owner.clone()).or_default();
+                        if cache.len() < MAX_CACHED_STREAM_BYTES {
+                            let plain = crate::output::strip_ansi(text);
+                            let remaining = MAX_CACHED_STREAM_BYTES.saturating_sub(cache.len());
+                            if plain.len() <= remaining {
+                                cache.push_str(&plain);
+                            } else {
+                                let cut = plain.floor_char_boundary(remaining);
+                                cache.push_str(&plain[..cut]);
+                            }
+                        }
+                    }
+                }
                 entry.append(outputs, owner, cx);
                 entry.error = None;
             }
             Err(error) => entry.error = Some(explain(NotebookAction::ReadOutput, &error)),
+        }
+        let stream_only_in_place = all_stream
+            && !was_loading
+            && !had_error
+            && entry.error.is_none()
+            && entry.values.len() == before_items;
+        // When streaming appends to an already-capped TranscriptPane, Transcript::extend
+        // already notified that standalone TranscriptPane entity; skip Notebook-level
+        // remeasure/notify so active editors and unrelated cells never redraw during bursts.
+        if stream_only_in_place && prev_lines >= TRANSCRIPT_CAPPED_LINES {
+            if let OutputOwner::Run { id } = owner {
+                self.hydrate_visible_stream(id, window, cx);
+            }
+            return;
         }
         match owner {
             OutputOwner::Cell { id, .. } => self.remeasure(id),
@@ -896,7 +1016,7 @@ impl Notebook {
         );
     }
 
-    fn request_remote(
+    pub(crate) fn request_remote(
         &mut self,
         work: impl FnOnce(Client) -> Result<Reply> + Send + 'static,
         complete: impl FnOnce(&mut Self, Result<Reply>, &mut Window, &mut Context<Self>) + 'static,
@@ -936,6 +1056,242 @@ impl Notebook {
 
     pub fn connected(&self) -> bool {
         self.connection.is_some()
+    }
+
+    pub(crate) fn connection_client(&self) -> Option<Client> {
+        self.connection.as_ref().map(Connection::client)
+    }
+
+    pub(crate) fn note_draft_public(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.note_draft(window, cx)
+    }
+
+    pub(crate) fn positions_index_after_active(&self) -> Option<usize> {
+        self.positions
+            .get(&self.active)
+            .map(|row| (row + 1).min(self.cell_count()))
+    }
+
+    pub(crate) fn publish_and_run(
+        &mut self,
+        run: bool,
+        finish: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.publish(run, finish, window, cx);
+    }
+
+    pub(crate) fn submit_sql_add(
+        &mut self,
+        submission: CellSubmission,
+        connection: Option<String>,
+        into: Option<String>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.submit_cell(
+            submission,
+            Box::new(move |this, accepted, window, cx| {
+                if connection.is_some() || into.is_some() {
+                    this.set_sql_meta(accepted.id.clone(), connection, into, window, cx);
+                }
+                this.enter_now(&accepted.id, true, true, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn ensure_stdin_input(
+        &mut self,
+        run: &str,
+        prompt: &str,
+        password: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((existing_run, entity)) = &self.stdin_input
+            && existing_run == run
+        {
+            return entity.clone();
+        }
+        let placeholder = if prompt.trim().is_empty() {
+            if password {
+                "Enter password…".to_owned()
+            } else {
+                "Enter input…".to_owned()
+            }
+        } else {
+            prompt.trim().to_owned()
+        };
+        let entity = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(password)
+                .placeholder(placeholder)
+        });
+        let run_id = run.to_owned();
+        cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_stdin_reply(run_id.clone(), window, cx);
+                }
+            },
+        )
+        .detach();
+        entity.read(cx).focus_handle(cx).focus(window, cx);
+        self.stdin_input = Some((run.to_owned(), entity.clone()));
+        entity
+    }
+
+    pub(crate) fn submit_stdin_reply(
+        &mut self,
+        run: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self
+            .stdin_input
+            .take()
+            .filter(|(id, _)| *id == run)
+            .map(|(_, input)| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        if self.connected() {
+            self.command(Request::StdinReply { run, text }, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_edit_sql_into(
+        &mut self,
+        id: &str,
+        current: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = current.unwrap_or_default().to_owned();
+        let entity = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial)
+                .placeholder("var")
+        });
+        let cell_id = id.to_owned();
+        cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.commit_sql_into(&cell_id, window, cx);
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        entity.read(cx).focus_handle(cx).focus(window, cx);
+        self.sql_into_edit = Some((id.to_owned(), entity));
+        cx.notify();
+    }
+
+    pub(crate) fn commit_sql_into(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editing_id, input)) = self.sql_into_edit.take() else {
+            return;
+        };
+        if editing_id != id {
+            self.sql_into_edit = Some((editing_id, input));
+            return;
+        }
+        let raw = input.read(cx).value().trim().to_owned();
+        let next_into = (!raw.is_empty()).then_some(raw);
+        let connection = self.cell(id).and_then(|c| c.sql_connection.clone());
+        let current_into = self.cell(id).and_then(|c| c.sql_into.clone());
+        if next_into != current_into {
+            self.set_sql_meta(id.to_owned(), connection, next_into, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_sql_into(&mut self, cx: &mut Context<Self>) {
+        if self.sql_into_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_cell_output_text(&self, range: &OutputRange) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(stream) = self.stream_text.get(&range.owner)
+            && !stream.is_empty()
+        {
+            parts.push(stream.clone());
+        }
+        if let Some(entry) = self.outputs.get(&range.owner) {
+            for item in &entry.values {
+                if let OutputItem::Result(presented) = item
+                    && let Some(text) = presented.copyable_text()
+                    && !text.is_empty()
+                {
+                    parts.push(text);
+                }
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+
+    pub(crate) fn save_bytes_dialog(
+        &mut self,
+        suggested_name: String,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(answer) = answer.await else { return };
+            let dest = match answer {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = weak.update_in(cx, |this, _, cx| {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let dest_write = dest.clone();
+            let result = cx
+                .background_spawn(async move { turbobook::write_atomic(&dest_write, &bytes) })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    let name = dest
+                        .file_name()
+                        .unwrap_or(dest.as_os_str())
+                        .to_string_lossy();
+                    this.show_timed_notice(format!("Saved {name}"), window, cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.message = Some(format!("Save failed: {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn actor(&self) -> &str {
@@ -1118,8 +1474,11 @@ impl Notebook {
                         this.remeasure(&key);
                     }
                     this.schedule_next_frame_wrap_check(&key, window, cx);
+                    let hover_cleared = this.lsp.hover.take().is_some();
+                    let popover_cleared = this.lsp.popover.take().is_some();
+                    this.schedule_lsp_sync(window, cx);
                     let draft_display_changed = this.active == key && this.note_draft(window, cx);
-                    if height_changed || draft_display_changed {
+                    if height_changed || draft_display_changed || hover_cleared || popover_cleared {
                         cx.notify();
                     }
                 } else if matches!(event, InputEvent::Focus) && this.active != key {
@@ -1270,7 +1629,7 @@ impl Notebook {
                 input.set_highlighter(language, cx);
                 input.set_placeholder(placeholder, window, cx);
             });
-            if cell.kind == CellKind::Code
+            if cell.kind != CellKind::Markdown
                 && self.editing_markdown.as_deref() == Some(cell.id.as_str())
             {
                 self.editing_markdown = None;
@@ -1977,7 +2336,15 @@ impl Notebook {
             || self
                 .find_bar
                 .as_ref()
-                .is_some_and(|bar| bar.has_focus(window, cx));
+                .is_some_and(|bar| bar.has_focus(window, cx))
+            || self
+                .stdin_input
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .sql_into_edit
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window));
         !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
     }
 
@@ -2547,6 +2914,7 @@ impl Notebook {
         self.pending_delete = false;
         self.pending_yank = false;
         self.pending_fold = false;
+        self.lsp.clear_popups();
         if self.collapsed_cells.remove(id) {
             self.remeasure(id);
         }
@@ -2897,8 +3265,8 @@ impl Notebook {
     ) {
         self.pending_delete = false;
         if id.is_empty() {
-            if kind == CellKind::Markdown {
-                self.add_cell_with_kind(None, CellKind::Markdown, window, cx);
+            if kind != CellKind::Code {
+                self.add_cell_with_kind(None, kind, window, cx);
             }
             return;
         }
@@ -3150,7 +3518,9 @@ impl Notebook {
             return;
         }
         self.refresh_editing_mode(cx);
-        if self.editing_mode == EditingMode::Vim && self.active_prompt().is_some() {
+        if self.lsp.popover.is_some() && !action.secondary && !action.shift {
+            self.accept_completion(None, window, cx);
+        } else if self.editing_mode == EditingMode::Vim && self.active_prompt().is_some() {
             self.vim_key(
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 window,
@@ -3169,23 +3539,154 @@ impl Notebook {
         cx.stop_propagation();
     }
 
+    pub fn source_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lsp.popover.is_some()
+            && self
+                .fields
+                .get(&self.active)
+                .is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            if let Some(popover) = self.lsp.popover.as_mut() {
+                popover.move_selection(-1);
+            }
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    pub fn source_move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lsp.popover.is_some()
+            && self
+                .fields
+                .get(&self.active)
+                .is_some_and(|f| f.input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            if let Some(popover) = self.lsp.popover.as_mut() {
+                popover.move_selection(1);
+            }
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    pub fn source_tab(&mut self, _: &IndentInline, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.fields.get(&self.active) else {
+            return;
+        };
+        if !field.input.read(cx).focus_handle(cx).is_focused(window)
+            || composing(&field.input, window, cx)
+        {
+            return;
+        }
+        if self.lsp.popover.is_some() {
+            self.accept_completion(None, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        let active_is_code = self
+            .cell(&self.active)
+            .is_none_or(|cell| cell.kind == CellKind::Code);
+        if active_is_code
+            && (self.editing_mode == EditingMode::Standard || self.active_mode() == Mode::Insert)
+        {
+            let input = field.input.read(cx);
+            if crate::completion::should_tab_trigger_completion(&input.value(), input.cursor()) {
+                self.trigger_completion(window, cx);
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    pub fn source_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.plot_lightbox.take().is_some() {
+            cx.notify();
+            cx.stop_propagation();
+        } else if self.sql_into_edit.is_some() {
+            self.cancel_sql_into(cx);
+            cx.stop_propagation();
+        } else if self.lsp.popover.is_some() {
+            self.dismiss_completion_popover(cx);
+            cx.stop_propagation();
+        } else if self.lsp.hover.is_some() {
+            self.dismiss_hover_popup(cx);
+            cx.stop_propagation();
+        }
+    }
+
     pub fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        let no_mods =
+            !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
+        if self.plot_lightbox.is_some() && key.key == "escape" && no_mods {
+            self.plot_lightbox = None;
+            cx.notify();
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.sql_into_edit.is_some() && key.key == "escape" && no_mods {
+            self.cancel_sql_into(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         self.refresh_editing_mode(cx);
         let Some(field) = self.fields.get(&self.active) else {
             return;
         };
         let field_focused = field.input.read(cx).focus_handle(cx).is_focused(window);
-        let key = &event.keystroke;
-        let modifiers = key.modifiers;
         let vim = self.editing_mode == EditingMode::Vim;
         let active_is_markdown = self
             .cell(&self.active)
             .is_some_and(|cell| cell.kind == CellKind::Markdown);
+        let active_is_code = self
+            .cell(&self.active)
+            .is_none_or(|cell| cell.kind == CellKind::Code);
         if !field_focused && !self.focus.is_focused(window) {
             return;
         }
-        let no_mods =
-            !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
+        if field_focused && self.lsp.popover.is_some() {
+            match key.key.as_str() {
+                "up" if no_mods => {
+                    if let Some(popover) = self.lsp.popover.as_mut() {
+                        popover.move_selection(-1);
+                    }
+                    cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                "down" if no_mods => {
+                    if let Some(popover) = self.lsp.popover.as_mut() {
+                        popover.move_selection(1);
+                    }
+                    cx.notify();
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                "enter" | "tab" if no_mods => {
+                    self.accept_completion(None, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                "escape" if no_mods => {
+                    self.dismiss_completion_popover(cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if self.lsp.hover.is_some() && key.key == "escape" && no_mods {
+            self.dismiss_hover_popup(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if !(!field_focused && no_mods && key.key == "d") && self.pending_delete {
             self.pending_delete = false;
             cx.notify();
@@ -3440,13 +3941,63 @@ impl Notebook {
                 _ => return,
             }
         } else {
-            if !vim || self.active_mode() == Mode::Insert && key.key != "escape" {
-                return;
+            let trigger_ctrl_space = field_focused
+                && active_is_code
+                && modifiers.control
+                && !modifiers.platform
+                && !modifiers.alt
+                && !modifiers.shift
+                && key.key == "space";
+            let trigger_tab = field_focused
+                && active_is_code
+                && no_mods
+                && key.key == "tab"
+                && (!vim || self.active_mode() == Mode::Insert)
+                && {
+                    let input = field.input.read(cx);
+                    crate::completion::should_tab_trigger_completion(&input.value(), input.cursor())
+                };
+            if trigger_ctrl_space || trigger_tab {
+                self.trigger_completion(window, cx);
+            } else if vim && field_focused && active_is_code && self.active_mode() == Mode::Normal {
+                if self.lsp.pending_go {
+                    self.lsp.pending_go = false;
+                    if no_mods && key.key == "d" {
+                        self.trigger_lsp_definition(window, cx);
+                    } else if no_mods && key.key == "escape" {
+                        // Cancel pending `g` cleanly.
+                    } else if let Some(edit_key) = editor_key(event) {
+                        self.vim_key(
+                            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+                            window,
+                            cx,
+                        );
+                        self.vim_key(edit_key, window, cx);
+                    } else {
+                        return;
+                    }
+                } else if no_mods && key.key == "g" {
+                    self.lsp.pending_go = true;
+                } else if (key.key == "K" || (key.key == "k" && modifiers.shift))
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                {
+                    self.trigger_lsp_hover(window, cx);
+                } else if let Some(edit_key) = editor_key(event) {
+                    self.vim_key(edit_key, window, cx);
+                } else {
+                    return;
+                }
+            } else {
+                if !vim || self.active_mode() == Mode::Insert && key.key != "escape" {
+                    return;
+                }
+                let Some(edit_key) = editor_key(event) else {
+                    return;
+                };
+                self.vim_key(edit_key, window, cx);
             }
-            let Some(edit_key) = editor_key(event) else {
-                return;
-            };
-            self.vim_key(edit_key, window, cx);
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -3682,6 +4233,7 @@ impl Notebook {
     }
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.lsp.shutdown();
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
             .workspace
@@ -4202,3 +4754,87 @@ pub(crate) fn export_cells_html(title: &str, cells: &[(CellKind, String)]) -> St
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod m5_m8_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use std::{cell::Cell as Counter, rc::Rc};
+
+    #[gpui_kit::test]
+    fn streaming_burst_into_capped_transcript_skips_notebook_notify(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(tests::state(1, "x = 1"), w, cx);
+            book.enter_now("cell", true, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let owner = OutputOwner::Run { id: "run-1".into() };
+        let token_1 = Arc::new(());
+        window
+            .update(cx, |book, w, cx| {
+                let entry = book.outputs.entry(owner.clone()).or_default();
+                entry.pending = Some(token_1.clone());
+                let initial = (0..15).map(|i| format!("line {i}\n")).collect::<String>();
+                book.complete_output(
+                    &owner,
+                    &token_1,
+                    Ok(vec![PresentedOutput::Stream(
+                        StreamChannel::Stdout,
+                        initial.into(),
+                    )]),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let notify_count = Rc::new(Counter::new(0));
+        let _obs = window
+            .update(cx, |_, _, cx| {
+                let count = notify_count.clone();
+                let entity = cx.entity();
+                App::observe(cx, &entity, move |_, _| count.set(count.get() + 1))
+            })
+            .unwrap();
+
+        let token_2 = Arc::new(());
+        window
+            .update(cx, |book, w, cx| {
+                let entry = book.outputs.get_mut(&owner).unwrap();
+                entry.pending = Some(token_2.clone());
+                book.complete_output(
+                    &owner,
+                    &token_2,
+                    Ok(vec![PresentedOutput::Stream(
+                        StreamChannel::Stdout,
+                        "burst line 16\nburst line 17\n".into(),
+                    )]),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+
+        assert_eq!(
+            notify_count.get(),
+            0,
+            "streaming burst into an already-capped TranscriptPane must not invalidate Notebook"
+        );
+        window
+            .update(cx, |book, _, _| {
+                let copied = book
+                    .copy_cell_output_text(&OutputRange {
+                        owner: owner.clone(),
+                        count: 2,
+                    })
+                    .unwrap();
+                assert!(copied.contains("burst line 17"));
+            })
+            .unwrap();
+    }
+}

@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ObjectFit, ParentElement as _, Render,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    StyledText, WeakEntity, Window,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, FontWeight,
+    HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
+    ObjectFit, ParentElement as _, Render, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, WeakEntity, Window,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
@@ -13,9 +13,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         dialog::{DialogClose, DialogFooter},
-        input::Editor as NativeEditor,
+        input::{Editor as NativeEditor, Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
-        table::{Column, DataTable, TableDelegate, TableState},
+        table::{Column, ColumnSort, DataTable, TableDelegate, TableState},
         text::TextView,
         tooltip::Tooltip,
     },
@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 use turbobook::{
     editor::Mode,
+    lsp::LspSeverity,
     protocol::{
         ActorKind, CellKind, MoveTarget, Outcome, OutputOwner, OutputRange, Pause, PauseReason,
         Request, Resolution, Run, RunScope,
@@ -34,14 +35,17 @@ use turbobook::{
 use crate::{
     AskActiveAgent, ClearAllOutputs, CloseNotebook, ExportAsHtml, ExportAsIpynb, ExportAsMd,
     ExportAsPy, FindNext, FindPrevious, MergeCellBelow, OpenCommandPalette, OpenFind,
-    OpenFindReplace, OpenProject, OpenQuickOpen, RestartKernel, RunAllCells, SaveNotebook,
-    SaveNotebookAs, SaveNotebookClean, ShowProjectAgents, ShowSessionDetails, SplitCellAtCursor,
-    ToggleOutline, ToggleRightPane,
+    OpenFindReplace, OpenProject, OpenQuickOpen, RestartAndRunAll, RestartKernel, RunAllCells,
+    SaveNotebook, SaveNotebookAs, SaveNotebookClean, ShowProjectAgents, ShowSessionDetails,
+    SplitCellAtCursor, ToggleOutline, ToggleRightPane,
     agent_ui::ThreadId,
     appearance::{Colors, PaneTab, Shell, SidebarResize},
     command_palette::PaletteMode,
+    completion::cell_diagnostic_summary,
     notebook::{ExportFormat, Notebook, OutputItem, OutputView, RunView},
-    output::{PresentedOutput, Preview, StreamChannel, highlight_traceback, parse_ansi},
+    output::{
+        Plot, PresentedOutput, Preview, SortOrder, StreamChannel, highlight_traceback, parse_ansi,
+    },
     preferences::{EditingMode, Preferences},
     transcript::{Pane, Transcript},
 };
@@ -146,19 +150,84 @@ fn run_status(run: &Run) -> &'static str {
     }
 }
 
-struct PreviewRows(Arc<Preview>);
+struct PreviewRows {
+    preview: Arc<Preview>,
+    visible_rows: Vec<usize>,
+    filter: String,
+    sort: Option<(usize, SortOrder)>,
+}
+
+impl PreviewRows {
+    fn new(preview: Arc<Preview>) -> Self {
+        let visible_rows = (0..preview.rows.len()).collect();
+        Self {
+            preview,
+            visible_rows,
+            filter: String::new(),
+            sort: None,
+        }
+    }
+
+    fn set_filter(&mut self, filter: String) {
+        if self.filter == filter {
+            return;
+        }
+        self.filter = filter;
+        self.recompute();
+    }
+
+    fn recompute(&mut self) {
+        self.visible_rows = self.preview.filtered_sorted_rows(&self.filter, self.sort);
+    }
+
+    fn filtered_caption(&self) -> String {
+        if self.filter.trim().is_empty() {
+            self.preview.caption()
+        } else {
+            format!(
+                "{} / {} shown · {} columns",
+                self.visible_rows.len(),
+                self.preview.rows.len(),
+                self.preview.columns.len()
+            )
+        }
+    }
+}
 
 impl TableDelegate for PreviewRows {
     fn columns_count(&self, _: &App) -> usize {
-        self.0.columns.len()
+        self.preview.columns.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.0.rows.len()
+        self.visible_rows.len()
     }
 
     fn column(&self, index: usize, _: &App) -> Column {
-        Column::new(index.to_string(), self.0.columns[index].name.clone()).width(px(COLUMN_WIDTH))
+        let mut col = Column::new(index.to_string(), self.preview.columns[index].name.clone())
+            .width(px(COLUMN_WIDTH));
+        col = match self.sort {
+            Some((col_ix, SortOrder::Ascending)) if col_ix == index => col.ascending(),
+            Some((col_ix, SortOrder::Descending)) if col_ix == index => col.descending(),
+            _ => col.sortable(),
+        };
+        col
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        self.sort = match sort {
+            ColumnSort::Ascending => Some((col_ix, SortOrder::Ascending)),
+            ColumnSort::Descending => Some((col_ix, SortOrder::Descending)),
+            ColumnSort::Default => None,
+        };
+        self.recompute();
+        cx.notify();
     }
 
     fn render_th(
@@ -167,7 +236,7 @@ impl TableDelegate for PreviewRows {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let column = &self.0.columns[index];
+        let column = &self.preview.columns[index];
         div()
             .flex()
             .flex_col()
@@ -195,14 +264,16 @@ impl TableDelegate for PreviewRows {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let source_row = self.visible_rows.get(row).copied();
         div()
             .text_sm()
             .truncate()
-            .children(self.0.rows[row].get(column).cloned())
+            .children(source_row.and_then(|ix| self.preview.rows[ix].get(column).cloned()))
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
-        self.0.rows[row].get(column).cloned()
+        let source_row = self.visible_rows.get(row).copied()?;
+        self.preview.rows[source_row].get(column).cloned()
     }
 }
 
@@ -212,10 +283,10 @@ fn preview_state(
     cx: &mut Context<TableState<PreviewRows>>,
 ) -> TableState<PreviewRows> {
     let has_cells = !preview.rows.is_empty() && !preview.columns.is_empty();
-    let mut state = TableState::new(PreviewRows(preview), window, cx)
+    let mut state = TableState::new(PreviewRows::new(preview), window, cx)
         .col_resizable(false)
         .col_movable(false)
-        .sortable(false)
+        .sortable(true)
         .cell_selectable(true)
         .row_header(false)
         .loop_selection(false);
@@ -225,35 +296,476 @@ fn preview_state(
     state
 }
 
-#[derive(IntoElement)]
-struct TableOutput {
-    preview: Arc<Preview>,
-    colors: Colors,
+struct TableOutputView {
+    table: gpui_kit::Entity<TableState<PreviewRows>>,
+    filter_input: gpui_kit::Entity<InputState>,
+    notebook: WeakEntity<Notebook>,
+    _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
-impl RenderOnce for TableOutput {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let caption = self.preview.caption();
-        let rows = self.preview.rows.len().max(1);
-        let state = window.use_state(cx, |window, cx| preview_state(self.preview, window, cx));
+impl TableOutputView {
+    fn new(
+        preview: Arc<Preview>,
+        notebook: WeakEntity<Notebook>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let table = cx.new(|cx| preview_state(preview, window, cx));
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter rows…"));
+        let table_for_filter = table.clone();
+        let sub_input = cx.subscribe_in(
+            &filter_input,
+            window,
+            move |_, input_state, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let query = input_state.read(cx).value().to_string();
+                    table_for_filter.update(cx, |table, cx| {
+                        table.delegate_mut().set_filter(query);
+                        table.refresh(cx);
+                        cx.notify();
+                    });
+                    cx.notify();
+                }
+            },
+        );
+        let sub_table = cx.observe(&table, |_, _, cx| cx.notify());
+        Self {
+            table,
+            filter_input,
+            notebook,
+            _subscriptions: vec![sub_input, sub_table],
+        }
+    }
+}
+
+impl Render for TableOutputView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Colors::from(cx);
+        let (preview, caption, rows) = {
+            let delegate = self.table.read(cx).delegate();
+            (
+                delegate.preview.clone(),
+                delegate.filtered_caption(),
+                delegate.visible_rows.len().max(1),
+            )
+        };
+        let preview_for_copy = preview.clone();
+        let preview_for_export = preview;
+        let mono = cx.theme().mono_font_family.clone();
+        let weak_export = self.notebook.clone();
         column()
             .min_w_0()
             .gap(px(6.))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(self.colors.muted)
-                    .child(caption.clone()),
+                row()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("table-caption")
+                            .test_support()
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child(caption.clone()),
+                    )
+                    .child(
+                        row()
+                            .gap(px(4.))
+                            .child(
+                                div().w(px(136.)).child(
+                                    Input::new(&self.filter_input)
+                                        .small()
+                                        .bg(colors.surface)
+                                        .aria_label("Filter table rows"),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("table-copy-csv")
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .border_1()
+                                    .border_color(colors.stroke())
+                                    .bg(colors.plate_fill(false))
+                                    .cursor_pointer()
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.))
+                                    .text_color(colors.muted)
+                                    .hover(|s| s.bg(colors.ink(0.10)).text_color(colors.foreground))
+                                    .tooltip(|w, cx| Tooltip::new("Copy CSV").build(w, cx))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            preview_for_copy.to_csv(),
+                                        ));
+                                    })
+                                    .child(Icon::new(IconName::Copy).size(px(11.)))
+                                    .child("CSV"),
+                            )
+                            .child(
+                                div()
+                                    .id("table-export-csv")
+                                    .h(px(22.))
+                                    .px(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .border_1()
+                                    .border_color(colors.stroke())
+                                    .bg(colors.plate_fill(false))
+                                    .cursor_pointer()
+                                    .font_family(mono)
+                                    .text_size(px(10.))
+                                    .text_color(colors.muted)
+                                    .hover(|s| s.bg(colors.ink(0.10)).text_color(colors.foreground))
+                                    .tooltip(|w, cx| Tooltip::new("Export CSV…").build(w, cx))
+                                    .on_click(move |_, window, cx| {
+                                        let bytes = preview_for_export.to_csv().into_bytes();
+                                        let _ = weak_export.update(cx, |this, cx| {
+                                            this.save_bytes_dialog(
+                                                "table.csv".into(),
+                                                bytes,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .child("Export…"),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .border_1()
-                    .border_color(self.colors.stroke())
+                    .border_color(colors.stroke())
                     .overflow_hidden()
-                    .child(preview_table(&state, caption, rows)),
+                    .child(preview_table(&self.table, caption, rows)),
             )
+    }
+}
+
+#[derive(IntoElement)]
+struct TableOutput {
+    preview: Arc<Preview>,
+    notebook: WeakEntity<Notebook>,
+}
+
+impl RenderOnce for TableOutput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let preview = self.preview;
+        let notebook = self.notebook;
+        window.use_state(cx, |window, cx| {
+            TableOutputView::new(preview, notebook, window, cx)
+        })
+    }
+}
+
+struct JsonTreeView {
+    value: Arc<serde_json::Value>,
+    collapsed: HashSet<String>,
+}
+
+impl JsonTreeView {
+    fn new(value: Arc<serde_json::Value>) -> Self {
+        let mut collapsed = HashSet::new();
+        collect_initial_collapsed(&value, "$", 0, &mut collapsed);
+        Self { value, collapsed }
+    }
+
+    fn toggle(&mut self, path: &str) {
+        if !self.collapsed.remove(path) {
+            self.collapsed.insert(path.to_owned());
+        }
+    }
+}
+
+fn collect_initial_collapsed(
+    value: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    collapsed: &mut HashSet<String>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            if depth >= 2 && !map.is_empty() {
+                collapsed.insert(path.to_owned());
+            }
+            for (k, v) in map {
+                collect_initial_collapsed(v, &format!("{path}.{k}"), depth + 1, collapsed);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if depth >= 2 && !arr.is_empty() {
+                collapsed.insert(path.to_owned());
+            }
+            for (i, v) in arr.iter().enumerate() {
+                collect_initial_collapsed(v, &format!("{path}[{i}]"), depth + 1, collapsed);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Render for JsonTreeView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = Colors::from(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let copy_value = self.value.clone();
+        let mut rows = Vec::new();
+        render_json_node(
+            None,
+            &self.value,
+            "$",
+            0,
+            &self.collapsed,
+            colors,
+            &mono,
+            cx,
+            &mut rows,
+        );
+
+        column()
+            .gap_0()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                row()
+                    .h(px(24.))
+                    .px_2()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(colors.hairline())
+                    .bg(colors.ink(0.03))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.muted)
+                            .child("JSON"),
+                    )
+                    .child(
+                        div()
+                            .id("copy-json-output")
+                            .px(px(5.))
+                            .py(px(1.))
+                            .cursor_pointer()
+                            .font_family(mono)
+                            .text_size(px(10.))
+                            .text_color(colors.muted)
+                            .hover(|s| s.bg(colors.ink(0.08)).text_color(colors.foreground))
+                            .on_click(move |_, _, cx| {
+                                if let Ok(pretty) =
+                                    serde_json::to_string_pretty(copy_value.as_ref())
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(pretty));
+                                }
+                            })
+                            .child("Copy"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("json-tree-scroll")
+                    .max_h(px(MAX_OUTPUT_HEIGHT))
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+    }
+}
+
+#[derive(IntoElement)]
+struct JsonTreeOutput {
+    value: Arc<serde_json::Value>,
+}
+
+impl RenderOnce for JsonTreeOutput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let value = self.value;
+        window.use_state(cx, |_, _| JsonTreeView::new(value))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_json_node(
+    key: Option<&str>,
+    value: &serde_json::Value,
+    path: &str,
+    depth: usize,
+    collapsed: &HashSet<String>,
+    colors: Colors,
+    mono: &SharedString,
+    cx: &mut Context<JsonTreeView>,
+    out: &mut Vec<AnyElement>,
+) {
+    if out.len() >= 250 {
+        return;
+    }
+    let indent = px((depth as f32) * 14.);
+    let key_el = key.map(|k| {
+        div()
+            .font_family(mono.clone())
+            .text_size(px(11.))
+            .text_color(colors.accent)
+            .child(format!("\"{k}\": "))
+    });
+    match value {
+        serde_json::Value::Object(map) => {
+            let is_collapsed = collapsed.contains(path);
+            let toggle_path = path.to_owned();
+            let summary = if is_collapsed {
+                format!("{{… {} keys}}", map.len())
+            } else {
+                format!("{{}} ({})", map.len())
+            };
+            out.push(
+                div()
+                    .id((
+                        ElementId::from("json-node"),
+                        SharedString::from(path.to_owned()),
+                    ))
+                    .pl(indent)
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.ink(0.04)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(&toggle_path);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(10.))
+                            .text_color(colors.muted)
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    )
+                    .children(key_el)
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(summary),
+                    )
+                    .into_any_element(),
+            );
+            if !is_collapsed {
+                for (k, v) in map {
+                    let child_path = format!("{path}.{k}");
+                    render_json_node(
+                        Some(k),
+                        v,
+                        &child_path,
+                        depth + 1,
+                        collapsed,
+                        colors,
+                        mono,
+                        cx,
+                        out,
+                    );
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            let is_collapsed = collapsed.contains(path);
+            let toggle_path = path.to_owned();
+            let summary = if is_collapsed {
+                format!("[… {} items]", arr.len())
+            } else {
+                format!("[] ({})", arr.len())
+            };
+            out.push(
+                div()
+                    .id((
+                        ElementId::from("json-node"),
+                        SharedString::from(path.to_owned()),
+                    ))
+                    .pl(indent)
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.ink(0.04)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(&toggle_path);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(10.))
+                            .text_color(colors.muted)
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    )
+                    .children(key_el)
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(summary),
+                    )
+                    .into_any_element(),
+            );
+            if !is_collapsed {
+                for (idx, v) in arr.iter().enumerate() {
+                    let child_path = format!("{path}[{idx}]");
+                    render_json_node(
+                        None,
+                        v,
+                        &child_path,
+                        depth + 1,
+                        collapsed,
+                        colors,
+                        mono,
+                        cx,
+                        out,
+                    );
+                }
+            }
+        }
+        scalar => {
+            let (text, color) = match scalar {
+                serde_json::Value::String(s) => (format!("\"{s}\""), colors.success),
+                serde_json::Value::Number(n) => (n.to_string(), colors.warning),
+                serde_json::Value::Bool(b) => (b.to_string(), colors.accent),
+                serde_json::Value::Null => ("null".to_owned(), colors.muted),
+                _ => (scalar.to_string(), colors.foreground),
+            };
+            out.push(
+                div()
+                    .pl(indent + px(12.))
+                    .min_h(px(20.))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .children(key_el)
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(color)
+                            .truncate()
+                            .child(text),
+                    )
+                    .into_any_element(),
+            );
+        }
     }
 }
 
@@ -407,7 +919,16 @@ pub(crate) fn technical_details(
     });
 }
 
-fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
+fn render_output_item(
+    notebook: &mut Notebook,
+    data: Arc<PresentedOutput>,
+    cell_id: Option<&str>,
+    item_index: usize,
+    colors: Colors,
+    window: &mut Window,
+    cx: &mut Context<Notebook>,
+) -> AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
     match data.as_ref() {
         PresentedOutput::Stream(StreamChannel::Stderr, text) => stderr_section(
             output_text_colored(text.clone(), colors.danger, colors, cx),
@@ -426,6 +947,39 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
                 cx.theme().is_dark(),
             );
             let show_body = !plain.trim().is_empty() && plain.trim() != summary.as_ref();
+            let fix_btn = cell_id.map(|cid| {
+                let cid = cid.to_owned();
+                let sum = summary.to_string();
+                let tb = plain.to_string();
+                div()
+                    .id((
+                        ElementId::from("fix-with-agent"),
+                        SharedString::from(format!("{cid}-{item_index}")),
+                    ))
+                    .flex_shrink_0()
+                    .h(px(22.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .border_1()
+                    .border_color(colors.danger.opacity(0.38))
+                    .bg(colors.surface)
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .hover(|s| {
+                        s.bg(colors.accent.opacity(0.14))
+                            .border_color(colors.accent.opacity(0.6))
+                    })
+                    .tooltip(|w, cx| Tooltip::new("Fix this error with Agent").build(w, cx))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.fix_cell_error(&cid, &sum, &tb, window, cx);
+                    }))
+                    .child(Icon::new(IconName::Bot).xsmall())
+                    .child("Fix with Agent")
+            });
             column()
                 .id("error-output")
                 .gap_1()
@@ -436,16 +990,24 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
                 .border_l_2()
                 .bg(colors.danger.opacity(0.08))
                 .child(
-                    div()
-                        .id("error-summary")
-                        .role(gpui_kit::Role::Label)
-                        .aria_label(summary.clone())
-                        .test_support()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.danger)
-                        .child(summary.clone()),
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("error-summary")
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(summary.clone())
+                                .test_support()
+                                .min_w_0()
+                                .flex_1()
+                                .font_family(mono)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.danger)
+                                .child(summary.clone()),
+                        )
+                        .children(fix_btn),
                 )
                 .when(show_body, |box_el| {
                     box_el.child(
@@ -459,13 +1021,21 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
         }
         PresentedOutput::Table(preview) => TableOutput {
             preview: preview.clone(),
-            colors,
+            notebook: cx.weak_entity(),
         }
         .into_any_element(),
         PresentedOutput::Plot(plot) => {
             let ratio = plot.width as f32 / plot.height as f32;
             let width = (MAX_OUTPUT_HEIGHT * ratio).min(plot.width as f32);
+            let plot_group = SharedString::from(format!("plot-card-{item_index}"));
+            let zoom_plot = plot.clone();
+            let img_zoom_plot = plot.clone();
+            let copy_bytes = plot.png_bytes.clone();
+            let save_bytes = plot.png_bytes.clone();
             div()
+                .id(("plot-card", item_index))
+                .group(plot_group.clone())
+                .relative()
                 .p_2()
                 .border_1()
                 .border_color(colors.stroke())
@@ -476,39 +1046,294 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
                         .id("plot-output")
                         .role(gpui_kit::Role::Image)
                         .aria_label("Python plot")
+                        .cursor_pointer()
                         .w(px(width))
                         .max_w_full()
                         .aspect_ratio(ratio)
                         .max_h(px(MAX_OUTPUT_HEIGHT))
                         .overflow_hidden()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.plot_lightbox = Some(img_zoom_plot.clone());
+                            cx.notify();
+                        }))
                         .child(
                             img(plot.image.clone())
                                 .size_full()
                                 .object_fit(ObjectFit::Contain),
                         ),
                 )
+                .child(
+                    row()
+                        .gap(px(2.))
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(6.))
+                        .p(px(2.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.overlay)
+                        .opacity(0.)
+                        .group_hover(plot_group, |el| el.opacity(1.))
+                        .child(
+                            div()
+                                .id(("plot-zoom", item_index))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.ink(0.10)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.plot_lightbox = Some(zoom_plot.clone());
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::Maximize).size(px(10.)))
+                                .child("Zoom"),
+                        )
+                        .child(
+                            div()
+                                .id(("plot-copy", item_index))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .cursor_pointer()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.ink(0.10)))
+                                .on_click(move |_, _, cx| {
+                                    let image =
+                                        Image::from_bytes(ImageFormat::Png, (*copy_bytes).clone());
+                                    cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                                })
+                                .child(Icon::new(IconName::Copy).size(px(10.)))
+                                .child("Copy PNG"),
+                        )
+                        .child(
+                            div()
+                                .id(("plot-save", item_index))
+                                .h(px(20.))
+                                .px(px(6.))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .font_family(mono)
+                                .text_size(px(10.))
+                                .text_color(colors.foreground)
+                                .hover(|s| s.bg(colors.ink(0.10)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.save_bytes_dialog(
+                                        "plot.png".into(),
+                                        (*save_bytes).clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child("Save PNG…"),
+                        ),
+                )
                 .into_any_element()
         }
+        PresentedOutput::Svg(svg_text) => {
+            let copy_svg = svg_text.to_string();
+            let save_svg = svg_text.to_string();
+            let is_svg_markup = svg_text.contains("<svg");
+            column()
+                .gap_0()
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.card_fill(false))
+                .child(
+                    row()
+                        .h(px(24.))
+                        .px_2()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(colors.hairline())
+                        .bg(colors.ink(0.03))
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.muted)
+                                .child("SVG"),
+                        )
+                        .child(
+                            row()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id(("copy-svg", item_index))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_svg.clone(),
+                                            ));
+                                        })
+                                        .child("Copy SVG"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("save-svg", item_index))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_bytes_dialog(
+                                                "output.svg".into(),
+                                                save_svg.as_bytes().to_vec(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Save…"),
+                                ),
+                        ),
+                )
+                .child(if is_svg_markup {
+                    let svg_image = Arc::new(Image::from_bytes(
+                        ImageFormat::Svg,
+                        svg_text.as_bytes().to_vec(),
+                    ));
+                    div()
+                        .p_2()
+                        .bg(gpui_kit::rgb(0xffffff))
+                        .max_h(px(MAX_OUTPUT_HEIGHT))
+                        .overflow_hidden()
+                        .child(
+                            img(svg_image)
+                                .max_w_full()
+                                .max_h(px(MAX_OUTPUT_HEIGHT - 16.))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .p_2()
+                        .child(output_text(svg_text.clone(), colors, cx))
+                        .into_any_element()
+                })
+                .into_any_element()
+        }
+        PresentedOutput::Markdown(markdown) => div()
+            .px_2()
+            .py_1()
+            .child(TextView::markdown(
+                ("md-output", item_index),
+                markdown.clone(),
+            ))
+            .into_any_element(),
+        PresentedOutput::Latex(latex) => {
+            let trimmed = latex.trim();
+            let display = trimmed
+                .strip_prefix("$$")
+                .and_then(|s| s.strip_suffix("$$"))
+                .or_else(|| trimmed.strip_prefix('$').and_then(|s| s.strip_suffix('$')))
+                .unwrap_or(trimmed)
+                .trim()
+                .to_owned();
+            let copy_tex = latex.to_string();
+            column()
+                .gap(px(4.))
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(colors.stroke())
+                .border_l_2()
+                .border_color(colors.accent.opacity(0.65))
+                .bg(colors.card_fill(false))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.accent)
+                                .child("LaTeX"),
+                        )
+                        .child(
+                            div()
+                                .id(("copy-latex", item_index))
+                                .px(px(5.))
+                                .py(px(1.))
+                                .cursor_pointer()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.muted)
+                                .hover(|s| s.bg(colors.ink(0.08)).text_color(colors.foreground))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_tex.clone(),
+                                    ));
+                                })
+                                .child("Copy"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(mono)
+                        .text_size(px(14.))
+                        .text_color(colors.foreground)
+                        .py_1()
+                        .child(display),
+                )
+                .into_any_element()
+        }
+        PresentedOutput::Json(value) => JsonTreeOutput {
+            value: value.clone(),
+        }
+        .into_any_element(),
+        PresentedOutput::Widget(spec) => notebook.render_widget_output(spec, colors, window, cx),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_list(
+    notebook: &mut Notebook,
     range: &OutputRange,
     view: OutputView,
     pane: Pane,
+    cell_id: Option<&str>,
     colors: Colors,
-    cx: &mut App,
+    window: &mut Window,
+    cx: &mut Context<Notebook>,
 ) -> gpui_kit::Stateful<Div> {
     let identity = match &range.owner {
         OutputOwner::Cell { id, generation } => format!("cell-{id}-{generation}"),
         OutputOwner::Run { id } => format!("run-{id}"),
     };
-    column()
-        .id(SharedString::from(identity))
-        .min_w_0()
-        .children(view.values.into_iter().enumerate().map(|(index, data)| {
+    let children: Vec<AnyElement> = view
+        .values
+        .into_iter()
+        .enumerate()
+        .map(|(index, data)| {
             let element = match data {
-                OutputItem::Result(value) => output(value, colors, cx),
+                OutputItem::Result(value) => {
+                    render_output_item(notebook, value, cell_id, index, colors, window, cx)
+                }
                 OutputItem::Stream(StreamChannel::Stderr, transcript) => stderr_section(
                     Transcript::pane(&transcript, pane, cx).into_any_element(),
                     colors,
@@ -517,8 +1342,13 @@ fn output_list(
                     Transcript::pane(&transcript, pane, cx).into_any_element()
                 }
             };
-            div().id(index).min_w_0().child(element)
-        }))
+            div().id(index).min_w_0().child(element).into_any_element()
+        })
+        .collect();
+    column()
+        .id(SharedString::from(identity))
+        .min_w_0()
+        .children(children)
         .when(view.loading, |column| {
             column.child(label("Loading output…", colors.muted))
         })
@@ -677,6 +1507,9 @@ impl Notebook {
         }
         self.shell.pane_return_focus = Some(self.active_cell_focus_handle(cx));
         self.shell.pane_open = true;
+        if self.shell.tab == PaneTab::Vars {
+            self.maybe_refresh_variables(window, cx);
+        }
         self.shell
             .pane_focus
             .get_or_insert_with(|| cx.focus_handle())
@@ -785,6 +1618,16 @@ impl Notebook {
             state.revision,
             state.editor_count
         );
+        if let Some(version) = &state.python_version {
+            details.push_str(&format!("\nPython version: {version}"));
+        }
+        if let Some(pid) = state.kernel_pid {
+            details.push_str(&format!("\nKernel PID: {pid}"));
+        }
+        if let Some(rss) = state.kernel_rss_bytes {
+            let mb = rss as f64 / (1024.0 * 1024.0);
+            details.push_str(&format!("\nKernel memory: {mb:.1} MB"));
+        }
         for run in &state.unknown_runs {
             details.push_str(&format!("\nRun ID with unknown outcome: {run}"));
         }
@@ -1060,11 +1903,34 @@ impl Notebook {
         let is_markdown = self
             .cell(&id)
             .is_some_and(|cell| cell.kind == CellKind::Markdown);
+        let is_sql = self
+            .cell(&id)
+            .is_some_and(|cell| cell.kind == CellKind::Sql);
+        let sql_connection = self.cell(&id).and_then(|cell| cell.sql_connection.clone());
+        let sql_into = self.cell(&id).and_then(|cell| cell.sql_into.clone());
+        let sql_connections = if is_sql {
+            self.available_sql_connections()
+        } else {
+            Vec::new()
+        };
         let markdown_editing = is_markdown && self.is_markdown_editing(&id) && !cell_collapsed;
         let lines = if !cell_collapsed && (!is_markdown || markdown_editing) {
             self.sync_visual_lines(&id, window, cx)
         } else {
             self.fields[&id].lines
+        };
+        let diag_info = if !is_markdown && !is_sql {
+            self.lsp
+                .diagnostics
+                .get(&id)
+                .filter(|d| !d.is_empty())
+                .map(|d| {
+                    let has_error = d.iter().any(|item| item.severity == LspSeverity::Error);
+                    let (errors, warnings, tip) = cell_diagnostic_summary(d);
+                    (has_error, errors, warnings, tip)
+                })
+        } else {
+            None
         };
         let field = &self.fields[&id];
         let cell = self.cell(&id);
@@ -1113,30 +1979,28 @@ impl Notebook {
             let can_merge_below = index + 1 < cell_count;
             let weak = cx.weak_entity();
             let toggle_id = target.clone();
-            let next_kind = if cell_kind == CellKind::Markdown {
-                CellKind::Code
-            } else {
-                CellKind::Markdown
+            let next_kind = match cell_kind {
+                CellKind::Code => CellKind::Markdown,
+                CellKind::Markdown => CellKind::Code,
+                CellKind::Sql => CellKind::Code,
             };
             tools = tools.child(
                 secondary(
                     Button::new("toggle-cell-kind")
                         .small()
                         .ghost()
-                        .label(if cell_kind == CellKind::Markdown {
-                            "MD"
-                        } else {
-                            "Py"
+                        .label(match cell_kind {
+                            CellKind::Code => "Py",
+                            CellKind::Markdown => "MD",
+                            CellKind::Sql => "SQL",
                         })
-                        .accessibility_label(if cell_kind == CellKind::Markdown {
-                            "Convert to Code"
-                        } else {
-                            "Convert to Markdown"
+                        .accessibility_label(match cell_kind {
+                            CellKind::Code => "Convert to Markdown",
+                            CellKind::Markdown | CellKind::Sql => "Convert to Code",
                         })
-                        .tooltip(if cell_kind == CellKind::Markdown {
-                            "Convert to Code (c)"
-                        } else {
-                            "Convert to Markdown (m)"
+                        .tooltip(match cell_kind {
+                            CellKind::Code => "Convert to Markdown (m)",
+                            CellKind::Markdown | CellKind::Sql => "Convert to Code (c)",
                         }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1158,7 +2022,9 @@ impl Notebook {
                         let move_down = target.clone();
                         let duplicate = target.clone();
                         let collapse_id = target.clone();
-                        let convert = target.clone();
+                        let convert_code = target.clone();
+                        let convert_md = target.clone();
+                        let convert_sql = target.clone();
                         let run_above = target.clone();
                         let run_below = target.clone();
                         let clear = target.clone();
@@ -1169,7 +2035,9 @@ impl Notebook {
                         let w3 = weak.clone();
                         let w4 = weak.clone();
                         let w5 = weak.clone();
-                        let w6 = weak.clone();
+                        let w6_code = weak.clone();
+                        let w6_md = weak.clone();
+                        let w6_sql = weak.clone();
                         let w7 = weak.clone();
                         let w8 = weak.clone();
                         let w9 = weak.clone();
@@ -1178,17 +2046,12 @@ impl Notebook {
                         let w12 = weak.clone();
                         let w13 = weak.clone();
                         let w14 = weak.clone();
-                        let convert_label = if cell_kind == CellKind::Markdown {
-                            "Convert to Code"
-                        } else {
-                            "Convert to Markdown"
-                        };
                         let collapse_label = if cell_collapsed {
                             "Expand Cell"
                         } else {
                             "Collapse Cell"
                         };
-                        let menu = menu
+                        let mut menu = menu
                             .item(PopupMenuItem::new("Insert Cell Above").on_click(
                                 move |_, window, cx| {
                                     let _ = w1.update(cx, |this, cx| {
@@ -1261,15 +2124,45 @@ impl Notebook {
                                     });
                                 }),
                             )
-                            .separator()
-                            .item(PopupMenuItem::new(convert_label).on_click(
+                            .separator();
+                        if cell_kind != CellKind::Code {
+                            menu = menu.item(PopupMenuItem::new("Convert to Code").on_click(
                                 move |_, window, cx| {
-                                    let _ = w6.update(cx, |this, cx| {
-                                        this.set_cell_kind(&convert, next_kind, window, cx)
+                                    let _ = w6_code.update(cx, |this, cx| {
+                                        this.set_cell_kind(
+                                            &convert_code,
+                                            CellKind::Code,
+                                            window,
+                                            cx,
+                                        )
                                     });
                                 },
                             ));
-                        let menu = if cell_kind == CellKind::Code {
+                        }
+                        if cell_kind != CellKind::Markdown {
+                            menu = menu.item(PopupMenuItem::new("Convert to Markdown").on_click(
+                                move |_, window, cx| {
+                                    let _ = w6_md.update(cx, |this, cx| {
+                                        this.set_cell_kind(
+                                            &convert_md,
+                                            CellKind::Markdown,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ));
+                        }
+                        if cell_kind != CellKind::Sql {
+                            menu = menu.item(PopupMenuItem::new("Convert to SQL").on_click(
+                                move |_, window, cx| {
+                                    let _ = w6_sql.update(cx, |this, cx| {
+                                        this.set_cell_kind(&convert_sql, CellKind::Sql, window, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        let menu = if cell_kind.is_executable() {
                             menu.separator()
                                 .item(PopupMenuItem::new("Run Above").on_click(
                                     move |_, window, cx| {
@@ -1445,6 +2338,8 @@ impl Notebook {
                         .h(editor_height)
                         .aria_label(if is_markdown {
                             format!("Markdown source for cell {position}")
+                        } else if is_sql {
+                            format!("SQL source for cell {position}")
                         } else {
                             format!("Python source for cell {position}")
                         }),
@@ -1580,29 +2475,14 @@ impl Notebook {
                 cx,
             )));
         }
-        let result_status = (!is_markdown)
+        let is_stale = (!is_markdown) && running.is_none() && result.is_some() && earlier_source;
+        let is_saved_session =
+            (!is_markdown) && running.is_none() && result.is_some_and(|cell| cell.previous_session);
+        let elapsed_label = (!is_markdown && running.is_none())
             .then(|| {
-                let status = result.filter(|_| running.is_none()).and_then(|cell| {
-                    match (cell.previous_session, earlier_source) {
-                        (true, true) => Some("Saved output · Source edited"),
-                        (true, false) => Some("Saved output"),
-                        (false, true) => Some("Source edited"),
-                        (false, false) => None,
-                    }
-                });
-                let elapsed = if running.is_none() {
-                    cell.and_then(|c| c.exec_ms)
-                        .or_else(|| matching_run.and_then(|view| view.run.duration_ms))
-                        .map(format_duration)
-                } else {
-                    None
-                };
-                match (status, elapsed) {
-                    (Some(s), Some(ms)) => Some(format!("{s} · {ms}")),
-                    (Some(s), None) => Some(s.to_owned()),
-                    (None, Some(ms)) => Some(ms),
-                    (None, None) => None,
-                }
+                cell.and_then(|c| c.exec_ms)
+                    .or_else(|| matching_run.and_then(|view| view.run.duration_ms))
+                    .map(format_duration)
             })
             .flatten();
         let run_summary = (!is_markdown)
@@ -1617,6 +2497,13 @@ impl Notebook {
                     .cloned()
             })
             .flatten();
+        let stdin_prompt = running.and_then(|r| {
+            self.state
+                .as_ref()
+                .and_then(|s| s.stdin_prompt.as_ref())
+                .filter(|p| p.run == r.run.id)
+                .cloned()
+        });
         let mut activity = column();
         let mut has_activity = false;
         for run in indexed
@@ -1665,14 +2552,88 @@ impl Notebook {
         }
         let interrupt = running.map(|view| view.run.id.clone());
         let exec_count = cell.and_then(|c| c.exec_count);
+        let output_copy_range = range.clone().filter(|r| r.count != 0);
         let output = range.filter(|range| range.count != 0).map(|range| {
+            let view = self.output(&range, window, cx);
             output_list(
+                self,
                 &range,
-                self.output(&range, window, cx),
+                view,
                 Pane::Cell,
+                (!id.is_empty()).then_some(id.as_str()),
                 colors,
+                window,
                 cx,
             )
+        });
+        let stdin_bar = stdin_prompt.map(|prompt| {
+            let input_entity =
+                self.ensure_stdin_input(&prompt.run, &prompt.prompt, prompt.password, window, cx);
+            let run_id = prompt.run.clone();
+            let mono = cx.theme().mono_font_family.clone();
+            let prompt_label = if prompt.prompt.trim().is_empty() {
+                if prompt.password {
+                    "getpass".to_owned()
+                } else {
+                    "stdin".to_owned()
+                }
+            } else {
+                prompt.prompt.trim().to_owned()
+            };
+            div()
+                .id((
+                    ElementId::from("stdin-prompt-bar"),
+                    SharedString::from(prompt.run.clone()),
+                ))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px_2()
+                .py(px(6.))
+                .border_1()
+                .border_color(colors.accent.opacity(0.55))
+                .bg(colors.surface)
+                .child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.accent)
+                        .flex_shrink_0()
+                        .child(prompt_label),
+                )
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&input_entity)
+                            .small()
+                            .bg(colors.card_fill(false))
+                            .aria_label("Standard input"),
+                    ),
+                )
+                .child(
+                    div()
+                        .id((
+                            ElementId::from("stdin-submit"),
+                            SharedString::from(prompt.run),
+                        ))
+                        .h(px(24.))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(colors.accent.opacity(0.6))
+                        .bg(colors.accent.opacity(0.14))
+                        .cursor_pointer()
+                        .font_family(mono)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.accent)
+                        .hover(|s| s.bg(colors.accent.opacity(0.24)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.submit_stdin_reply(run_id.clone(), window, cx);
+                        }))
+                        .child("Send ↩"),
+                )
         });
         let gutter_label = if is_markdown {
             format!("{position:02}")
@@ -1683,6 +2644,7 @@ impl Notebook {
         } else {
             format!("{position:02}")
         };
+        let mono = cx.theme().mono_font_family.clone();
         let gutter_target = id.clone();
         let collapse_target = id.clone();
         let mut header_left = row()
@@ -1743,7 +2705,7 @@ impl Notebook {
                             colors.ink(0.07)
                         })
                     })
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_family(mono.clone())
                     .text_size(px(11.))
                     .text_color(if interrupt.is_some() {
                         colors.accent
@@ -1760,7 +2722,7 @@ impl Notebook {
                     .px(px(5.))
                     .py(px(1.))
                     .bg(colors.ink(0.06))
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .font_family(mono.clone())
                     .text_size(px(10.))
                     .text_color(colors.muted)
                     .child("MD"),
@@ -1782,14 +2744,218 @@ impl Notebook {
                 },
             )));
         }
-        if let Some(status) = result_status {
+        if is_sql {
+            let active_conn = sql_connection.clone().unwrap_or_else(|| "local".to_owned());
+            let sql_cell_id = id.clone();
+            let current_into_for_conn = sql_into.clone();
+            let weak_sql = cx.weak_entity();
+            header_left = header_left
+                .child(
+                    div()
+                        .id((ElementId::from("sql-badge"), SharedString::from(id.clone())))
+                        .test_support()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .bg(colors.accent.opacity(0.14))
+                        .font_family(mono.clone())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.accent)
+                        .child("SQL"),
+                )
+                .child(
+                    div()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Button::new((
+                                ElementId::from("sql-conn-picker"),
+                                SharedString::from(id.clone()),
+                            ))
+                            .small()
+                            .ghost()
+                            .h(px(20.))
+                            .px(px(5.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .bg(colors.ink(0.04))
+                            .dropdown_caret(true)
+                            .label(format!("@{active_conn}"))
+                            .tooltip("SQL connection")
+                            .dropdown_menu_with_anchor(
+                                gpui_kit::Anchor::TopLeft,
+                                move |menu, _, _| {
+                                    sql_connections.iter().fold(menu, |menu, name| {
+                                        let is_cur = *name == active_conn;
+                                        let cid = sql_cell_id.clone();
+                                        let conn_val = name.clone();
+                                        let into_val = current_into_for_conn.clone();
+                                        let wk = weak_sql.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(if is_cur {
+                                                format!("✓ @{name}")
+                                            } else {
+                                                format!("@{name}")
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wk.update(cx, |this, cx| {
+                                                    this.set_sql_meta(
+                                                        cid.clone(),
+                                                        Some(conn_val.clone()),
+                                                        into_val.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    })
+                                },
+                            ),
+                        ),
+                );
+            if let Some((_, into_input)) = self
+                .sql_into_edit
+                .as_ref()
+                .filter(|(edit_id, _)| *edit_id == id)
+            {
+                let into_input = into_input.clone();
+                header_left = header_left.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.muted)
+                                .child("→"),
+                        )
+                        .child(
+                            div().w(px(90.)).child(
+                                Input::new(&into_input)
+                                    .small()
+                                    .bg(colors.surface)
+                                    .aria_label("SQL target variable"),
+                            ),
+                        ),
+                );
+            } else {
+                let edit_cell_id = id.clone();
+                let current_into = sql_into.clone();
+                let chip_text = match sql_into.as_deref().filter(|s| !s.is_empty()) {
+                    Some(var) => format!("→ {var}"),
+                    None => "→ var".to_owned(),
+                };
+                let has_into = sql_into.as_deref().is_some_and(|s| !s.is_empty());
+                header_left = header_left.child(
+                    div()
+                        .id((
+                            ElementId::from("sql-into-chip"),
+                            SharedString::from(id.clone()),
+                        ))
+                        .h(px(20.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .border_1()
+                        .border_color(colors.hairline())
+                        .bg(colors.ink(0.04))
+                        .cursor_pointer()
+                        .font_family(mono.clone())
+                        .text_size(px(10.))
+                        .text_color(if has_into {
+                            colors.foreground
+                        } else {
+                            colors.muted
+                        })
+                        .hover(|s| {
+                            s.bg(colors.ink(0.09))
+                                .border_color(colors.stroke())
+                                .text_color(colors.foreground)
+                        })
+                        .tooltip(|w, cx| {
+                            Tooltip::new("Assign query result to Python variable").build(w, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_edit_sql_into(
+                                &edit_cell_id,
+                                current_into.as_deref(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(chip_text),
+                );
+            }
+        }
+        if is_stale {
             header_left = header_left.child(
                 div()
-                    .font_family(cx.theme().mono_font_family.clone())
+                    .id((
+                        ElementId::from("stale-output-dot"),
+                        SharedString::from(id.clone()),
+                    ))
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(colors.warning)
+                    .tooltip(|w, cx| Tooltip::new("Source edited since last run").build(w, cx)),
+            );
+        }
+        if is_saved_session {
+            header_left = header_left.child(
+                div()
+                    .px(px(4.))
+                    .py(px(1.))
+                    .bg(colors.ink(0.05))
+                    .font_family(mono.clone())
+                    .text_size(px(10.))
+                    .text_color(colors.muted)
+                    .child("saved"),
+            );
+        }
+        if let Some(ms) = elapsed_label {
+            header_left = header_left.child(
+                div()
+                    .font_family(mono.clone())
                     .text_size(px(11.))
                     .text_color(colors.muted)
                     .truncate()
-                    .child(status),
+                    .child(ms),
+            );
+        }
+        if let Some((has_err, errs, warns, tip)) = &diag_info {
+            let badge_color = if *has_err {
+                colors.danger
+            } else {
+                colors.warning
+            };
+            let diag_label = match (*errs, *warns) {
+                (e, w) if e > 0 && w > 0 => format!("E:{e} W:{w}"),
+                (e, _) if e > 0 => format!("E:{e}"),
+                (_, w) if w > 0 => format!("W:{w}"),
+                _ => "LSP".to_owned(),
+            };
+            let tip_text = tip.clone();
+            header_left = header_left.child(
+                div()
+                    .id((
+                        ElementId::from("lsp-diag-badge"),
+                        SharedString::from(id.clone()),
+                    ))
+                    .px(px(5.))
+                    .py(px(1.))
+                    .bg(badge_color.opacity(0.14))
+                    .font_family(mono.clone())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(badge_color)
+                    .tooltip(move |w, cx| Tooltip::new(tip_text.clone()).build(w, cx))
+                    .child(diag_label),
             );
         }
         if !hint.is_empty() {
@@ -1830,10 +2996,25 @@ impl Notebook {
                 None,
             )
         };
-        let has_output_well = run_summary.is_some() || output.is_some() || has_activity;
+        let has_output_well =
+            run_summary.is_some() || output.is_some() || has_activity || stdin_bar.is_some();
         let output_toggle_id = id.clone();
+        let output_clear_id = id.clone();
         let inline_ask = self.render_inline(&id, window, cx);
         let edits = self.render_edits(&id, window, cx);
+        let completion_popover = (!cell_collapsed && active)
+            .then(|| self.render_completion_popover(&id, colors, cx))
+            .flatten();
+        let hover_popup = (!cell_collapsed && active)
+            .then(|| self.render_hover_popup(&id, colors, cx))
+            .flatten();
+        let diag_rail_color = diag_info.as_ref().map(|(has_err, _, _, _)| {
+            if *has_err {
+                colors.danger
+            } else {
+                colors.warning
+            }
+        });
         let card = column()
             .gap_0()
             .min_w_0()
@@ -1858,6 +3039,9 @@ impl Notebook {
                     })
                     .when(active && !colors.dark, |card| card.shadow_xs())
             })
+            .when_some(diag_rail_color, |card, rail| {
+                card.border_l_2().border_color(rail.opacity(0.75))
+            })
             .children(header)
             .child(
                 div()
@@ -1875,9 +3059,23 @@ impl Notebook {
                     .child(code)
                     .children(preview_tools.map(|t| div().pt_1().child(t))),
             )
+            .when(
+                completion_popover.is_some() || hover_popup.is_some(),
+                |card| {
+                    card.child(
+                        column()
+                            .px_3()
+                            .pb_2()
+                            .gap(px(4.))
+                            .children(completion_popover)
+                            .children(hover_popup),
+                    )
+                },
+            )
             .when(has_body, |card| card.child(div().px_3().pb_2().child(body)))
             .when(has_output_well, |card| {
-                if output_collapsed {
+                if output_collapsed && stdin_bar.is_none() {
+                    let clear_collapsed_id = id.clone();
                     card.child(
                         div()
                             .id((
@@ -1891,24 +3089,57 @@ impl Notebook {
                             .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .justify_between()
                             .cursor_pointer()
                             .hover(|s| s.bg(colors.ink(0.05)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_output_collapsed(&output_toggle_id, cx);
                             }))
                             .child(
-                                div()
-                                    .text_color(colors.muted)
-                                    .child(Icon::new(IconName::ChevronRight).xsmall()),
+                                row()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_color(colors.muted)
+                                            .child(Icon::new(IconName::ChevronRight).xsmall()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(11.))
+                                            .text_color(colors.muted)
+                                            .child("Output hidden"),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(11.))
-                                    .text_color(colors.muted)
-                                    .child("Output hidden"),
-                            ),
+                            .when(!id.is_empty(), |bar| {
+                                bar.child(
+                                    div()
+                                        .id((
+                                            ElementId::from("clear-collapsed-output"),
+                                            SharedString::from(id.clone()),
+                                        ))
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.09)).text_color(colors.foreground)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.clear_outputs(
+                                                Some(clear_collapsed_id.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Clear"),
+                                )
+                            }),
                     )
                 } else {
                     card.child(
@@ -1922,31 +3153,108 @@ impl Notebook {
                             .border_color(colors.hairline())
                             .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
                             .child(
-                                div()
-                                    .id((
-                                        ElementId::from("toggle-output-collapse"),
-                                        SharedString::from(id.clone()),
-                                    ))
+                                row()
+                                    .gap(px(2.))
                                     .absolute()
                                     .top(px(4.))
                                     .right(px(6.))
-                                    .size(px(18.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_color(colors.muted)
+                                    .p(px(1.))
+                                    .border_1()
+                                    .border_color(colors.stroke())
+                                    .bg(colors.overlay)
                                     .opacity(0.)
                                     .group_hover(group.clone(), |d| d.opacity(1.))
-                                    .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
-                                    .tooltip(|w, cx| Tooltip::new("Collapse output").build(w, cx))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_output_collapsed(&output_toggle_id, cx);
-                                    }))
-                                    .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                    .when_some(output_copy_range, |bar, copy_range| {
+                                        bar.child(
+                                            div()
+                                                .id((
+                                                    ElementId::from("copy-cell-output"),
+                                                    SharedString::from(id.clone()),
+                                                ))
+                                                .size(px(18.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_color(colors.muted)
+                                                .hover(|s| {
+                                                    s.bg(colors.ink(0.09))
+                                                        .text_color(colors.foreground)
+                                                })
+                                                .tooltip(|w, cx| {
+                                                    Tooltip::new("Copy output").build(w, cx)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(text) =
+                                                        this.copy_cell_output_text(&copy_range)
+                                                    {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(text),
+                                                        );
+                                                    }
+                                                }))
+                                                .child(Icon::new(IconName::Copy).size(px(11.))),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id((
+                                                ElementId::from("toggle-output-collapse"),
+                                                SharedString::from(id.clone()),
+                                            ))
+                                            .size(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_color(colors.muted)
+                                            .hover(|s| {
+                                                s.bg(colors.ink(0.09)).text_color(colors.foreground)
+                                            })
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Collapse output").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_output_collapsed(&output_toggle_id, cx);
+                                            }))
+                                            .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                    )
+                                    .when(!id.is_empty(), |bar| {
+                                        bar.child(
+                                            div()
+                                                .id((
+                                                    ElementId::from("clear-cell-output"),
+                                                    SharedString::from(id.clone()),
+                                                ))
+                                                .size(px(18.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .text_color(colors.muted)
+                                                .hover(|s| {
+                                                    s.bg(colors.danger.opacity(0.14))
+                                                        .text_color(colors.danger)
+                                                })
+                                                .tooltip(|w, cx| {
+                                                    Tooltip::new("Clear output").build(w, cx)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.clear_outputs(
+                                                            Some(output_clear_id.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(Icon::new(IconName::Close).size(px(11.))),
+                                        )
+                                    }),
                             )
                             .children(run_summary)
                             .children(output)
+                            .children(stdin_bar)
                             .when(has_activity, |well| well.child(activity)),
                     )
                 }
@@ -2013,6 +3321,21 @@ impl Notebook {
                                 .tooltip("Add Markdown Cell")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_cell_with_kind(None, CellKind::Markdown, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("add-sql-cell")
+                                .small()
+                                .ghost()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .border_1()
+                                .border_color(colors.hairline())
+                                .icon(IconName::Plus)
+                                .label("SQL")
+                                .tooltip("Add SQL Cell")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_cell_with_kind(None, CellKind::Sql, window, cx);
                                 })),
                         ),
                 )
@@ -2283,7 +3606,7 @@ impl Notebook {
         &mut self,
         id: &str,
         colors: Colors,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let closer = (self.shell.tab == PaneTab::Activity).then(|| {
@@ -2351,11 +3674,15 @@ impl Notebook {
                     .child(output_text(source, colors, cx)),
             )
             .when(outputs.count != 0, |detail| {
+                let view = self.output(&outputs, window, cx);
                 detail.child(output_list(
+                    self,
                     &outputs,
-                    self.output(&outputs, window, cx),
+                    view,
                     Pane::Activity,
+                    None,
                     colors,
+                    window,
                     cx,
                 ))
             })
@@ -2543,6 +3870,15 @@ impl Notebook {
                                     w4.update(cx, |this, cx| this.restart_kernel(None, window, cx));
                             }),
                     )
+                    .item({
+                        let w_rra = weak.clone();
+                        PopupMenuItem::new("Restart & Run All")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ = w_rra
+                                    .update(cx, |this, cx| this.restart_and_run_all(window, cx));
+                            })
+                    })
                     .item(
                         PopupMenuItem::new("Clear Outputs")
                             .disabled(!connected)
@@ -2958,10 +4294,12 @@ impl Render for Notebook {
             let run_count = self.activity_rows.len();
             let tabs = [
                 (PaneTab::Activity, "Activity"),
+                (PaneTab::Vars, "Vars"),
+                (PaneTab::Data, "Data"),
                 (PaneTab::Threads, "Threads"),
             ];
             let segmented = tabs.into_iter().fold(
-                row().gap(px(2.)).p(px(2.)).bg(colors.ink(0.05)),
+                row().gap(px(1.)).p(px(2.)).bg(colors.ink(0.05)),
                 |bar, (tab, name)| {
                     let active_tab = self.shell.tab == tab;
                     let show_count = tab == PaneTab::Activity && run_count > 0;
@@ -2970,17 +4308,17 @@ impl Render for Notebook {
                             .small()
                             .ghost()
                             .h(px(22.))
-                            .px_2()
+                            .px(px(6.))
                             .when(active_tab, |b| b.bg(colors.plate_fill(true)))
                             .selected(active_tab)
                             .toggled(active_tab)
                             .accessibility_label(name)
                             .child(
                                 row()
-                                    .gap(px(4.))
+                                    .gap(px(3.))
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(11.))
                                             .font_weight(if active_tab {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -2996,7 +4334,7 @@ impl Render for Notebook {
                                     .when(show_count, |r| {
                                         r.child(
                                             div()
-                                                .px(px(4.))
+                                                .px(px(3.))
                                                 .bg(colors.ink(0.08))
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_size(px(10.))
@@ -3005,8 +4343,11 @@ impl Render for Notebook {
                                         )
                                     }),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.shell.tab = tab;
+                                if tab == PaneTab::Vars {
+                                    this.maybe_refresh_variables(window, cx);
+                                }
                                 cx.notify();
                             })),
                     )
@@ -3035,6 +4376,8 @@ impl Render for Notebook {
                 );
             let content = match self.shell.tab {
                 PaneTab::Activity => self.render_activity(colors, window, cx).into_any_element(),
+                PaneTab::Vars => self.render_variables_panel(colors, window, cx),
+                PaneTab::Data => self.render_schema_panel(colors, window, cx),
                 PaneTab::Threads => self.render_agent_detail(window, cx),
             };
             let right_resizing = self.shell.resizing == Some(SidebarResize::Right);
@@ -3130,6 +4473,10 @@ impl Render for Notebook {
             )
             .track_focus(&self.focus)
             .capture_action(cx.listener(Self::source_enter))
+            .capture_action(cx.listener(Self::source_move_up))
+            .capture_action(cx.listener(Self::source_move_down))
+            .capture_action(cx.listener(Self::source_tab))
+            .capture_action(cx.listener(Self::source_escape))
             .capture_key_down(cx.listener(Self::keyboard))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_palette(PaletteMode::Commands, window, cx)
@@ -3182,6 +4529,9 @@ impl Render for Notebook {
             }))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| {
                 this.restart_kernel(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RestartAndRunAll, window, cx| {
+                this.restart_and_run_all(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ClearAllOutputs, window, cx| {
                 this.clear_outputs(None, window, cx)
@@ -3305,6 +4655,17 @@ impl Render for Notebook {
             EditingMode::Vim => "Vim",
             EditingMode::Standard => "Standard",
         };
+        let py_version = self
+            .state
+            .as_ref()
+            .and_then(|state| state.python_version.clone())
+            .map(|ver| format!("Py {ver}"));
+        let rss_label = self
+            .state
+            .as_ref()
+            .and_then(|state| state.kernel_rss_bytes)
+            .map(|bytes| format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0)));
+        let status_mono = cx.theme().mono_font_family.clone();
         let status_bar = row()
             .h(px(26.))
             .px_3()
@@ -3322,6 +4683,24 @@ impl Render for Notebook {
                                 .text_size(px(11.))
                                 .text_color(colors.muted)
                                 .child(cell_label),
+                        )
+                    })
+                    .when_some(py_version, |left, ver| {
+                        left.child(
+                            div()
+                                .font_family(status_mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.muted)
+                                .child(ver),
+                        )
+                    })
+                    .when_some(rss_label, |left, rss| {
+                        left.child(
+                            div()
+                                .font_family(status_mono.clone())
+                                .text_size(px(10.))
+                                .text_color(colors.muted)
+                                .child(rss),
                         )
                     })
                     .when_some(
@@ -3369,12 +4748,16 @@ impl Render for Notebook {
                     )
                     .child(
                         div()
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_family(status_mono)
                             .text_size(px(10.))
                             .text_color(colors.ink(0.38))
                             .child("⇧↩  ⌘K  ⌘⇧P"),
                     ),
             );
+        let lightbox = self
+            .plot_lightbox
+            .clone()
+            .map(|plot| render_plot_lightbox(plot, colors, cx));
         root = root
             .child(status_bar)
             .when(self.shell.resizing.is_some(), |root| {
@@ -3396,9 +4779,150 @@ impl Render for Notebook {
                         ),
                 )
             })
+            .children(lightbox)
             .children(palette);
         root
     }
+}
+
+fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) -> AnyElement {
+    let mono = cx.theme().mono_font_family.clone();
+    let copy_bytes = plot.png_bytes.clone();
+    let save_bytes = plot.png_bytes.clone();
+    div()
+        .id("plot-lightbox-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui_kit::black().opacity(0.72))
+        .p_6()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.plot_lightbox = None;
+                cx.notify();
+            }),
+        )
+        .child(
+            div()
+                .id("plot-lightbox-modal")
+                .w_full()
+                .h_full()
+                .max_w(px(1080.))
+                .max_h(px(780.))
+                .flex()
+                .flex_col()
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.overlay)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    row()
+                        .h(px(34.))
+                        .px_3()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.frame)
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .child(format!("{}×{} PNG", plot.width, plot.height)),
+                        )
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("lightbox-copy-png")
+                                        .h(px(22.))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(colors.foreground)
+                                        .hover(|s| s.bg(colors.ink(0.08)))
+                                        .on_click(move |_, _, cx| {
+                                            let image = Image::from_bytes(
+                                                ImageFormat::Png,
+                                                (*copy_bytes).clone(),
+                                            );
+                                            cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                                        })
+                                        .child(Icon::new(IconName::Copy).size(px(11.)))
+                                        .child("Copy PNG"),
+                                )
+                                .child(
+                                    div()
+                                        .id("lightbox-save-png")
+                                        .h(px(22.))
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .cursor_pointer()
+                                        .font_family(mono)
+                                        .text_xs()
+                                        .text_color(colors.foreground)
+                                        .hover(|s| s.bg(colors.ink(0.08)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.save_bytes_dialog(
+                                                "plot.png".into(),
+                                                (*save_bytes).clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Save PNG…"),
+                                )
+                                .child(
+                                    div()
+                                        .id("lightbox-close")
+                                        .size(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .cursor_pointer()
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.10)).text_color(colors.foreground)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.plot_lightbox = None;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Close).xsmall()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .p_4()
+                        .bg(gpui_kit::rgb(0xffffff))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(img(plot.image).size_full().object_fit(ObjectFit::Contain)),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -3412,8 +4936,12 @@ mod tests {
 
     impl Render for TableHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let preview = &self.0.read(cx).delegate().0;
-            preview_table(&self.0, preview.caption(), preview.rows.len())
+            let delegate = self.0.read(cx).delegate();
+            preview_table(
+                &self.0,
+                delegate.preview.caption(),
+                delegate.visible_rows.len(),
+            )
         }
     }
 
@@ -3474,5 +5002,142 @@ mod tests {
             "Python · python3"
         );
         assert_eq!(interpreter_label(std::path::Path::new("")), "Python");
+    }
+
+    #[gpui_kit::test]
+    fn sql_cell_header_renders_badge_connection_and_into_chip_edit(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(1100.), px(640.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, "SELECT * FROM users LIMIT 10");
+                snap.cells[0].kind = CellKind::Sql;
+                snap.cells[0].sql_connection = Some("warehouse".into());
+                snap.cells[0].sql_into = Some("users_df".into());
+                snap.python_version = Some("3.12.8".into());
+                snap.kernel_rss_bytes = Some(64 * 1024 * 1024);
+                book.receive(snap, window, cx);
+                book.enter_now("cell", false, false, window, cx);
+                book
+            });
+            Root::new(book, window, cx)
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            book.update(cx, |book, cx| {
+                book.start_edit_sql_into("cell", Some("users_df"), window, cx);
+                assert!(book.sql_into_edit.is_some());
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(*window, "escape");
+        cx.update_window(window.into(), |root, _, cx| {
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert!(book.read(cx).sql_into_edit.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn rich_outputs_stdin_prompt_lightbox_and_json_tree_work(cx: &mut TestAppContext) {
+        use gpui_kit::base::Root;
+        use serde_json::json;
+        use turbobook::protocol::{Output, Run, StdinPrompt};
+
+        cx.update(gpui_kit::init);
+        // Valid 1x1 white PNG
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+        let plot = match PresentedOutput::prepare(Output {
+            data: [("image/png".into(), png_b64.into())].into(),
+            ..Output::default()
+        }) {
+            PresentedOutput::Plot(p) => p,
+            _ => panic!("expected plot"),
+        };
+
+        let mut tree = JsonTreeView::new(Arc::new(json!({
+            "a": 1,
+            "nested": { "deep": { "x": true } }
+        })));
+        assert!(tree.collapsed.contains("$.nested.deep"));
+        tree.toggle("$.nested.deep");
+        assert!(!tree.collapsed.contains("$.nested.deep"));
+
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, "input('name: ')");
+                snap.active = Some("run-stdin".into());
+                snap.stdin_prompt = Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Password: ".into(),
+                    password: true,
+                });
+                let owner = OutputOwner::Run {
+                    id: "run-stdin".into(),
+                };
+                book.receive(snap, window, cx);
+                book.runs.insert(
+                    "run-stdin".into(),
+                    RunView {
+                        run: Run {
+                            id: "run-stdin".into(),
+                            cell: Some("cell".into()),
+                            revision: Some(1),
+                            source: "input('name: ')".into(),
+                            actor: "mac".into(),
+                            started: true,
+                            outcome: None,
+                            outputs: Vec::new(),
+                            duration_ms: None,
+                        },
+                        kind: ActorKind::Mac,
+                        outputs: OutputRange {
+                            owner: owner.clone(),
+                            count: 0,
+                        },
+                    },
+                );
+                book.plot_lightbox = Some(plot.clone());
+                book.lsp.diagnostics.insert(
+                    "cell".into(),
+                    vec![turbobook::lsp::LspDiagnostic {
+                        line: 0,
+                        col: 0,
+                        end_line: 0,
+                        end_col: 5,
+                        severity: LspSeverity::Warning,
+                        code: None,
+                        source: Some("ty".into()),
+                        message: "Unused expression".into(),
+                    }],
+                );
+                book.enter_now("cell", false, false, window, cx);
+                book
+            });
+            Root::new(book, window, cx)
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert!(book.read(cx).stdin_input.is_some());
+            assert!(book.read(cx).plot_lightbox.is_some());
+        })
+        .unwrap();
+        // Pressing Escape dismisses the plot lightbox.
+        cx.simulate_keystrokes(*window, "escape");
+        cx.update_window(window.into(), |root, _, cx| {
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert!(book.read(cx).plot_lightbox.is_none());
+        })
+        .unwrap();
     }
 }

@@ -2,7 +2,7 @@ use crate::{
     CloseNotebook,
     preferences::{
         AdapterConfig, DEFAULT_FONT_SIZE, EditingMode, FontSize, MAX_FONT_SIZE, MIN_FONT_SIZE,
-        Material, Preferences, ThemePreference, WorkspaceOpacity,
+        Material, Preferences, ThemePreference, WorkspaceOpacity, current_lsp_backend,
     },
 };
 use gpui_kit::{
@@ -22,11 +22,14 @@ use gpui_kit::{
 use gpui_kit::{
     InteractiveElement as _, StatefulInteractiveElement as _, prelude::FluentBuilder as _,
 };
+use turbobook::lsp::LspBackend;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PaneTab {
     #[default]
     Activity,
+    Vars,
+    Data,
     Threads,
 }
 
@@ -569,6 +572,19 @@ impl Settings {
         self.notice = prefs.save(cx).err().map(|error| {
             eprintln!("Could not save editing preferences: {error:#}");
             "Could not save the editing preference.".into()
+        });
+        cx.notify();
+    }
+
+    fn set_lsp_backend(&mut self, backend: LspBackend, cx: &mut Context<Self>) {
+        let mut prefs = Preferences::current(cx);
+        if prefs.lsp_backend == backend {
+            return;
+        }
+        prefs.lsp_backend = backend;
+        self.notice = prefs.save(cx).err().map(|error| {
+            eprintln!("Could not save LSP preference: {error:#}");
+            "Could not save the Python LSP setting.".into()
         });
         cx.notify();
     }
@@ -1123,6 +1139,66 @@ impl Settings {
                             ),
                     ),
             )
+            .child(self.lsp_control(colors, cx))
+    }
+
+    fn lsp_control(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let current = current_lsp_backend(cx);
+        let backends = [
+            (LspBackend::Auto, "Auto"),
+            (LspBackend::Ty, "ty"),
+            (LspBackend::BasedPyright, "basedpyright"),
+            (LspBackend::Pyright, "pyright"),
+            (LspBackend::Pylsp, "pylsp"),
+            (LspBackend::Off, "Off"),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_3()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(colors.foreground)
+                            .child("Python LSP"),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(current.as_str()),
+                    ),
+            )
+            .child(backends.into_iter().fold(
+                div().flex().flex_wrap().gap_1().p_1().bg(colors.ink(0.05)),
+                |bar, (backend, title)| {
+                    bar.child(
+                        Button::new(gpui_kit::SharedString::from(format!(
+                            "lsp-{}",
+                            backend.as_str()
+                        )))
+                        .small()
+                        .label(title)
+                        .selected(backend == current)
+                        .toggled(backend == current)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.set_lsp_backend(backend, cx)),
+                        ),
+                    )
+                },
+            ))
     }
 }
 
@@ -1698,5 +1774,43 @@ mod tests {
                 "panel alpha should increase at lower window opacity for legibility"
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn editor_lsp_backend_preference_persists_in_settings(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_settings(cx);
+            cx.windows()[0]
+        });
+        assert_eq!(cx.update(|cx| current_lsp_backend(cx)), LspBackend::Auto);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Editor", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("lsp-ty", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| current_lsp_backend(cx)), LspBackend::Ty);
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("lsp-off", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| current_lsp_backend(cx)), LspBackend::Off);
+
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.lsp_backend, LspBackend::Off);
     }
 }

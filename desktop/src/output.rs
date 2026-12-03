@@ -9,12 +9,23 @@ use serde::Deserialize;
 use turbobook::protocol::Output;
 
 const TABLE_MIME: &str = "application/vnd.turbobook.table+json";
+const WIDGET_MIME: &str = "application/vnd.turbobook.widget+json";
 const PNG_MIME: &str = "image/png";
+const SVG_MIME: &str = "image/svg+xml";
+const MARKDOWN_MIME: &str = "text/markdown";
+const LATEX_MIME: &str = "text/latex";
+const JSON_MIME: &str = "application/json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamChannel {
     Stdout,
     Stderr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SortOrder {
+    Ascending,
+    Descending,
 }
 
 pub(crate) enum PresentedOutput {
@@ -26,10 +37,17 @@ pub(crate) enum PresentedOutput {
     },
     Table(Arc<Preview>),
     Plot(Plot),
+    Svg(SharedString),
+    Markdown(SharedString),
+    Latex(SharedString),
+    Json(Arc<serde_json::Value>),
+    Widget(Arc<crate::widgets::WidgetSpec>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Plot {
     pub image: Arc<RenderImage>,
+    pub png_bytes: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
 }
@@ -59,6 +77,11 @@ pub(crate) struct PreviewColumn {
 
 impl PresentedOutput {
     pub fn prepare(mut output: Output) -> Self {
+        if let Some(widget_json) = output.data.remove(WIDGET_MIME)
+            && let Some(spec) = crate::widgets::WidgetSpec::parse(&widget_json)
+        {
+            return Self::Widget(Arc::new(spec));
+        }
         if let Some(json) = output.data.remove(TABLE_MIME)
             && let Ok(preview) = serde_json::from_str::<RawPreview>(&json)
         {
@@ -68,6 +91,26 @@ impl PresentedOutput {
             && let Some(plot) = prepare_plot(&png)
         {
             return Self::Plot(plot);
+        }
+        if let Some(svg) = output.data.remove(SVG_MIME)
+            && !svg.trim().is_empty()
+        {
+            return Self::Svg(svg.into());
+        }
+        if let Some(json_str) = output.data.remove(JSON_MIME)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str)
+        {
+            return Self::Json(Arc::new(value));
+        }
+        if let Some(latex) = output.data.remove(LATEX_MIME)
+            && !latex.trim().is_empty()
+        {
+            return Self::Latex(latex.into());
+        }
+        if let Some(markdown) = output.data.remove(MARKDOWN_MIME)
+            && !markdown.trim().is_empty()
+        {
+            return Self::Markdown(markdown.into());
         }
         if output.kind == "error" || !output.traceback.is_empty() || output.ename.is_some() {
             let traceback = if !output.traceback.is_empty() {
@@ -106,6 +149,27 @@ impl PresentedOutput {
         match channel {
             Some(channel) => Self::Stream(channel, text.into()),
             None => Self::Text(text.into()),
+        }
+    }
+
+    pub fn copyable_text(&self) -> Option<String> {
+        match self {
+            Self::Stream(_, text)
+            | Self::Text(text)
+            | Self::Svg(text)
+            | Self::Markdown(text)
+            | Self::Latex(text) => Some(strip_ansi(text)),
+            Self::Error { summary, traceback } => {
+                if traceback.trim().is_empty() {
+                    Some(summary.to_string())
+                } else {
+                    Some(strip_ansi(traceback))
+                }
+            }
+            Self::Table(preview) => Some(preview.to_csv()),
+            Self::Json(value) => serde_json::to_string_pretty(value.as_ref()).ok(),
+            Self::Widget(spec) => Some(spec.plain_summary()),
+            Self::Plot(_) => None,
         }
     }
 }
@@ -455,6 +519,96 @@ impl Preview {
             format!("{caption} · {} values shortened", self.truncated_values)
         }
     }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::new();
+        for (i, col) in self.columns.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_csv_field(&mut out, &col.name);
+        }
+        out.push('\n');
+        for row in &self.rows {
+            for (i, cell) in row.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_csv_field(&mut out, cell.as_ref());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn filtered_sorted_rows(
+        &self,
+        filter: &str,
+        sort: Option<(usize, SortOrder)>,
+    ) -> Vec<usize> {
+        let needle = filter.trim().to_ascii_lowercase();
+        let mut indices: Vec<usize> = (0..self.rows.len())
+            .filter(|&row_ix| {
+                if needle.is_empty() {
+                    return true;
+                }
+                self.rows[row_ix]
+                    .iter()
+                    .any(|cell| cell.to_ascii_lowercase().contains(&needle))
+            })
+            .collect();
+        if let Some((col_ix, order)) = sort {
+            indices.sort_by(|&a, &b| {
+                let va = self.rows[a]
+                    .get(col_ix)
+                    .map(SharedString::as_ref)
+                    .unwrap_or("");
+                let vb = self.rows[b]
+                    .get(col_ix)
+                    .map(SharedString::as_ref)
+                    .unwrap_or("");
+                let cmp = compare_table_cells(va, vb);
+                match order {
+                    SortOrder::Ascending => cmp,
+                    SortOrder::Descending => cmp.reverse(),
+                }
+            });
+        }
+        indices
+    }
+}
+
+fn push_csv_field(out: &mut String, field: &str) {
+    if field.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+fn compare_table_cells(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_missing = matches!(a, "" | "null" | "None" | "NaN" | "nan");
+    let b_missing = matches!(b, "" | "null" | "None" | "NaN" | "nan");
+    match (a_missing, b_missing) {
+        (true, true) => return std::cmp::Ordering::Equal,
+        (true, false) => return std::cmp::Ordering::Greater,
+        (false, true) => return std::cmp::Ordering::Less,
+        (false, false) => {}
+    }
+    if let (Ok(na), Ok(nb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+        && !na.is_nan()
+        && !nb.is_nan()
+    {
+        return na.total_cmp(&nb);
+    }
+    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
 }
 
 fn prepare_plot(encoded: &str) -> Option<Plot> {
@@ -480,6 +634,7 @@ fn prepare_plot(encoded: &str) -> Option<Plot> {
     }
     Some(Plot {
         image: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        png_bytes: Arc::new(bytes),
         width,
         height,
     })
@@ -559,5 +714,96 @@ mod tests {
         assert_eq!(spans[2].1.color, Some(danger));
         assert_eq!(spans[3].1.color, Some(danger));
         assert_eq!(spans[3].1.font_weight, Some(FontWeight::BOLD));
+    }
+
+    #[test]
+    fn prepares_rich_mime_outputs_svg_markdown_latex_json_and_widget() {
+        let svg_out = Output {
+            data: [(
+                SVG_MIME.into(),
+                "<svg width=\"10\" height=\"10\"></svg>".into(),
+            )]
+            .into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(svg_out), PresentedOutput::Svg(s) if s.contains("<svg"))
+        );
+
+        let md_out = Output {
+            data: [(MARKDOWN_MIME.into(), "# Title\n**bold**".into())].into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(md_out), PresentedOutput::Markdown(m) if m.contains("**bold**"))
+        );
+
+        let latex_out = Output {
+            data: [(LATEX_MIME.into(), r"$$E = mc^2$$".into())].into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(latex_out), PresentedOutput::Latex(l) if l.contains("mc^2"))
+        );
+
+        let json_out = Output {
+            data: [(JSON_MIME.into(), r#"{"answer":42,"tags":["a","b"]}"#.into())].into(),
+            ..Output::default()
+        };
+        let PresentedOutput::Json(val) = PresentedOutput::prepare(json_out) else {
+            panic!("expected JSON output")
+        };
+        assert_eq!(val["answer"], 42);
+        assert_eq!(val["tags"][1], "b");
+
+        let widget_out = Output {
+            data: [(
+                WIDGET_MIME.into(),
+                r#"{"widget_id":"w_1","kind":"checkbox","label":"Active","value":true}"#.into(),
+            )]
+            .into(),
+            ..Output::default()
+        };
+        assert!(matches!(
+            PresentedOutput::prepare(widget_out),
+            PresentedOutput::Widget(_)
+        ));
+    }
+
+    #[test]
+    fn table_csv_export_and_numeric_sorting_filter_work() {
+        let preview = Preview {
+            total_rows: 3,
+            total_columns: 2,
+            columns: vec![
+                PreviewColumn {
+                    name: "city".into(),
+                    dtype: "str".into(),
+                },
+                PreviewColumn {
+                    name: "score".into(),
+                    dtype: "int64".into(),
+                },
+            ],
+            rows: vec![
+                vec!["Austin, TX".into(), "100".into()],
+                vec!["Boston \"MA\"".into(), "9".into()],
+                vec!["Chicago".into(), "25".into()],
+            ],
+            truncated_values: 0,
+        };
+        assert_eq!(
+            preview.to_csv(),
+            "city,score\n\"Austin, TX\",100\n\"Boston \"\"MA\"\"\",9\nChicago,25\n"
+        );
+        assert_eq!(
+            preview.filtered_sorted_rows("", Some((1, SortOrder::Ascending))),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            preview.filtered_sorted_rows("", Some((1, SortOrder::Descending))),
+            vec![0, 2, 1]
+        );
+        assert_eq!(preview.filtered_sorted_rows("bo", None), vec![1]);
     }
 }

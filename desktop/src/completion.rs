@@ -1,0 +1,1255 @@
+use std::{
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash as _, Hasher as _},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, Window,
+    assets::IconName,
+    component::{ActiveTheme as _, Icon, Sizable as _, text::TextView},
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+use turbobook::{
+    lsp::{
+        LspBackend, LspClient, LspCompletion, LspDiagnostic, LspLocation, LspSeverity, discover_lsp,
+    },
+    protocol::{CellKind, CompletionItem, Reply, Request},
+};
+
+use crate::{
+    appearance::Colors, connection::request, notebook::Notebook, preferences::current_lsp_backend,
+};
+
+const MAX_COMPLETIONS: usize = 60;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompletionSource {
+    Runtime,
+    Lsp,
+}
+
+impl CompletionSource {
+    pub(crate) fn badge(self) -> &'static str {
+        match self {
+            Self::Runtime => "rt",
+            Self::Lsp => "lsp",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MergedCompletion {
+    pub label: String,
+    pub kind: String,
+    pub detail: Option<String>,
+    pub documentation: Option<String>,
+    pub insert_text: String,
+    pub source: CompletionSource,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompletionPopoverState {
+    pub cell_id: String,
+    pub anchor_offset: usize,
+    pub cursor_offset: usize,
+    pub prefix: String,
+    pub items: Vec<MergedCompletion>,
+    pub selected: usize,
+    pub loading: bool,
+    pub request_seq: u64,
+}
+
+impl CompletionPopoverState {
+    pub(crate) fn move_selection(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.items.len() as isize;
+        let next = (self.selected as isize + delta).rem_euclid(len);
+        self.selected = next as usize;
+    }
+
+    pub(crate) fn selected_item(&self) -> Option<&MergedCompletion> {
+        self.items.get(self.selected)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HoverPopupState {
+    pub cell_id: String,
+    pub content: String,
+}
+
+#[derive(Default)]
+pub(crate) struct LspManager {
+    client: Option<Arc<Mutex<LspClient>>>,
+    backend: LspBackend,
+    python: Option<PathBuf>,
+    start_attempted: bool,
+    starting: bool,
+    synced_fingerprint: u64,
+    pub diagnostics: HashMap<String, Vec<LspDiagnostic>>,
+    diagnostics_version: u64,
+    sync_task: Option<Task<()>>,
+    pub popover: Option<CompletionPopoverState>,
+    pub hover: Option<HoverPopupState>,
+    pub pending_go: bool,
+    completion_seq: u64,
+}
+
+impl LspManager {
+    pub(crate) fn clear_popups(&mut self) {
+        self.popover = None;
+        self.hover = None;
+        self.pending_go = false;
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.sync_task.take();
+        if let Some(client) = self.client.take()
+            && let Ok(mut guard) = client.lock()
+        {
+            let _ = guard.shutdown();
+        }
+        self.start_attempted = false;
+        self.starting = false;
+        self.synced_fingerprint = 0;
+        self.diagnostics.clear();
+        self.diagnostics_version = 0;
+    }
+}
+
+pub(crate) fn extract_completion_prefix(source: &str, byte_offset: usize) -> (usize, String) {
+    let end = source.floor_char_boundary(byte_offset.min(source.len()));
+    let before = &source[..end];
+    let mut start = end;
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    (start, source[start..end].to_owned())
+}
+
+pub(crate) fn should_tab_trigger_completion(source: &str, byte_offset: usize) -> bool {
+    let end = source.floor_char_boundary(byte_offset.min(source.len()));
+    let before = &source[..end];
+    let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+    let line_before = &before[line_start..];
+    if line_before.trim().is_empty() {
+        return false;
+    }
+    let Some(last) = line_before.chars().last() else {
+        return false;
+    };
+    if last.is_alphanumeric() || matches!(last, '_' | '.' | '[') {
+        return true;
+    }
+    if matches!(last, '\'' | '"') && line_before.contains('[') {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn byte_offset_to_line_col(source: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = source.floor_char_boundary(byte_offset.min(source.len()));
+    let prefix = &source[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count();
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let col = prefix[line_start..].chars().count();
+    (line, col)
+}
+
+pub(crate) fn line_col_to_byte_offset(
+    source: &str,
+    target_line: usize,
+    target_col: usize,
+) -> usize {
+    let mut offset = 0;
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
+        if line_idx == target_line {
+            let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+            let col_bytes = line
+                .char_indices()
+                .nth(target_col)
+                .map_or(line.len(), |(idx, _)| idx);
+            return offset + col_bytes;
+        }
+        offset += raw_line.len();
+    }
+    source.len()
+}
+
+pub(crate) fn merge_and_dedup(
+    runtime: Vec<CompletionItem>,
+    lsp: Vec<LspCompletion>,
+    prefix: &str,
+) -> Vec<MergedCompletion> {
+    let mut by_label: HashMap<String, MergedCompletion> = HashMap::new();
+
+    for item in runtime {
+        if item.label.is_empty() {
+            continue;
+        }
+        let insert_text = item
+            .insert_text
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| item.label.clone());
+        by_label
+            .entry(item.label.clone())
+            .or_insert(MergedCompletion {
+                label: item.label,
+                kind: item.kind,
+                detail: item.detail,
+                documentation: None,
+                insert_text,
+                source: CompletionSource::Runtime,
+            });
+    }
+
+    for item in lsp {
+        if item.label.is_empty() {
+            continue;
+        }
+        let insert_text = item
+            .insert_text
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| item.label.clone());
+        match by_label.get_mut(&item.label) {
+            Some(existing) => {
+                // Runtime wins for source badge, but enrich missing metadata from LSP.
+                if existing.kind.is_empty()
+                    && let Some(kind) = item.kind
+                {
+                    existing.kind = kind;
+                }
+                if existing.detail.is_none() {
+                    existing.detail = item.detail;
+                }
+                if existing.documentation.is_none() {
+                    existing.documentation = item.documentation;
+                }
+            }
+            None => {
+                by_label.insert(
+                    item.label.clone(),
+                    MergedCompletion {
+                        label: item.label,
+                        kind: item.kind.unwrap_or_default(),
+                        detail: item.detail,
+                        documentation: item.documentation,
+                        insert_text,
+                        source: CompletionSource::Lsp,
+                    },
+                );
+            }
+        }
+    }
+
+    let needle_lower = prefix.to_ascii_lowercase();
+    let mut items: Vec<MergedCompletion> = by_label
+        .into_values()
+        .filter(|item| {
+            if needle_lower.is_empty() {
+                return true;
+            }
+            item.label.to_ascii_lowercase().contains(&needle_lower)
+        })
+        .collect();
+
+    items.sort_by(|a, b| {
+        let rank = |item: &MergedCompletion| -> (u8, u8, usize) {
+            let match_tier = if prefix.is_empty() || item.label.starts_with(prefix) {
+                0
+            } else if item.label.to_ascii_lowercase().starts_with(&needle_lower) {
+                1
+            } else {
+                2
+            };
+            let source_tier = match item.source {
+                CompletionSource::Runtime => 0,
+                CompletionSource::Lsp => 1,
+            };
+            (match_tier, source_tier, item.label.len())
+        };
+        rank(a).cmp(&rank(b)).then_with(|| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+        })
+    });
+    items.truncate(MAX_COMPLETIONS);
+    items
+}
+
+pub(crate) fn apply_completion(
+    source: &str,
+    anchor_offset: usize,
+    cursor_offset: usize,
+    item: &MergedCompletion,
+) -> (String, usize) {
+    let start = source.floor_char_boundary(anchor_offset.min(source.len()));
+    let end = source.floor_char_boundary(cursor_offset.min(source.len()).max(start));
+    let mut out = String::with_capacity(source.len() + item.insert_text.len());
+    out.push_str(&source[..start]);
+    out.push_str(&item.insert_text);
+    let new_cursor = out.len();
+    out.push_str(&source[end..]);
+    (out, new_cursor)
+}
+
+pub(crate) fn cell_diagnostic_summary(diags: &[LspDiagnostic]) -> (usize, usize, String) {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    let mut lines = Vec::with_capacity(diags.len().min(8));
+    for diag in diags {
+        match diag.severity {
+            LspSeverity::Error => errors += 1,
+            LspSeverity::Warning => warnings += 1,
+            LspSeverity::Information | LspSeverity::Hint => {}
+        }
+        if lines.len() < 8 {
+            let tag = match diag.severity {
+                LspSeverity::Error => "error",
+                LspSeverity::Warning => "warn",
+                LspSeverity::Information => "info",
+                LspSeverity::Hint => "hint",
+            };
+            lines.push(format!(
+                "L{}:{} [{}] {}",
+                diag.line + 1,
+                diag.col + 1,
+                tag,
+                diag.message
+            ));
+        }
+    }
+    if diags.len() > 8 {
+        lines.push(format!("+{} more", diags.len() - 8));
+    }
+    (errors, warnings, lines.join("\n"))
+}
+
+fn fingerprint_cells(cells: &[(String, String)]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    cells.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl Notebook {
+    pub(crate) fn collect_python_shadow_cells(&self, cx: &App) -> Vec<(String, String)> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        state
+            .cells
+            .iter()
+            .filter(|cell| cell.kind == CellKind::Code)
+            .map(|cell| {
+                let source = self
+                    .fields
+                    .get(&cell.id)
+                    .map(|f| f.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| cell.source.clone());
+                (cell.id.clone(), source)
+            })
+            .collect()
+    }
+
+    fn lsp_root_dir(&self, cx: &App) -> PathBuf {
+        self.bound_project_root(cx)
+            .or_else(|| {
+                self.path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(ToOwned::to_owned)
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub(crate) fn sync_lsp_preferences(&mut self, cx: &App) {
+        let desired = current_lsp_backend(cx);
+        let python = self.state.as_ref().map(|s| s.python.clone());
+        if desired == LspBackend::Off {
+            if self.lsp.client.is_some() || !self.lsp.diagnostics.is_empty() {
+                self.lsp.shutdown();
+            }
+            self.lsp.backend = LspBackend::Off;
+            return;
+        }
+        if self.lsp.backend != desired || (python.is_some() && self.lsp.python != python) {
+            self.lsp.shutdown();
+            self.lsp.backend = desired;
+            self.lsp.python = python;
+        }
+    }
+
+    pub(crate) fn schedule_lsp_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.sync_lsp_preferences(cx);
+        let backend = self.lsp.backend;
+        if backend == LspBackend::Off || !self.connected() {
+            return;
+        }
+        let cells = self.collect_python_shadow_cells(cx);
+        if cells.is_empty() {
+            return;
+        }
+        let fp = fingerprint_cells(&cells);
+        if self.lsp.client.is_some() && self.lsp.synced_fingerprint == fp {
+            return;
+        }
+        if self.lsp.start_attempted && self.lsp.client.is_none() {
+            return;
+        }
+        let root_dir = self.lsp_root_dir(cx);
+        let python = self.lsp.python.clone();
+        let existing_client = self.lsp.client.clone();
+        let prev_diag_ver = self.lsp.diagnostics_version;
+        let timer = cx.background_executor().timer(Duration::from_millis(350));
+        let bg = cx.background_executor().clone();
+        self.lsp.sync_task = Some(cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let result = bg
+                .spawn(async move {
+                    let client = match existing_client {
+                        Some(client) => client,
+                        None => {
+                            let launch = discover_lsp(backend, python.as_deref())?;
+                            let started = LspClient::start(&launch, &root_dir).ok()?;
+                            Arc::new(Mutex::new(started))
+                        }
+                    };
+                    let (diags, next_ver) = {
+                        let mut guard = client.lock().ok()?;
+                        if guard.sync_cells(cells).is_err() {
+                            (None, prev_diag_ver)
+                        } else {
+                            guard.wait_for_diagnostics(
+                                prev_diag_ver.saturating_add(1),
+                                Duration::from_millis(400),
+                            );
+                            (Some(guard.diagnostics()), guard.diagnostics_version())
+                        }
+                    };
+                    Some((client, diags, next_ver))
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.lsp.start_attempted = true;
+                if let Some((client, diags, next_ver)) = result {
+                    this.lsp.client = Some(client);
+                    this.lsp.synced_fingerprint = fp;
+                    if let Some(diags) = diags {
+                        this.lsp.diagnostics_version = next_ver;
+                        if this.lsp.diagnostics != diags {
+                            this.lsp.diagnostics = diags;
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        }));
+    }
+
+    pub(crate) fn dismiss_completion_popover(&mut self, cx: &mut Context<Self>) {
+        if self.lsp.popover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_hover_popup(&mut self, cx: &mut Context<Self>) {
+        if self.lsp.hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trigger_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cell_id = self.active.clone();
+        if self
+            .cell(&cell_id)
+            .is_some_and(|cell| cell.kind != CellKind::Code)
+        {
+            return;
+        }
+        let Some(field) = self.fields.get(&cell_id) else {
+            return;
+        };
+        let (source, cursor_offset) = {
+            let input = field.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        let (anchor_offset, prefix) = extract_completion_prefix(&source, cursor_offset);
+        let (line, col) = byte_offset_to_line_col(&source, cursor_offset);
+
+        self.sync_lsp_preferences(cx);
+        self.lsp.completion_seq = self.lsp.completion_seq.wrapping_add(1);
+        let seq = self.lsp.completion_seq;
+        self.lsp.hover = None;
+        self.lsp.popover = Some(CompletionPopoverState {
+            cell_id: cell_id.clone(),
+            anchor_offset,
+            cursor_offset,
+            prefix: prefix.clone(),
+            items: Vec::new(),
+            selected: 0,
+            loading: true,
+            request_seq: seq,
+        });
+        cx.notify();
+
+        let runtime_client = self.connection_client();
+        let has_published_cell = self.cell(&cell_id).is_some();
+        let backend = self.lsp.backend;
+        let lsp_client = self.lsp.client.clone();
+        let start_attempted = self.lsp.start_attempted;
+        let python = self.lsp.python.clone();
+        let root_dir = self.lsp_root_dir(cx);
+        let shadow_cells = self.collect_python_shadow_cells(cx);
+        let shadow_fp = fingerprint_cells(&shadow_cells);
+        let prev_fp = self.lsp.synced_fingerprint;
+        let cell_id_bg = cell_id.clone();
+        let prefix_bg = prefix.clone();
+
+        let task = cx.background_spawn(async move {
+            let runtime_items = if let Some(client) = runtime_client
+                && has_published_cell
+            {
+                match request(
+                    &client,
+                    Request::Complete {
+                        cell: cell_id_bg.clone(),
+                        line,
+                        col,
+                    },
+                ) {
+                    Ok(Reply::Completions(items)) => items,
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+
+            let mut started_client = None;
+            let lsp_items = if backend != LspBackend::Off && !shadow_cells.is_empty() {
+                let active_lsp = match lsp_client {
+                    Some(c) => Some(c),
+                    None if !start_attempted => discover_lsp(backend, python.as_deref())
+                        .and_then(|launch| LspClient::start(&launch, &root_dir).ok())
+                        .map(|c| {
+                            let arc = Arc::new(Mutex::new(c));
+                            started_client = Some(Arc::clone(&arc));
+                            arc
+                        }),
+                    None => None,
+                };
+                if let Some(client) = active_lsp {
+                    if let Ok(mut guard) = client.lock() {
+                        if prev_fp != shadow_fp || started_client.is_some() {
+                            let _ = guard.sync_cells(shadow_cells);
+                        }
+                        guard.complete(&cell_id_bg, line, col).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+            let merged = merge_and_dedup(runtime_items, lsp_items, &prefix_bg);
+            (merged, started_client, shadow_fp)
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let (merged, started_client, fp) = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if let Some(client) = started_client {
+                    this.lsp.client = Some(client);
+                    this.lsp.start_attempted = true;
+                    this.lsp.synced_fingerprint = fp;
+                }
+                let Some(popover) = this.lsp.popover.as_mut() else {
+                    return;
+                };
+                if popover.request_seq != seq {
+                    return;
+                }
+                popover.loading = false;
+                if merged.is_empty() {
+                    this.lsp.popover = None;
+                } else {
+                    popover.items = merged;
+                    popover.selected = 0;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn accept_completion(
+        &mut self,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(popover) = self.lsp.popover.take() else {
+            return;
+        };
+        let item = match index {
+            Some(ix) => popover.items.get(ix),
+            None => popover.selected_item(),
+        };
+        let Some(item) = item else {
+            cx.notify();
+            return;
+        };
+        let cell_id = popover.cell_id.clone();
+        let Some(field) = self.fields.get_mut(&cell_id) else {
+            cx.notify();
+            return;
+        };
+        let current_source = field.input.read(cx).value().to_string();
+        let current_cursor = field.input.read(cx).cursor();
+        let (updated, new_cursor) = apply_completion(
+            &current_source,
+            popover.anchor_offset,
+            current_cursor.max(popover.cursor_offset),
+            item,
+        );
+        field.input.update(cx, |input, cx| {
+            input.replace_all(updated.clone(), window, cx);
+            input.set_selected_range(new_cursor..new_cursor, cx);
+        });
+        let insert = field.editor.mode() == turbobook::editor::Mode::Insert
+            || self.editing_mode == crate::preferences::EditingMode::Standard;
+        field.editor.sync(&updated, new_cursor, insert);
+        self.remeasure(&cell_id);
+        self.note_draft_public(window, cx);
+        self.schedule_lsp_sync(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_lsp_hover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_lsp_preferences(cx);
+        let backend = self.lsp.backend;
+        if backend == LspBackend::Off {
+            self.message = Some("Python LSP is turned off in Settings → Editor.".into());
+            cx.notify();
+            return;
+        }
+        let cell_id = self.active.clone();
+        let Some(field) = self.fields.get(&cell_id) else {
+            return;
+        };
+        let (source, cursor_offset) = {
+            let input = field.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        let (line, col) = byte_offset_to_line_col(&source, cursor_offset);
+        let shadow_cells = self.collect_python_shadow_cells(cx);
+        let shadow_fp = fingerprint_cells(&shadow_cells);
+        let prev_fp = self.lsp.synced_fingerprint;
+        let lsp_client = self.lsp.client.clone();
+        let python = self.lsp.python.clone();
+        let root_dir = self.lsp_root_dir(cx);
+        let cell_id_bg = cell_id.clone();
+
+        let task = cx.background_spawn(async move {
+            let mut started_client = None;
+            let client = match lsp_client {
+                Some(c) => c,
+                None => {
+                    let launch = discover_lsp(backend, python.as_deref())?;
+                    let started = LspClient::start(&launch, &root_dir).ok()?;
+                    let arc = Arc::new(Mutex::new(started));
+                    started_client = Some(Arc::clone(&arc));
+                    arc
+                }
+            };
+            let hover = {
+                let mut guard = client.lock().ok()?;
+                if prev_fp != shadow_fp || started_client.is_some() {
+                    let _ = guard.sync_cells(shadow_cells);
+                }
+                guard.hover(&cell_id_bg, line, col).ok().flatten()
+            };
+            Some((hover, started_client, shadow_fp))
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.lsp.start_attempted = true;
+                if let Some((hover, started_client, fp)) = result {
+                    if let Some(client) = started_client {
+                        this.lsp.client = Some(client);
+                        this.lsp.synced_fingerprint = fp;
+                    }
+                    this.lsp.hover = hover
+                        .filter(|content| !content.trim().is_empty())
+                        .map(|content| HoverPopupState { cell_id, content });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_lsp_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_lsp_preferences(cx);
+        let backend = self.lsp.backend;
+        if backend == LspBackend::Off {
+            return;
+        }
+        let cell_id = self.active.clone();
+        let Some(field) = self.fields.get(&cell_id) else {
+            return;
+        };
+        let (source, cursor_offset) = {
+            let input = field.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        };
+        let (line, col) = byte_offset_to_line_col(&source, cursor_offset);
+        let shadow_cells = self.collect_python_shadow_cells(cx);
+        let shadow_fp = fingerprint_cells(&shadow_cells);
+        let prev_fp = self.lsp.synced_fingerprint;
+        let lsp_client = self.lsp.client.clone();
+        let python = self.lsp.python.clone();
+        let root_dir = self.lsp_root_dir(cx);
+        let cell_id_bg = cell_id.clone();
+
+        let task = cx.background_spawn(async move {
+            let mut started_client = None;
+            let client = match lsp_client {
+                Some(c) => c,
+                None => {
+                    let launch = discover_lsp(backend, python.as_deref())?;
+                    let started = LspClient::start(&launch, &root_dir).ok()?;
+                    let arc = Arc::new(Mutex::new(started));
+                    started_client = Some(Arc::clone(&arc));
+                    arc
+                }
+            };
+            let location = {
+                let mut guard = client.lock().ok()?;
+                if prev_fp != shadow_fp || started_client.is_some() {
+                    let _ = guard.sync_cells(shadow_cells);
+                }
+                guard.definition(&cell_id_bg, line, col).ok().flatten()
+            };
+            Some((location, started_client, shadow_fp))
+        });
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.lsp.start_attempted = true;
+                let Some((location, started_client, fp)) = result else {
+                    return;
+                };
+                if let Some(client) = started_client {
+                    this.lsp.client = Some(client);
+                    this.lsp.synced_fingerprint = fp;
+                }
+                match location {
+                    Some(LspLocation::Cell {
+                        cell_id: target_cell,
+                        line,
+                        col,
+                    }) => {
+                        this.jump_to_cell_position(&target_cell, line, col, window, cx);
+                    }
+                    Some(LspLocation::External { path, line, col }) => {
+                        let _ = std::process::Command::new("open").arg(&path).spawn();
+                        this.message = Some(format!(
+                            "Definition: {}:{}:{}",
+                            path.display(),
+                            line + 1,
+                            col + 1
+                        ));
+                        cx.notify();
+                    }
+                    None => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn jump_to_cell_position(
+        &mut self,
+        cell_id: &str,
+        line: usize,
+        col: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cell(cell_id).is_none() {
+            return;
+        }
+        self.enter_now(cell_id, false, true, window, cx);
+        if let Some(field) = self.fields.get_mut(cell_id) {
+            let source = field.input.read(cx).value().to_string();
+            let offset = line_col_to_byte_offset(&source, line, col);
+            field.input.update(cx, |input, cx| {
+                input.set_selected_range(offset..offset, cx);
+            });
+            let insert = field.editor.mode() == turbobook::editor::Mode::Insert;
+            field.editor.position(offset, insert);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_completion_popover(
+        &self,
+        cell_id: &str,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let popover = self.lsp.popover.as_ref().filter(|p| p.cell_id == cell_id)?;
+        let mono = cx.theme().mono_font_family.clone();
+        let mut list = div()
+            .id("completion-popover-list")
+            .max_h(px(210.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col();
+
+        if popover.loading && popover.items.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .child("Completing…"),
+            );
+        } else {
+            for (ix, item) in popover.items.iter().enumerate() {
+                let selected = ix == popover.selected;
+                let badge = item.source.badge();
+                let badge_color = match item.source {
+                    CompletionSource::Runtime => colors.success,
+                    CompletionSource::Lsp => colors.accent,
+                };
+                list = list.child(
+                    div()
+                        .id(("completion-item", ix))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .h(px(24.))
+                        .px_2()
+                        .cursor_pointer()
+                        .when(selected, |el| el.bg(colors.accent.opacity(0.18)))
+                        .when(!selected, |el| el.hover(|s| s.bg(colors.ink(0.06))))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.accept_completion(Some(ix), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_size(px(12.))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(colors.foreground)
+                                        .truncate()
+                                        .child(item.label.clone()),
+                                )
+                                .when_some(item.detail.clone(), |el, detail| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.))
+                                            .text_color(colors.muted)
+                                            .truncate()
+                                            .child(detail),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .when(!item.kind.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.))
+                                            .text_color(colors.muted)
+                                            .child(item.kind.clone()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .bg(badge_color.opacity(0.14))
+                                        .font_family(mono.clone())
+                                        .text_size(px(9.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_color)
+                                        .child(badge),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let count_text = if popover.prefix.is_empty() {
+            format!("{} items", popover.items.len())
+        } else {
+            format!("{} items · {}", popover.items.len(), popover.prefix)
+        };
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(20.))
+            .px_2()
+            .border_t_1()
+            .border_color(colors.hairline())
+            .bg(colors.ink(0.03))
+            .font_family(mono)
+            .text_size(px(10.))
+            .text_color(colors.muted)
+            .child(count_text)
+            .child("↑↓  ↩  Esc");
+
+        Some(
+            div()
+                .id("completion-popover")
+                .w(px(360.))
+                .max_w_full()
+                .mt(px(2.))
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.overlay)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .child(list)
+                .child(footer)
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn render_hover_popup(
+        &self,
+        cell_id: &str,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let hover = self.lsp.hover.as_ref().filter(|h| h.cell_id == cell_id)?;
+        let mono = cx.theme().mono_font_family.clone();
+        Some(
+            div()
+                .id("lsp-hover-popup")
+                .w_full()
+                .max_w(px(560.))
+                .mt(px(4.))
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.overlay)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(24.))
+                        .px_2()
+                        .border_b_1()
+                        .border_color(colors.hairline())
+                        .bg(colors.ink(0.03))
+                        .child(
+                            div()
+                                .font_family(mono)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.accent)
+                                .child("HOVER"),
+                        )
+                        .child(
+                            div()
+                                .id("close-hover-popup")
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_color(colors.muted)
+                                .hover(|s| s.bg(colors.ink(0.08)).text_color(colors.foreground))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_hover_popup(cx);
+                                }))
+                                .child(Icon::new(IconName::Close).xsmall()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("lsp-hover-body")
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .px_3()
+                        .py_2()
+                        .child(TextView::markdown(
+                            (
+                                ElementId::from("lsp-hover-md"),
+                                SharedString::from(cell_id.to_owned()),
+                            ),
+                            hover.content.clone(),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merges_and_deduplicates_runtime_and_lsp_completions_with_runtime_priority() {
+        let runtime = vec![
+            CompletionItem {
+                label: "revenue".into(),
+                kind: "column".into(),
+                detail: Some("float64".into()),
+                insert_text: None,
+                source: "runtime".into(),
+            },
+            CompletionItem {
+                label: "reset_index".into(),
+                kind: "".into(),
+                detail: None,
+                insert_text: None,
+                source: "runtime".into(),
+            },
+        ];
+        let lsp = vec![
+            LspCompletion {
+                label: "reset_index".into(),
+                kind: Some("method".into()),
+                detail: Some("(drop: bool = False) -> DataFrame".into()),
+                documentation: Some("Reset index".into()),
+                insert_text: None,
+                sort_text: None,
+            },
+            LspCompletion {
+                label: "rename".into(),
+                kind: Some("method".into()),
+                detail: Some("Rename axes".into()),
+                documentation: None,
+                insert_text: None,
+                sort_text: None,
+            },
+            LspCompletion {
+                label: "other".into(),
+                kind: Some("variable".into()),
+                detail: None,
+                documentation: None,
+                insert_text: None,
+                sort_text: None,
+            },
+        ];
+
+        let merged = merge_and_dedup(runtime, lsp, "re");
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].label, "revenue");
+        assert_eq!(merged[0].source, CompletionSource::Runtime);
+        assert_eq!(merged[0].source.badge(), "rt");
+
+        assert_eq!(merged[1].label, "reset_index");
+        assert_eq!(merged[1].source, CompletionSource::Runtime);
+        // Enriched from LSP when runtime omitted kind/detail/doc
+        assert_eq!(merged[1].kind, "method");
+        assert_eq!(
+            merged[1].detail.as_deref(),
+            Some("(drop: bool = False) -> DataFrame")
+        );
+
+        assert_eq!(merged[2].label, "rename");
+        assert_eq!(merged[2].source, CompletionSource::Lsp);
+        assert_eq!(merged[2].source.badge(), "lsp");
+    }
+
+    #[test]
+    fn completion_prefix_tab_trigger_navigation_and_application_work() {
+        assert_eq!(extract_completion_prefix("df.rev", 6), (3, "rev".into()));
+        assert_eq!(extract_completion_prefix("df['rev", 7), (4, "rev".into()));
+        assert_eq!(extract_completion_prefix("df.", 3), (3, "".into()));
+
+        assert!(!should_tab_trigger_completion("    ", 4));
+        assert!(!should_tab_trigger_completion("x = 1\n  ", 8));
+        assert!(should_tab_trigger_completion("df.", 3));
+        assert!(should_tab_trigger_completion("df.rev", 6));
+        assert!(should_tab_trigger_completion("df['", 4));
+
+        assert_eq!(byte_offset_to_line_col("abc\ndefg", 6), (1, 2));
+        assert_eq!(line_col_to_byte_offset("abc\ndefg", 1, 2), 6);
+
+        let mut popover = CompletionPopoverState {
+            cell_id: "c1".into(),
+            anchor_offset: 3,
+            cursor_offset: 6,
+            prefix: "rev".into(),
+            items: vec![
+                MergedCompletion {
+                    label: "revenue".into(),
+                    kind: "column".into(),
+                    detail: None,
+                    documentation: None,
+                    insert_text: "revenue".into(),
+                    source: CompletionSource::Runtime,
+                },
+                MergedCompletion {
+                    label: "reverse".into(),
+                    kind: "method".into(),
+                    detail: None,
+                    documentation: None,
+                    insert_text: "reverse".into(),
+                    source: CompletionSource::Lsp,
+                },
+            ],
+            selected: 0,
+            loading: false,
+            request_seq: 1,
+        };
+        popover.move_selection(1);
+        assert_eq!(popover.selected, 1);
+        popover.move_selection(1);
+        assert_eq!(popover.selected, 0);
+        popover.move_selection(-1);
+        assert_eq!(popover.selected, 1);
+
+        let (applied, cursor) =
+            apply_completion("df.rev + 1", 3, 6, popover.selected_item().unwrap());
+        assert_eq!(applied, "df.reverse + 1");
+        assert_eq!(cursor, 10);
+    }
+
+    #[test]
+    fn summarizes_lsp_diagnostics_counts_and_tooltip() {
+        let diags = vec![
+            LspDiagnostic {
+                line: 0,
+                col: 4,
+                end_line: 0,
+                end_col: 7,
+                severity: LspSeverity::Error,
+                code: None,
+                source: Some("ty".into()),
+                message: "Undefined name `foo`".into(),
+            },
+            LspDiagnostic {
+                line: 2,
+                col: 0,
+                end_line: 2,
+                end_col: 5,
+                severity: LspSeverity::Warning,
+                code: None,
+                source: Some("ty".into()),
+                message: "Unused import".into(),
+            },
+        ];
+        let (errors, warnings, tip) = cell_diagnostic_summary(&diags);
+        assert_eq!((errors, warnings), (1, 1));
+        assert!(tip.contains("L1:5 [error] Undefined name `foo`"));
+        assert!(tip.contains("L3:1 [warn] Unused import"));
+    }
+
+    #[gpui_kit::test]
+    fn completion_popover_renders_navigates_and_accepts_into_editor(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{base::Root, size};
+
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(960.), px(620.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                book.receive(crate::notebook::tests::state(1, "df.re"), window, cx);
+                book.enter_now("cell", true, false, window, cx);
+                let input = book.fields["cell"].input.clone();
+                input.update(cx, |ed, cx| ed.set_selected_range(5..5, cx));
+                book.lsp.popover = Some(CompletionPopoverState {
+                    cell_id: "cell".into(),
+                    anchor_offset: 3,
+                    cursor_offset: 5,
+                    prefix: "re".into(),
+                    items: vec![
+                        MergedCompletion {
+                            label: "revenue".into(),
+                            kind: "column".into(),
+                            detail: Some("float64".into()),
+                            documentation: None,
+                            insert_text: "revenue".into(),
+                            source: CompletionSource::Runtime,
+                        },
+                        MergedCompletion {
+                            label: "reset_index".into(),
+                            kind: "method".into(),
+                            detail: Some("() -> DataFrame".into()),
+                            documentation: None,
+                            insert_text: "reset_index".into(),
+                            source: CompletionSource::Lsp,
+                        },
+                    ],
+                    selected: 0,
+                    loading: false,
+                    request_seq: 1,
+                });
+                book
+            });
+            Root::new(book, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+
+        cx.simulate_keystrokes(*window, "down enter");
+        cx.update_window(window.into(), |root, _, cx| {
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            let book = book.read(cx);
+            assert!(book.lsp.popover.is_none());
+            assert_eq!(book.fields["cell"].input.read(cx).value(), "df.reset_index");
+        })
+        .unwrap();
+    }
+}

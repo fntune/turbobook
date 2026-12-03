@@ -2,6 +2,7 @@ mod agent_runtime;
 mod agent_ui;
 mod appearance;
 mod command_palette;
+mod completion;
 mod connection;
 mod find_bar;
 mod notebook;
@@ -9,8 +10,11 @@ mod output;
 mod preferences;
 #[cfg(target_os = "macos")]
 mod presentation;
+mod schema_panel;
 mod transcript;
+mod variables_panel;
 mod view;
+mod widgets;
 mod workspace;
 mod workspace_state;
 
@@ -61,6 +65,7 @@ actions!(
         ShowSessionDetails,
         RunAllCells,
         RestartKernel,
+        RestartAndRunAll,
         ClearAllOutputs,
         SwitchInterpreter,
         ZoomIn,
@@ -600,6 +605,7 @@ fn menu(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab(7), None),
         KeyBinding::new("cmd-9", SelectTab(8), None),
         KeyBinding::new("cmd-alt-r", RunAllCells, None),
+        KeyBinding::new("cmd-shift-alt-r", RestartAndRunAll, None),
         KeyBinding::new("cmd-=", ZoomIn, None),
         KeyBinding::new("cmd-+", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),
@@ -743,6 +749,9 @@ fn menu(cx: &mut App) {
     });
     cx.on_action(|_: &RestartKernel, cx| {
         with_active_notebook(cx, |book, window, cx| book.restart_kernel(None, window, cx));
+    });
+    cx.on_action(|_: &RestartAndRunAll, cx| {
+        with_active_notebook(cx, |book, window, cx| book.restart_and_run_all(window, cx));
     });
     cx.on_action(|_: &ClearAllOutputs, cx| {
         with_active_notebook(cx, |book, window, cx| book.clear_outputs(None, window, cx));
@@ -888,6 +897,7 @@ fn install_menus(cx: &mut App) {
         Menu::new("Kernel").items([
             MenuItem::action("Run All Cells", RunAllCells),
             MenuItem::action("Restart Kernel", RestartKernel),
+            MenuItem::action("Restart & Run All", RestartAndRunAll),
             MenuItem::action("Clear All Outputs", ClearAllOutputs),
             MenuItem::separator(),
             MenuItem::action("Switch Interpreter…", SwitchInterpreter),

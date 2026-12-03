@@ -8,6 +8,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{App, Global, Pixels, px};
 use serde::{Deserialize, Serialize};
+use turbobook::lsp::LspBackend;
 
 pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
 pub(crate) const MIN_FONT_SIZE: u8 = 11;
@@ -168,9 +169,16 @@ pub(crate) struct Preferences {
     pub font_size: Option<FontSize>,
     #[serde(default)]
     pub editing_mode: EditingMode,
+    #[serde(default)]
+    pub lsp_backend: LspBackend,
     pub adapter: Option<AdapterConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_folders: Vec<PathBuf>,
+}
+
+pub(crate) fn current_lsp_backend(cx: &App) -> LspBackend {
+    cx.try_global::<Preferences>()
+        .map_or(LspBackend::Auto, |prefs| prefs.lsp_backend)
 }
 
 impl Global for Preferences {}
