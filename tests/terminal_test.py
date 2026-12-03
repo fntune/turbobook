@@ -406,6 +406,119 @@ class TerminalTest(unittest.TestCase):
         self.keys("Enter")
         self.assert_visible("Already at Cell 3")
 
+    def test_cr_progress_normalization_and_clean_save(self) -> None:
+        self.assert_visible("Insert")
+        self.paste(
+            "import sys\n"
+            "for pct in (10, 50, 100):\n"
+            "    sys.stdout.write(f'Progress {pct}%\\r')\n"
+            "sys.stdout.write('\\n')\n"
+            "42"
+        )
+        self.keys("C-j")
+        transcript = self.assert_visible("Progress 100%", history=True)
+        self.assertNotIn("Progress 10%", transcript)
+        self.assertNotIn("Progress 50%", transcript)
+        self.assert_visible("\n42", history=True)
+
+        # :w-clean writes source-only file on disk without clearing live outputs.
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys(":")
+        self.paste("w-clean")
+        self.keys("Enter")
+        self.assert_visible("Saved clean")
+        saved_clean = json.loads(self.notebook.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved_clean["cells"]), 1)
+        self.assertEqual(saved_clean["cells"][0]["outputs"], [])
+        # Live session still retains outputs.
+        live_cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertTrue(live_cells[0]["outputs"])
+
+        self.keys(":", "q", "Enter")
+        self.assert_visible("TERM_RESTORED:0", history=True)
+
+    def test_sql_commands_and_ctrl_g_overview_toggle(self) -> None:
+        import sqlite3
+
+        db_path = self.root / "term.sqlite"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE metrics (id INTEGER PRIMARY KEY, score INTEGER)")
+            conn.execute("INSERT INTO metrics (id, score) VALUES (1, 99)")
+            conn.commit()
+        conns_path = self.root / "connections.toml"
+        conns_path.write_text(
+            f'[term_db]\ntype = "sqlite"\npath = "{db_path}"\n',
+            encoding="utf-8",
+        )
+        # Restart tmux pane with TURBOBOOK_CONNECTIONS_FILE set in the environment.
+        self.environment["TURBOBOOK_CONNECTIONS_FILE"] = str(conns_path)
+        self.tmux("kill-server", check=False)
+        self.cli("session", "stop", "--force", check=False)
+        self.tmux("new-session", "-d", "-x", "84", "-y", "18", "-s", "notebook", self.command)
+
+        self.assert_visible("Insert")
+        self.paste("x = 7\nx")
+        self.keys("C-j")
+        self.assert_visible("\n7", history=True)
+
+        # :connections lists both implicit local and configured term_db.
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys(":")
+        self.paste("connections")
+        self.keys("Enter")
+        hist = self.assert_visible("term_db (sqlite)", history=True)
+        self.assertIn("local (duckdb)", hist)
+
+        # :connect term_db switches default SQL connection and :schema displays tables/columns.
+        self.keys(":")
+        self.paste("connect term_db")
+        self.keys("Enter")
+        self.assert_visible("SQL connection: term_db")
+
+        self.keys(":")
+        self.paste("schema metrics")
+        self.keys("Enter")
+        schema_hist = self.assert_visible("Schema · term_db", history=True)
+        self.assertIn("metrics", schema_hist)
+        self.assertIn("score", schema_hist)
+
+        # /sql switches new cell to SQL and executes against term_db.
+        self.keys("i")
+        self.assert_visible("Insert")
+        self.keys("/", "s", "q", "l", "Enter")
+        self.assert_visible("New SQL cell")
+        self.paste("SELECT score FROM metrics")
+        self.keys("C-j")
+        self.assert_visible("99", history=True)
+        cells = self.cli("cell", "list")["data"]["cells"]
+        self.assertEqual(len(cells), 2)
+        self.assertEqual(cells[1]["type"], "sql")
+        self.assertEqual(cells[1]["sql_connection"], "term_db")
+
+        # Ctrl+G toggles into Full-Overview TUI view showing all cells cleanly.
+        self.keys("C-g")
+        overview = self.assert_visible("Overview")
+        self.assertIn("In [1]", overview)
+        self.assertIn("SQL [2] @term_db", overview)
+
+        # Navigate up in Overview to Cell 1, then toggle back to REPL with Ctrl+G.
+        self.keys("k")
+        self.assert_visible("Cell 1 of 2")
+        self.keys("C-g")
+        repl = self.assert_visible("REPL · Ctrl+G for Overview")
+        self.assertIn("Write Python…", repl)
+        # All cells and state remain intact after round-trip toggle.
+        self.assertEqual(len(self.cli("cell", "list")["data"]["cells"]), 2)
+
+        self.keys("Escape")
+        self.assert_visible("Normal")
+        self.keys(":", "w", "Enter")
+        self.assert_visible("Saved")
+        self.keys(":", "q", "Enter")
+        self.assert_visible("TERM_RESTORED:0", history=True)
+
 
 if __name__ == "__main__":
     unittest.main()

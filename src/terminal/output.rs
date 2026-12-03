@@ -7,9 +7,105 @@ use turbobook::protocol::Output;
 
 use super::visible_text;
 
+/// Incremental line buffer normalizing bare `\r` (`tqdm`-style progress) in place
+/// while preserving CRLF (`\r\n`) even when split across chunk boundaries.
+#[derive(Clone, Debug, Default)]
+pub(super) struct StreamBuffer {
+    partial: String,
+    pending_cr: bool,
+}
+
+impl StreamBuffer {
+    pub(super) fn push(&mut self, mut text: &str) -> Vec<String> {
+        let mut completed = Vec::new();
+        while !text.is_empty() {
+            if self.pending_cr {
+                if let Some(rest) = text.strip_prefix('\n') {
+                    self.pending_cr = false;
+                    completed.push(std::mem::take(&mut self.partial));
+                    text = rest;
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix('\r') {
+                    text = rest;
+                    continue;
+                }
+                self.partial.clear();
+                self.pending_cr = false;
+            }
+            match text.find(['\n', '\r']) {
+                Some(idx) => {
+                    self.partial.push_str(&text[..idx]);
+                    if text.as_bytes()[idx] == b'\n' {
+                        completed.push(std::mem::take(&mut self.partial));
+                    } else {
+                        self.pending_cr = true;
+                    }
+                    text = &text[idx + 1..];
+                }
+                None => {
+                    self.partial.push_str(text);
+                    break;
+                }
+            }
+        }
+        completed
+    }
+
+    pub(super) fn partial(&self) -> &str {
+        &self.partial
+    }
+
+    pub(super) fn finish(&mut self) -> Option<String> {
+        self.pending_cr = false;
+        let tail = std::mem::take(&mut self.partial);
+        (!tail.is_empty()).then_some(tail)
+    }
+}
+
+pub(super) fn normalize_cr_lines(text: &str) -> Vec<String> {
+    let mut buffer = StreamBuffer::default();
+    let mut lines = buffer.push(text);
+    if let Some(tail) = buffer.finish() {
+        lines.push(tail);
+    }
+    lines
+}
+
 #[cfg(test)]
 pub(super) fn styled_lines(text: &str, base: Style, style: &mut Style) -> Vec<Line<'static>> {
     styled_lines_colored(text, base, style, true)
+}
+
+pub(super) fn styled_line_colored(
+    line: &str,
+    base: Style,
+    style: &mut Style,
+    colored: bool,
+) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut rest = line;
+    while let Some((plain, escape)) = rest.split_once('\x1b') {
+        if !plain.is_empty() {
+            spans.push(Span::styled(visible_text(plain), *style));
+        }
+        if let Some(args) = escape.strip_prefix('[') {
+            let end = args
+                .find(|c: char| !c.is_ascii_digit() && c != ';')
+                .unwrap_or(args.len());
+            if end <= 96 && args[end..].starts_with('m') {
+                apply_sgr(&args[..end], base, style, colored);
+                rest = &args[end + 1..];
+                continue;
+            }
+        }
+        spans.push(Span::styled("\\u{1b}", *style));
+        rest = escape;
+    }
+    if !rest.is_empty() {
+        spans.push(Span::styled(visible_text(rest), *style));
+    }
+    Line::from(spans)
 }
 
 pub(super) fn styled_lines_colored(
@@ -18,32 +114,9 @@ pub(super) fn styled_lines_colored(
     style: &mut Style,
     colored: bool,
 ) -> Vec<Line<'static>> {
-    text.split_terminator('\n')
-        .map(|line| {
-            let mut spans = Vec::new();
-            let mut rest = line;
-            while let Some((plain, escape)) = rest.split_once('\x1b') {
-                if !plain.is_empty() {
-                    spans.push(Span::styled(visible_text(plain), *style));
-                }
-                if let Some(args) = escape.strip_prefix('[') {
-                    let end = args
-                        .find(|c: char| !c.is_ascii_digit() && c != ';')
-                        .unwrap_or(args.len());
-                    if end <= 96 && args[end..].starts_with('m') {
-                        apply_sgr(&args[..end], base, style, colored);
-                        rest = &args[end + 1..];
-                        continue;
-                    }
-                }
-                spans.push(Span::styled("\\u{1b}", *style));
-                rest = escape;
-            }
-            if !rest.is_empty() {
-                spans.push(Span::styled(visible_text(rest), *style));
-            }
-            Line::from(spans)
-        })
+    normalize_cr_lines(text)
+        .iter()
+        .map(|line| styled_line_colored(line, base, style, colored))
         .collect()
 }
 
@@ -215,7 +288,10 @@ pub(super) fn summarize_output(output: &Output) -> Option<(bool, String)> {
         .or_else(|| output.data.get("text/plain").map(String::as_str))
     {
         let stripped = strip_sgr(text);
-        if let Some(line) = stripped.lines().find(|l| !l.trim().is_empty()) {
+        if let Some(line) = normalize_cr_lines(&stripped)
+            .into_iter()
+            .find(|l| !l.trim().is_empty())
+        {
             return Some((is_stderr, truncate_preview(&visible_text(line.trim()), 64)));
         }
     }
@@ -369,5 +445,41 @@ mod tests {
         assert_eq!(format_duration(12), "12ms");
         assert_eq!(format_duration(1250), "1.25s");
         assert_eq!(format_duration(65_000), "1m 5s");
+    }
+
+    #[test]
+    fn stream_buffer_normalizes_cr_progress_and_preserves_split_crlf() {
+        let mut buf = StreamBuffer::default();
+        assert!(buf.push("0% [    ]\r").is_empty());
+        assert_eq!(buf.partial(), "0% [    ]");
+        assert!(buf.push("50% [==  ]\r").is_empty());
+        assert_eq!(buf.partial(), "50% [==  ]");
+        assert_eq!(buf.push("100% [====]\n"), vec!["100% [====]"]);
+        assert_eq!(buf.partial(), "");
+
+        // Split CRLF across chunk boundaries commits the line instead of overwriting.
+        assert!(buf.push("line one\r").is_empty());
+        assert_eq!(buf.push("\nline two\r\n"), vec!["line one", "line two"]);
+
+        // Trailing carriage return without subsequent overwrite keeps the last progress line.
+        assert!(buf.push("step 1\rstep 2\r").is_empty());
+        assert_eq!(buf.finish().as_deref(), Some("step 2"));
+    }
+
+    #[test]
+    fn styled_lines_and_summary_collapse_tqdm_carriage_returns() {
+        let base = Style::new();
+        let mut style = base;
+        let lines = styled_lines("10%\r50%\r100% done\n", base, &mut style);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].to_string(), "100% done");
+
+        let out = Output {
+            kind: "stdout".into(),
+            name: Some("stdout".into()),
+            text: Some("0/3\r1/3\r3/3 complete\n".into()),
+            ..Default::default()
+        };
+        assert_eq!(summarize_output(&out), Some((false, "3/3 complete".into())));
     }
 }

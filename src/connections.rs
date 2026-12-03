@@ -180,6 +180,33 @@ impl fmt::Display for ConnectionConfig {
 }
 
 impl ConnectionConfig {
+    /// Redacted human-readable connection target summary (never includes secrets).
+    pub fn redacted_detail(&self) -> String {
+        if let Some(path) = &self.path {
+            return redact_url_credentials(path);
+        }
+        if let Some(host) = &self.host {
+            let mut out = redact_url_credentials(host);
+            if let Some(port) = self.port {
+                out.push_str(&format!(":{port}"));
+            }
+            if let Some(db) = &self.database {
+                out.push('/');
+                out.push_str(db);
+            }
+            return out;
+        }
+        if let Some(account) = &self.account {
+            let mut out = account.clone();
+            if let Some(db) = &self.database {
+                out.push('/');
+                out.push_str(db);
+            }
+            return out;
+        }
+        self.database.clone().unwrap_or_default()
+    }
+
     /// Resolve runtime credentials (`password_env` / `password_cmd`) into a JSON
     /// payload suitable for the Python worker's `execute_sql` and
     /// `introspect_schema` commands.
@@ -460,6 +487,36 @@ pub fn load_connections(path: Option<&Path>) -> Result<Vec<ConnectionConfig>> {
         }
     };
     parse_connections(&text).with_context(|| format!("parse connections {}", resolved.display()))
+}
+
+/// Return all effective connections, including the implicit in-memory `local`
+/// DuckDB connection when not overridden in `connections.toml`.
+pub fn list_effective_connections() -> Result<Vec<ConnectionConfig>> {
+    let configured = load_connections(None)?;
+    let has_local = configured.iter().any(|conn| conn.name == "local");
+    let mut all = Vec::with_capacity(configured.len() + usize::from(!has_local));
+    if !has_local {
+        all.push(default_local_connection());
+    }
+    all.extend(configured);
+    Ok(all)
+}
+
+/// Look up a SQL connection by name from `connections.toml`, falling back to
+/// the implicit in-memory `local` DuckDB connection when omitted or `"local"`.
+pub fn resolve_connection_config(name: Option<&str>) -> Result<ConnectionConfig> {
+    let target = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+    let configured = load_connections(None)?;
+    if let Some(found) = configured.into_iter().find(|conn| conn.name == target) {
+        return Ok(found);
+    }
+    if target == "local" {
+        return Ok(default_local_connection());
+    }
+    bail!("unknown SQL connection '{target}' (configure it in connections.toml or use 'local')")
 }
 
 /// Atomically persist `connections` as TOML to `path` (or [`default_connections_path`]).

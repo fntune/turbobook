@@ -514,6 +514,30 @@ impl Client {
         Ok(vars)
     }
 
+    pub fn connections(&self) -> Result<Vec<ConnectionSummary>> {
+        let Reply::Connections(conns) = self.call(Request::Connections)?.checked()? else {
+            bail!("invalid connections reply");
+        };
+        Ok(conns)
+    }
+
+    pub fn introspect_schema(
+        &self,
+        connection: String,
+        refresh: bool,
+    ) -> Result<crate::connections::SchemaCache> {
+        let Reply::Schema(schema) = self
+            .call(Request::IntrospectSchema {
+                connection,
+                refresh,
+            })?
+            .checked()?
+        else {
+            bail!("invalid schema reply");
+        };
+        Ok(schema)
+    }
+
     pub fn complete(&self, cell: String, line: usize, col: usize) -> Result<Vec<CompletionItem>> {
         let Reply::Completions(items) = self
             .call(Request::Complete { cell, line, col })?

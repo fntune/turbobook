@@ -81,7 +81,7 @@ def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
     cli.call("session", "start", second, "--python", sys.executable, attach=False)
     scope = cli.root / "scope.json"
     with hold_turn(scope), mcp(cli, scope) as client:
-        assert len(client.request("tools/list")["tools"]) == 24
+        assert len(client.request("tools/list")["tools"]) == 26
         client.tool("read_notebook", notebook=first, rejects="no active notebook tool scope")
         activate(scope, notebook=first)
         args = {"notebook": first, "source": "n = 8", "request_id": "add"}
@@ -323,3 +323,55 @@ def test_mcp_notebook_operations_markdown_and_inline_scope_rules(cli: App) -> No
         client.tool("move_cell", notebook=notebook, cell=c1, revision=1, direction="down", rejects="inline scope")
         client.tool("duplicate_cell", notebook=notebook, cell=c1, revision=1, rejects="inline scope")
         client.tool("set_cell_type", notebook=notebook, cell=c1, revision=1, type="markdown", rejects="inline scope")
+
+
+def test_mcp_connections_and_schema_tools(cli: App) -> None:
+    import sqlite3
+
+    db_path = cli.root / "mcp_demo.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT)")
+        conn.commit()
+    conns_path = cli.root / "connections.toml"
+    conns_path.write_text(
+        f"""
+[mcp_db]
+type = "sqlite"
+path = "{db_path}"
+
+[pg_redacted]
+type = "postgres"
+path = "postgres://bob:mcp-secret-999@pg.internal/app"
+password_env = "MCP_SECRET_ENV"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    cli.env["TURBOBOOK_CONNECTIONS_FILE"] = str(conns_path)
+
+    notebook = str(cli.notebook)
+    session = cli.start()["id"]
+    c1 = cli.call("cell", "add", "--stdin", source="1 + 1")["id"]
+    scope = cli.root / "scope.json"
+    activate(scope, notebook=notebook)
+    with hold_turn(scope), mcp(cli, scope) as client:
+        conns_resp = client.tool("connections", notebook=notebook)
+        raw = json.dumps(conns_resp)
+        assert "mcp-secret-999" not in raw
+        assert "MCP_SECRET_ENV" not in raw
+        names = {c["name"] for c in conns_resp["connections"]}
+        assert {"local", "mcp_db", "pg_redacted"}.issubset(names)
+
+        schema_resp = client.tool("schema", notebook=notebook, connection="mcp_db")
+        assert schema_resp["connection"] == "mcp_db"
+        assert [t["name"] for t in schema_resp["tables"]] == ["customers"]
+        assert [c["name"] for c in schema_resp["tables"][0]["columns"]] == ["id", "email"]
+
+        # Read-only connections and schema tools are also permitted under inline scope.
+        activate(scope, notebook=notebook, session=session, cell=c1, revision=1)
+        assert client.tool("connections", notebook=notebook)["connections"]
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE invoices (inv_id INTEGER PRIMARY KEY)")
+            conn.commit()
+        refreshed = client.tool("schema", notebook=notebook, connection="mcp_db", refresh=True)
+        assert [t["name"] for t in refreshed["tables"]] == ["customers", "invoices"]

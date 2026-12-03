@@ -29,6 +29,7 @@ const MAX_COMPLETED_RUN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REQUEST_KEYS: usize = 2048;
 const MAX_STRUCTURE_UNDO: usize = 50;
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+const SCHEMA_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct StructureSnapshot {
@@ -43,10 +44,20 @@ struct SqlRunSpec {
     into: Option<String>,
 }
 
-#[derive(Clone, Copy)]
 enum WorkerRpcKind {
     Variables,
     Complete,
+    IntrospectSchema { connection: String },
+}
+
+enum DeferredWorkerRpc {
+    Fallthrough,
+    Immediate(Box<Reply>),
+    Pending {
+        request_id: String,
+        kind: WorkerRpcKind,
+        timeout: Duration,
+    },
 }
 
 struct PendingWorkerRpc {
@@ -236,6 +247,10 @@ struct Session {
     python_version: Option<String>,
     vars_generation: u64,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
+    #[cfg(test)]
+    schema_cache_dir: Option<PathBuf>,
+    #[cfg(test)]
+    connections_path: Option<PathBuf>,
     stop: bool,
     discard: bool,
 }
@@ -422,6 +437,10 @@ impl Session {
             python_version: None,
             vars_generation: 0,
             pending_worker_rpcs: HashMap::new(),
+            #[cfg(test)]
+            schema_cache_dir: None,
+            #[cfg(test)]
+            connections_path: None,
             stop: false,
             discard: false,
         })
@@ -512,18 +531,26 @@ impl Session {
         }
         if let Some(deferred) = self.try_defer_worker_rpc(&request.request) {
             match deferred {
-                Ok(Some((req_id, kind))) => {
+                Ok(DeferredWorkerRpc::Immediate(reply)) => {
+                    let _ = response.send(*reply);
+                    return;
+                }
+                Ok(DeferredWorkerRpc::Pending {
+                    request_id,
+                    kind,
+                    timeout,
+                }) => {
                     self.pending_worker_rpcs.insert(
-                        req_id,
+                        request_id,
                         PendingWorkerRpc {
                             kind,
                             respond: response,
-                            deadline: Instant::now() + WORKER_RPC_TIMEOUT,
+                            deadline: Instant::now() + timeout,
                         },
                     );
                     return;
                 }
-                Ok(None) => {}
+                Ok(DeferredWorkerRpc::Fallthrough) => {}
                 Err(fault) => {
                     let _ = response.send(Reply::Error {
                         cause: fault.cause,
@@ -549,17 +576,83 @@ impl Session {
         }
     }
 
+    fn list_sql_connections(&self) -> Result<Vec<crate::connections::ConnectionConfig>> {
+        #[cfg(test)]
+        if let Some(path) = self.connections_path.as_deref() {
+            let configured = crate::connections::load_connections(Some(path))?;
+            let has_local = configured.iter().any(|conn| conn.name == "local");
+            let mut all = Vec::with_capacity(configured.len() + usize::from(!has_local));
+            if !has_local {
+                all.push(crate::connections::default_local_connection());
+            }
+            all.extend(configured);
+            return Ok(all);
+        }
+        crate::connections::list_effective_connections()
+    }
+
+    fn resolve_sql_connection(
+        &self,
+        name: Option<&str>,
+    ) -> Result<crate::connections::ConnectionConfig> {
+        #[cfg(test)]
+        if let Some(path) = self.connections_path.as_deref() {
+            let target = name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local");
+            let configured = crate::connections::load_connections(Some(path))?;
+            if let Some(found) = configured.into_iter().find(|conn| conn.name == target) {
+                return Ok(found);
+            }
+            if target == "local" {
+                return Ok(crate::connections::default_local_connection());
+            }
+            anyhow::bail!(
+                "unknown SQL connection '{target}' (configure it in connections.toml or use 'local')"
+            );
+        }
+        crate::connections::resolve_connection_config(name)
+    }
+
+    fn load_schema_cache(
+        &self,
+        connection: &str,
+    ) -> Result<Option<crate::connections::SchemaCache>> {
+        #[cfg(test)]
+        if let Some(dir) = self.schema_cache_dir.as_deref() {
+            let path = crate::connections::SchemaCache::cache_path_in(dir, connection);
+            return crate::connections::SchemaCache::load_from(&path);
+        }
+        crate::connections::SchemaCache::load(connection)
+    }
+
+    fn save_schema_cache(&self, cache: &crate::connections::SchemaCache) {
+        #[cfg(test)]
+        if let Some(dir) = self.schema_cache_dir.as_deref() {
+            let path = crate::connections::SchemaCache::cache_path_in(dir, &cache.connection);
+            let _ = cache.save_to(&path);
+            return;
+        }
+        let _ = cache.save();
+    }
+
     fn try_defer_worker_rpc(
         &mut self,
         request: &Request,
-    ) -> Option<std::result::Result<Option<(String, WorkerRpcKind)>, Fault>> {
+    ) -> Option<std::result::Result<DeferredWorkerRpc, Fault>> {
         let inner = match request {
             Request::AtNotebook {
                 path,
                 expected_session,
                 request,
             } => {
-                if !matches!(**request, Request::Variables | Request::Complete { .. }) {
+                if !matches!(
+                    **request,
+                    Request::Variables
+                        | Request::Complete { .. }
+                        | Request::IntrospectSchema { .. }
+                ) {
                     return None;
                 }
                 if self.config.path.as_ref() != Some(path) {
@@ -577,19 +670,25 @@ impl Session {
                 }
                 request.as_ref()
             }
-            Request::Variables | Request::Complete { .. } => request,
+            Request::Variables | Request::Complete { .. } | Request::IntrospectSchema { .. } => {
+                request
+            }
             _ => return None,
         };
         match inner {
             Request::Variables => {
                 let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
-                    return Some(Ok(None));
+                    return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 };
                 let req_id = new_id();
                 if worker.inspect_vars(&req_id).is_err() {
-                    return Some(Ok(None));
+                    return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 }
-                Some(Ok(Some((req_id, WorkerRpcKind::Variables))))
+                Some(Ok(DeferredWorkerRpc::Pending {
+                    request_id: req_id,
+                    kind: WorkerRpcKind::Variables,
+                    timeout: WORKER_RPC_TIMEOUT,
+                }))
             }
             Request::Complete { cell, line, col } => {
                 let Some(found) = self.notebook.cells.iter().find(|entry| &entry.id == cell) else {
@@ -597,13 +696,54 @@ impl Session {
                 };
                 let source = found.source.clone();
                 let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
-                    return Some(Ok(None));
+                    return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 };
                 let req_id = new_id();
                 if worker.complete(&req_id, &source, *line, *col).is_err() {
-                    return Some(Ok(None));
+                    return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 }
-                Some(Ok(Some((req_id, WorkerRpcKind::Complete))))
+                Some(Ok(DeferredWorkerRpc::Pending {
+                    request_id: req_id,
+                    kind: WorkerRpcKind::Complete,
+                    timeout: WORKER_RPC_TIMEOUT,
+                }))
+            }
+            Request::IntrospectSchema {
+                connection,
+                refresh,
+            } => {
+                let config = match self.resolve_sql_connection(Some(connection)) {
+                    Ok(config) => config,
+                    Err(err) => return Some(Err(Fault::missing(format!("{err:#}")))),
+                };
+                if !refresh && let Ok(Some(cached)) = self.load_schema_cache(&config.name) {
+                    return Some(Ok(DeferredWorkerRpc::Immediate(Box::new(Reply::Schema(
+                        cached,
+                    )))));
+                }
+                let spec = match config.resolve_runtime_spec() {
+                    Ok(spec) => spec,
+                    Err(err) => return Some(Err(Fault::invalid(format!("{err:#}")))),
+                };
+                if let Err(err) = self.ensure_worker() {
+                    return Some(Err(Fault::invalid(format!("{err:#}"))));
+                }
+                let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
+                    return Some(Err(Fault::invalid(
+                        "schema introspection requires an updated Python worker runtime",
+                    )));
+                };
+                let req_id = new_id();
+                if let Err(err) = worker.introspect_schema(&req_id, Some(&spec)) {
+                    return Some(Err(Fault::invalid(format!("{err:#}"))));
+                }
+                Some(Ok(DeferredWorkerRpc::Pending {
+                    request_id: req_id,
+                    kind: WorkerRpcKind::IntrospectSchema {
+                        connection: config.name,
+                    },
+                    timeout: SCHEMA_RPC_TIMEOUT,
+                }))
             }
             _ => None,
         }
@@ -637,6 +777,13 @@ impl Session {
         let reply = match pending.kind {
             WorkerRpcKind::Variables => Reply::Variables(Vec::new()),
             WorkerRpcKind::Complete => Reply::Completions(Vec::new()),
+            WorkerRpcKind::IntrospectSchema { connection } => Reply::Error {
+                code: "unavailable".into(),
+                message: format!(
+                    "schema introspection for '{connection}' timed out or worker disconnected"
+                ),
+                cause: Some(ErrorCause::Disconnected),
+            },
         };
         let _ = pending.respond.send(reply);
     }
@@ -846,6 +993,8 @@ impl Session {
                         | Request::RedoStructure
                         | Request::RestartAndRunAll
                         | Request::Variables
+                        | Request::Connections
+                        | Request::IntrospectSchema { .. }
                 ) {
                     return Err(Fault::invalid("unsupported notebook tool request"));
                 }
@@ -1199,6 +1348,28 @@ impl Session {
             Request::RedoStructure => self.redo_structure(actor)?,
             Request::RestartAndRunAll => self.restart_and_run_all(actor)?,
             Request::Variables => Reply::Variables(Vec::new()),
+            Request::Connections => {
+                let configs = self
+                    .list_sql_connections()
+                    .map_err(|err| Fault::invalid(format!("{err:#}")))?;
+                let summaries = configs.iter().map(ConnectionSummary::from).collect();
+                Reply::Connections(summaries)
+            }
+            Request::IntrospectSchema {
+                connection,
+                refresh,
+            } => {
+                let config = self
+                    .resolve_sql_connection(Some(&connection))
+                    .map_err(|err| Fault::missing(format!("{err:#}")))?;
+                if !refresh && let Ok(Some(cached)) = self.load_schema_cache(&config.name) {
+                    Reply::Schema(cached)
+                } else {
+                    return Err(Fault::invalid(
+                        "schema introspection requires a running session worker",
+                    ));
+                }
+            }
             Request::Complete { cell, .. } => {
                 if !self.notebook.cells.iter().any(|entry| entry.id == cell) {
                     return Err(Fault::missing("cell not found"));
@@ -2354,7 +2525,7 @@ impl Session {
         }
     }
 
-    fn start_run(&mut self, id: &str) -> Result<()> {
+    fn ensure_worker(&mut self) -> Result<()> {
         if !self.python_verified {
             let (version, resolved) = client::resolve_python_with_version(
                 self.config.explicit_python.as_deref(),
@@ -2386,17 +2557,30 @@ impl Session {
             }
             self.worker = Some(worker);
         }
+        Ok(())
+    }
+
+    fn start_run(&mut self, id: &str) -> Result<()> {
+        self.ensure_worker()?;
         let source = self.runs[id].source.clone();
-        let worker = self.worker.as_mut().expect("worker exists");
         if let Some(sql) = self.run_sql.get(id).cloned() {
             ensure!(
-                worker.info().extended,
+                self.worker.as_ref().expect("worker exists").info().extended,
                 "SQL cell execution requires an updated Python worker runtime"
             );
-            let conn = sql_connection_value(sql.connection.as_deref());
-            worker.execute_sql(id, &source, conn.as_ref(), sql.into.as_deref())
+            let config = self.resolve_sql_connection(sql.connection.as_deref())?;
+            let spec = config.resolve_runtime_spec()?;
+            self.worker.as_mut().expect("worker exists").execute_sql(
+                id,
+                &source,
+                Some(&spec),
+                sql.into.as_deref(),
+            )
         } else {
-            worker.execute(id, &source)
+            self.worker
+                .as_mut()
+                .expect("worker exists")
+                .execute(id, &source)
         }
     }
 
@@ -2443,6 +2627,36 @@ impl Session {
             WorkerEvent::Completions { request_id, items } => {
                 if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
                     let _ = pending.respond.send(Reply::Completions(items));
+                }
+            }
+            WorkerEvent::Schema {
+                request_id,
+                tables,
+                error,
+            } => {
+                if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
+                    let reply = match pending.kind {
+                        WorkerRpcKind::IntrospectSchema { connection } => {
+                            if let Some(message) = error {
+                                Reply::Error {
+                                    code: "invalid".into(),
+                                    message,
+                                    cause: None,
+                                }
+                            } else {
+                                let cache =
+                                    crate::connections::SchemaCache::new(connection, tables);
+                                self.save_schema_cache(&cache);
+                                Reply::Schema(cache)
+                            }
+                        }
+                        _ => Reply::Error {
+                            code: "invalid".into(),
+                            message: "unexpected schema event".into(),
+                            cause: None,
+                        },
+                    };
+                    let _ = pending.respond.send(reply);
                 }
             }
             WorkerEvent::Disconnected(message) => {
@@ -3111,26 +3325,6 @@ fn run_bytes(run: &Run) -> usize {
         + 128
 }
 
-fn sql_connection_value(connection: Option<&str>) -> Option<Value> {
-    let raw = connection?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if raw.starts_with('{')
-        && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(raw)
-    {
-        return Some(parsed);
-    }
-    if matches!(raw, "local" | "duckdb" | ":memory:") {
-        return Some(serde_json::json!({"type": "duckdb", "name": raw}));
-    }
-    let lower = raw.to_ascii_lowercase();
-    if lower.ends_with(".sqlite") || lower.ends_with(".sqlite3") || lower.ends_with(".db") {
-        return Some(serde_json::json!({"type": "sqlite", "path": raw}));
-    }
-    Some(serde_json::json!({"name": raw}))
-}
-
 fn error_output(message: &str) -> Output {
     Output {
         kind: "error".into(),
@@ -3158,8 +3352,10 @@ pub(crate) fn verify(path: &Path, python: Option<&Path>) -> Result<Value> {
                 worker.info().extended,
                 "SQL cell verification requires an updated Python worker runtime"
             );
-            let conn = sql_connection_value(cell.sql_connection().as_deref());
-            worker.execute_sql(&id, &cell.source, conn.as_ref(), cell.sql_into().as_deref())?;
+            let config =
+                crate::connections::resolve_connection_config(cell.sql_connection().as_deref())?;
+            let spec = config.resolve_runtime_spec()?;
+            worker.execute_sql(&id, &cell.source, Some(&spec), cell.sql_into().as_deref())?;
         } else {
             worker.execute(&id, &cell.source)?;
         }
@@ -4065,5 +4261,127 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             )
             .unwrap();
         assert_eq!(session.snapshot().vars_generation, before_gen + 1);
+    }
+
+    #[test]
+    fn connections_and_introspect_schema_use_cache_and_worker_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx.clone());
+        let python = client::resolve_python(None, dir.path()).unwrap();
+
+        let mock_script = r#"
+import json, os, socket, sys
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    send(sock, {"event": "ready", "version": 1, "pid": os.getpid(), "python_version": "3.13.1", "rss_bytes": 12345})
+    with sock.makefile("rb") as ch:
+        while line := ch.readline():
+            msg = json.loads(line)
+            if msg["command"] == "introspect_schema":
+                conn = msg.get("connection") or {}
+                send(sock, {
+                    "event": "schema",
+                    "request_id": msg["request_id"],
+                    "tables": [{
+                        "name": f"tbl_{conn.get('name', 'none')}",
+                        "columns": [{"name": "id", "dtype": "INTEGER"}],
+                    }],
+                })
+"#;
+        session.worker_generation = 1;
+        let (wtx, wrx) = mpsc::channel();
+        let commands = tx.clone();
+        thread::spawn(move || {
+            for ev in wrx {
+                if commands.send(Message::Worker(1, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker = Worker::start_with_script(&python, dir.path(), mock_script, wtx).unwrap();
+        session.worker = Some(worker);
+
+        session.schema_cache_dir = Some(dir.path().join("schemas"));
+        session.connections_path = Some(dir.path().join("connections.toml"));
+
+        // Request::Connections includes implicit local DuckDB connection.
+        let Reply::Connections(conns) = session.request(Request::Connections, "cli").unwrap()
+        else {
+            panic!("expected Connections reply");
+        };
+        assert!(conns.iter().any(|c| c.name == "local"));
+
+        // Unknown connection returns a missing error without invoking the worker.
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let (_sig_tx, sig_rx) = mpsc::channel();
+        session.handle_request_message(
+            Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::IntrospectSchema {
+                    connection: "does_not_exist_conn_xyz".into(),
+                    refresh: true,
+                },
+            },
+            resp_tx,
+            sig_rx,
+        );
+        let Reply::Error { code, .. } = resp_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected error for unknown connection");
+        };
+        assert_eq!(code, "not_found");
+
+        // Refreshing 'local' routes through the worker RPC, saves cache, and returns Reply::Schema.
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let (_sig_tx, sig_rx) = mpsc::channel();
+        session.handle_request_message(
+            Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::IntrospectSchema {
+                    connection: "local".into(),
+                    refresh: true,
+                },
+            },
+            resp_tx,
+            sig_rx,
+        );
+        let Message::Worker(generation, ev) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected schema worker event");
+        };
+        session.on_worker(generation, ev);
+        let Reply::Schema(schema) = resp_rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected Schema reply");
+        };
+        assert_eq!(schema.connection, "local");
+        assert_eq!(schema.tables.len(), 1);
+        assert_eq!(schema.tables[0].name, "tbl_local");
+
+        // Second request with refresh=false hits disk cache immediately without invoking worker.
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let (_sig_tx, sig_rx) = mpsc::channel();
+        session.handle_request_message(
+            Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::IntrospectSchema {
+                    connection: "local".into(),
+                    refresh: false,
+                },
+            },
+            resp_tx,
+            sig_rx,
+        );
+        let Reply::Schema(cached) = resp_rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected cached Schema reply");
+        };
+        assert_eq!(cached, schema);
+        assert!(rx.try_recv().is_err(), "cache hit should not call worker");
     }
 }

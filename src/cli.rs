@@ -111,6 +111,22 @@ enum Command {
     },
     /// Inspect live user variables in the running Python kernel.
     Vars,
+    /// List configured SQL connections (redacted metadata only).
+    Connections,
+    /// Inspect cached or live table/column schema for a SQL connection.
+    Schema {
+        /// SQL connection name (e.g. 'local' or a section in connections.toml).
+        connection: String,
+        /// Bypass disk cache and force live schema introspection.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Fetch live runtime completions for a cell at 0-based line and column.
+    Complete {
+        cell: String,
+        line: usize,
+        col: usize,
+    },
     /// Run a saved notebook in a fresh interpreter.
     Verify { file: PathBuf },
     /// Restore or discard work from an interrupted session.
@@ -882,6 +898,32 @@ fn execute(
             print("exported", json!(report))
         }
         Command::Vars => request(&connect()?, Request::Variables, false),
+        Command::Connections => {
+            if notebook.is_some() || session.is_some() {
+                request(&connect()?, Request::Connections, false)
+            } else if let Ok(client) = connect() {
+                request(&client, Request::Connections, false)
+            } else {
+                let configs = turbobook::connections::list_effective_connections()?;
+                let summaries: Vec<ConnectionSummary> =
+                    configs.iter().map(ConnectionSummary::from).collect();
+                print("connections", json!(summaries))
+            }
+        }
+        Command::Schema {
+            connection,
+            refresh,
+        } => request(
+            &connect()?,
+            Request::IntrospectSchema {
+                connection,
+                refresh,
+            },
+            false,
+        ),
+        Command::Complete { cell, line, col } => {
+            request(&connect()?, Request::Complete { cell, line, col }, false)
+        }
         Command::Verify { file } => {
             let chosen = if python.is_some() {
                 python

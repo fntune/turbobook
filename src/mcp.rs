@@ -197,6 +197,16 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
         "List live user variables in the running Python kernel.",
         &["notebook"],
     ),
+    (
+        "connections",
+        "List configured SQL connections with redacted metadata (never secrets).",
+        &["notebook"],
+    ),
+    (
+        "schema",
+        "Inspect cached or live table and column schema for a named SQL connection.",
+        &["notebook", "connection", "refresh?"],
+    ),
 ];
 
 fn listed_tools() -> Vec<Value> {
@@ -208,7 +218,7 @@ fn listed_tools() -> Vec<Value> {
             let schema = match key {
                 "revision" => json!({"type":"integer","minimum":1}),
                 "index" | "offset" => json!({"type":"integer","minimum":0}),
-                "collapsed" | "output_collapsed" => json!({"type":"boolean"}),
+                "collapsed" | "output_collapsed" | "refresh" => json!({"type":"boolean"}),
                 "connection" | "into" => json!({"type":"string"}),
                 "type" => json!({"type":"string","enum":["code","markdown","sql"]}),
                 "direction" => json!({"type":"string","enum":["up","down"]}),
@@ -361,6 +371,15 @@ enum Tool {
     Variables {
         notebook: PathBuf,
     },
+    Connections {
+        notebook: PathBuf,
+    },
+    Schema {
+        notebook: PathBuf,
+        connection: String,
+        #[serde(default)]
+        refresh: bool,
+    },
 }
 
 impl Tool {
@@ -389,7 +408,9 @@ impl Tool {
             | Self::UndoStructure { notebook }
             | Self::RedoStructure { notebook }
             | Self::RestartAndRunAll { notebook }
-            | Self::Variables { notebook } => notebook,
+            | Self::Variables { notebook }
+            | Self::Connections { notebook }
+            | Self::Schema { notebook, .. } => notebook,
         }
     }
 
@@ -407,7 +428,9 @@ impl Tool {
                 Self::ReadNotebook { .. }
                 | Self::GetRun { .. }
                 | Self::GetEdit { .. }
-                | Self::Variables { .. } => {}
+                | Self::Variables { .. }
+                | Self::Connections { .. }
+                | Self::Schema { .. } => {}
                 Self::EditCell {
                     cell: id, revision, ..
                 } if id == cell && *revision == base => {}
@@ -428,6 +451,8 @@ impl Tool {
                 | Self::GetRun { .. }
                 | Self::GetEdit { .. }
                 | Self::Variables { .. }
+                | Self::Connections { .. }
+                | Self::Schema { .. }
         )
     }
 
@@ -600,6 +625,15 @@ impl Tool {
             Self::RedoStructure { .. } => Request::RedoStructure,
             Self::RestartAndRunAll { .. } => Request::RestartAndRunAll,
             Self::Variables { .. } => Request::Variables,
+            Self::Connections { .. } => Request::Connections,
+            Self::Schema {
+                connection,
+                refresh,
+                ..
+            } => Request::IntrospectSchema {
+                connection,
+                refresh,
+            },
         })
     }
 }
@@ -611,6 +645,12 @@ fn result_for(reply: Reply) -> Result<Value> {
             json!({"revision":snapshot.revision,"cells":snapshot.cells})
         }
         Reply::Variables(variables) => json!({"variables":variables}),
+        Reply::Connections(connections) => json!({"connections":connections}),
+        Reply::Schema(schema) => json!({
+            "connection": schema.connection,
+            "updated_at": schema.updated_at,
+            "tables": schema.tables,
+        }),
         Reply::EditApplied {
             cell,
             revision,

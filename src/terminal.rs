@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -21,7 +22,10 @@ use crossterm::{
         PushKeyboardEnhancementFlags,
     },
     execute, queue,
-    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+        enable_raw_mode,
+    },
 };
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
@@ -134,6 +138,8 @@ fn style_out_label() -> Style {
     }
 }
 
+static IN_ALT_SCREEN: AtomicBool = AtomicBool::new(false);
+
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -151,6 +157,9 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if IN_ALT_SCREEN.swap(false, Ordering::SeqCst) {
+            let _ = execute!(stdout(), LeaveAlternateScreen);
+        }
         let _ = execute!(
             stdout(),
             PopKeyboardEnhancementFlags,
@@ -164,6 +173,7 @@ impl Drop for TerminalGuard {
 struct InlineScreen {
     terminal: Screen,
     height: u16,
+    fullscreen: bool,
 }
 
 impl InlineScreen {
@@ -176,7 +186,11 @@ impl InlineScreen {
                 viewport: Viewport::Inline(height),
             },
         )?;
-        Ok(Self { terminal, height })
+        Ok(Self {
+            terminal,
+            height,
+            fullscreen: false,
+        })
     }
 
     fn size(&self) -> (u16, u16) {
@@ -193,7 +207,59 @@ impl InlineScreen {
         Ok(())
     }
 
+    fn enter_overview(&mut self) -> Result<()> {
+        if self.fullscreen {
+            return Ok(());
+        }
+        self.clear_inline_area();
+        execute!(
+            stdout(),
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0)
+        )?;
+        IN_ALT_SCREEN.store(true, Ordering::SeqCst);
+        self.terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
+        self.fullscreen = true;
+        Ok(())
+    }
+
+    fn leave_overview(&mut self, desired_height: u16) -> Result<()> {
+        if !self.fullscreen {
+            return Ok(());
+        }
+        execute!(stdout(), LeaveAlternateScreen, Show)?;
+        IN_ALT_SCREEN.store(false, Ordering::SeqCst);
+        let (_, term_h) = self.size();
+        let target = desired_height.clamp(1, term_h.max(1));
+        self.terminal = Terminal::with_options(
+            CrosstermBackend::new(stdout()),
+            TerminalOptions {
+                viewport: Viewport::Inline(target),
+            },
+        )?;
+        self.height = target;
+        self.fullscreen = false;
+        Ok(())
+    }
+
+    fn clear_inline_area(&mut self) {
+        let area = self.terminal.get_frame().area();
+        let (_, term_h) = self.size();
+        let end = area.y.saturating_add(area.height).min(term_h);
+        let mut out = stdout();
+        for row in area.y..end {
+            let _ = queue!(out, MoveTo(0, row), Clear(ClearType::CurrentLine));
+        }
+        let _ = queue!(out, MoveTo(area.x, area.y));
+        let _ = out.flush();
+    }
+
     fn ensure_height(&mut self, desired: u16) -> Result<()> {
+        if self.fullscreen {
+            self.terminal.autoresize()?;
+            return Ok(());
+        }
         let (_, term_h) = self.size();
         let target = desired.clamp(1, term_h.max(1));
         if target == self.height {
@@ -225,7 +291,7 @@ impl InlineScreen {
     }
 
     fn insert_before(&mut self, lines: Vec<Line<'static>>) -> Result<()> {
-        if lines.is_empty() {
+        if lines.is_empty() || self.fullscreen {
             return Ok(());
         }
         self.terminal.autoresize()?;
@@ -260,6 +326,12 @@ impl InlineScreen {
     }
 
     fn cleanup(&mut self) {
+        if self.fullscreen {
+            let _ = execute!(stdout(), LeaveAlternateScreen, Show);
+            IN_ALT_SCREEN.store(false, Ordering::SeqCst);
+            self.fullscreen = false;
+            return;
+        }
         let area = self.terminal.get_frame().area();
         let (_, term_h) = self.size();
         let end = area.y.saturating_add(area.height).min(term_h);
@@ -270,6 +342,12 @@ impl InlineScreen {
         let _ = queue!(out, MoveTo(area.x, area.y), Show);
         let _ = out.flush();
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewMode {
+    Repl,
+    Overview,
 }
 
 #[derive(Clone)]
@@ -513,11 +591,16 @@ struct Notebook {
     reviewed_pause: Option<Pause>,
     started: HashSet<String>,
     finished_runs: HashSet<String>,
-    streams: BTreeMap<String, (Option<String>, String, Style)>,
+    streams: BTreeMap<String, (Option<String>, output::StreamBuffer, Style)>,
     has_scrollback: bool,
     spinner_index: usize,
     last_spin: Instant,
     draft_dirty_since: Option<Instant>,
+    view_mode: ViewMode,
+    overview_scroll: usize,
+    overview_output: Vec<Line<'static>>,
+    pending_scrollback: Vec<Line<'static>>,
+    default_sql_connection: String,
 }
 
 struct KeyResult {
@@ -563,6 +646,11 @@ impl Notebook {
             spinner_index: 0,
             last_spin: Instant::now(),
             draft_dirty_since: None,
+            view_mode: ViewMode::Repl,
+            overview_scroll: 0,
+            overview_output: Vec::new(),
+            pending_scrollback: Vec::new(),
+            default_sql_connection: "local".into(),
         };
         let mut ignored = Vec::new();
         notebook.apply_projection(projection, true, &mut ignored);
@@ -782,15 +870,31 @@ impl Notebook {
         if self.state.active.is_none() {
             let colored = color_enabled();
             let streams = std::mem::take(&mut self.streams);
-            for (_, (name, text, mut style)) in streams {
-                lines.extend(output::styled_lines_colored(
-                    &text,
-                    stream_style(name.as_deref()),
-                    &mut style,
-                    colored,
-                ));
+            for (_, (name, mut buffer, mut style)) in streams {
+                if let Some(tail) = buffer.finish() {
+                    lines.push(output::styled_line_colored(
+                        &tail,
+                        stream_style(name.as_deref()),
+                        &mut style,
+                        colored,
+                    ));
+                }
             }
         }
+    }
+
+    fn active_progress_line(&self) -> Option<String> {
+        let active = self.state.active.as_deref()?;
+        let (_, buffer, _) = self.streams.get(active)?;
+        let partial = buffer.partial();
+        if partial.trim().is_empty() {
+            return None;
+        }
+        let mut style = Style::default();
+        let line = output::styled_line_colored(partial, Style::default(), &mut style, false);
+        let text = line.to_string();
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 
     fn drain_stream(&mut self, screen: &mut InlineScreen) -> Result<bool> {
@@ -840,10 +944,32 @@ impl Notebook {
     }
 
     fn emit_lines(&mut self, screen: &mut InlineScreen, lines: Vec<Line<'static>>) -> Result<()> {
-        if !lines.is_empty() {
-            screen.insert_before(lines)?;
-            self.has_scrollback = true;
+        if lines.is_empty() {
+            return Ok(());
         }
+        if self.view_mode == ViewMode::Overview {
+            self.pending_scrollback.extend(lines);
+            return Ok(());
+        }
+        screen.insert_before(lines)?;
+        self.has_scrollback = true;
+        Ok(())
+    }
+
+    fn emit_command_lines(
+        &mut self,
+        screen: &mut InlineScreen,
+        lines: Vec<Line<'static>>,
+    ) -> Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if self.view_mode == ViewMode::Overview {
+            self.overview_output = lines;
+            return Ok(());
+        }
+        screen.insert_before(lines)?;
+        self.has_scrollback = true;
         Ok(())
     }
 
@@ -973,7 +1099,26 @@ impl Notebook {
             .as_ref()
             .and_then(|cell_id| self.cells.iter().position(|c| c.id == *cell_id))
         {
-            (format!("In [{}]:", index + 1), style_code_header())
+            let cell = &self.cells[index];
+            if cell.kind == CellKind::Sql {
+                let conn = cell
+                    .sql_connection
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or("local");
+                let suffix = cell
+                    .sql_into
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" → {v}"))
+                    .unwrap_or_default();
+                (
+                    format!("SQL [{}] @{conn}{suffix}:", index + 1),
+                    style_code_header(),
+                )
+            } else {
+                (format!("In [{}]:", index + 1), style_code_header())
+            }
         } else if run.cell.is_some() {
             ("In [deleted cell]:".into(), style_warning())
         } else {
@@ -1077,29 +1222,29 @@ impl Notebook {
         if self.streams.get(id).is_some_and(|(old, _, _)| *old != name) {
             self.flush_stream(id, lines);
         }
-        let (_, buffer, style) = self
-            .streams
-            .entry(id.into())
-            .or_insert_with(|| (name.clone(), String::new(), stream_style(name.as_deref())));
-        if let Some(text) = &output.text {
-            buffer.push_str(text);
-        }
-        if let Some(end) = buffer.rfind('\n') {
-            let complete = &buffer[..=end];
-            lines.extend(output::styled_lines_colored(
-                complete,
+        let (_, buffer, style) = self.streams.entry(id.into()).or_insert_with(|| {
+            (
+                name.clone(),
+                output::StreamBuffer::default(),
                 stream_style(name.as_deref()),
-                style,
-                colored,
-            ));
-            buffer.drain(..=end);
+            )
+        });
+        let base = stream_style(name.as_deref());
+        if let Some(text) = &output.text {
+            for completed in buffer.push(text) {
+                lines.push(output::styled_line_colored(
+                    &completed, base, style, colored,
+                ));
+            }
         }
     }
 
     fn flush_stream(&mut self, id: &str, lines: &mut Vec<Line<'static>>) {
-        if let Some((name, text, mut style)) = self.streams.remove(id) {
-            lines.extend(output::styled_lines_colored(
-                &text,
+        if let Some((name, mut buffer, mut style)) = self.streams.remove(id)
+            && let Some(tail) = buffer.finish()
+        {
+            lines.push(output::styled_line_colored(
+                &tail,
                 stream_style(name.as_deref()),
                 &mut style,
                 color_enabled(),
@@ -1211,6 +1356,7 @@ impl Notebook {
             let is_markdown_submit = run && kind == CellKind::Markdown;
             let before_seq = self.cursor.sequence;
             let request_id = should_execute.then(|| uuid::Uuid::new_v4().simple().to_string());
+            let mut deferred_sql_run_id = None;
             let request = if let Some(target) = self.target.clone() {
                 if source == target.base {
                     let Some(request_id) = request_id else {
@@ -1233,17 +1379,42 @@ impl Notebook {
                 if source.trim().is_empty() {
                     return Ok(None);
                 }
+                let run_id = if kind == CellKind::Sql && self.default_sql_connection != "local" {
+                    deferred_sql_run_id = request_id;
+                    None
+                } else {
+                    request_id
+                };
                 Request::Add {
                     kind,
                     source: source.clone(),
                     index: self.insert_at,
-                    run: request_id,
+                    run: run_id,
                 }
             };
 
             let action = Action::for_request(&request);
             match self.request_raw(request) {
-                Ok(Reply::Cell(cell)) => {
+                Ok(Reply::Cell(mut cell)) => {
+                    if cell.kind == CellKind::Sql
+                        && self.target.is_none()
+                        && self.default_sql_connection != "local"
+                    {
+                        if let Ok(Reply::Cell(updated)) = self.request(Request::SetSqlMeta {
+                            id: cell.id.clone(),
+                            connection: Some(self.default_sql_connection.clone()),
+                            into: cell.sql_into.clone(),
+                        }) {
+                            cell = updated;
+                        }
+                        if let Some(req_id) = deferred_sql_run_id {
+                            let _ = self.request(Request::Run {
+                                cell: cell.id.clone(),
+                                revision: cell.revision,
+                                request_id: req_id,
+                            })?;
+                        }
+                    }
                     let id = cell.id.clone();
                     let rev = cell.revision;
                     let md_submit = run && cell.kind == CellKind::Markdown;
@@ -1336,6 +1507,7 @@ impl Notebook {
         &mut self,
         path: Option<PathBuf>,
         overwrite: bool,
+        strip_outputs: bool,
         screen: &mut InlineScreen,
     ) -> Result<()> {
         self.publish(false, screen)?;
@@ -1346,7 +1518,7 @@ impl Notebook {
                 revision: self.state.revision,
                 path: path.clone(),
                 overwrite,
-                strip_outputs: false,
+                strip_outputs,
             };
             let action = Action::for_request(&request);
             match self.request_raw(request) {
@@ -1370,8 +1542,13 @@ impl Notebook {
         self.state.saved_revision = revision;
         self.state.path = Some(saved_path.clone());
         self.state.drafts = drafts;
+        let label = if strip_outputs {
+            "Saved clean"
+        } else {
+            "Saved"
+        };
         self.notice = format!(
-            "Saved {}",
+            "{label} {}",
             saved_path.file_name().unwrap_or_default().to_string_lossy()
         );
         Ok(())
@@ -1387,7 +1564,7 @@ impl Notebook {
             bail!("Save the notebook first with /save <path.tb> before exporting.");
         };
         if self.dirty() || self.draft().is_some() || !notebook_path.is_file() {
-            self.save(None, false, screen)?;
+            self.save(None, false, false, screen)?;
         }
         let destination = (!argument.is_empty()).then(|| PathBuf::from(argument));
         let report = ipynb::export_ipynb(&notebook_path, destination.as_deref(), force)?;
@@ -1498,7 +1675,7 @@ impl Notebook {
                 .ok_or_else(|| anyhow!("The selected cell is no longer available."))?
                 .clone();
             let before_seq = self.cursor.sequence;
-            let Reply::Cell(updated) = self.request(Request::SetCellKind {
+            let Reply::Cell(mut updated) = self.request(Request::SetCellKind {
                 cell: current.id.clone(),
                 revision: current.revision,
                 kind,
@@ -1506,6 +1683,17 @@ impl Notebook {
             else {
                 bail!("Could not change the cell type.");
             };
+            if kind == CellKind::Sql
+                && updated.sql_connection.is_none()
+                && self.default_sql_connection != "local"
+                && let Ok(Reply::Cell(with_conn)) = self.request(Request::SetSqlMeta {
+                    id: updated.id.clone(),
+                    connection: Some(self.default_sql_connection.clone()),
+                    into: updated.sql_into.clone(),
+                })
+            {
+                updated = with_conn;
+            }
             self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
                 nb.cursor.sequence > before_seq
                     && nb
@@ -1519,6 +1707,251 @@ impl Notebook {
         } else {
             self.draft_kind = kind;
             self.notice = format!("New {label} cell");
+        }
+        Ok(())
+    }
+
+    fn connect_sql(&mut self, argument: &str, screen: &mut InlineScreen) -> Result<()> {
+        let name = argument.trim();
+        if name.is_empty() {
+            self.notice = format!("Active SQL connection: {}", self.default_sql_connection);
+            return Ok(());
+        }
+        let Reply::Connections(conns) = self.request(Request::Connections)? else {
+            bail!("Could not load SQL connections.");
+        };
+        if !conns.iter().any(|c| c.name == name) {
+            let names: Vec<&str> = conns.iter().map(|c| c.name.as_str()).collect();
+            bail!(
+                "Unknown SQL connection '{name}'. Available: {}",
+                names.join(", ")
+            );
+        }
+        self.default_sql_connection = name.to_owned();
+        if let Some(cell) = self
+            .current_cell_for_op()
+            .filter(|c| c.kind == CellKind::Sql)
+        {
+            let before_seq = self.cursor.sequence;
+            let _ = self.request(Request::SetSqlMeta {
+                id: cell.id.clone(),
+                connection: Some(name.to_owned()),
+                into: cell.sql_into.clone(),
+            })?;
+            self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+                nb.cursor.sequence > before_seq
+            })?;
+        }
+        self.notice = format!("SQL connection: {name}");
+        Ok(())
+    }
+
+    fn show_connections(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        let Reply::Connections(conns) = self.request(Request::Connections)? else {
+            bail!("Could not load SQL connections.");
+        };
+        let mut lines = vec![Line::styled("SQL Connections", style_emphasis())];
+        for conn in &conns {
+            let active = conn.name == self.default_sql_connection;
+            let marker = if active { "●" } else { "○" };
+            let detail = if conn.detail.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", visible_text(&conn.detail))
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {marker} "),
+                    if active { style_green() } else { style_muted() },
+                ),
+                Span::styled(
+                    visible_text(&conn.name),
+                    if active {
+                        style_action().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(format!(" ({})", conn.kind), style_muted()),
+                Span::styled(detail, style_muted()),
+            ]));
+        }
+        self.emit_command_lines(screen, lines)?;
+        self.notice = format!(
+            "{} SQL connection{}",
+            conns.len(),
+            if conns.len() == 1 { "" } else { "s" }
+        );
+        Ok(())
+    }
+
+    fn show_schema(&mut self, argument: &str, screen: &mut InlineScreen) -> Result<()> {
+        let mut refresh = false;
+        let mut filter: Option<String> = None;
+        for token in argument.split_whitespace() {
+            if token == "--refresh" || token == "-r" {
+                refresh = true;
+            } else if filter.is_none() {
+                filter = Some(token.to_owned());
+            }
+        }
+        let connection = self.default_sql_connection.clone();
+        let Reply::Schema(schema) = self.request(Request::IntrospectSchema {
+            connection,
+            refresh,
+        })?
+        else {
+            bail!("Could not inspect SQL schema.");
+        };
+        let matched: Vec<_> = if let Some(ref needle) = filter {
+            let lower = needle.to_ascii_lowercase();
+            let exact: Vec<_> = schema
+                .tables
+                .iter()
+                .filter(|t| t.name.to_ascii_lowercase() == lower)
+                .collect();
+            if !exact.is_empty() {
+                exact
+            } else {
+                schema
+                    .tables
+                    .iter()
+                    .filter(|t| t.name.to_ascii_lowercase().contains(&lower))
+                    .collect()
+            }
+        } else {
+            schema.tables.iter().collect()
+        };
+
+        let mut lines = vec![Line::styled(
+            format!(
+                "Schema · {} ({} table{})",
+                visible_text(&schema.connection),
+                matched.len(),
+                if matched.len() == 1 { "" } else { "s" }
+            ),
+            style_emphasis(),
+        )];
+        if matched.is_empty() {
+            let msg = match filter {
+                Some(ref name) => format!("  No tables matching '{}'", visible_text(name)),
+                None => "  No tables found".into(),
+            };
+            lines.push(Line::styled(msg, style_muted()));
+        } else {
+            for table in &matched {
+                lines.push(Line::styled(
+                    format!("  {}", visible_text(&table.name)),
+                    style_action().add_modifier(Modifier::BOLD),
+                ));
+                for col in &table.columns {
+                    lines.push(Line::from(vec![
+                        Span::raw("    "),
+                        Span::styled(visible_text(&col.name), Style::default()),
+                        Span::styled(": ", style_muted()),
+                        Span::styled(visible_text(&col.dtype), style_muted()),
+                    ]));
+                }
+            }
+        }
+        self.emit_command_lines(screen, lines)?;
+        self.notice = format!(
+            "Schema: {} ({} table{})",
+            schema.connection,
+            matched.len(),
+            if matched.len() == 1 { "" } else { "s" }
+        );
+        Ok(())
+    }
+
+    fn toggle_or_insert_sql(&mut self, arg: &str, screen: &mut InlineScreen) -> Result<()> {
+        let trimmed = arg.trim();
+        if trimmed.eq_ignore_ascii_case("new") || trimmed.eq_ignore_ascii_case("insert") {
+            let pos = self
+                .current_cell_for_op()
+                .and_then(|c| self.cells.iter().position(|x| x.id == c.id));
+            if matches!(self.focus, Focus::Input) && self.draft().is_some() {
+                self.publish(false, screen)?;
+            }
+            self.activate(None, true, pos.map(|index| index + 1));
+            self.draft_kind = CellKind::Sql;
+            self.notice = format!("New SQL cell (@{})", self.default_sql_connection);
+            return Ok(());
+        }
+        if !trimmed.is_empty() {
+            self.connect_sql(trimmed, screen)?;
+            self.set_cell_kind(CellKind::Sql, screen)?;
+            return Ok(());
+        }
+        if self.active_kind() == CellKind::Sql {
+            self.set_cell_kind(CellKind::Code, screen)
+        } else {
+            self.set_cell_kind(CellKind::Sql, screen)
+        }
+    }
+
+    fn refresh_missing_cell_previews(&mut self) {
+        let missing: Vec<(String, OutputRange)> = self
+            .cells
+            .iter()
+            .filter(|cell| cell.outputs.count > 0 && !self.cell_previews.contains_key(&cell.id))
+            .map(|cell| (cell.id.clone(), cell.outputs.clone()))
+            .collect();
+        for (cell_id, range) in missing {
+            let mut last_preview = None;
+            for idx in 0..range.count {
+                if let Ok(item) = self.client.fetch_output(&range, idx)
+                    && let Some(summary) = output::summarize_output(&item)
+                {
+                    last_preview = Some(summary);
+                }
+            }
+            if let Some(summary) = last_preview {
+                self.cell_previews.insert(cell_id, summary);
+            }
+        }
+    }
+
+    fn toggle_view(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        match self.view_mode {
+            ViewMode::Repl => {
+                self.refresh_missing_cell_previews();
+                let keep_editing =
+                    self.draft().is_some() || !self.editor.source().trim().is_empty();
+                if matches!(self.focus, Focus::Input) && !keep_editing && !self.cells.is_empty() {
+                    let selected = self
+                        .target
+                        .as_ref()
+                        .map(|t| t.id.clone())
+                        .or_else(|| self.cells.last().map(|c| c.id.clone()));
+                    self.navigate(selected);
+                }
+                self.view_mode = ViewMode::Overview;
+                self.overview_output.clear();
+                screen.enter_overview()?;
+                self.notice = "Overview · Ctrl+G for REPL".into();
+            }
+            ViewMode::Overview => {
+                self.view_mode = ViewMode::Repl;
+                self.overview_output.clear();
+                if matches!(self.focus, Focus::Cells { .. }) {
+                    // Return cleanly to the bottom-up REPL composer without losing any active draft.
+                    if self.draft().is_none() {
+                        self.activate(None, true, None);
+                    } else {
+                        self.focus = Focus::Input;
+                    }
+                }
+                let (term_w, term_h) = screen.size();
+                let desired = desired_viewport_height(self, term_w, term_h);
+                screen.leave_overview(desired)?;
+                let buffered = std::mem::take(&mut self.pending_scrollback);
+                if !buffered.is_empty() {
+                    screen.insert_before(buffered)?;
+                    self.has_scrollback = true;
+                }
+                self.notice = "REPL · Ctrl+G for Overview".into();
+            }
         }
         Ok(())
     }
@@ -1724,6 +2157,10 @@ impl Notebook {
             }
             PaletteCommand::Markdown => self.set_cell_kind(CellKind::Markdown, screen)?,
             PaletteCommand::Code => self.set_cell_kind(CellKind::Code, screen)?,
+            PaletteCommand::Sql => self.toggle_or_insert_sql(arg, screen)?,
+            PaletteCommand::Connect => self.connect_sql(arg, screen)?,
+            PaletteCommand::Connections => self.show_connections(screen)?,
+            PaletteCommand::Schema => self.show_schema(arg, screen)?,
             PaletteCommand::NewBelow => {
                 let pos = self
                     .current_cell_for_op()
@@ -1775,10 +2212,28 @@ impl Notebook {
             }
             PaletteCommand::Delete => self.delete_current_cell(screen)?,
             PaletteCommand::Save => {
-                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)), false, screen)?;
+                self.save(
+                    (!arg.is_empty()).then(|| PathBuf::from(arg)),
+                    false,
+                    false,
+                    screen,
+                )?;
             }
             PaletteCommand::SaveOverwrite => {
-                self.save((!arg.is_empty()).then(|| PathBuf::from(arg)), true, screen)?;
+                self.save(
+                    (!arg.is_empty()).then(|| PathBuf::from(arg)),
+                    true,
+                    false,
+                    screen,
+                )?;
+            }
+            PaletteCommand::SaveClean => {
+                self.save(
+                    (!arg.is_empty()).then(|| PathBuf::from(arg)),
+                    false,
+                    true,
+                    screen,
+                )?;
             }
             PaletteCommand::Export => {
                 let (path_arg, force) = if let Some(rest) = arg.strip_prefix("--force") {
@@ -1790,6 +2245,7 @@ impl Notebook {
                 };
                 self.export_ipynb(path_arg, force, screen)?;
             }
+            PaletteCommand::ToggleView => self.toggle_view(screen)?,
             PaletteCommand::Recent => return self.command("recent".into(), screen),
             PaletteCommand::History => return self.command("history".into(), screen),
             PaletteCommand::Queue => return self.command("queue".into(), screen),
@@ -1816,6 +2272,20 @@ impl Notebook {
                 self.save(
                     (!argument.is_empty()).then(|| PathBuf::from(argument)),
                     overwrite,
+                    false,
+                    screen,
+                )?;
+                if name.starts_with("wq") {
+                    self.require_close()?;
+                    return Ok(true);
+                }
+            }
+            "w-clean" | "w-clean!" | "wq-clean" | "wq-clean!" | "clean" | "save-clean" => {
+                let overwrite = name.ends_with('!');
+                self.save(
+                    (!argument.is_empty()).then(|| PathBuf::from(argument)),
+                    overwrite,
+                    true,
                     screen,
                 )?;
                 if name.starts_with("wq") {
@@ -1839,7 +2309,14 @@ impl Notebook {
                 let path = (!argument.is_empty()).then(|| Path::new(argument));
                 let mut notebook = Self::open(path, None)?;
                 notebook.has_scrollback = self.has_scrollback;
-                notebook.show_existing(screen)?;
+                notebook.view_mode = self.view_mode;
+                notebook.default_sql_connection = self.default_sql_connection.clone();
+                if notebook.view_mode == ViewMode::Overview {
+                    notebook.refresh_missing_cell_previews();
+                    notebook.navigate(notebook.cells.last().map(|c| c.id.clone()));
+                } else {
+                    notebook.show_existing(screen)?;
+                }
                 std::mem::swap(self, &mut notebook);
             }
             "recent" => {
@@ -1863,6 +2340,28 @@ impl Notebook {
             }
             "code" => {
                 self.set_cell_kind(CellKind::Code, screen)?;
+            }
+            "sql" => {
+                self.toggle_or_insert_sql(argument, screen)?;
+            }
+            "connect" => {
+                self.connect_sql(argument, screen)?;
+            }
+            "connections" => {
+                self.show_connections(screen)?;
+            }
+            "schema" => {
+                self.show_schema(argument, screen)?;
+            }
+            "overview" => {
+                if self.view_mode != ViewMode::Overview {
+                    self.toggle_view(screen)?;
+                }
+            }
+            "repl" => {
+                if self.view_mode != ViewMode::Repl {
+                    self.toggle_view(screen)?;
+                }
             }
             "restart" => {
                 let python = (!argument.is_empty()).then(|| PathBuf::from(argument));
@@ -1924,7 +2423,7 @@ impl Notebook {
                 if lines.is_empty() {
                     lines.push(Line::raw("No runs in this session"));
                 }
-                self.emit_lines(screen, lines)?;
+                self.emit_command_lines(screen, lines)?;
             }
             "queue" => {
                 self.drain_stream(screen)?;
@@ -1959,7 +2458,7 @@ impl Notebook {
                 if lines.is_empty() {
                     lines.push(Line::raw("No active or queued runs"));
                 }
-                self.emit_lines(screen, lines)?;
+                self.emit_command_lines(screen, lines)?;
             }
             "resume" | "resolve" => {
                 self.drain_stream(screen)?;
@@ -2043,20 +2542,23 @@ impl Notebook {
                 }
             }
             "help" => {
-                self.emit_lines(
+                self.emit_command_lines(
                     screen,
                     vec![
                         Line::raw(
-                            "Ctrl+Enter / Ctrl+J  Run · Ctrl+C  Interrupt · Ctrl+D  Navigate · /  Command palette",
+                            "Ctrl+Enter / Ctrl+J  Run · Ctrl+C  Interrupt · Ctrl+D  Navigate · Ctrl+G  REPL/Overview · /  Palette",
                         ),
                         Line::raw(
-                            "Cells: j/k Select · Enter Edit · a/b Below/Above · J/K Move · c Dup · m/y Md/Code · x Clear · dd Delete",
+                            "Cells: j/k Select · Enter Edit · a/b Below/Above · J/K Move · c Dup · m/y/s Md/Code/SQL · x Clear · dd Delete",
                         ),
                         Line::raw(
-                            "Palette: /run /all /above /below /restart /clear /md /code /dup /move /delete /save /save! /export /quit",
+                            "Palette: /run /all /above /below /restart /clear /md /code /sql /connect /connections /schema /save-clean /overview /quit",
                         ),
                         Line::raw(
-                            ":w [path]  Save · :w!  Overwrite · :wq  Save and quit · :q  Quit · :q!  Force quit",
+                            ":w [path]  Save · :w-clean  Save source-only · :w!  Overwrite · :wq  Save & quit · :q  Quit · :q!  Force quit",
+                        ),
+                        Line::raw(
+                            ":connect <name>  Set SQL connection · :connections  List connections · :schema [table]  Inspect schema",
                         ),
                         Line::raw(":e path  Open · :new  New notebook · :recent  Recent notebooks"),
                         Line::raw(
@@ -2162,21 +2664,59 @@ impl Notebook {
             });
         }
 
+        if self.view_mode == ViewMode::Overview
+            && !self.overview_output.is_empty()
+            && key.code == KeyCode::Esc
+            && !matches!(self.focus, Focus::Command(..) | Focus::Palette { .. })
+        {
+            self.overview_output.clear();
+            return Ok(KeyResult {
+                exit: false,
+                redraw: true,
+            });
+        }
+        if ctrl
+            && key.code == KeyCode::Char('g')
+            && !matches!(
+                self.focus,
+                Focus::Command(..) | Focus::Palette { .. } | Focus::Recent { .. } | Focus::Recovery
+            )
+        {
+            self.toggle_view(screen)?;
+            return Ok(KeyResult {
+                exit: false,
+                redraw: true,
+            });
+        }
+
         self.notice.clear();
+        if self.view_mode == ViewMode::Overview
+            && !matches!(self.focus, Focus::Command(..) | Focus::Palette { .. })
+        {
+            self.overview_output.clear();
+        }
         let focus = std::mem::replace(&mut self.focus, Focus::Input);
         let exit = match focus {
             Focus::Input => {
                 match (key.code, ctrl, self.editor.mode()) {
                     (KeyCode::Enter | KeyCode::Char('j'), true, _) => {
-                        if self.publish(true, screen)?.is_some() {
-                            self.activate(None, true, None);
+                        if let Some(cell_id) = self.publish(true, screen)? {
+                            if self.view_mode == ViewMode::Overview {
+                                self.navigate(Some(cell_id));
+                            } else {
+                                self.activate(None, true, None);
+                            }
                         }
                     }
                     (KeyCode::Enter, false, Mode::Normal)
                         if self.active_kind() == CellKind::Markdown =>
                     {
-                        if self.publish(true, screen)?.is_some() {
-                            self.activate(None, true, None);
+                        if let Some(cell_id) = self.publish(true, screen)? {
+                            if self.view_mode == ViewMode::Overview {
+                                self.navigate(Some(cell_id));
+                            } else {
+                                self.activate(None, true, None);
+                            }
                         }
                     }
                     (KeyCode::Char('p'), true, _) => {
@@ -2190,6 +2730,10 @@ impl Notebook {
                         self.open_palette();
                     }
                     (KeyCode::Char('d'), true, Mode::Normal) => {
+                        let id = self.publish(false, screen)?;
+                        self.navigate(id);
+                    }
+                    (KeyCode::Esc, false, Mode::Normal) if self.view_mode == ViewMode::Overview => {
                         let id = self.publish(false, screen)?;
                         self.navigate(id);
                     }
@@ -2260,6 +2804,9 @@ impl Notebook {
                     (KeyCode::Char('y'), false) => {
                         self.set_cell_kind(CellKind::Code, screen)?;
                     }
+                    (KeyCode::Char('s'), false) => {
+                        self.set_cell_kind(CellKind::Sql, screen)?;
+                    }
                     (KeyCode::Char('x'), false) => {
                         if let Some(cell) = self.current_cell_for_op() {
                             self.clear_outputs(Some(cell.id), screen)?;
@@ -2271,7 +2818,10 @@ impl Notebook {
                     (KeyCode::Char('d'), false) => {
                         self.focus = Focus::Cells { id, deleting: true };
                     }
-                    (KeyCode::Esc | KeyCode::Char('i'), false) => self.activate(None, true, None),
+                    (KeyCode::Char('i'), false) => self.activate(None, true, None),
+                    (KeyCode::Esc, false) if self.view_mode == ViewMode::Repl => {
+                        self.activate(None, true, None);
+                    }
                     _ => {}
                 }
                 false
@@ -2393,7 +2943,14 @@ impl Notebook {
                         self.require_close()?;
                         let mut notebook = Self::open(Some(&paths[index]), None)?;
                         notebook.has_scrollback = self.has_scrollback;
-                        notebook.show_existing(screen)?;
+                        notebook.view_mode = self.view_mode;
+                        notebook.default_sql_connection = self.default_sql_connection.clone();
+                        if notebook.view_mode == ViewMode::Overview {
+                            notebook.refresh_missing_cell_previews();
+                            notebook.navigate(notebook.cells.last().map(|c| c.id.clone()));
+                        } else {
+                            notebook.show_existing(screen)?;
+                        }
                         std::mem::swap(self, &mut notebook);
                         return Ok(KeyResult {
                             exit: false,
@@ -2749,11 +3306,282 @@ fn desired_viewport_height(notebook: &Notebook, term_w: u16, term_h: u16) -> u16
     (total as u16).clamp(1, term_h.max(1))
 }
 
+struct OverviewLayout {
+    lines: Vec<Line<'static>>,
+    focus_range: (usize, usize),
+    cursor: Option<(usize, usize)>,
+}
+
+struct OverviewParams<'a> {
+    cells: &'a [CellState],
+    cell_previews: &'a HashMap<String, (bool, String)>,
+    selected_id: Option<&'a str>,
+    editing_target_id: Option<&'a str>,
+    editing_new_at: Option<usize>,
+    editor: &'a Editor,
+    active_kind: CellKind,
+    default_sql_connection: &'a str,
+    width: u16,
+    colored: bool,
+}
+
+fn build_overview_lines(params: &OverviewParams<'_>) -> OverviewLayout {
+    let OverviewParams {
+        cells,
+        cell_previews,
+        selected_id,
+        editing_target_id,
+        editing_new_at,
+        editor,
+        active_kind,
+        default_sql_connection,
+        width,
+        colored,
+    } = *params;
+    let content_w = width.saturating_sub(4).max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut focus_range = (0usize, 1usize);
+    let mut cursor: Option<(usize, usize)> = None;
+
+    let render_new_editor = |lines: &mut Vec<Line<'static>>,
+                             focus_range: &mut (usize, usize),
+                             cursor: &mut Option<(usize, usize)>| {
+        let start = lines.len();
+        let kind_label = match active_kind {
+            CellKind::Code => "New Code cell".to_owned(),
+            CellKind::Markdown => "New Markdown cell".to_owned(),
+            CellKind::Sql => format!("New SQL cell (@{default_sql_connection})"),
+        };
+        lines.push(Line::from(vec![
+            Span::styled("› ", style_action().add_modifier(Modifier::BOLD)),
+            Span::styled(kind_label, style_code_header()),
+        ]));
+        let (raw_lines, cx, cy) = editor_lines(editor, active_kind, content_w, colored);
+        let editor_start = lines.len();
+        let rail = if colored {
+            Style::new().fg(Color::Cyan)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        };
+        if editor.source().is_empty() && editor.mode() == Mode::Insert && editor.prompt().is_none()
+        {
+            let placeholder = match active_kind {
+                CellKind::Code => "Write Python… (/ for commands)",
+                CellKind::Markdown => "Write Markdown… (Ctrl+Enter to render)",
+                CellKind::Sql => "Write SQL… (/ for commands)",
+            };
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled("┃ ", rail),
+                Span::styled(placeholder, style_muted()),
+            ]));
+        } else {
+            for line in raw_lines {
+                let mut spans = Vec::with_capacity(line.spans.len() + 2);
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled("┃ ", rail));
+                spans.extend(line.spans);
+                lines.push(Line::from(spans));
+            }
+        }
+        *cursor = Some((4 + cx, editor_start + cy));
+        lines.push(Line::raw(""));
+        *focus_range = (start, lines.len());
+    };
+
+    if cells.is_empty() && editing_new_at.is_none() {
+        lines.push(Line::styled(
+            "  No cells yet — press i to write a cell, or Ctrl+G for REPL",
+            style_muted(),
+        ));
+        return OverviewLayout {
+            lines,
+            focus_range: (0, 1),
+            cursor: None,
+        };
+    }
+
+    let mut inserted_new = false;
+    for (idx, cell) in cells.iter().enumerate() {
+        if let Some(pos) = editing_new_at
+            && pos == idx
+            && !inserted_new
+        {
+            render_new_editor(&mut lines, &mut focus_range, &mut cursor);
+            inserted_new = true;
+        }
+
+        let start = lines.len();
+        let is_editing = editing_target_id == Some(cell.id.as_str());
+        let is_selected = is_editing || selected_id == Some(cell.id.as_str());
+        let marker = if is_selected { "› " } else { "  " };
+        let marker_style = if is_selected {
+            style_action().add_modifier(Modifier::BOLD)
+        } else {
+            style_muted()
+        };
+        let (badge, badge_style) = match cell.kind {
+            CellKind::Code => (format!("In [{}]", idx + 1), style_code_header()),
+            CellKind::Markdown => (format!("Md [{}]", idx + 1), style_markdown_header()),
+            CellKind::Sql => {
+                let conn = cell
+                    .sql_connection
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or("local");
+                let into_part = cell
+                    .sql_into
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" → {v}"))
+                    .unwrap_or_default();
+                (
+                    format!("SQL [{}] @{conn}{into_part}", idx + 1),
+                    style_code_header(),
+                )
+            }
+        };
+        let mut header = vec![
+            Span::styled(marker, marker_style),
+            Span::styled(badge, badge_style),
+        ];
+        if cell.previous_session {
+            header.push(Span::styled(" · saved", style_muted()));
+        }
+        if let Some(ms) = cell.exec_ms {
+            header.push(Span::styled(
+                format!(" · {}", output::format_duration(ms)),
+                style_muted(),
+            ));
+        }
+        if cell
+            .result_revision
+            .is_some_and(|result_rev| result_rev != cell.revision)
+        {
+            header.push(Span::styled(" · stale", style_warning()));
+        }
+        lines.push(Line::from(header));
+
+        let rail_glyph = if is_selected { "┃ " } else { "│ " };
+        let rail_style = if is_selected {
+            if colored {
+                Style::new().fg(Color::Cyan)
+            } else {
+                style_emphasis()
+            }
+        } else {
+            style_muted()
+        };
+
+        if is_editing {
+            let (raw_lines, cx, cy) = editor_lines(editor, cell.kind, content_w, colored);
+            let editor_start = lines.len();
+            for line in raw_lines {
+                let mut spans = Vec::with_capacity(line.spans.len() + 2);
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(rail_glyph, rail_style));
+                spans.extend(line.spans);
+                lines.push(Line::from(spans));
+            }
+            cursor = Some((4 + cx, editor_start + cy));
+        } else {
+            let source_lines = match cell.kind {
+                CellKind::Markdown => highlight::render_markdown_lines(&cell.source, colored),
+                CellKind::Code | CellKind::Sql => {
+                    highlight::highlight_python_lines(&cell.source, colored)
+                }
+            };
+            let max_lines = if is_selected { 12 } else { 5 };
+            let total = source_lines.len();
+            for line in source_lines.into_iter().take(max_lines) {
+                let mut spans = Vec::with_capacity(line.spans.len() + 2);
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(rail_glyph, rail_style));
+                spans.extend(line.spans);
+                lines.push(Line::from(spans));
+            }
+            if total > max_lines {
+                lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(rail_glyph, rail_style),
+                    Span::styled(format!("… (+{} lines)", total - max_lines), style_muted()),
+                ]));
+            }
+        }
+
+        if let Some((is_err, preview)) = cell_previews.get(&cell.id) {
+            let preview_style = if *is_err {
+                style_error()
+            } else {
+                style_muted()
+            };
+            lines.push(Line::from(vec![
+                Span::styled("    ↳ ", style_muted()),
+                Span::styled(preview.clone(), preview_style),
+            ]));
+        } else if cell.outputs.count > 0 {
+            lines.push(Line::styled(
+                format!(
+                    "    ↳ {} output{}",
+                    cell.outputs.count,
+                    if cell.outputs.count == 1 { "" } else { "s" }
+                ),
+                style_muted(),
+            ));
+        }
+
+        lines.push(Line::raw(""));
+        if is_selected {
+            focus_range = (start, lines.len());
+        }
+    }
+
+    if editing_new_at.is_some() && !inserted_new {
+        render_new_editor(&mut lines, &mut focus_range, &mut cursor);
+    }
+
+    OverviewLayout {
+        lines,
+        focus_range,
+        cursor,
+    }
+}
+
+fn adjust_overview_scroll(
+    current_scroll: usize,
+    focus_range: (usize, usize),
+    cursor_y: Option<usize>,
+    viewport_height: usize,
+    total_lines: usize,
+) -> usize {
+    if viewport_height == 0 || total_lines <= viewport_height {
+        return 0;
+    }
+    let max_scroll = total_lines.saturating_sub(viewport_height);
+    let mut scroll = current_scroll.min(max_scroll);
+    if let Some(cy) = cursor_y {
+        if cy < scroll {
+            scroll = cy;
+        } else if cy >= scroll + viewport_height {
+            scroll = cy + 1 - viewport_height;
+        }
+    } else {
+        let (start, end) = focus_range;
+        if start < scroll {
+            scroll = start;
+        } else if end > scroll + viewport_height {
+            scroll = end.saturating_sub(viewport_height).min(start);
+        }
+    }
+    scroll.min(max_scroll)
+}
+
 fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
     let (term_w, term_h) = screen.size();
     let desired = desired_viewport_height(notebook, term_w, term_h);
     screen.ensure_height(desired)?;
     let colored = color_enabled();
+    let progress_line = notebook.active_progress_line();
 
     let frame = screen.terminal.draw(|frame| {
         let area = frame.area();
@@ -2798,6 +3626,10 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                 format!("{spinner} Running{suffix}"),
                 style_action(),
             ));
+            if let Some(ref progress) = progress_line {
+                header_spans.push(Span::styled(" · ", style_muted()));
+                header_spans.push(Span::styled(visible_text(progress), style_muted()));
+            }
         } else if !notebook.state.pending.is_empty() {
             header_spans.push(Span::styled(
                 format!("● {} waiting", notebook.state.pending.len()),
@@ -2812,6 +3644,11 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
             };
             header_spans.push(Span::styled("● ", dot_style));
             header_spans.push(Span::styled(visible_text(&py), style_muted()));
+        }
+        if notebook.view_mode == ViewMode::Overview {
+            header_spans.push(Span::styled("  ·  ", style_muted()));
+            header_spans.push(Span::styled("Overview", style_action()));
+            header_spans.push(Span::styled(" (Ctrl+G REPL)", style_muted()));
         }
         frame.render_widget(
             Line::from(header_spans),
@@ -2829,155 +3666,246 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
         let footer = Rect::new(area.x, area.bottom() - 1, area.width, 1);
 
         if body.height > 0 {
-            match &notebook.focus {
-                Focus::Palette {
-                    query, selected, ..
-                } => {
-                    let rail = rail_style(notebook);
-                    let query_text = visible_text(query);
-                    let prompt_line = Line::from(vec![
-                        Span::styled("┃ ", rail),
-                        Span::styled("/", style_action().add_modifier(Modifier::BOLD)),
-                        Span::styled(query_text.clone(), Style::default()),
-                    ]);
-                    frame.render_widget(prompt_line, Rect::new(body.x, body.y, body.width, 1));
-                    let cursor_x = (body.x
-                        + 3
-                        + query_text
-                            .width()
-                            .min(usize::from(body.width.saturating_sub(4)))
-                            as u16)
-                        .min(body.x + body.width.saturating_sub(1));
-                    frame.set_cursor_position(Position::new(cursor_x, body.y));
-
-                    let list_height = body.height.saturating_sub(1);
-                    if list_height > 0 {
-                        let matches = palette::filter_commands(query);
-                        let rows = palette::render_rows(
-                            &matches,
-                            *selected,
-                            usize::from(list_height),
-                            body.width,
-                            colored,
-                        );
-                        frame.render_widget(
-                            Paragraph::new(rows),
-                            Rect::new(body.x, body.y + 1, body.width, list_height),
-                        );
-                    }
-                }
-                Focus::Recent { paths, index } => {
-                    let start = index.saturating_sub(usize::from(body.height).saturating_sub(1));
-                    let lines: Vec<Line<'static>> = paths
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .map(|(position, path)| {
-                            let style = if position == *index {
-                                style_action()
-                            } else {
-                                Style::default()
-                            };
-                            Line::styled(
-                                format!(
-                                    "{} {}",
-                                    if position == *index { "›" } else { " " },
-                                    path.display()
-                                ),
-                                style,
-                            )
-                        })
-                        .collect();
-                    frame.render_widget(Paragraph::new(lines), body);
-                }
-                Focus::Recovery => frame.render_widget(
-                    Paragraph::new("Restore the unsaved notebook from the previous session?"),
-                    body,
-                ),
-                Focus::Cells { id, .. } => {
-                    let preview = id
-                        .as_ref()
-                        .and_then(|cid| notebook.cell_previews.get(cid))
-                        .cloned();
-                    let code_height = if preview.is_some() && body.height > 1 {
-                        body.height - 1
+            if notebook.view_mode == ViewMode::Overview
+                && !matches!(
+                    notebook.focus,
+                    Focus::Palette { .. } | Focus::Recent { .. } | Focus::Recovery
+                )
+            {
+                let drawer_h = if notebook.overview_output.is_empty() || body.height <= 4 {
+                    0
+                } else {
+                    (notebook.overview_output.len() as u16 + 1).min(body.height / 2)
+                };
+                let cells_area = Rect::new(
+                    body.x,
+                    body.y,
+                    body.width,
+                    body.height.saturating_sub(drawer_h),
+                );
+                let editing_target_id = if matches!(notebook.focus, Focus::Input) {
+                    notebook.target.as_ref().map(|t| t.id.as_str())
+                } else {
+                    None
+                };
+                let editing_new_at =
+                    if matches!(notebook.focus, Focus::Input) && notebook.target.is_none() {
+                        Some(notebook.insert_at.unwrap_or(notebook.cells.len()))
                     } else {
-                        body.height
+                        None
                     };
-                    let content_w = body.width.saturating_sub(2).max(1);
-                    let rail = rail_style(notebook);
-                    if id.is_none() {
-                        frame.render_widget(
-                            Line::from(vec![
-                                Span::styled("┃ ", rail),
-                                Span::styled(
-                                    "No cells yet — press i to write a cell",
-                                    style_muted(),
-                                ),
-                            ]),
-                            Rect::new(body.x, body.y, body.width, 1),
-                        );
-                    } else {
-                        let (raw_lines, _, _) = editor_lines(
+                let selected_id = match &notebook.focus {
+                    Focus::Cells { id, .. } => id.as_deref(),
+                    Focus::Command(_, prev) => match prev.as_ref() {
+                        Focus::Cells { id, .. } => id.as_deref(),
+                        _ => notebook.target.as_ref().map(|t| t.id.as_str()),
+                    },
+                    _ => notebook.target.as_ref().map(|t| t.id.as_str()),
+                };
+                let layout = build_overview_lines(&OverviewParams {
+                    cells: &notebook.cells,
+                    cell_previews: &notebook.cell_previews,
+                    selected_id,
+                    editing_target_id,
+                    editing_new_at,
+                    editor: &notebook.editor,
+                    active_kind: notebook.active_kind(),
+                    default_sql_connection: &notebook.default_sql_connection,
+                    width: cells_area.width,
+                    colored,
+                });
+                let scroll = adjust_overview_scroll(
+                    notebook.overview_scroll,
+                    layout.focus_range,
+                    layout.cursor.map(|(_, y)| y),
+                    usize::from(cells_area.height),
+                    layout.lines.len(),
+                );
+                notebook.overview_scroll = scroll;
+                frame.render_widget(
+                    Paragraph::new(layout.lines).scroll((scroll as u16, 0)),
+                    cells_area,
+                );
+                if matches!(notebook.focus, Focus::Input)
+                    && notebook.editor.prompt().is_none()
+                    && let Some((cx, cy)) = layout.cursor
+                    && cy >= scroll
+                    && cy - scroll < usize::from(cells_area.height)
+                {
+                    frame.set_cursor_position(Position::new(
+                        (cells_area.x + cx as u16)
+                            .min(cells_area.x + cells_area.width.saturating_sub(1)),
+                        cells_area.y + (cy - scroll) as u16,
+                    ));
+                }
+                if drawer_h > 0 {
+                    let divider_y = cells_area.bottom();
+                    let sep = "─".repeat(usize::from(body.width));
+                    frame.render_widget(
+                        Line::styled(sep, style_muted()),
+                        Rect::new(body.x, divider_y, body.width, 1),
+                    );
+                    let drawer = Rect::new(body.x, divider_y + 1, body.width, drawer_h - 1);
+                    frame.render_widget(Paragraph::new(notebook.overview_output.clone()), drawer);
+                }
+            } else {
+                match &notebook.focus {
+                    Focus::Palette {
+                        query, selected, ..
+                    } => {
+                        let rail = rail_style(notebook);
+                        let query_text = visible_text(query);
+                        let prompt_line = Line::from(vec![
+                            Span::styled("┃ ", rail),
+                            Span::styled("/", style_action().add_modifier(Modifier::BOLD)),
+                            Span::styled(query_text.clone(), Style::default()),
+                        ]);
+                        frame.render_widget(prompt_line, Rect::new(body.x, body.y, body.width, 1));
+                        let cursor_x = (body.x
+                            + 3
+                            + query_text
+                                .width()
+                                .min(usize::from(body.width.saturating_sub(4)))
+                                as u16)
+                            .min(body.x + body.width.saturating_sub(1));
+                        frame.set_cursor_position(Position::new(cursor_x, body.y));
+
+                        let list_height = body.height.saturating_sub(1);
+                        if list_height > 0 {
+                            let matches = palette::filter_commands(query);
+                            let rows = palette::render_rows(
+                                &matches,
+                                *selected,
+                                usize::from(list_height),
+                                body.width,
+                                colored,
+                            );
+                            frame.render_widget(
+                                Paragraph::new(rows),
+                                Rect::new(body.x, body.y + 1, body.width, list_height),
+                            );
+                        }
+                    }
+                    Focus::Recent { paths, index } => {
+                        let start =
+                            index.saturating_sub(usize::from(body.height).saturating_sub(1));
+                        let lines: Vec<Line<'static>> = paths
+                            .iter()
+                            .enumerate()
+                            .skip(start)
+                            .map(|(position, path)| {
+                                let style = if position == *index {
+                                    style_action()
+                                } else {
+                                    Style::default()
+                                };
+                                Line::styled(
+                                    format!(
+                                        "{} {}",
+                                        if position == *index { "›" } else { " " },
+                                        path.display()
+                                    ),
+                                    style,
+                                )
+                            })
+                            .collect();
+                        frame.render_widget(Paragraph::new(lines), body);
+                    }
+                    Focus::Recovery => frame.render_widget(
+                        Paragraph::new("Restore the unsaved notebook from the previous session?"),
+                        body,
+                    ),
+                    Focus::Cells { id, .. } => {
+                        let preview = id
+                            .as_ref()
+                            .and_then(|cid| notebook.cell_previews.get(cid))
+                            .cloned();
+                        let code_height = if preview.is_some() && body.height > 1 {
+                            body.height - 1
+                        } else {
+                            body.height
+                        };
+                        let content_w = body.width.saturating_sub(2).max(1);
+                        let rail = rail_style(notebook);
+                        if id.is_none() {
+                            frame.render_widget(
+                                Line::from(vec![
+                                    Span::styled("┃ ", rail),
+                                    Span::styled(
+                                        "No cells yet — press i to write a cell",
+                                        style_muted(),
+                                    ),
+                                ]),
+                                Rect::new(body.x, body.y, body.width, 1),
+                            );
+                        } else {
+                            let (raw_lines, _, _) = editor_lines(
+                                &notebook.editor,
+                                notebook.active_kind(),
+                                content_w,
+                                colored,
+                            );
+                            let railed = add_left_rail(raw_lines, rail);
+                            frame.render_widget(
+                                Paragraph::new(railed),
+                                Rect::new(body.x, body.y, body.width, code_height),
+                            );
+                        }
+                        if let Some((is_err, text)) = preview
+                            && body.height > 1
+                        {
+                            let preview_style = if is_err { style_error() } else { style_muted() };
+                            frame.render_widget(
+                                Line::from(vec![
+                                    Span::styled("  ↳ ", style_muted()),
+                                    Span::styled(text, preview_style),
+                                ]),
+                                Rect::new(body.x, body.y + code_height, body.width, 1),
+                            );
+                        }
+                    }
+                    Focus::Input | Focus::Command(..) => {
+                        let content_w = body.width.saturating_sub(2).max(1);
+                        let rail = rail_style(notebook);
+                        let (raw_lines, cursor_x, cursor_y) = editor_lines(
                             &notebook.editor,
                             notebook.active_kind(),
                             content_w,
                             colored,
                         );
-                        let railed = add_left_rail(raw_lines, rail);
-                        frame.render_widget(
-                            Paragraph::new(railed),
-                            Rect::new(body.x, body.y, body.width, code_height),
-                        );
-                    }
-                    if let Some((is_err, text)) = preview
-                        && body.height > 1
-                    {
-                        let preview_style = if is_err { style_error() } else { style_muted() };
-                        frame.render_widget(
-                            Line::from(vec![
-                                Span::styled("  ↳ ", style_muted()),
-                                Span::styled(text, preview_style),
-                            ]),
-                            Rect::new(body.x, body.y + code_height, body.width, 1),
-                        );
-                    }
-                }
-                Focus::Input | Focus::Command(..) => {
-                    let content_w = body.width.saturating_sub(2).max(1);
-                    let rail = rail_style(notebook);
-                    let (raw_lines, cursor_x, cursor_y) =
-                        editor_lines(&notebook.editor, notebook.active_kind(), content_w, colored);
-                    notebook
-                        .editor
-                        .set_viewport(content_w as usize, body.height as usize);
-                    let offset = cursor_y.saturating_sub(body.height as usize - 1);
-                    let show_placeholder = matches!(notebook.focus, Focus::Input)
-                        && notebook.editor.source().is_empty()
-                        && notebook.editor.mode() == Mode::Insert
-                        && notebook.editor.prompt().is_none();
-                    let railed = if show_placeholder {
-                        let placeholder = match notebook.active_kind() {
-                            CellKind::Code => "Write Python… (/ for commands)",
-                            CellKind::Markdown => "Write Markdown… (Ctrl+Enter to render)",
-                            CellKind::Sql => "Write SQL… (/ for commands)",
+                        notebook
+                            .editor
+                            .set_viewport(content_w as usize, body.height as usize);
+                        let offset = cursor_y.saturating_sub(body.height as usize - 1);
+                        let show_placeholder = matches!(notebook.focus, Focus::Input)
+                            && notebook.editor.source().is_empty()
+                            && notebook.editor.mode() == Mode::Insert
+                            && notebook.editor.prompt().is_none();
+                        let railed = if show_placeholder {
+                            let placeholder = match notebook.active_kind() {
+                                CellKind::Code => "Write Python… (/ for commands)",
+                                CellKind::Markdown => "Write Markdown… (Ctrl+Enter to render)",
+                                CellKind::Sql => "Write SQL… (/ for commands)",
+                            };
+                            vec![Line::from(vec![
+                                Span::styled("┃ ", rail),
+                                Span::styled(placeholder, style_muted()),
+                            ])]
+                        } else {
+                            add_left_rail(raw_lines, rail)
                         };
-                        vec![Line::from(vec![
-                            Span::styled("┃ ", rail),
-                            Span::styled(placeholder, style_muted()),
-                        ])]
-                    } else {
-                        add_left_rail(raw_lines, rail)
-                    };
-                    frame.render_widget(Paragraph::new(railed).scroll((offset as u16, 0)), body);
-                    if matches!(notebook.focus, Focus::Input) && notebook.editor.prompt().is_none()
-                    {
-                        let rail_offset = if body.width >= 2 { 2 } else { 0 };
-                        frame.set_cursor_position(Position::new(
-                            (body.x + rail_offset + cursor_x as u16)
-                                .min(body.x + body.width.saturating_sub(1)),
-                            body.y + (cursor_y - offset) as u16,
-                        ));
+                        frame
+                            .render_widget(Paragraph::new(railed).scroll((offset as u16, 0)), body);
+                        if matches!(notebook.focus, Focus::Input)
+                            && notebook.editor.prompt().is_none()
+                        {
+                            let rail_offset = if body.width >= 2 { 2 } else { 0 };
+                            frame.set_cursor_position(Position::new(
+                                (body.x + rail_offset + cursor_x as u16)
+                                    .min(body.x + body.width.saturating_sub(1)),
+                                body.y + (cursor_y - offset) as u16,
+                            ));
+                        }
                     }
                 }
             }
@@ -3110,9 +4038,26 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                         "Ctrl+Enter Run"
                     };
                     let mut spans = vec![Span::styled(mode_label, mode_style)];
-                    if notebook.active_kind() == CellKind::Markdown {
-                        spans.push(Span::styled(" · ", style_muted()));
-                        spans.push(Span::styled("md", style_green()));
+                    match notebook.active_kind() {
+                        CellKind::Markdown => {
+                            spans.push(Span::styled(" · ", style_muted()));
+                            spans.push(Span::styled("md", style_green()));
+                        }
+                        CellKind::Sql => {
+                            let conn = notebook
+                                .target
+                                .as_ref()
+                                .and_then(|t| notebook.cells.iter().find(|c| c.id == t.id))
+                                .and_then(|c| c.sql_connection.as_deref())
+                                .filter(|c| !c.is_empty())
+                                .unwrap_or(&notebook.default_sql_connection);
+                            spans.push(Span::styled(" · ", style_muted()));
+                            spans.push(Span::styled(
+                                format!("sql @{}", visible_text(conn)),
+                                style_action(),
+                            ));
+                        }
+                        CellKind::Code => {}
                     }
                     let rest = match notebook.editor.mode() {
                         Mode::Normal => {
@@ -3307,5 +4252,69 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].to_string(), "Out [1]:");
         assert_eq!(lines[1].to_string(), "42");
+    }
+
+    #[test]
+    fn overview_layout_renders_all_cell_kinds_previews_and_adjusts_scroll() {
+        use turbobook::protocol::OutputOwner;
+
+        let make_cell = |id: &str, kind: CellKind, source: &str, conn: Option<&str>| CellState {
+            id: id.into(),
+            kind,
+            source: source.into(),
+            revision: 1,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: id.into(),
+                    generation: 1,
+                },
+                count: 1,
+            },
+            result_revision: Some(1),
+            result_actor: None,
+            previous_session: false,
+            exec_count: Some(1),
+            exec_ms: Some(12),
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: conn.map(str::to_owned),
+            sql_into: (kind == CellKind::Sql).then(|| "df".into()),
+        };
+
+        let cells = vec![
+            make_cell("c1", CellKind::Code, "x = 41\nx + 1", None),
+            make_cell("c2", CellKind::Markdown, "# Notes", None),
+            make_cell("c3", CellKind::Sql, "SELECT 1", Some("warehouse")),
+        ];
+        let mut previews = HashMap::new();
+        previews.insert("c1".into(), (false, "42".into()));
+        let editor = Editor::new("SELECT 1", false);
+        let layout = build_overview_lines(&OverviewParams {
+            cells: &cells,
+            cell_previews: &previews,
+            selected_id: Some("c3"),
+            editing_target_id: None,
+            editing_new_at: None,
+            editor: &editor,
+            active_kind: CellKind::Sql,
+            default_sql_connection: "warehouse",
+            width: 80,
+            colored: false,
+        });
+        let rendered: Vec<String> = layout.lines.iter().map(ToString::to_string).collect();
+        assert!(rendered.iter().any(|l| l.contains("In [1]")));
+        assert!(rendered.iter().any(|l| l.contains("↳ 42")));
+        assert!(rendered.iter().any(|l| l.contains("Md [2]")));
+        assert!(
+            rendered
+                .iter()
+                .any(|l| l.contains("› SQL [3] @warehouse → df"))
+        );
+        assert!(layout.focus_range.1 > layout.focus_range.0);
+
+        // Scroll adjusts cleanly to keep focused range in a small viewport.
+        let scrolled = adjust_overview_scroll(0, layout.focus_range, None, 5, layout.lines.len());
+        assert!(scrolled > 0);
+        assert!(scrolled <= layout.focus_range.0);
     }
 }

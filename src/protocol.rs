@@ -198,6 +198,23 @@ pub struct CompletionItem {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ConnectionSummary {
+    pub name: String,
+    pub kind: crate::connections::ConnectionKind,
+    pub detail: String,
+}
+
+impl From<&crate::connections::ConnectionConfig> for ConnectionSummary {
+    fn from(config: &crate::connections::ConnectionConfig) -> Self {
+        Self {
+            name: config.name.clone(),
+            kind: config.kind,
+            detail: config.redacted_detail(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct StdinPrompt {
     pub run: String,
     pub prompt: String,
@@ -740,6 +757,12 @@ pub enum Request {
     RedoStructure,
     RestartAndRunAll,
     Variables,
+    Connections,
+    IntrospectSchema {
+        connection: String,
+        #[serde(default)]
+        refresh: bool,
+    },
     Complete {
         cell: String,
         line: usize,
@@ -870,6 +893,8 @@ pub enum Reply {
         drafts: Vec<String>,
     },
     Variables(Vec<VarInfo>),
+    Connections(Vec<ConnectionSummary>),
+    Schema(crate::connections::SchemaCache),
     Completions(Vec<CompletionItem>),
     Ok,
     Error {
@@ -1006,5 +1031,47 @@ mod tests {
         .unwrap();
         assert_eq!(var_str.shape, None);
         assert!(var_str.columns.is_empty());
+    }
+
+    #[test]
+    fn connection_summary_redacts_secrets_and_schema_requests_round_trip() {
+        let cfg = crate::connections::ConnectionConfig {
+            name: "prod".into(),
+            kind: crate::connections::ConnectionKind::Postgres,
+            path: Some("postgres://alice:top-secret-pw@db.example.com:5432/analytics".into()),
+            host: Some("db.example.com".into()),
+            port: Some(5432),
+            database: Some("analytics".into()),
+            user: Some("alice".into()),
+            password_env: Some("PROD_SECRET_ENV".into()),
+            password_cmd: Some("echo secret-cmd".into()),
+            ssl_mode: Some("require".into()),
+            account: None,
+            warehouse: None,
+            authenticator: None,
+            extra: BTreeMap::from([("api_token".into(), "tok_secret_123".into())]),
+        };
+        let summary = ConnectionSummary::from(&cfg);
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("top-secret-pw"));
+        assert!(!serialized.contains("PROD_SECRET_ENV"));
+        assert!(!serialized.contains("secret-cmd"));
+        assert!(!serialized.contains("tok_secret_123"));
+        assert_eq!(summary.name, "prod");
+        assert_eq!(summary.kind, crate::connections::ConnectionKind::Postgres);
+        assert!(summary.detail.contains("[REDACTED]"));
+
+        let req: Request = serde_json::from_value(json!({
+            "command": "introspect_schema",
+            "connection": "prod"
+        }))
+        .unwrap();
+        assert_eq!(
+            req,
+            Request::IntrospectSchema {
+                connection: "prod".into(),
+                refresh: false,
+            }
+        );
     }
 }

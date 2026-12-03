@@ -1,4 +1,7 @@
-use crate::protocol::{CompletionItem, Outcome, Output, VarInfo};
+use crate::{
+    connections::TableSchema,
+    protocol::{CompletionItem, Outcome, Output, VarInfo},
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,6 +54,11 @@ pub enum WorkerEvent {
         request_id: String,
         items: Vec<CompletionItem>,
     },
+    Schema {
+        request_id: String,
+        tables: Vec<TableSchema>,
+        error: Option<String>,
+    },
     Disconnected(String),
 }
 
@@ -96,6 +104,13 @@ enum Incoming {
         #[serde(default)]
         items: Vec<CompletionItem>,
     },
+    Schema {
+        request_id: String,
+        #[serde(default)]
+        tables: Vec<TableSchema>,
+        #[serde(default)]
+        error: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -124,6 +139,10 @@ enum Outgoing<'a> {
         code: &'a str,
         line: usize,
         col: usize,
+    },
+    IntrospectSchema {
+        request_id: &'a str,
+        connection: Option<&'a Value>,
     },
     StdinReply {
         run: &'a str,
@@ -261,6 +280,15 @@ impl Worker {
                             Ok(Incoming::Completions { request_id, items }) => {
                                 WorkerEvent::Completions { request_id, items }
                             }
+                            Ok(Incoming::Schema {
+                                request_id,
+                                tables,
+                                error,
+                            }) => WorkerEvent::Schema {
+                                request_id,
+                                tables,
+                                error,
+                            },
                             Ok(Incoming::Unknown) => continue,
                             Ok(Incoming::Ready { .. } | Incoming::StartupError { .. }) => {
                                 WorkerEvent::Disconnected(
@@ -324,6 +352,13 @@ impl Worker {
             code,
             line,
             col,
+        })
+    }
+
+    pub fn introspect_schema(&self, request_id: &str, connection: Option<&Value>) -> Result<()> {
+        self.send(&Outgoing::IntrospectSchema {
+            request_id,
+            connection,
         })
     }
 
@@ -442,7 +477,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     }],
                 })
             elif cmd == "execute":
-                send(sock, {"event": "schema", "request_id": "ignored", "tables": []})
+                send(sock, {"event": "future_unknown_event", "request_id": "ignored"})
                 send(sock, {"event": "stdin_request", "run": msg["run"], "prompt": "Name: ", "password": False})
             elif cmd == "stdin_reply":
                 send(sock, {"event": "output", "run": msg["run"], "output": {"type": "stdout", "name": "stdout", "text": msg["text"]}})
@@ -452,6 +487,15 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             elif cmd == "execute_sql":
                 send(sock, {"event": "output", "run": msg["run"], "output": {"type": "execute_result", "text": f"sql:{msg['sql']}:into={msg['into']}"}})
                 send(sock, {"event": "finished", "run": msg["run"], "outcome": "succeeded", "rss_bytes": 16384})
+            elif cmd == "introspect_schema":
+                send(sock, {
+                    "event": "schema",
+                    "request_id": msg["request_id"],
+                    "tables": [{
+                        "name": "users",
+                        "columns": [{"name": "id", "dtype": "INTEGER"}],
+                    }],
+                })
 "#;
         let cwd = tempfile::tempdir()?;
         let python = crate::client::resolve_python(None, cwd.path())?;
@@ -532,6 +576,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             receiver.recv_timeout(Duration::from_secs(5))?,
             WorkerEvent::Finished { run, outcome: Outcome::Succeeded, rss_bytes: Some(16384) } if run == "sql-1"
         ));
+
+        worker.introspect_schema("s1", Some(&conn))?;
+        match receiver.recv_timeout(Duration::from_secs(5))? {
+            WorkerEvent::Schema {
+                request_id,
+                tables,
+                error,
+            } => {
+                assert_eq!(request_id, "s1");
+                assert!(error.is_none());
+                assert_eq!(tables.len(), 1);
+                assert_eq!(tables[0].name, "users");
+                assert_eq!(tables[0].columns[0].name, "id");
+                assert_eq!(tables[0].columns[0].dtype, "INTEGER");
+            }
+            other => bail!("unexpected event: {other:?}"),
+        }
         Ok(())
     }
 }
