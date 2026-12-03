@@ -9,9 +9,10 @@ use crate::{
 };
 use gpui_kit::{
     Role,
+    assets::IconName,
     base::SelectableText,
     component::{
-        ActiveTheme as _, Disableable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, WindowExt as _,
         clipboard::Clipboard,
         dialog::{DialogClose, DialogFooter},
         input::Input,
@@ -73,9 +74,24 @@ impl Notebook {
         if self.path.as_deref() == Some(path) {
             return Some(self);
         }
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+            && let Some(book) = workspace.read(cx).find_notebook_by_path(path, cx)
+        {
+            return Some(book.read(cx));
+        }
         let (handle, _) = crate::notebook_windows(cx).find(|(_, other)| *other == Some(path))?;
         let root = handle.downcast::<Root>()?.read(cx).ok()?;
-        Some(root.view().clone().downcast::<Notebook>().ok()?.read(cx))
+        let view = root.view().clone();
+        if let Ok(workspace) = view.clone().downcast::<crate::workspace::Workspace>() {
+            return workspace
+                .read(cx)
+                .find_notebook_by_path(path, cx)
+                .map(|book| book.read(cx));
+        }
+        Some(view.downcast::<Notebook>().ok()?.read(cx))
     }
 
     fn link_label(&self, link: &NotebookLink, fallback: Option<&TurnContext>, cx: &App) -> String {
@@ -762,26 +778,34 @@ impl Notebook {
         let Some(project) = self.agents.project.clone() else {
             return pane
                 .child(
-                    stack()
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
                         .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.stroke())
-                        .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
-                        .child(div().text_xs().text_color(colors.muted).child(
-                            "Save this notebook or open a project folder to start a thread.",
-                        ))
+                        .px_4()
                         .child(
-                            row().child(
-                                action(
-                                    "threads-open-folder",
-                                    "Open Folder…",
-                                    Self::pick_project,
-                                    cx,
-                                )
-                                .secondary(),
-                            ),
+                            div()
+                                .size(px(28.))
+                                .rounded_full()
+                                .bg(colors.ink(0.05))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colors.muted)
+                                .child(Icon::new(IconName::FolderOpen).xsmall()),
+                        )
+                        .child(div().text_xs().text_color(colors.muted).child("No folder"))
+                        .child(
+                            action(
+                                "threads-open-folder",
+                                "Open folder…",
+                                Self::pick_project,
+                                cx,
+                            )
+                            .secondary(),
                         ),
                 )
                 .into_any_element();
@@ -821,58 +845,67 @@ impl Notebook {
         let Some(target) = self.agents.selected.clone() else {
             let p = project.read(cx);
             if p.threads.is_empty() && p.live.is_empty() {
-                let mut card = stack()
+                let mut empty = div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
                     .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(colors.stroke())
-                    .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                    .px_4()
                     .child(
                         div()
-                            .text_xs()
+                            .size(px(28.))
+                            .rounded_full()
+                            .bg(colors.ink(0.05))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_color(colors.muted)
-                            .child("Start a thread with a local agent."),
-                    );
+                            .child(Icon::new(IconName::Bot).xsmall()),
+                    )
+                    .child(div().text_xs().text_color(colors.muted).child("No threads"));
                 if !p.creating {
-                    card = card.child(
-                        row().child(
-                            action(
-                                "empty-new-thread",
-                                "New thread",
-                                |n, w, cx| n.create_thread(w, cx),
-                                cx,
-                            )
-                            .primary(),
-                        ),
+                    empty = empty.child(
+                        action(
+                            "empty-new-thread",
+                            "New thread",
+                            |n, w, cx| n.create_thread(w, cx),
+                            cx,
+                        )
+                        .primary(),
                     );
                 }
-                pane = pane.child(card);
+                pane = pane.child(empty);
             } else {
                 pane = pane.child(
-                    stack()
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
                         .gap_2()
-                        .p_3()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(colors.stroke())
-                        .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                        .px_4()
                         .child(
                             div()
-                                .text_xs()
+                                .size(px(28.))
+                                .rounded_full()
+                                .bg(colors.ink(0.05))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_color(colors.muted)
-                                .child("Select a thread in the project navigator."),
+                                .child(Icon::new(IconName::Bot).xsmall()),
                         )
                         .child(
-                            row().child(
-                                action(
-                                    "threads-open-navigator",
-                                    "Open Navigator",
-                                    Self::show_project_picker,
-                                    cx,
-                                )
-                                .secondary(),
-                            ),
+                            action(
+                                "threads-open-navigator",
+                                "Projects (⌘B)",
+                                Self::show_project_picker,
+                                cx,
+                            )
+                            .secondary(),
                         ),
                 );
             }

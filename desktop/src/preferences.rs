@@ -228,6 +228,15 @@ impl Preferences {
         self.save(cx)
     }
 
+    pub(crate) fn forget_project(mut self, root: &Path, cx: &mut App) -> Result<()> {
+        let before = self.project_folders.len();
+        self.project_folders.retain(|old| old != root);
+        if self.project_folders.len() == before {
+            return Ok(());
+        }
+        self.save(cx)
+    }
+
     pub(crate) fn save(self, cx: &mut App) -> Result<()> {
         let file = cx.try_global::<PreferencesFile>().context(
             "The settings file could not be loaded. Check settings.json and reopen Turbobook.",

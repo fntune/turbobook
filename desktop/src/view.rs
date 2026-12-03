@@ -8,7 +8,7 @@ use gpui_kit::{
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, TitleBar,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
         WindowExt as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
@@ -17,6 +17,7 @@ use gpui_kit::{
         menu::{DropdownMenu as _, PopupMenuItem},
         table::{Column, DataTable, TableDelegate, TableState},
         text::TextView,
+        tooltip::Tooltip,
     },
     div, img, list,
     prelude::FluentBuilder as _,
@@ -35,9 +36,9 @@ use crate::{
     SaveNotebook, SaveNotebookAs, ShowProjectAgents, ShowSessionDetails, ToggleRightPane,
     agent_ui::ThreadId,
     appearance::{Colors, PaneTab, Shell},
-    notebook::{EMPTY_CELL, Notebook, OutputItem, OutputView, RunView},
+    notebook::{Notebook, OutputItem, OutputView, RunView},
     output::{PresentedOutput, Preview, StreamChannel, highlight_traceback, parse_ansi},
-    preferences::EditingMode,
+    preferences::{EditingMode, Preferences},
     transcript::{Pane, Transcript},
 };
 
@@ -1034,18 +1035,16 @@ impl Notebook {
         };
         let mut tools = row().gap(px(2.));
         let hint: SharedString = if active && self.pending_delete {
-            "Press d again to delete cell".into()
+            "d again to delete".into()
         } else if field.conflict.is_some() || deleted {
-            "Unsaved edits".into()
-        } else if id == EMPTY_CELL {
-            "New cell".into()
+            "Conflict".into()
         } else if markdown_editing {
             if self.editing_mode == EditingMode::Vim {
-                format!("Markdown · {mode} · ⇧↩ preview").into()
+                format!("{mode} · ⇧↩").into()
             } else {
-                "Markdown · ⇧↩ preview".into()
+                "⇧↩".into()
             }
-        } else if active && self.editing_mode == EditingMode::Vim && !is_markdown {
+        } else if active && self.editing_mode == EditingMode::Vim && !is_markdown && focused {
             mode.into()
         } else {
             "".into()
@@ -1245,7 +1244,7 @@ impl Notebook {
                 div()
                     .text_sm()
                     .text_color(colors.muted)
-                    .child("Empty Markdown cell — click or press Return to write")
+                    .child("Markdown…")
                     .into_any_element()
             } else {
                 TextView::markdown(
@@ -1641,7 +1640,7 @@ impl Notebook {
             (
                 Some(
                     row()
-                        .h(px(30.))
+                        .h(px(28.))
                         .px_3()
                         .justify_between()
                         .border_b_1()
@@ -1685,8 +1684,8 @@ impl Notebook {
                 div()
                     .flex()
                     .items_start()
-                    .px_2()
-                    .py_1()
+                    .when(is_markdown && !markdown_editing, |body| body.px_2().py_1())
+                    .when(!is_markdown || markdown_editing, |body| body.py(px(4.)))
                     .child(code)
                     .children(preview_tools.map(|t| div().pt_1().child(t))),
             )
@@ -1710,16 +1709,71 @@ impl Notebook {
             .when(inline_ask.is_some() || edits.is_some(), |card| {
                 card.child(column().px_3().pb_2().children(inline_ask).children(edits))
             });
+        let is_last = index + 1 == self.rows.len();
+        let show_add_bar = is_last && self.connected() && self.state.is_some();
         div()
-            .id((ElementId::from("cell"), SharedString::from(id.clone())))
-            .group(group)
-            .track_focus(self.row_focus(&id))
             .w_full()
-            .max_w(px(CONTENT_WIDTH))
-            .mx_auto()
-            .px_4()
-            .py(px(5.))
-            .child(card)
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .id((ElementId::from("cell"), SharedString::from(id.clone())))
+                    .group(group)
+                    .track_focus(self.row_focus(&id))
+                    .w_full()
+                    .max_w(px(CONTENT_WIDTH))
+                    .px_6()
+                    .py(px(6.))
+                    .when(index == 0, |cell| cell.pt(px(20.)))
+                    .child(card),
+            )
+            .when(show_add_bar, |container| {
+                container.child(
+                    div()
+                        .w_full()
+                        .max_w(px(CONTENT_WIDTH))
+                        .px_6()
+                        .pt_2()
+                        .pb_4()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Button::new("add-code-cell")
+                                .small()
+                                .ghost()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(colors.hairline())
+                                .icon(IconName::Plus)
+                                .label("Code")
+                                .tooltip("Add Code Cell")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_cell_with_kind(None, CellKind::Code, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("add-markdown-cell")
+                                .small()
+                                .ghost()
+                                .h(px(26.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(colors.hairline())
+                                .icon(IconName::Plus)
+                                .label("Markdown")
+                                .tooltip("Add Markdown Cell")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_cell_with_kind(None, CellKind::Markdown, window, cx);
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1786,26 +1840,38 @@ impl Notebook {
             .when(self.activity_rows.is_empty(), |section| {
                 section.when(selected.is_none(), |section| {
                     section.child(
-                        column()
-                            .gap_1()
-                            .m_3()
-                            .p_3()
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(colors.stroke())
-                            .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .px_4()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(colors.foreground)
-                                    .child("No runs yet."),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
+                                    .size(px(28.))
+                                    .rounded_full()
+                                    .bg(colors.ink(0.05))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_color(colors.muted)
-                                    .child("Press ⇧↩ in any code cell to run it."),
+                                    .child(Icon::new(IconName::Play).xsmall()),
+                            )
+                            .child(div().text_xs().text_color(colors.muted).child("No runs"))
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(colors.stroke())
+                                    .bg(colors.ink(0.03))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.))
+                                    .text_color(colors.muted)
+                                    .child("⇧↩"),
                             ),
                     )
                 })
@@ -2084,7 +2150,15 @@ impl Notebook {
             let _ = weak.update_in(cx, |this, window, cx| match result {
                 Ok(Some(paths)) => {
                     if let Some(path) = paths.into_iter().next() {
-                        this.select_project(path, window, cx);
+                        if let Some(workspace) =
+                            this.workspace.as_ref().and_then(WeakEntity::upgrade)
+                        {
+                            workspace.update(cx, |ws, cx| {
+                                ws.add_project_folder(path, window, cx);
+                            });
+                        } else {
+                            this.select_project(path, window, cx);
+                        }
                     }
                 }
                 Err(e) => {
@@ -2095,6 +2169,40 @@ impl Notebook {
             });
         })
         .detach();
+    }
+
+    fn compact_kernel_label(&self) -> String {
+        let Some(state) = &self.state else {
+            return "Disconnected".to_owned();
+        };
+        let active_canon = if state.python.as_os_str().is_empty() {
+            None
+        } else {
+            std::fs::canonicalize(&state.python).ok()
+        };
+        let matched = self.discovered_pythons.iter().find(|item| {
+            item.path == state.python
+                || active_canon.as_ref().is_some_and(|canon| {
+                    std::fs::canonicalize(&item.path).is_ok_and(|other| &other == canon)
+                })
+        });
+        let raw = interpreter_label(&state.python);
+        let short = raw.strip_prefix("Python · ").unwrap_or(&raw);
+        let mut label = if let Some(item) = matched {
+            if short.starts_with("python") || short == "Python" {
+                format!("Python {}", item.version)
+            } else {
+                format!("{short} · {}", item.version)
+            }
+        } else if short == "python3" || short == "python" {
+            "Python 3".to_owned()
+        } else {
+            short.to_owned()
+        };
+        if state.active.is_some() {
+            label.push_str(" · Running");
+        }
+        label
     }
 
     fn kernel_pill(&self, colors: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -2112,11 +2220,7 @@ impl Notebook {
             } else {
                 colors.success
             };
-            let mut label = interpreter_label(&state.python);
-            if state.active.is_some() {
-                label.push_str(" · Running");
-            }
-            (dot, label)
+            (dot, self.compact_kernel_label())
         } else {
             (colors.danger, "Disconnected".to_owned())
         };
@@ -2343,43 +2447,225 @@ impl Render for Notebook {
         let navigator_pinned = Shell::navigator_pinned(window);
         let navigator_open = self.project_picker_open();
         self.activity = pane_open && self.shell.tab == PaneTab::Activity;
-        let title: String = self
-            .path
-            .as_ref()
-            .and_then(|path| path.file_name())
-            .map_or_else(
-                || "Untitled".into(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-        let dirty = self.state.as_ref().is_some_and(|state| state.dirty()) || self.has_draft();
-        let mut controls = row().gap(px(6.));
-        if connected {
-            controls = controls.child(
-                icon_button("add", IconName::Plus, "Add Cell")
-                    .on_click(cx.listener(|this, _, window, cx| this.add_cell(None, window, cx))),
-            );
-        }
-        controls = controls.child(self.kernel_pill(colors, cx));
-        if let Some(attention) = self.attention_control(cx) {
-            controls = controls.child(attention);
-        }
-        controls = controls
-            .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(colors.stroke()))
-            .child(
-                icon_button(
-                    "project-picker-toggle",
-                    if navigator_open {
-                        IconName::PanelLeftClose
-                    } else {
-                        IconName::PanelLeftOpen
-                    },
-                    "Project Navigator",
+        let title = self.tab_title();
+        let dirty = self.is_dirty();
+        let left_toggle = icon_button(
+            "project-picker-toggle",
+            if navigator_open {
+                IconName::PanelLeftClose
+            } else {
+                IconName::PanelLeftOpen
+            },
+            "Projects",
+        )
+        .accessibility_id("project-picker-toggle")
+        .toggled(navigator_open)
+        .tooltip("Projects (⌘B)")
+        .on_click(cx.listener(|this, _, window, cx| this.show_project_picker(window, cx)));
+
+        let title_strip: AnyElement = if let Some(workspace) =
+            self.workspace.as_ref().and_then(WeakEntity::upgrade)
+        {
+            let tabs = workspace
+                .read(cx)
+                .visible_tabs_for(cx.entity().entity_id(), self, cx);
+            let mut strip = div()
+                .flex()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .overflow_hidden();
+            for tab in tabs {
+                let ws_select = workspace.clone();
+                let ws_mid = workspace.clone();
+                let ws_close = workspace.clone();
+                let tab_id = tab.id;
+                let active_tab = tab.active;
+                let tab_dirty = tab.dirty;
+                let tab_running = tab.running;
+                let group = SharedString::from(format!("tab-item-{tab_id}"));
+                let tooltip_text = tab
+                    .path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| tab.title.clone());
+                strip = strip.child(
+                    div()
+                        .id(("workspace-tab", tab_id))
+                        .group(group.clone())
+                        .h(px(26.))
+                        .min_w(px(72.))
+                        .max_w(px(180.))
+                        .px(px(8.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if active_tab {
+                            colors.stroke()
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .when(active_tab, |el| el.bg(colors.plate_fill(true)))
+                        .when(!active_tab, |el| el.hover(|s| s.bg(colors.ink(0.06))))
+                        .tooltip(move |w, cx| Tooltip::new(tooltip_text.clone()).build(w, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                            cx.stop_propagation();
+                            ws_mid.update(cx, |ws, cx| ws.close_tab(tab_id, window, cx));
+                        })
+                        .on_click(move |_, window, cx| {
+                            ws_select.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
+                        })
+                        .child(if tab_running {
+                            div()
+                                .size(px(6.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(colors.accent)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_shrink_0()
+                                .text_color(if active_tab {
+                                    colors.ink(0.72)
+                                } else {
+                                    colors.muted
+                                })
+                                .child(Icon::new(IconName::FileText).xsmall())
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .font_weight(if active_tab {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active_tab {
+                                    colors.foreground
+                                } else {
+                                    colors.muted
+                                })
+                                .child(tab.title),
+                        )
+                        .child(
+                            div()
+                                .id(("tab-close", tab_id))
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(colors.ink(0.12)).text_color(colors.foreground))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    ws_close.update(cx, |ws, cx| ws.close_tab(tab_id, window, cx));
+                                })
+                                .child(if tab_dirty {
+                                    div()
+                                        .relative()
+                                        .size(px(14.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(colors.accent)
+                                                .group_hover(group.clone(), |d| d.opacity(0.)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_color(colors.muted)
+                                                .opacity(0.)
+                                                .group_hover(group.clone(), |d| d.opacity(1.))
+                                                .child(Icon::new(IconName::Close).xsmall()),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .text_color(colors.muted)
+                                        .when(!active_tab, |d| {
+                                            d.opacity(0.)
+                                                .group_hover(group.clone(), |d| d.opacity(1.))
+                                        })
+                                        .child(Icon::new(IconName::Close).xsmall())
+                                        .into_any_element()
+                                }),
+                        ),
+                );
+            }
+            let ws_new = workspace.clone();
+            strip = strip
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            icon_button("new-tab", IconName::Plus, "New Tab")
+                                .tooltip("New Tab (⌘T)")
+                                .on_click(move |_, window, cx| {
+                                    ws_new.update(cx, |ws, cx| {
+                                        ws.new_tab(None, None, window, cx);
+                                    });
+                                }),
+                        ),
                 )
-                .accessibility_id("project-picker-toggle")
-                .toggled(navigator_open)
-                .tooltip("Project Navigator (⌘B)")
-                .on_click(cx.listener(|this, _, window, cx| this.show_project_picker(window, cx))),
-            )
+                .child(div().flex_1().min_w(px(20.)));
+            strip.into_any_element()
+        } else {
+            row()
+                .flex_1()
+                .min_w_0()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(title),
+                )
+                .when(dirty, |title| {
+                    title.child(
+                        div()
+                            .id("dirty-dot")
+                            .size(px(6.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(colors.accent)
+                            .tooltip(|w, cx| Tooltip::new("Unsaved changes").build(w, cx)),
+                    )
+                })
+                .child(div().flex_1().min_w(px(16.)))
+                .into_any_element()
+        };
+
+        let mut right_controls = row()
+            .flex_shrink_0()
+            .gap(px(6.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        right_controls = right_controls.child(self.kernel_pill(colors, cx));
+        if let Some(attention) = self.attention_control(cx) {
+            right_controls = right_controls.child(attention);
+        }
+        right_controls = right_controls
+            .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(colors.stroke()))
             .child(
                 icon_button(
                     "toggle-sidebar",
@@ -2402,34 +2688,25 @@ impl Render for Notebook {
             .pr_3()
             .child(
                 row()
+                    .flex_1()
                     .min_w_0()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .truncate()
-                            .child(title),
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(left_toggle),
                     )
-                    .when(dirty, |title| {
-                        title.child(
-                            row()
-                                .gap(px(5.))
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(colors.ink(0.06))
-                                .child(div().size(px(5.)).rounded_full().bg(colors.accent))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(colors.muted)
-                                        .child("Edited"),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .w(px(1.))
+                            .h(px(14.))
+                            .flex_shrink_0()
+                            .bg(colors.stroke()),
+                    )
+                    .child(title_strip),
             )
-            .child(controls);
+            .child(right_controls);
         let main = self
             .content_view
             .get_or_insert_with(|| {
@@ -2702,6 +2979,92 @@ impl Render for Notebook {
                     })),
             );
         }
+        let cell_count = self
+            .state
+            .as_ref()
+            .map_or(0, |state| state.cells.len())
+            .max(self.rows.len());
+        let cell_label = if cell_count == 1 {
+            "1 cell".to_owned()
+        } else {
+            format!("{cell_count} cells")
+        };
+        let mode_label = match self.editing_mode {
+            EditingMode::Vim => "Vim",
+            EditingMode::Standard => "Standard",
+        };
+        let status_bar = row()
+            .h(px(26.))
+            .px_3()
+            .justify_between()
+            .border_t_1()
+            .border_color(colors.stroke())
+            .bg(colors.frame)
+            .flex_shrink_0()
+            .child(
+                row()
+                    .gap(px(10.))
+                    .when(connected, |left| {
+                        left.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .child(cell_label),
+                        )
+                    })
+                    .when_some(
+                        self.bound_project_root(cx).and_then(|root| {
+                            root.file_name().map(|n| n.to_string_lossy().into_owned())
+                        }),
+                        |left, name| {
+                            left.child(
+                                row()
+                                    .gap(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child(Icon::new(IconName::Folder).xsmall())
+                                    .child(name),
+                            )
+                        },
+                    ),
+            )
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("status-editing-mode")
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .hover(|s| s.bg(colors.ink(0.08)).text_color(colors.foreground))
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Toggle Vim / Standard editing").build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut prefs = Preferences::current(cx);
+                                prefs.editing_mode = match prefs.editing_mode {
+                                    EditingMode::Vim => EditingMode::Standard,
+                                    EditingMode::Standard => EditingMode::Vim,
+                                };
+                                let _ = prefs.save(cx);
+                                this.refresh_editing_mode(cx);
+                                cx.notify();
+                            }))
+                            .child(mode_label),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .text_color(colors.ink(0.38))
+                            .child("⇧↩  ⌘K"),
+                    ),
+            );
+        root = root.child(status_bar);
         root
     }
 }

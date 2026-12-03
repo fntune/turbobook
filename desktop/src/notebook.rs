@@ -178,6 +178,7 @@ pub(crate) struct Notebook {
     pub discovered_pythons: Vec<turbobook::client::DiscoveredPython>,
     pub activity: bool,
     pub shell: crate::appearance::Shell,
+    pub workspace: Option<gpui_kit::WeakEntity<crate::workspace::Workspace>>,
     pub content_view: Option<Entity<crate::view::NotebookContent>>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
@@ -204,17 +205,73 @@ pub(crate) struct Notebook {
 }
 
 impl Notebook {
-    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.ask_close(window, cx))
-                .unwrap_or(true)
-        });
+    pub(crate) fn new_in_workspace(
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        workspace: gpui_kit::WeakEntity<crate::workspace::Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         set_document_title(path.as_deref(), window);
         let mut this = Self::unconnected(path, cx);
+        this.workspace = Some(workspace);
+        if let Some(root) = project {
+            this.set_initial_project_root(root);
+        }
         this.focus.focus(window, cx);
         this.connect(None, window, cx);
         this
+    }
+
+    pub(crate) fn tab_title(&self) -> String {
+        self.path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map_or_else(
+                || "Untitled".into(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| state.dirty()) || self.has_draft()
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.active.is_some())
+    }
+
+    pub(crate) fn is_pristine_untitled(&self, cx: &App) -> bool {
+        if self.path.is_some() || self.is_dirty() || self.is_running() {
+            return false;
+        }
+        let Some(state) = self.state.as_ref() else {
+            return self.fields.is_empty();
+        };
+        if state.cells.len() > 1 {
+            return false;
+        }
+        if let Some(cell) = state.cells.first()
+            && !cell.source.trim().is_empty()
+        {
+            return false;
+        }
+        self.fields
+            .values()
+            .all(|field| field.input.read(cx).value().trim().is_empty())
+    }
+
+    pub(crate) fn apply_chrome_state(
+        &mut self,
+        navigator_open: bool,
+        pane_open: bool,
+        pane_tab: PaneTab,
+    ) {
+        self.set_project_picker_open(navigator_open);
+        self.shell.pane_open = pane_open;
+        self.shell.tab = pane_tab;
     }
 
     pub(crate) fn unconnected(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
@@ -237,6 +294,7 @@ impl Notebook {
             discovered_pythons: Vec::new(),
             activity: false,
             shell: Default::default(),
+            workspace: None,
             content_view: None,
             agents: Default::default(),
             scroll: ListState::new(0, ListAlignment::Top, px(260.)),
@@ -1080,6 +1138,23 @@ impl Notebook {
             self.path.clone_from(&state.path);
             crate::notebook_path_changed(window.window_handle(), self.path.as_deref(), cx);
             set_document_title(self.path.as_deref(), window);
+            if let Some(workspace) = self
+                .workspace
+                .as_ref()
+                .and_then(gpui_kit::WeakEntity::upgrade)
+            {
+                let entity = cx.entity();
+                let project = self.path.as_deref().and_then(|p| {
+                    crate::preferences::Preferences::current(cx)
+                        .project_root(p, self.bound_project_root(cx).as_deref())
+                        .ok()
+                });
+                window.defer(cx, move |window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.sync_tab_project(&entity, project, window, cx);
+                    });
+                });
+            }
         }
         self.state = Some(state);
     }
@@ -2948,7 +3023,20 @@ impl Notebook {
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.detach_agent_window(window, cx);
-        window.remove_window();
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+        {
+            let entity = cx.entity();
+            window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.finish_tab_closed(&entity, window, cx);
+                });
+            });
+        } else {
+            window.remove_window();
+        }
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3001,7 +3089,16 @@ impl Notebook {
                             }),
                         );
                     }
-                    _ => crate::cancel_quit(cx),
+                    _ => {
+                        if let Some(workspace) = this
+                            .workspace
+                            .as_ref()
+                            .and_then(gpui_kit::WeakEntity::upgrade)
+                        {
+                            workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
+                        }
+                        crate::cancel_quit(cx);
+                    }
                 }
             });
         })

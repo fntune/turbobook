@@ -178,6 +178,19 @@ impl Notebook {
         self.agents.project.is_some() || self.agents.inline.is_some()
     }
 
+    pub(crate) fn set_initial_project_root(&mut self, root: PathBuf) {
+        self.agents.explicit_root = Some(root);
+        self.agents.binding_attempted = false;
+    }
+
+    pub(crate) fn bound_project_root(&self, cx: &App) -> Option<PathBuf> {
+        self.agents
+            .project
+            .as_ref()
+            .map(|project| project.read(cx).root.clone())
+            .or_else(|| self.agents.explicit_root.clone())
+    }
+
     pub(super) fn agent_sources_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(project) = &self.agents.project {
             project.update(cx, |_, cx| cx.emit(ProjectEvent::SourceChanged));
@@ -954,20 +967,27 @@ impl Notebook {
                         let Ok(root) = root.downcast::<Root>() else {
                             return false;
                         };
-                        let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>() else {
+                        let view = root.read(cx).view().clone();
+                        let book = if let Ok(workspace) =
+                            view.clone().downcast::<crate::workspace::Workspace>()
+                        {
+                            workspace.read(cx).find_notebook_by_path(&link.notebook, cx)
+                        } else {
+                            view.downcast::<Notebook>()
+                                .ok()
+                                .filter(|b| b.read(cx).path.as_ref() == Some(&link.notebook))
+                        };
+                        let Some(book) = book else {
                             return false;
                         };
-                        if book.read(cx).path.as_ref() == Some(&link.notebook) {
-                            book.update(cx, |n, cx| {
-                                if let Some(root) = project.clone() {
-                                    n.select_project(root, w, cx);
-                                }
-                                n.agents.navigation = Some((link.clone(), origin.clone()));
-                                n.finish_agent_navigation(w, cx);
-                            });
-                            return true;
-                        }
-                        false
+                        book.update(cx, |n, cx| {
+                            if let Some(root) = project.clone() {
+                                n.select_project(root, w, cx);
+                            }
+                            n.agents.navigation = Some((link.clone(), origin.clone()));
+                            n.finish_agent_navigation(w, cx);
+                        });
+                        true
                     })
                     .unwrap_or(false);
                 if opened {
@@ -1038,7 +1058,15 @@ impl Notebook {
                     let Ok(root) = view.downcast::<Root>() else {
                         return;
                     };
-                    let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>() else {
+                    let view = root.read(cx).view().clone();
+                    let book = if let Ok(workspace) =
+                        view.clone().downcast::<crate::workspace::Workspace>()
+                    {
+                        Some(workspace.read(cx).active_notebook())
+                    } else {
+                        view.downcast::<Notebook>().ok()
+                    };
+                    let Some(book) = book else {
                         return;
                     };
                     book.update(cx, |n, cx| n.restore_thread(origin, w, cx));

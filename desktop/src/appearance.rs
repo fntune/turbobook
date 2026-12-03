@@ -237,7 +237,7 @@ impl Colors {
     /// Elevated card surface for code cells and settings groups.
     pub fn card_fill(self, active: bool) -> Hsla {
         if self.dark {
-            self.ink(if active { 0.05 } else { 0.025 })
+            self.ink(if active { 0.05 } else { 0.028 })
         } else {
             let lift = if active { 0.14 } else { 0.06 };
             Hsla::from(rgb(0xffffff)).opacity((self.surface.a + lift).clamp(0.18, 1.))
@@ -252,10 +252,10 @@ impl Colors {
     fn material(material: Material, cx: &App) -> Self {
         let dark = cx.theme().is_dark();
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        // MonoCode-aligned obsidian dark (#0e0e10 shell / #151517 canvas)
-        // and crisp paper light (#f2f2f4 shell / #fafafb canvas).
-        let paper = color(0xfafafb, 0x151517);
-        let chrome = color(0xf2f2f4, 0x0e0e10);
+        // Deep obsidian dark (#0a0a0c chrome / #111113 canvas)
+        // and pure light (#f3f3f5 chrome / #ffffff canvas).
+        let paper = color(0xffffff, 0x111113);
+        let chrome = color(0xf3f3f5, 0x0a0a0c);
         let foreground = color(0x1f1f22, 0xebebeb);
         let reduce = reduced(cx);
         let workspace = material == Material::Workspace && !reduce;
@@ -347,7 +347,7 @@ fn apply_theme(cx: &mut App) {
         editor.editor_background = Some(nested);
         // Wrapped source cannot scroll beneath the line numbers.
         editor.editor_gutter_background = Some(nested);
-        editor.editor_active_line = Some(colors.ink(if colors.dark { 0.045 } else { 0.032 }));
+        editor.editor_active_line = Some(colors.ink(if colors.dark { 0.02 } else { 0.016 }));
     });
 }
 
