@@ -1,27 +1,46 @@
-"""Embedded interpreter for the Rust session host."""
+"""Embedded interpreter for the Rust session host.
+
+Self-contained single-file Python runtime (embedded via include_str! in src/worker.rs).
+"""
 
 import ast
 import base64
+import builtins
 import codecs
 import contextlib
 import datetime
 import functools
+import getpass
+import inspect
 import io
 import json
+import keyword
 import math
 import numbers
 import os
 import queue
+import re
+import reprlib
+import resource
+import shlex
+import shutil
 import signal
 import socket
+import statistics
 import struct
+import subprocess
 import sys
 import threading
+import time
 import traceback
 import types
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NoReturn
+
+# ---------------------------------------------------------------------------
+# Constants & Encoding Helpers
+# ---------------------------------------------------------------------------
 
 MAX_FRAME = 8 * 1024 * 1024
 MAX_STREAM_BYTES = 1024 * 1024
@@ -31,12 +50,31 @@ MAX_DISPLAY_BYTES = 4 * 1024 * 1024
 MAX_DISPLAY_EVENTS = 256
 MAX_PNG_BYTES = 2 * 1024 * 1024
 MAX_PNG_PIXELS = 2560 * 2560
+MAX_SVG_BYTES = 2 * 1024 * 1024
+MAX_RICH_TEXT_BYTES = 256 * 1024
+MAX_JSON_BYTES = 512 * 1024
 MAX_TABLE_ROWS = 100
 MAX_TABLE_COLUMNS = 32
 MAX_TABLE_BYTES = 256 * 1024
 MAX_VALUE_BYTES = 1024
+MAX_VARS = 200
+MAX_COMPLETIONS = 100
 TABLE_MIME = "application/vnd.turbobook.table+json"
+WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+_PREVIEW_REPR = reprlib.Repr()
+_PREVIEW_REPR.maxlevel = 3
+_PREVIEW_REPR.maxtuple = 6
+_PREVIEW_REPR.maxlist = 6
+_PREVIEW_REPR.maxarray = 6
+_PREVIEW_REPR.maxdict = 4
+_PREVIEW_REPR.maxset = 6
+_PREVIEW_REPR.maxfrozenset = 6
+_PREVIEW_REPR.maxdeque = 6
+_PREVIEW_REPR.maxstring = 96
+_PREVIEW_REPR.maxlong = 40
+_PREVIEW_REPR.maxother = 120
 
 
 def _encode(value: object) -> bytes:
@@ -49,8 +87,18 @@ def _clip(text: str, limit: int) -> tuple[str, bool]:
     # Limit the input to the encoder as a Unicode character uses at least one byte.
     encoded = text[:limit].encode("utf-8", errors="replace")
     if len(text) > limit or len(encoded) > limit:
-        return encoded[: limit - 3].decode("utf-8", errors="ignore") + "…", True
+        return encoded[: max(limit - 3, 0)].decode("utf-8", errors="ignore") + "…", True
     return encoded.decode("utf-8"), False
+
+
+def _telemetry() -> dict[str, Any]:
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    rss_bytes = int(rss) if sys.platform == "darwin" else int(rss) * 1024
+    return {
+        "pid": os.getpid(),
+        "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "rss_bytes": rss_bytes,
+    }
 
 
 def _scalar(value: Any) -> tuple[str | float | int | bool | None, bool]:
@@ -78,6 +126,93 @@ def _scalar(value: Any) -> tuple[str | float | int | bool | None, bool]:
         text, truncated = _clip(repr(clipped), MAX_VALUE_BYTES)
         return text, truncated or len(value) > len(clipped)
     return _clip(value if isinstance(value, str) else repr(value), MAX_VALUE_BYTES)
+
+
+# ---------------------------------------------------------------------------
+# Rich Representations, Tables, Widgets & MIME Capture
+# ---------------------------------------------------------------------------
+
+
+class _TableResult(list[dict[str, Any]]):
+    """Lightweight list-of-dicts SQL result that renders natively as a Turbobook table."""
+
+    def __init__(
+        self,
+        columns: Sequence[str],
+        dtypes: Sequence[str],
+        rows: Sequence[Sequence[Any]],
+    ) -> None:
+        self.columns = list(columns)
+        self.dtypes = list(dtypes)
+        self._raw_rows = [tuple(row) for row in rows]
+        super().__init__(dict(zip(self.columns, row, strict=False)) for row in self._raw_rows)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (len(self), len(self.columns))
+
+    def iter_table_rows(self, limit: int, col_limit: int) -> Iterable[Sequence[Any]]:
+        cols = self.columns[:col_limit]
+        if len(self) == len(self._raw_rows):
+            return (row[:col_limit] for row in self._raw_rows[:limit])
+        return ([item.get(col) for col in cols] for item in self[:limit])
+
+
+class _Markdown:
+    """Wrapper object emitted by _tb.markdown(text)."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def _repr_markdown_(self) -> str:
+        return self.text
+
+    def __repr__(self) -> str:
+        return self.text
+
+
+class _Widget:
+    """Interactive widget handle returned by _tb.input/select/slider/checkbox."""
+
+    def __init__(
+        self,
+        worker: "_Worker",
+        widget_id: str,
+        kind: str,
+        label: str,
+        value: Any,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        self._worker = worker
+        self.widget_id = widget_id
+        self.kind = kind
+        self.label = label
+        self._value = value
+        self._extra = dict(extra or {})
+
+    @property
+    def value(self) -> Any:
+        with self._worker._widgets_lock:
+            return self._value
+
+    @value.setter
+    def value(self, new_value: Any) -> None:
+        with self._worker._widgets_lock:
+            self._value = new_value
+
+    def to_payload(self) -> dict[str, Any]:
+        with self._worker._widgets_lock:
+            payload: dict[str, Any] = {
+                "widget_id": self.widget_id,
+                "kind": self.kind,
+                "label": self.label,
+                "value": self._value,
+            }
+            payload.update(self._extra)
+            return payload
+
+    def __repr__(self) -> str:
+        return f"Widget({self.kind}, label={self.label!r}, value={self.value!r})"
 
 
 def _capture_table(
@@ -124,6 +259,12 @@ def _capture_table(
 
 
 def _table(value: Any) -> tuple[str, str] | None:
+    if isinstance(value, _TableResult):
+        count, width = value.shape
+        col_names = value.columns[:MAX_TABLE_COLUMNS]
+        col_types = value.dtypes[:MAX_TABLE_COLUMNS]
+        rows = value.iter_table_rows(MAX_TABLE_ROWS, MAX_TABLE_COLUMNS)
+        return _capture_table(count, width, col_names, col_types, rows)
     pandas = sys.modules.get("pandas")
     if isinstance(value, getattr(pandas, "DataFrame", ())):
         count, width = value.shape
@@ -147,13 +288,22 @@ class _ImageBuffer(io.BytesIO):
 
 def _png(value: Any) -> bytes | None:
     figure = sys.modules.get("matplotlib.figure")
+    pil_image = sys.modules.get("PIL.Image")
     if isinstance(value, getattr(figure, "Figure", ())):
         with _ImageBuffer() as buffer:
             width, height = value.get_size_inches()
             dpi = min(value.dpi, 1600 / max(width, height))
             value.savefig(buffer, format="png", dpi=dpi)
             image = buffer.getvalue()
+    elif isinstance(value, getattr(pil_image, "Image", ())):
+        if value.width <= 0 or value.height <= 0 or value.width * value.height > MAX_PNG_PIXELS:
+            raise ValueError("PNG exceeds the pixel limit")
+        with _ImageBuffer() as buffer:
+            value.save(buffer, format="PNG")
+            image = buffer.getvalue()
     else:
+        if isinstance(value, type):
+            return None
         render = getattr(value, "_repr_png_", None)
         if not callable(render):
             return None
@@ -175,20 +325,87 @@ def _png(value: Any) -> bytes | None:
     return image
 
 
+def _unwrap_repr_result(raw: Any) -> Any:
+    if isinstance(raw, tuple) and raw:
+        return raw[0]
+    return raw
+
+
+def _call_rich_repr(value: Any, method_name: str) -> Any:
+    if isinstance(value, type):
+        return None
+    method = getattr(value, method_name, None)
+    if not callable(method):
+        return None
+    try:
+        return _unwrap_repr_result(method())
+    except Exception:
+        return None
+
+
 def _representation(value: Any) -> dict[str, str]:
+    if isinstance(value, _Widget):
+        text, _ = _clip(repr(value), MAX_TEXT_BYTES)
+        payload = _encode(value.to_payload()).decode("utf-8")
+        return {"text/plain": text, WIDGET_MIME: payload}
+    if isinstance(value, _Markdown):
+        text, _ = _clip(value.text, MAX_TEXT_BYTES)
+        md, _ = _clip(value.text, MAX_RICH_TEXT_BYTES)
+        return {"text/plain": text, "text/markdown": md}
+
     table = _table(value)
     if table is not None:
         text, preview = table
         return {"text/plain": text, TABLE_MIME: preview}
+
     text, _ = _clip(repr(value), MAX_TEXT_BYTES)
+    data: dict[str, str] = {"text/plain": text}
+
     try:
         image = _png(value)
     except Exception as error:
         detail, _ = _clip(str(error), 1024)
-        return {"text/plain": f"{text}\n[PNG unavailable: {detail}]"}
-    if image is not None:
-        return {"text/plain": text, "image/png": base64.b64encode(image).decode("ascii")}
-    return {"text/plain": text}
+        data["text/plain"] = f"{text}\n[PNG unavailable: {detail}]"
+    else:
+        if image is not None:
+            data["image/png"] = base64.b64encode(image).decode("ascii")
+
+    svg = _call_rich_repr(value, "_repr_svg_")
+    if isinstance(svg, bytes):
+        svg = svg.decode("utf-8", errors="replace")
+    if isinstance(svg, str) and svg:
+        svg_bytes = svg.encode("utf-8", errors="replace")
+        if len(svg_bytes) <= MAX_SVG_BYTES:
+            data["image/svg+xml"] = svg_bytes.decode("utf-8")
+
+    markdown = _call_rich_repr(value, "_repr_markdown_")
+    if isinstance(markdown, str) and markdown:
+        data["text/markdown"] = _clip(markdown, MAX_RICH_TEXT_BYTES)[0]
+
+    latex = _call_rich_repr(value, "_repr_latex_")
+    if isinstance(latex, str) and latex:
+        data["text/latex"] = _clip(latex, MAX_RICH_TEXT_BYTES)[0]
+
+    json_repr = _call_rich_repr(value, "_repr_json_")
+    if json_repr is not None:
+        try:
+            if isinstance(json_repr, str):
+                encoded_json = json_repr
+            else:
+                encoded_json = json.dumps(
+                    json_repr, ensure_ascii=False, separators=(",", ":"), default=str
+                )
+            if len(encoded_json.encode("utf-8", errors="replace")) <= MAX_JSON_BYTES:
+                data["application/json"] = encoded_json
+        except Exception:
+            pass
+
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Output Capture & Streams
+# ---------------------------------------------------------------------------
 
 
 class _Capture:
@@ -202,6 +419,7 @@ class _Capture:
         self.display_events = MAX_DISPLAY_EVENTS
         self.display_truncated = False
         self.displayed_figures: dict[int, weakref.ref[Any] | None] = {}
+        self.displayed_widgets: set[str] = set()
         self.active = True
         self.lock = threading.RLock()
 
@@ -227,19 +445,19 @@ class _Capture:
             if ref is None or ref() is None or ref() is value:
                 self.displayed_figures.pop(key, None)
 
+    def widget_displayed(self, widget: _Widget) -> bool:
+        with self.lock:
+            return widget.widget_id in self.displayed_widgets
+
     def output(self, output: dict[str, Any]) -> None:
         with self.lock:
             if self.active:
                 self.emit({"event": "output", "run": self.run, "output": output})
 
-    def display(self, value: Any) -> None:
+    def display_data(self, data: dict[str, str]) -> None:
         with self.lock:
             if not self.active or self.display_truncated:
                 return
-            figure = sys.modules.get("matplotlib.figure")
-            if isinstance(value, getattr(figure, "Figure", ())):
-                self._record_figure(value)
-            data = _representation(value)
             output = {"type": "execute_result", "text": data["text/plain"], "data": data}
             self.display_remaining -= len(_encode(output))
             self.display_events -= 1
@@ -249,13 +467,25 @@ class _Capture:
                 self.output({"type": "execute_result", "text": "[Cell display output truncated]"})
                 self.display_truncated = True
 
+    def display(self, value: Any) -> None:
+        with self.lock:
+            if not self.active or self.display_truncated:
+                return
+            figure = sys.modules.get("matplotlib.figure")
+            if isinstance(value, getattr(figure, "Figure", ())):
+                self._record_figure(value)
+            elif isinstance(value, _Widget):
+                self.displayed_widgets.add(value.widget_id)
+            data = _representation(value)
+            self.display_data(data)
+
     def stream(self, name: str, text: str) -> None:
         with self.lock:
             for offset in range(0, len(text), MAX_TEXT_BYTES // 4):
                 if not self.active or self.truncated:
                     return
                 length = min(self.remaining, MAX_TEXT_BYTES)
-                piece, clipped = _clip(text[offset:offset + MAX_TEXT_BYTES // 4], max(length, 3))
+                piece, clipped = _clip(text[offset : offset + MAX_TEXT_BYTES // 4], max(length, 3))
                 self.remaining -= len(piece.encode("utf-8"))
                 self.events -= 1
                 if self.remaining >= 0 and self.events >= 0:
@@ -267,7 +497,7 @@ class _Capture:
     def finish(self, outcome: str) -> None:
         with self.lock:
             self.active = False
-            self.emit({"event": "finished", "run": self.run, "outcome": outcome})
+            self.emit({"event": "finished", "run": self.run, "outcome": outcome, **_telemetry()})
 
 
 class _BinaryStream(io.BufferedIOBase):
@@ -285,7 +515,7 @@ class _BinaryStream(io.BufferedIOBase):
             for offset in range(0, len(data), MAX_TEXT_BYTES):
                 if self.capture.truncated or not self.capture.active:
                     break
-                self.capture.stream(self.name, self.decoder.decode(data[offset:offset + MAX_TEXT_BYTES]))
+                self.capture.stream(self.name, self.decoder.decode(data[offset : offset + MAX_TEXT_BYTES]))
         return len(data)
 
     def finish(self) -> None:
@@ -316,14 +546,38 @@ class _TextStream(io.TextIOBase):
         return len(text)
 
 
+# ---------------------------------------------------------------------------
+# Traceback Trimming & Error Formatting
+# ---------------------------------------------------------------------------
+
+
 def _is_worker_frame(tb: types.TracebackType) -> bool:
     frame = tb.tb_frame
     return frame.f_code.co_filename == _WORKER_FILE and frame.f_globals is _WORKER_GLOBALS
 
 
+def _is_asyncio_frame(tb: types.TracebackType) -> bool:
+    mod = tb.tb_frame.f_globals.get("__name__", "")
+    return isinstance(mod, str) and (mod == "asyncio" or mod.startswith("asyncio."))
+
+
+def _has_cell_frame(tb: types.TracebackType | None) -> bool:
+    current = tb
+    while current is not None:
+        if current.tb_frame.f_code.co_filename == "<cell>":
+            return True
+        current = current.tb_next
+    return False
+
+
 def _trim_traceback(tb: types.TracebackType | None) -> types.TracebackType | None:
     while tb is not None and _is_worker_frame(tb):
         tb = tb.tb_next
+    # When top-level await fails inside user code, skip leading asyncio event-loop frames
+    # before the first <cell> frame while preserving user asyncio calls inside <cell>.
+    if tb is not None and _is_asyncio_frame(tb) and _has_cell_frame(tb):
+        while tb is not None and (_is_asyncio_frame(tb) or _is_worker_frame(tb)):
+            tb = tb.tb_next
     frames: list[types.TracebackType] = []
     current = tb
     while current is not None:
@@ -394,6 +648,11 @@ _WORKER_FILE = _error.__code__.co_filename
 _WORKER_GLOBALS = globals()
 
 
+# ---------------------------------------------------------------------------
+# Lazy Matplotlib Pyplot Hook
+# ---------------------------------------------------------------------------
+
+
 class _PyplotLoader:
     def __init__(self, loader: Any, hook: Callable[[Any], None]) -> None:
         self._loader = loader
@@ -441,32 +700,1771 @@ class _PyplotFinder:
             self._active = False
 
 
+# ---------------------------------------------------------------------------
+# Essential Magics & Shell Escapes Preprocessor + Runner
+# ---------------------------------------------------------------------------
+
+_CELL_MAGIC_RE = re.compile(r"^%%([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+(.*)|[ \t]*)$")
+_LINE_MAGIC_RE = re.compile(r"^([ \t]*)%([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+(.*)|[ \t]*)$")
+_MAGIC_ASSIGN_RE = re.compile(
+    r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*%([A-Za-z_][A-Za-z0-9_]*)(?:[ \t]+(.*)|[ \t]*)$"
+)
+_SHELL_LINE_RE = re.compile(r"^([ \t]*)!(?!=)(.*)$")
+_SHELL_ASSIGN_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*!(?!=)(.+)$")
+_MAGIC_HELPER = "__turbobook_magic__"
+
+
+def _advance_line_state(
+    line: str,
+    triple_quote: str | None,
+    bracket_depth: int,
+) -> tuple[str | None, int, bool]:
+    """Track Python triple-quoted strings, brackets, and trailing backslash continuation."""
+    i = 0
+    n = len(line)
+    in_single_quote: str | None = None
+    in_comment = False
+
+    while i < n:
+        ch = line[i]
+        if triple_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if line[i : i + 3] == triple_quote:
+                triple_quote = None
+                i += 3
+                continue
+            i += 1
+            continue
+
+        if in_single_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_single_quote:
+                in_single_quote = None
+            i += 1
+            continue
+
+        if ch == "#":
+            in_comment = True
+            break
+        if ch in ("'", '"'):
+            if line[i : i + 3] == ch * 3:
+                triple_quote = ch * 3
+                i += 3
+            else:
+                in_single_quote = ch
+                i += 1
+            continue
+        if ch in "([{":
+            bracket_depth += 1
+        elif ch in ")]}":
+            bracket_depth = max(0, bracket_depth - 1)
+        i += 1
+
+    stripped = line.rstrip(" \t\r\n")
+    continued = (
+        triple_quote is None
+        and not in_comment
+        and stripped.endswith("\\")
+        and (len(stripped) - len(stripped.rstrip("\\"))) % 2 == 1
+    )
+    return triple_quote, bracket_depth, continued
+
+
+def _preprocess_source(source: str) -> tuple[str | None, str, str]:
+    """Preprocess cell magics, line magics, and shell escapes.
+
+    Returns (cell_magic_name, cell_magic_arg, body_or_python_source).
+    When cell_magic_name is None, the 3rd element is valid Python source preserving line numbers.
+    """
+    lines = source.splitlines(keepends=True)
+    if not lines:
+        return None, "", source
+
+    # Check for cell magic (%%time / %%timeit / etc.) on the first non-blank line.
+    first_non_blank = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
+    if first_non_blank is not None:
+        first_line = lines[first_non_blank].rstrip("\r\n")
+        match = _CELL_MAGIC_RE.match(first_line)
+        if match:
+            magic_name = match.group(1)
+            magic_arg = (match.group(2) or "").strip()
+            body = "".join(lines[first_non_blank + 1 :])
+            return magic_name, magic_arg, body
+
+    out_lines: list[str] = []
+    triple_quote: str | None = None
+    bracket_depth = 0
+    continued = False
+    i = 0
+    total = len(lines)
+
+    while i < total:
+        raw_line = lines[i]
+        line_ending = "\n" if raw_line.endswith("\n") else ""
+        stripped_nl = raw_line.rstrip("\r\n")
+
+        if triple_quote is None and bracket_depth == 0 and not continued:
+            shell_match = _SHELL_LINE_RE.match(stripped_nl)
+            if shell_match:
+                indent = shell_match.group(1)
+                cmd_parts = [shell_match.group(2)]
+                extra_lines = 0
+                while cmd_parts[-1].endswith("\\") and i + 1 < total:
+                    cmd_parts[-1] = cmd_parts[-1][:-1]
+                    i += 1
+                    extra_lines += 1
+                    cmd_parts.append(lines[i].rstrip("\r\n"))
+                cmd = "".join(cmd_parts).strip()
+                out_lines.append(f"{indent}{_MAGIC_HELPER}.shell({cmd!r}){line_ending}")
+                out_lines.extend("\n" for _ in range(extra_lines))
+                i += 1
+                continue
+
+            assign_match = _SHELL_ASSIGN_RE.match(stripped_nl)
+            if assign_match:
+                indent, var_name, cmd_text = (
+                    assign_match.group(1),
+                    assign_match.group(2),
+                    assign_match.group(3).strip(),
+                )
+                out_lines.append(
+                    f"{indent}{var_name} = {_MAGIC_HELPER}.shell({cmd_text!r}, True){line_ending}"
+                )
+                i += 1
+                continue
+
+            magic_assign_match = _MAGIC_ASSIGN_RE.match(stripped_nl)
+            if magic_assign_match:
+                indent, var_name, magic_name, magic_arg = (
+                    magic_assign_match.group(1),
+                    magic_assign_match.group(2),
+                    magic_assign_match.group(3),
+                    (magic_assign_match.group(4) or "").strip(),
+                )
+                out_lines.append(
+                    f"{indent}{var_name} = {_MAGIC_HELPER}.line({magic_name!r}, {magic_arg!r}){line_ending}"
+                )
+                i += 1
+                continue
+
+            magic_match = _LINE_MAGIC_RE.match(stripped_nl)
+            if magic_match:
+                indent = magic_match.group(1)
+                magic_name = magic_match.group(2)
+                magic_arg = (magic_match.group(3) or "").strip()
+                out_lines.append(
+                    f"{indent}{_MAGIC_HELPER}.line({magic_name!r}, {magic_arg!r}){line_ending}"
+                )
+                i += 1
+                continue
+
+        out_lines.append(raw_line)
+        triple_quote, bracket_depth, continued = _advance_line_state(
+            stripped_nl, triple_quote, bracket_depth
+        )
+        i += 1
+
+    return None, "", "".join(out_lines)
+
+
+def _interpolate_shell(cmd: str, namespace: dict[str, Any]) -> str:
+    """Interpolate {var} / {expr} from namespace in shell commands; preserve {{}} and non-Python braces."""
+    out: list[str] = []
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "{":
+            if i + 1 < n and cmd[i + 1] == "{":
+                out.append("{")
+                i += 2
+                continue
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                if cmd[j] == "{":
+                    depth += 1
+                elif cmd[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                expr = cmd[i + 1 : j - 1].strip()
+                if expr:
+                    try:
+                        if expr in namespace:
+                            val = namespace[expr]
+                        else:
+                            val = eval(expr, namespace)
+                    except Exception:
+                        out.append(cmd[i:j])
+                    else:
+                        out.append(str(val))
+                else:
+                    out.append(cmd[i:j])
+                i = j
+                continue
+        elif ch == "}" and i + 1 < n and cmd[i + 1] == "}":
+            out.append("}")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _format_duration(seconds: float) -> str:
+    if seconds < 1e-6:
+        return f"{seconds * 1e9:.1f} ns"
+    if seconds < 1e-3:
+        return f"{seconds * 1e6:.2f} µs"
+    if seconds < 1.0:
+        return f"{seconds * 1e3:.2f} ms"
+    return f"{seconds:.3f} s"
+
+
+def _parse_timeit_args(arg: str) -> tuple[int, int, bool, bool, str]:
+    """Parse optional -n N, -r R, -q, -o flags from a %timeit / %%timeit argument line."""
+    number = 0
+    repeat = 5
+    quiet = False
+    return_result = False
+    rest = arg.lstrip()
+
+    while rest.startswith("-"):
+        m_num = re.match(r"^-n\s*(\d+)(?:\s+(.*)|$)", rest)
+        if m_num:
+            number = max(1, int(m_num.group(1)))
+            rest = (m_num.group(2) or "").lstrip()
+            continue
+        m_rep = re.match(r"^-r\s*(\d+)(?:\s+(.*)|$)", rest)
+        if m_rep:
+            repeat = max(1, int(m_rep.group(1)))
+            rest = (m_rep.group(2) or "").lstrip()
+            continue
+        m_flag = re.match(r"^-([qo])(?:\s+(.*)|$)", rest)
+        if m_flag:
+            if m_flag.group(1) == "q":
+                quiet = True
+            else:
+                return_result = True
+            rest = (m_flag.group(2) or "").lstrip()
+            continue
+        break
+
+    return number, repeat, quiet, return_result, rest
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=0.3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class _MagicRunner:
+    """Executes line/cell magics and shell escapes on behalf of _Worker."""
+
+    def __init__(self, worker: "_Worker") -> None:
+        self._worker = worker
+        self._oldpwd: str | None = None
+
+    def _run_subprocess(
+        self,
+        args: str | Sequence[str],
+        *,
+        shell: bool,
+        capture_output: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> list[str] | None:
+        capture = self._worker.capture
+        self._worker._interrupt(0, None)
+        proc = subprocess.Popen(
+            args,
+            shell=shell,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        captured_chunks: list[str] = []
+
+        def _pump(pipe: Any, stream_name: str, collect: bool) -> None:
+            fd = pipe.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            try:
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    text = decoder.decode(chunk)
+                    if text:
+                        if collect:
+                            captured_chunks.append(text)
+                        elif capture is not None:
+                            capture.stream(stream_name, text)
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    if collect:
+                        captured_chunks.append(tail)
+                    elif capture is not None:
+                        capture.stream(stream_name, tail)
+            except OSError:
+                pass
+            finally:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+        assert proc.stdout is not None and proc.stderr is not None
+        t_out = threading.Thread(
+            target=_pump, args=(proc.stdout, "stdout", capture_output), daemon=True
+        )
+        t_err = threading.Thread(target=_pump, args=(proc.stderr, "stderr", False), daemon=True)
+        t_out.start()
+        t_err.start()
+
+        try:
+            while proc.poll() is None:
+                self._worker._interrupt(0, None)
+                try:
+                    proc.wait(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    pass
+        except BaseException:
+            _terminate_process_group(proc)
+            raise
+        finally:
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+            t_out.join(timeout=2.0)
+            t_err.join(timeout=2.0)
+
+        if capture_output:
+            return "".join(captured_chunks).splitlines()
+        return None
+
+    def shell(self, cmd: str, capture_output: bool = False) -> list[str] | None:
+        expanded = _interpolate_shell(cmd, self._worker.namespace)
+        return self._run_subprocess(expanded, shell=True, capture_output=capture_output)
+
+    def _time_source(self, source: str, capture: _Capture | None) -> Any:
+        t_cpu0 = os.times()
+        t_wall0 = time.perf_counter()
+        value = self._worker._exec_python(source, capture, display_final=False)
+        t_wall1 = time.perf_counter()
+        t_cpu1 = os.times()
+        user_dt = max(0.0, t_cpu1.user - t_cpu0.user)
+        sys_dt = max(0.0, t_cpu1.system - t_cpu0.system)
+        total_cpu = user_dt + sys_dt
+        wall_dt = max(0.0, t_wall1 - t_wall0)
+        summary = (
+            f"CPU times: user {_format_duration(user_dt)}, sys: {_format_duration(sys_dt)}, "
+            f"total: {_format_duration(total_cpu)}\n"
+            f"Wall time: {_format_duration(wall_dt)}\n"
+        )
+        if capture is not None:
+            capture.stream("stdout", summary)
+        else:
+            sys.stdout.write(summary)
+        return value
+
+    def _timeit_source(self, arg: str, body: str | None, capture: _Capture | None) -> Any:
+        number, repeat, quiet, return_result, rest = _parse_timeit_args(arg)
+        setup_src = ""
+        if body is None:
+            stmt_src = rest
+        else:
+            setup_src = rest
+            stmt_src = body
+        if not stmt_src.strip():
+            raise ValueError("%timeit requires a statement to time")
+
+        ns = dict(self._worker.namespace)
+        if setup_src.strip():
+            exec(compile(setup_src, "<timeit-setup>", "exec", dont_inherit=True), ns)
+
+        stmt_code = compile(stmt_src, "<timeit>", "exec", dont_inherit=True)
+
+        def _run_n(loops: int) -> float:
+            start = time.perf_counter()
+            for _ in range(loops):
+                exec(stmt_code, ns)
+            return time.perf_counter() - start
+
+        if number == 0:
+            number = 1
+            for candidate in (1, 10, 100, 1_000, 10_000, 100_000, 1_000_000):
+                self._worker._interrupt(0, None)
+                elapsed = _run_n(candidate)
+                number = candidate
+                if elapsed >= 0.02:
+                    break
+
+        timings: list[float] = []
+        for _ in range(repeat):
+            self._worker._interrupt(0, None)
+            timings.append(_run_n(number) / number)
+
+        mean = statistics.fmean(timings)
+        stdev = statistics.stdev(timings) if len(timings) > 1 else 0.0
+        loops_word = "loop" if number == 1 else "loops"
+        summary = (
+            f"{_format_duration(mean)} ± {_format_duration(stdev)} per loop "
+            f"(mean ± std. dev. of {repeat} runs, {number:,} {loops_word} each)\n"
+        )
+        if not quiet:
+            if capture is not None:
+                capture.stream("stdout", summary)
+            else:
+                sys.stdout.write(summary)
+        if return_result:
+            return {
+                "mean_seconds": mean,
+                "stdev_seconds": stdev,
+                "loops": number,
+                "repeat": repeat,
+                "timings": timings,
+            }
+        return None
+
+    def cell(self, name: str, arg: str, body: str, capture: _Capture) -> Any:
+        if name == "time":
+            value = self._time_source(body, capture)
+            if value is not None:
+                if not (isinstance(value, _Widget) and capture.widget_displayed(value)):
+                    capture.display(value)
+            return None
+        if name == "timeit":
+            value = self._timeit_source(arg, body, capture)
+            if value is not None:
+                capture.display(value)
+            return None
+        raise ValueError(f"Unknown cell magic: %%{name}")
+
+    def line(self, name: str, arg: str) -> Any:
+        capture = self._worker.capture
+        if name == "time":
+            if not arg:
+                raise ValueError("%time requires a statement")
+            return self._time_source(arg, capture)
+
+        if name == "timeit":
+            return self._timeit_source(arg, None, capture)
+
+        if name == "pwd":
+            return os.getcwd()
+
+        if name == "cd":
+            target = arg.strip()
+            if not target:
+                dest = os.path.expanduser("~")
+            elif target == "-":
+                if self._oldpwd is None:
+                    raise FileNotFoundError("No previous directory recorded")
+                dest = self._oldpwd
+            else:
+                try:
+                    parts = shlex.split(target)
+                    dest = parts[0] if parts else target
+                except ValueError:
+                    dest = target
+                dest = os.path.expanduser(os.path.expandvars(dest))
+            prev = os.getcwd()
+            os.chdir(dest)
+            self._oldpwd = prev
+            os.environ["OLDPWD"] = prev
+            new_cwd = os.getcwd()
+            os.environ["PWD"] = new_cwd
+            if capture is not None:
+                capture.stream("stdout", new_cwd + "\n")
+            return None
+
+        if name == "env":
+            if not arg:
+                return dict(os.environ)
+            if "=" in arg:
+                key, val = arg.split("=", 1)
+                key = key.strip()
+                os.environ[key] = val
+                if capture is not None:
+                    capture.stream("stdout", f"env: {key}={val}\n")
+                return None
+            parts = arg.split(None, 1)
+            if len(parts) == 2:
+                key, val = parts[0], parts[1]
+                os.environ[key] = val
+                if capture is not None:
+                    capture.stream("stdout", f"env: {key}={val}\n")
+                return None
+            key = parts[0]
+            return os.environ[key]
+
+        if name == "whos":
+            items = _inspect_variables(self._worker.namespace)
+            if not items:
+                text = "Interactive namespace is empty.\n"
+            else:
+                name_w = max(len("Variable"), max(len(v["name"]) for v in items))
+                type_w = max(len("Type"), max(len(v["type_name"]) for v in items))
+                header = f"{'Variable':<{name_w}}  {'Type':<{type_w}}  Data/Info"
+                sep = "-" * min(len(header) + 12, 72)
+                rows = [header, sep]
+                for v in items:
+                    info = v["preview"]
+                    if v["shape"]:
+                        info = f"{v['shape']}  {info}"
+                    rows.append(f"{v['name']:<{name_w}}  {v['type_name']:<{type_w}}  {info}")
+                text = "\n".join(rows) + "\n"
+            if capture is not None:
+                capture.stream("stdout", text)
+            return None
+
+        if name == "reset":
+            self._worker._reset_namespace()
+            return None
+
+        if name == "pip":
+            expanded = _interpolate_shell(arg, self._worker.namespace)
+            parsed = shlex.split(expanded) if expanded else []
+            self._run_subprocess([sys.executable, "-m", "pip", *parsed], shell=False)
+            return None
+
+        if name == "uv":
+            uv_bin = shutil.which("uv")
+            if uv_bin is None:
+                raise FileNotFoundError("uv executable not found on PATH")
+            expanded = _interpolate_shell(arg, self._worker.namespace)
+            parsed = shlex.split(expanded) if expanded else []
+            env = dict(os.environ)
+            env["UV_PYTHON"] = sys.executable
+            if (
+                len(parsed) >= 2
+                and parsed[0] == "pip"
+                and "--python" not in parsed
+                and "-p" not in parsed
+            ):
+                parsed = [parsed[0], parsed[1], "--python", sys.executable, *parsed[2:]]
+            self._run_subprocess([uv_bin, *parsed], shell=False, env=env)
+            return None
+
+        if name in ("matplotlib", "pylab"):
+            os.environ["MPLBACKEND"] = "Agg"
+            return None
+
+        raise ValueError(f"Unknown line magic: %{name}")
+
+
+# ---------------------------------------------------------------------------
+# Live Variable Introspection & Runtime Completions
+# ---------------------------------------------------------------------------
+
+
+def _is_pandas_df(value: Any) -> bool:
+    pandas = sys.modules.get("pandas")
+    return isinstance(value, getattr(pandas, "DataFrame", ()))
+
+
+def _is_polars_df(value: Any) -> bool:
+    polars = sys.modules.get("polars")
+    return isinstance(value, getattr(polars, "DataFrame", ()))
+
+
+def _var_columns(value: Any) -> list[list[str]]:
+    try:
+        if isinstance(value, _TableResult):
+            return [
+                [_clip(str(c), 128)[0], _clip(str(dt), 64)[0]]
+                for c, dt in zip(value.columns[:200], value.dtypes[:200], strict=False)
+            ]
+        if _is_pandas_df(value):
+            return [
+                [_clip(str(c), 128)[0], _clip(str(dt), 64)[0]]
+                for c, dt in zip(value.columns[:200], value.dtypes[:200], strict=False)
+            ]
+        if _is_polars_df(value):
+            return [
+                [_clip(str(c), 128)[0], _clip(str(dt), 64)[0]]
+                for c, dt in zip(value.columns[:200], value.dtypes[:200], strict=False)
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def _var_shape(value: Any) -> str | None:
+    try:
+        if isinstance(value, _TableResult) or _is_pandas_df(value) or _is_polars_df(value):
+            rows, cols = value.shape
+            return f"({rows}, {cols})"
+        shape = getattr(value, "shape", None)
+        if isinstance(shape, tuple) and all(isinstance(d, int) for d in shape):
+            return str(shape)
+        if isinstance(value, (list, tuple, dict, set, frozenset, bytes, bytearray)):
+            return str(len(value))
+    except Exception:
+        pass
+    return None
+
+
+def _var_size_bytes(value: Any) -> int | None:
+    try:
+        if _is_pandas_df(value):
+            return int(value.memory_usage(deep=False).sum())
+        if _is_polars_df(value):
+            return int(value.estimated_size())
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int):
+            return nbytes
+        return int(sys.getsizeof(value))
+    except Exception:
+        return None
+
+
+def _safe_preview(value: Any) -> str:
+    try:
+        if isinstance(value, _TableResult) or _is_pandas_df(value) or _is_polars_df(value):
+            rows, cols = value.shape
+            col_names = [str(c) for c in list(value.columns)[:4]]
+            suffix = ", …" if cols > 4 else ""
+            raw = f"{rows:,} rows × {cols:,} cols [{', '.join(col_names)}{suffix}]"
+        else:
+            raw = _PREVIEW_REPR.repr(value)
+    except Exception:
+        raw = f"<{type(value).__name__}>"
+    single_line = " ".join(raw.splitlines())
+    return _clip(single_line, 120)[0]
+
+
+def _inspect_variables(namespace: dict[str, Any]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for name in sorted(namespace.keys()):
+        if len(result) >= MAX_VARS:
+            break
+        if (name.startswith("__") and name.endswith("__")) or name in ("_tb", "display"):
+            continue
+        value = namespace.get(name)
+        if isinstance(value, types.ModuleType):
+            continue
+        if isinstance(
+            value,
+            (types.FunctionType, types.BuiltinFunctionType, types.BuiltinMethodType, type),
+        ):
+            if getattr(value, "__module__", None) != "__main__":
+                continue
+        val_type = type(value)
+        module_name = getattr(val_type, "__module__", None)
+        result.append(
+            {
+                "name": name,
+                "type_name": val_type.__name__,
+                "module": str(module_name) if module_name else None,
+                "shape": _var_shape(value),
+                "size_bytes": _var_size_bytes(value),
+                "preview": _safe_preview(value),
+                "columns": _var_columns(value),
+            }
+        )
+    return result
+
+
+_SUBSCRIPT_COMPLETE_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\[(?:\s*\[)?(?:[^\[\]]*,\s*|\s*)(['\"])([^'\"]*)$"
+)
+_ATTR_COMPLETE_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.([A-Za-z_0-9]*)$"
+)
+_IDENT_COMPLETE_RE = re.compile(r"(?:^|[^A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)$")
+
+
+def _resolve_expr(expr: str, namespace: dict[str, Any]) -> tuple[bool, Any]:
+    parts = expr.split(".")
+    if not parts:
+        return False, None
+    head = parts[0]
+    if head in namespace:
+        current = namespace[head]
+    elif hasattr(builtins, head):
+        current = getattr(builtins, head)
+    else:
+        return False, None
+    for part in parts[1:]:
+        try:
+            current = getattr(current, part)
+        except Exception:
+            return False, None
+    return True, current
+
+
+def _format_signature(obj: Any) -> str | None:
+    try:
+        sig = inspect.signature(obj)
+    except (ValueError, TypeError):
+        return None
+    return _clip(str(sig), 120)[0]
+
+
+def _classify_value(value: Any, *, on_instance: bool = False) -> tuple[str, str]:
+    if isinstance(value, types.ModuleType):
+        return "module", "module"
+    if isinstance(value, type):
+        sig = _format_signature(value)
+        return "class", sig or "class"
+    if isinstance(value, property):
+        return "property", "property"
+    if callable(value):
+        sig = _format_signature(value)
+        kind = "method" if on_instance else "function"
+        return kind, sig or type(value).__name__
+    if _is_pandas_df(value) or _is_polars_df(value) or isinstance(value, _TableResult):
+        rows, cols = value.shape
+        return "variable", f"DataFrame ({rows}×{cols})"
+    return ("field" if on_instance else "variable"), type(value).__name__
+
+
+def _complete_code(
+    namespace: dict[str, Any], code: str, line: int, col: int
+) -> list[dict[str, Any]]:
+    lines = code.split("\n")
+    if line < 0 or line >= len(lines):
+        before = ""
+    else:
+        before = lines[line][: max(0, col)]
+
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add(label: str, kind: str, detail: str | None, insert_text: str | None = None) -> None:
+        if label in seen or len(items) >= MAX_COMPLETIONS:
+            return
+        seen.add(label)
+        items.append(
+            {
+                "label": label,
+                "kind": kind,
+                "detail": detail,
+                "insert_text": insert_text if insert_text is not None else label,
+                "source": "runtime",
+            }
+        )
+
+    # 1. Subscript completions: DataFrame columns (df["col) and dict keys (d["key)
+    sub_match = _SUBSCRIPT_COMPLETE_RE.search(before)
+    if sub_match:
+        expr, _quote, prefix = sub_match.group(1), sub_match.group(2), sub_match.group(3)
+        found, obj = _resolve_expr(expr, namespace)
+        if not found:
+            return []
+        cols = _var_columns(obj)
+        if cols:
+            for col_name, dtype in cols:
+                if col_name.startswith(prefix):
+                    _add(col_name, "column", dtype)
+            return items
+        if isinstance(obj, Mapping):
+            count = 0
+            for key, val in obj.items():
+                count += 1
+                if count > 500:
+                    break
+                if isinstance(key, str) and key.startswith(prefix):
+                    _add(key, "key", type(val).__name__)
+            items.sort(key=lambda item: item["label"])
+            return items
+        return []
+
+    # 2. Attribute chains: obj.<Tab>, np.lin<Tab>, df.<Tab>
+    attr_match = _ATTR_COMPLETE_RE.search(before)
+    if attr_match:
+        expr, prefix = attr_match.group(1), attr_match.group(2)
+        found, obj = _resolve_expr(expr, namespace)
+        if not found:
+            return []
+        show_private = prefix.startswith("_")
+
+        # Include DataFrame columns first for df.<Tab>
+        for col_name, dtype in _var_columns(obj):
+            if col_name.isidentifier() and col_name.startswith(prefix):
+                if show_private or not col_name.startswith("_"):
+                    _add(col_name, "column", f"column ({dtype})")
+
+        try:
+            names = sorted(set(dir(obj)))
+        except Exception:
+            names = []
+
+        on_instance = not isinstance(obj, (type, types.ModuleType))
+        for name in names:
+            if len(items) >= MAX_COMPLETIONS:
+                break
+            if not show_private and name.startswith("_"):
+                continue
+            if not name.startswith(prefix):
+                continue
+            try:
+                static = inspect.getattr_static(obj, name)
+            except Exception:
+                static = None
+            if isinstance(static, property):
+                _add(name, "property", "property")
+                continue
+            try:
+                attr = getattr(obj, name)
+            except Exception:
+                _add(name, "field", None)
+                continue
+            kind, detail = _classify_value(attr, on_instance=on_instance)
+            _add(name, kind, detail)
+        return items
+
+    # 3. Global & builtin identifiers + Python keywords
+    ident_match = _IDENT_COMPLETE_RE.search(before)
+    prefix = ident_match.group(1) if ident_match else ""
+    show_private = prefix.startswith("_")
+
+    for name in sorted(namespace.keys()):
+        if len(items) >= MAX_COMPLETIONS:
+            break
+        if name == _MAGIC_HELPER:
+            continue
+        if not show_private and name.startswith("_"):
+            continue
+        if prefix and not name.startswith(prefix):
+            continue
+        kind, detail = _classify_value(namespace[name], on_instance=False)
+        _add(name, kind, detail)
+
+    if prefix:
+        for name in sorted(vars(builtins).keys()):
+            if len(items) >= MAX_COMPLETIONS:
+                break
+            if not show_private and name.startswith("_"):
+                continue
+            if not name.startswith(prefix):
+                continue
+            kind, detail = _classify_value(getattr(builtins, name), on_instance=False)
+            _add(name, kind, detail)
+
+        for kw in sorted(keyword.kwlist):
+            if len(items) >= MAX_COMPLETIONS:
+                break
+            if kw.startswith(prefix):
+                _add(kw, "keyword", "keyword")
+
+    return items
+
+
+# ---------------------------------------------------------------------------
+# Lightweight _tb Widget & Display API
+# ---------------------------------------------------------------------------
+
+
+class _TurbobookAPI:
+    """Namespace object injected as `_tb` for lightweight widgets and display helpers."""
+
+    def __init__(self, worker: "_Worker") -> None:
+        self._worker = worker
+        self._seq = 0
+
+    def _new_widget(
+        self,
+        kind: str,
+        label: str,
+        value: Any,
+        extra: dict[str, Any] | None = None,
+        widget_id: str | None = None,
+    ) -> _Widget:
+        with self._worker._widgets_lock:
+            if widget_id is None:
+                self._seq += 1
+                widget_id = f"w_{self._seq}"
+            widget = _Widget(self._worker, widget_id, kind, str(label), value, extra)
+            self._worker._widgets[widget_id] = widget
+        if self._worker.capture is not None:
+            self._worker.capture.display(widget)
+        return widget
+
+    def input(self, label: str, value: str = "", *, widget_id: str | None = None) -> _Widget:
+        return self._new_widget("input", label, str(value), widget_id=widget_id)
+
+    def select(
+        self,
+        label: str,
+        options: Sequence[Any],
+        value: Any = None,
+        *,
+        widget_id: str | None = None,
+    ) -> _Widget:
+        opts = list(options)
+        if value is None and opts:
+            value = opts[0]
+        return self._new_widget("select", label, value, extra={"options": opts}, widget_id=widget_id)
+
+    def slider(
+        self,
+        label: str,
+        min: int | float = 0,
+        max: int | float = 100,
+        step: int | float = 1,
+        value: int | float | None = None,
+        *,
+        widget_id: str | None = None,
+    ) -> _Widget:
+        if value is None:
+            value = min
+        return self._new_widget(
+            "slider",
+            label,
+            value,
+            extra={"min": min, "max": max, "step": step},
+            widget_id=widget_id,
+        )
+
+    def checkbox(self, label: str, value: bool = False, *, widget_id: str | None = None) -> _Widget:
+        return self._new_widget("checkbox", label, bool(value), widget_id=widget_id)
+
+    def progress(self, current: int | float, total: int | float, label: str = "") -> None:
+        ratio = 0.0 if total <= 0 else max(0.0, min(1.0, float(current) / float(total)))
+        percent = round(ratio * 100.0, 1)
+        payload = {
+            "kind": "progress",
+            "current": current,
+            "total": total,
+            "percent": percent,
+            "label": str(label),
+        }
+        prefix = f"{label}: " if label else ""
+        text = f"{prefix}{current}/{total} ({percent:.0f}%)"
+        if self._worker.capture is not None:
+            self._worker.capture.display_data(
+                {"text/plain": text, WIDGET_MIME: _encode(payload).decode("utf-8")}
+            )
+
+    def markdown(self, text: str) -> None:
+        if self._worker.capture is not None:
+            self._worker.capture.display(_Markdown(str(text)))
+
+    def display(self, val: Any) -> None:
+        self._worker._display(val)
+
+
+# ---------------------------------------------------------------------------
+# SQL Cell Execution & Schema Introspection
+# ---------------------------------------------------------------------------
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split a SQL script on top-level semicolons respecting quotes, comments, and dollar quotes."""
+    statements: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+    dollar_tag: str | None = None
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                buf.append("*/")
+                in_block_comment = False
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+
+        if dollar_tag is not None:
+            if sql.startswith(dollar_tag, i):
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                dollar_tag = None
+            else:
+                buf.append(ch)
+                i += 1
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                if nxt == "'":
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == '"':
+                if nxt == '"':
+                    buf.append(nxt)
+                    i += 2
+                    continue
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buf.append("--")
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            buf.append("/*")
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "$":
+            m_tag = re.match(r"^\$[A-Za-z0-9_]*\$", sql[i:])
+            if m_tag:
+                dollar_tag = m_tag.group(0)
+                buf.append(dollar_tag)
+                i += len(dollar_tag)
+                continue
+        if ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _infer_column_types(col_names: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    inferred: list[str] = []
+    sample = rows[:100]
+    for col_idx in range(len(col_names)):
+        seen_types: set[str] = set()
+        for row in sample:
+            if col_idx >= len(row):
+                continue
+            val = row[col_idx]
+            if val is None:
+                continue
+            if isinstance(val, bool):
+                seen_types.add("boolean")
+            elif isinstance(val, int):
+                seen_types.add("integer")
+            elif isinstance(val, float):
+                seen_types.add("real")
+            elif isinstance(val, bytes):
+                seen_types.add("blob")
+            elif isinstance(val, (datetime.date, datetime.datetime)):
+                seen_types.add("timestamp")
+            else:
+                seen_types.add("text")
+        if not seen_types:
+            inferred.append("null")
+        elif len(seen_types) == 1:
+            inferred.append(next(iter(seen_types)))
+        elif seen_types == {"integer", "real"}:
+            inferred.append("real")
+        else:
+            inferred.append("text")
+    return inferred
+
+
+def _dedupe_column_names(names: Sequence[str]) -> list[str]:
+    counts: dict[str, int] = {}
+    unique: list[str] = []
+    for name in names:
+        n = counts.get(name, 0)
+        counts[name] = n + 1
+        unique.append(name if n == 0 else f"{name}_{n}")
+    return unique
+
+
+def _build_bound_result(
+    col_names: Sequence[str], col_types: Sequence[str], rows: Sequence[Sequence[Any]]
+) -> Any:
+    # Prefer Pandas if cleanly importable, then Polars, else lightweight _TableResult (list of dicts).
+    try:
+        import pandas as pd  # type: ignore[import-not-found]
+
+        return pd.DataFrame(rows, columns=list(col_names))
+    except Exception:
+        pass
+
+    try:
+        import polars as pl  # type: ignore[import-not-found]
+
+        unique_names = _dedupe_column_names(col_names)
+        if not rows:
+            return pl.DataFrame({name: [] for name in unique_names})
+        return pl.DataFrame(rows, schema=unique_names, orient="row", strict=False)
+    except Exception:
+        pass
+
+    return _TableResult(col_names, col_types, rows)
+
+
+def _normalize_connection(connection: dict[str, Any] | None) -> dict[str, Any]:
+    if not connection:
+        return {"type": "duckdb", "path": ":memory:"}
+    spec = dict(connection)
+    raw_kind = str(spec.get("type") or spec.get("kind") or "duckdb").strip().lower()
+    aliases = {"postgresql": "postgres", "sqlite3": "sqlite"}
+    spec["type"] = aliases.get(raw_kind, raw_kind)
+    return spec
+
+
+def _expand_db_path(path: str | None) -> str:
+    if not path or path == ":memory:":
+        return ":memory:"
+    if path.startswith("file:"):
+        return path
+    return os.path.expanduser(os.path.expandvars(path))
+
+
+class _SqlEngine:
+    """Self-contained SQL executor & schema introspector supporting DuckDB, SQLite, and external DBs."""
+
+    def __init__(self) -> None:
+        self._memory_conns: dict[tuple[str, str], Any] = {}
+
+    def _get_sqlite_conn(self, spec: dict[str, Any]) -> tuple[Any, bool]:
+        import sqlite3
+
+        path = _expand_db_path(spec.get("path") or spec.get("database"))
+        if path == ":memory:":
+            key = ("sqlite", str(spec.get("name") or ":memory:"))
+            conn = self._memory_conns.get(key)
+            if conn is None:
+                conn = sqlite3.connect(":memory:")
+                self._memory_conns[key] = conn
+            return conn, False
+        return sqlite3.connect(path), True
+
+    def _get_duckdb_conn(
+        self, spec: dict[str, Any], namespace: dict[str, Any] | None = None
+    ) -> tuple[Any, bool]:
+        try:
+            import duckdb  # type: ignore[import-not-found]
+        except ImportError as err:
+            raise RuntimeError(
+                "DuckDB is not installed in this Python environment. "
+                "Install it with '%pip install duckdb' or use a 'sqlite' connection."
+            ) from err
+
+        path = _expand_db_path(spec.get("path") or spec.get("database"))
+        if path == ":memory:":
+            key = ("duckdb", str(spec.get("name") or ":memory:"))
+            conn = self._memory_conns.get(key)
+            if conn is None:
+                conn = duckdb.connect(":memory:")
+                self._memory_conns[key] = conn
+            should_close = False
+        else:
+            conn = duckdb.connect(path)
+            should_close = True
+
+        if namespace is not None:
+            self._register_namespace_dataframes(conn, namespace)
+        return conn, should_close
+
+    def _register_namespace_dataframes(self, conn: Any, namespace: dict[str, Any]) -> None:
+        pyarrow = sys.modules.get("pyarrow")
+        pa_table = getattr(pyarrow, "Table", ())
+        for name, val in list(namespace.items()):
+            if not name.isidentifier() or name.startswith("_"):
+                continue
+            if _is_pandas_df(val) or _is_polars_df(val) or isinstance(val, pa_table):
+                try:
+                    conn.register(name, val)
+                except Exception:
+                    pass
+
+    def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
+        kind = spec["type"]
+        extra = dict(spec.get("extra") or {})
+        url = spec.get("url") or spec.get("dsn") or extra.get("url") or extra.get("dsn")
+        host = spec.get("host") or "localhost"
+        port = spec.get("port")
+        database = spec.get("database") or ""
+        user = spec.get("user") or spec.get("username")
+        password = spec.get("password")
+        ssl_mode = spec.get("ssl_mode") or spec.get("sslmode")
+
+        if kind == "postgres":
+            pg_kwargs: dict[str, Any] = {"host": host, "dbname": database}
+            if port:
+                pg_kwargs["port"] = int(port)
+            if user:
+                pg_kwargs["user"] = user
+            if password is not None:
+                pg_kwargs["password"] = password
+            if ssl_mode:
+                pg_kwargs["sslmode"] = ssl_mode
+            for mod_name in ("psycopg", "psycopg2"):
+                try:
+                    mod = __import__(mod_name)
+                    return (mod.connect(url) if url else mod.connect(**pg_kwargs)), "dbapi"
+                except ImportError:
+                    pass
+            return self._open_sqlalchemy(spec, "postgresql", "psycopg[binary]")
+
+        if kind == "mysql":
+            my_kwargs: dict[str, Any] = {"host": host, "database": database}
+            if port:
+                my_kwargs["port"] = int(port)
+            if user:
+                my_kwargs["user"] = user
+            if password is not None:
+                my_kwargs["password"] = password
+            for mod_name in ("pymysql", "mysql.connector"):
+                try:
+                    mod = __import__(mod_name, fromlist=["connect"])
+                    return mod.connect(**my_kwargs), "dbapi"
+                except ImportError:
+                    pass
+            return self._open_sqlalchemy(spec, "mysql+pymysql", "pymysql")
+
+        if kind == "snowflake":
+            try:
+                import snowflake.connector  # type: ignore[import-not-found]
+
+                kwargs = {}
+                for field in ("account", "user", "password", "warehouse", "database", "authenticator"):
+                    val = spec.get(field) or extra.get(field)
+                    if val is not None:
+                        kwargs[field] = val
+                for field in ("role", "schema"):
+                    val = spec.get(field) or extra.get(field)
+                    if val is not None:
+                        kwargs[field] = val
+                return snowflake.connector.connect(**kwargs), "dbapi"
+            except ImportError:
+                pass
+            return self._open_sqlalchemy(spec, "snowflake", "snowflake-connector-python")
+
+        if kind == "bigquery":
+            try:
+                from google.cloud import bigquery  # type: ignore[import-not-found]
+
+                project = spec.get("project") or database or extra.get("project")
+                return bigquery.Client(project=project or None), "bigquery"
+            except ImportError:
+                pass
+            return self._open_sqlalchemy(spec, "bigquery", "google-cloud-bigquery")
+
+        if kind == "clickhouse":
+            try:
+                import clickhouse_connect  # type: ignore[import-not-found]
+
+                kwargs = {"host": host}
+                if port:
+                    kwargs["port"] = int(port)
+                if user:
+                    kwargs["username"] = user
+                if password is not None:
+                    kwargs["password"] = password
+                if database:
+                    kwargs["database"] = database
+                return clickhouse_connect.get_client(**kwargs), "clickhouse_connect"
+            except ImportError:
+                pass
+            return self._open_sqlalchemy(spec, "clickhouse", "clickhouse-connect")
+
+        raise ValueError(f"Unsupported SQL connection type: {kind!r}")
+
+    def _open_sqlalchemy(
+        self, spec: dict[str, Any], dialect: str, install_hint: str
+    ) -> tuple[Any, str]:
+        kind = spec["type"]
+        try:
+            import sqlalchemy  # type: ignore[import-not-found]
+        except ImportError as err:
+            raise RuntimeError(
+                f"No driver installed for {kind!r}. Install with '%pip install {install_hint}' "
+                f"(or '%pip install sqlalchemy {install_hint}')."
+            ) from err
+
+        extra = dict(spec.get("extra") or {})
+        url = spec.get("url") or spec.get("dsn") or extra.get("url")
+        if url:
+            engine = sqlalchemy.create_engine(url)
+        else:
+            sa_url = sqlalchemy.engine.URL.create(
+                drivername=dialect,
+                username=spec.get("user") or spec.get("username"),
+                password=spec.get("password"),
+                host=spec.get("host") or "localhost",
+                port=int(spec["port"]) if spec.get("port") else None,
+                database=spec.get("database"),
+            )
+            engine = sqlalchemy.create_engine(sa_url)
+        try:
+            conn = engine.connect()
+        except Exception as err:
+            engine.dispose()
+            raise RuntimeError(
+                f"Failed to connect to {kind!r} via SQLAlchemy ({err}). "
+                f"You may need '%pip install {install_hint}'."
+            ) from err
+        return (engine, conn), "sqlalchemy"
+
+    def execute(
+        self,
+        sql: str,
+        connection: dict[str, Any] | None,
+        namespace: dict[str, Any],
+        into: str | None,
+        capture: _Capture,
+    ) -> None:
+        spec = _normalize_connection(connection)
+        kind = spec["type"]
+        statements = _split_sql_statements(sql)
+        if not statements:
+            return
+
+        col_names: list[str] = []
+        col_types: list[str] = []
+        rows: list[tuple[Any, ...]] = []
+        rowcount: int = -1
+
+        if kind == "sqlite":
+            conn, should_close = self._get_sqlite_conn(spec)
+            try:
+                cur = conn.cursor()
+                for stmt in statements:
+                    cur.execute(stmt)
+                    if cur.description:
+                        col_names = [str(desc[0]) for desc in cur.description]
+                        rows = [tuple(r) for r in cur.fetchall()]
+                        col_types = _infer_column_types(col_names, rows)
+                    else:
+                        rowcount = cur.rowcount
+                conn.commit()
+            finally:
+                if should_close:
+                    conn.close()
+
+        elif kind == "duckdb":
+            conn, should_close = self._get_duckdb_conn(spec, namespace)
+            try:
+                for stmt in statements:
+                    rel = conn.execute(stmt)
+                    if rel.description:
+                        col_names = [str(desc[0]) for desc in rel.description]
+                        col_types = [
+                            str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY"
+                            for desc in rel.description
+                        ]
+                        rows = [tuple(r) for r in rel.fetchall()]
+                    else:
+                        rowcount = getattr(rel, "rowcount", -1)
+            finally:
+                if should_close:
+                    conn.close()
+
+        else:
+            handle, mode = self._open_external_conn(spec)
+            try:
+                if mode == "dbapi":
+                    cur = handle.cursor()
+                    for stmt in statements:
+                        cur.execute(stmt)
+                        if cur.description:
+                            col_names = [str(desc[0]) for desc in cur.description]
+                            rows = [tuple(r) for r in cur.fetchall()]
+                            col_types = _infer_column_types(col_names, rows)
+                        else:
+                            rowcount = cur.rowcount
+                    if hasattr(handle, "commit"):
+                        handle.commit()
+                elif mode == "sqlalchemy":
+                    import sqlalchemy  # type: ignore[import-not-found]
+
+                    _engine, sa_conn = handle
+                    for stmt in statements:
+                        res = sa_conn.execute(sqlalchemy.text(stmt))
+                        if res.returns_rows:
+                            col_names = [str(k) for k in res.keys()]
+                            rows = [tuple(r) for r in res.fetchall()]
+                            col_types = _infer_column_types(col_names, rows)
+                        else:
+                            rowcount = res.rowcount
+                    sa_conn.commit()
+                elif mode == "bigquery":
+                    for stmt in statements:
+                        job = handle.query(stmt)
+                        res = job.result()
+                        if res.schema:
+                            col_names = [field.name for field in res.schema]
+                            col_types = [field.field_type for field in res.schema]
+                            rows = [tuple(r.values()) for r in res]
+                elif mode == "clickhouse_connect":
+                    for stmt in statements:
+                        res = handle.query(stmt)
+                        if getattr(res, "column_names", None):
+                            col_names = [str(c) for c in res.column_names]
+                            col_types = [
+                                str(t.name) if hasattr(t, "name") else str(t)
+                                for t in getattr(res, "column_types", ["ANY"] * len(col_names))
+                            ]
+                            rows = [tuple(r) for r in res.result_rows]
+            finally:
+                if mode == "sqlalchemy":
+                    engine, sa_conn = handle
+                    sa_conn.close()
+                    engine.dispose()
+                elif hasattr(handle, "close"):
+                    handle.close()
+
+        if col_names:
+            text, preview = _capture_table(
+                len(rows),
+                len(col_names),
+                col_names[:MAX_TABLE_COLUMNS],
+                col_types[:MAX_TABLE_COLUMNS],
+                (row[:MAX_TABLE_COLUMNS] for row in rows[:MAX_TABLE_ROWS]),
+            )
+            capture.display_data({"text/plain": text, TABLE_MIME: preview})
+            if into and into.isidentifier():
+                namespace[into] = _build_bound_result(col_names, col_types, rows)
+        else:
+            msg = f"OK ({rowcount} rows affected)\n" if rowcount >= 0 else "OK\n"
+            capture.stream("stdout", msg)
+            if into and into.isidentifier():
+                namespace[into] = _TableResult([], [], [])
+
+    def introspect_schema(
+        self, connection: dict[str, Any] | None, namespace: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        spec = _normalize_connection(connection)
+        kind = spec["type"]
+        tables: list[dict[str, Any]] = []
+
+        if kind == "sqlite":
+            conn, should_close = self._get_sqlite_conn(spec)
+            try:
+                cur = conn.cursor()
+                cur.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
+                    "ORDER BY name"
+                )
+                table_names = [str(row[0]) for row in cur.fetchall()]
+                for tbl in table_names:
+                    escaped = tbl.replace('"', '""')
+                    cur.execute(f'PRAGMA table_info("{escaped}")')
+                    cols = [
+                        {"name": str(row[1]), "dtype": str(row[2] or "ANY")}
+                        for row in cur.fetchall()
+                    ]
+                    tables.append({"name": tbl, "columns": cols})
+            finally:
+                if should_close:
+                    conn.close()
+            return tables
+
+        if kind == "duckdb":
+            conn, should_close = self._get_duckdb_conn(spec, namespace)
+            try:
+                cur = conn.execute(
+                    "SELECT table_name, column_name, data_type "
+                    "FROM information_schema.columns "
+                    "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
+                    "ORDER BY table_name, ordinal_position"
+                )
+                grouped: dict[str, list[dict[str, str]]] = {}
+                for tbl, col, dtype in cur.fetchall():
+                    grouped.setdefault(str(tbl), []).append(
+                        {"name": str(col), "dtype": str(dtype)}
+                    )
+                for tbl, cols in grouped.items():
+                    tables.append({"name": tbl, "columns": cols})
+
+                # Also expose registered namespace DataFrames if not already in information_schema
+                existing = set(grouped.keys())
+                for name, val in sorted(namespace.items()):
+                    if name in existing or not name.isidentifier() or name.startswith("_"):
+                        continue
+                    df_cols = _var_columns(val)
+                    if df_cols:
+                        tables.append(
+                            {
+                                "name": name,
+                                "columns": [{"name": c, "dtype": dt} for c, dt in df_cols],
+                            }
+                        )
+            finally:
+                if should_close:
+                    conn.close()
+            return tables
+
+        # External databases via information_schema (Postgres, MySQL, Snowflake, ClickHouse) or BigQuery
+        handle, mode = self._open_external_conn(spec)
+        try:
+            if mode == "bigquery":
+                for dataset in handle.list_datasets():
+                    for tbl_item in handle.list_tables(dataset.reference):
+                        tbl = handle.get_table(tbl_item.reference)
+                        tables.append(
+                            {
+                                "name": f"{dataset.dataset_id}.{tbl.table_id}",
+                                "columns": [
+                                    {"name": f.name, "dtype": f.field_type} for f in tbl.schema
+                                ],
+                            }
+                        )
+                return tables
+
+            info_query = (
+                "SELECT table_schema, table_name, column_name, data_type "
+                "FROM information_schema.columns "
+                "WHERE table_schema NOT IN "
+                "('information_schema', 'pg_catalog', 'mysql', 'performance_schema', 'sys') "
+                "ORDER BY table_schema, table_name, ordinal_position"
+            )
+            if mode == "dbapi":
+                cur = handle.cursor()
+                cur.execute(info_query)
+                schema_rows = cur.fetchall()
+            elif mode == "sqlalchemy":
+                import sqlalchemy  # type: ignore[import-not-found]
+
+                _engine, sa_conn = handle
+                schema_rows = sa_conn.execute(sqlalchemy.text(info_query)).fetchall()
+            elif mode == "clickhouse_connect":
+                res = handle.query(info_query)
+                schema_rows = res.result_rows
+            else:
+                schema_rows = []
+
+            grouped_ext: dict[str, list[dict[str, str]]] = {}
+            for row in schema_rows:
+                schema_name, tbl_name, col_name, dtype = (
+                    str(row[0]),
+                    str(row[1]),
+                    str(row[2]),
+                    str(row[3]),
+                )
+                qualified = tbl_name if schema_name in ("public", "main", "") else f"{schema_name}.{tbl_name}"
+                grouped_ext.setdefault(qualified, []).append({"name": col_name, "dtype": dtype})
+            for tbl, cols in grouped_ext.items():
+                tables.append({"name": tbl, "columns": cols})
+        finally:
+            if mode == "sqlalchemy":
+                engine, sa_conn = handle
+                sa_conn.close()
+                engine.dispose()
+            elif hasattr(handle, "close"):
+                handle.close()
+        return tables
+
+
+# ---------------------------------------------------------------------------
+# Worker Core & Entrypoint
+# ---------------------------------------------------------------------------
+
+
 class _Worker:
     def __init__(self, connection: socket.socket) -> None:
         self.connection = connection
-        self.commands: queue.SimpleQueue[tuple[str, str]] = queue.SimpleQueue()
+        self.commands: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self.events: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self.capture: _Capture | None = None
-        self.namespace: dict[str, Any] = {"__name__": "__main__", "display": self._display}
+        self._widgets_lock = threading.Lock()
+        self._widgets: dict[str, _Widget] = {}
+        self._tb_api = _TurbobookAPI(self)
+        self._magic = _MagicRunner(self)
+        self._sql = _SqlEngine()
+        self._loop: Any = None
+        self.namespace: dict[str, Any] = {}
+        self._reset_namespace()
+
         self.active_run: str | None = None
         self.pending_interrupt: tuple[str, int] = ("", 0)
         self._interrupt_seq = 0
         self.delivered_interrupt_seq = 0
         self.interrupted_run: str | None = None
 
+        self._stdin_lock = threading.Lock()
+        self._stdin_event = threading.Event()
+        self._stdin_waiting_run: str | None = None
+        self._stdin_reply_text: str | None = None
+        self._stdin_interrupted = False
+
+    def _reset_namespace(self) -> None:
+        with self._widgets_lock:
+            self._widgets.clear()
+        self.namespace.clear()
+        self.namespace.update(
+            {
+                "__name__": "__main__",
+                "display": self._display,
+                "_tb": self._tb_api,
+                _MAGIC_HELPER: self._magic,
+            }
+        )
+
+    def _get_event_loop(self) -> Any:
+        import asyncio
+
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+        return self._loop
+
+    def _run_coro(self, coro: Any) -> Any:
+        import asyncio
+
+        loop = self._get_event_loop()
+        asyncio.set_event_loop(loop)
+        task = loop.create_task(coro)
+        try:
+            return loop.run_until_complete(task)
+        except BaseException:
+            if not task.done():
+                task.cancel()
+                saved_run = self.active_run
+                self.active_run = None
+                try:
+                    loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+                except BaseException:
+                    pass
+                finally:
+                    self.active_run = saved_run
+            raise
+
+    def _request_stdin(self, prompt: str, password: bool) -> str:
+        run = self.active_run
+        if run is None:
+            raise EOFError("stdin is not available outside a cell run")
+        self._interrupt(0, None)
+        with self._stdin_lock:
+            self._stdin_reply_text = None
+            self._stdin_interrupted = False
+            self._stdin_event.clear()
+            self._stdin_waiting_run = run
+        self.events.put(
+            {"event": "stdin_request", "run": run, "prompt": prompt, "password": password}
+        )
+        try:
+            while not self._stdin_event.wait(timeout=0.05):
+                self._interrupt(0, None)
+            with self._stdin_lock:
+                if self._stdin_interrupted:
+                    self.interrupted_run = run
+                    raise KeyboardInterrupt("Execution interrupted")
+                text = self._stdin_reply_text
+            if text is None:
+                raise EOFError("EOF when reading a line")
+            if text.endswith("\r\n"):
+                text = text[:-2]
+            elif text.endswith("\n"):
+                text = text[:-1]
+            return text
+        finally:
+            with self._stdin_lock:
+                self._stdin_waiting_run = None
+                self._stdin_reply_text = None
+                self._stdin_interrupted = False
+                self._stdin_event.clear()
+
+    def _stdin_input(self, prompt: Any = "") -> str:
+        prompt_str = "" if prompt is None else str(prompt)
+        return self._request_stdin(prompt_str, password=False)
+
+    def _stdin_getpass(self, prompt: str = "Password: ", stream: Any = None) -> str:
+        del stream
+        return self._request_stdin(str(prompt), password=True)
+
     def run(self) -> NoReturn:
         main_thread = threading.get_ident()
         signal.signal(signal.SIGUSR1, self._interrupt)
         os.environ.setdefault("MPLBACKEND", "Agg")
+        builtins.input = self._stdin_input
+        getpass.getpass = self._stdin_getpass
         self._install_pyplot_hook()
         threading.Thread(
             target=self._receive, args=(main_thread,), daemon=True, name="turbobook-commands"
         ).start()
         threading.Thread(target=self._send, daemon=True, name="turbobook-events").start()
-        self.events.put({"event": "ready", "version": 1})
+        self.events.put({"event": "ready", "version": 1, **_telemetry()})
         while True:
-            run, source = self.commands.get()
-            self._execute(run, source)
+            message = self.commands.get()
+            cmd = message.get("command")
+            if cmd == "execute":
+                self._execute(message["run"], message["source"])
+            elif cmd == "execute_sql":
+                self._execute_sql(
+                    message["run"],
+                    message.get("sql", ""),
+                    message.get("connection"),
+                    message.get("into"),
+                )
+            elif cmd == "inspect_vars":
+                self._handle_inspect_vars(message.get("request_id", ""))
+            elif cmd == "complete":
+                self._handle_complete(
+                    message.get("request_id", ""),
+                    message.get("code", ""),
+                    int(message.get("line", 0)),
+                    int(message.get("col", 0)),
+                )
+            elif cmd == "introspect_schema":
+                self._handle_introspect_schema(
+                    message.get("request_id", ""),
+                    message.get("connection"),
+                )
 
     def _install_pyplot_hook(self) -> None:
         sys.meta_path.insert(0, _PyplotFinder(self._patch_pyplot))
@@ -524,14 +2522,33 @@ class _Worker:
                     if len(frame) > MAX_FRAME or not frame.endswith(b"\n"):
                         break
                     message = json.loads(frame)
-                    if message["command"] == "execute":
-                        self.commands.put((message["run"], message["source"]))
-                    elif message["command"] == "interrupt":
+                    cmd = message.get("command")
+                    if cmd in ("execute", "execute_sql", "inspect_vars", "complete", "introspect_schema"):
+                        self.commands.put(message)
+                    elif cmd == "interrupt":
+                        target_run = message["run"]
                         self._interrupt_seq += 1
-                        self.pending_interrupt = (message["run"], self._interrupt_seq)
+                        self.pending_interrupt = (target_run, self._interrupt_seq)
+                        with self._stdin_lock:
+                            if self._stdin_waiting_run == target_run:
+                                self._stdin_interrupted = True
+                                self._stdin_event.set()
                         signal.pthread_kill(main_thread, signal.SIGUSR1)
-                    else:
-                        break
+                    elif cmd == "stdin_reply":
+                        target_run = message.get("run")
+                        with self._stdin_lock:
+                            if self._stdin_waiting_run is not None and (
+                                not target_run or target_run == self._stdin_waiting_run
+                            ):
+                                self._stdin_reply_text = message.get("text")
+                                self._stdin_event.set()
+                    elif cmd == "widget_update":
+                        widget_id = message.get("widget_id")
+                        new_value = message.get("value")
+                        with self._widgets_lock:
+                            widget = self._widgets.get(widget_id)
+                            if widget is not None:
+                                widget._value = new_value
         finally:
             _host_disconnected()
 
@@ -546,6 +2563,65 @@ class _Worker:
         if self.capture is not None:
             self.capture.display(value)
 
+    def _handle_inspect_vars(self, request_id: str) -> None:
+        variables = _inspect_variables(self.namespace)
+        self.events.put({"event": "variables", "request_id": request_id, "variables": variables})
+
+    def _handle_complete(self, request_id: str, code: str, line: int, col: int) -> None:
+        items = _complete_code(self.namespace, code, line, col)
+        self.events.put({"event": "completions", "request_id": request_id, "items": items})
+
+    def _handle_introspect_schema(
+        self, request_id: str, connection: dict[str, Any] | None
+    ) -> None:
+        try:
+            tables = self._sql.introspect_schema(connection, self.namespace)
+        except Exception as error:
+            self.events.put(
+                {
+                    "event": "schema",
+                    "request_id": request_id,
+                    "tables": [],
+                    "error": _clip(str(error), 1024)[0],
+                }
+            )
+            return
+        self.events.put({"event": "schema", "request_id": request_id, "tables": tables})
+
+    def _exec_python(
+        self, source: str, capture: _Capture | None, *, display_final: bool = True
+    ) -> Any:
+        cell_magic, magic_arg, body = _preprocess_source(source)
+        if cell_magic is not None:
+            assert capture is not None
+            return self._magic.cell(cell_magic, magic_arg, body, capture)
+
+        flags = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
+        tree = compile(body, "<cell>", "exec", ast.PyCF_ONLY_AST | flags, dont_inherit=True)
+        assert isinstance(tree, ast.Module)
+        value: Any = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            final = ast.Expression(tree.body.pop().value)
+            statements = compile(tree, "<cell>", "exec", flags, dont_inherit=True)
+            expression = compile(final, "<cell>", "eval", flags, dont_inherit=True)
+            if statements.co_flags & inspect.CO_COROUTINE:
+                self._run_coro(eval(statements, self.namespace))
+            else:
+                exec(statements, self.namespace)
+            value = eval(expression, self.namespace)
+            if expression.co_flags & inspect.CO_COROUTINE:
+                value = self._run_coro(value)
+            if display_final and value is not None and capture is not None:
+                if not (isinstance(value, _Widget) and capture.widget_displayed(value)):
+                    capture.display(value)
+        else:
+            compiled = compile(tree, "<cell>", "exec", flags, dont_inherit=True)
+            if compiled.co_flags & inspect.CO_COROUTINE:
+                self._run_coro(eval(compiled, self.namespace))
+            else:
+                exec(compiled, self.namespace)
+        return value
+
     def _execute(self, run: str, source: str) -> None:
         capture = _Capture(run, self.events.put)
         stdout = _TextStream(capture, "stdout")
@@ -559,24 +2635,48 @@ class _Worker:
                 self.capture = capture
                 self._interrupt(0, None)
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    tree = compile(source, "<cell>", "exec", ast.PyCF_ONLY_AST, dont_inherit=True)
-                    assert isinstance(tree, ast.Module)
-                    if tree.body and isinstance(tree.body[-1], ast.Expr):
-                        final = ast.Expression(tree.body.pop().value)
-                        statements = compile(tree, "<cell>", "exec", dont_inherit=True)
-                        expression = compile(final, "<cell>", "eval", dont_inherit=True)
-                        exec(statements, self.namespace)
-                        value = eval(expression, self.namespace)
-                        if value is not None:
-                            capture.display(value)
-                    else:
-                        exec(compile(tree, "<cell>", "exec", dont_inherit=True), self.namespace)
+                    self._exec_python(source, capture, display_final=True)
                     self._flush_figures()
             finally:
                 self.active_run = None
         except BaseException as error:
             self.active_run = None
             self._discard_figures()
+            outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            capture.output(_error(error))
+        else:
+            if self.interrupted_run == run:
+                outcome = "interrupted"
+        finally:
+            stdout.buffer.finish()
+            stderr.buffer.finish()
+            capture.finish(outcome)
+            self.capture = None
+
+    def _execute_sql(
+        self,
+        run: str,
+        sql: str,
+        connection: dict[str, Any] | None,
+        into: str | None,
+    ) -> None:
+        capture = _Capture(run, self.events.put)
+        stdout = _TextStream(capture, "stdout")
+        stderr = _TextStream(capture, "stderr")
+
+        outcome = "succeeded"
+        self.interrupted_run = None
+        try:
+            try:
+                self.active_run = run
+                self.capture = capture
+                self._interrupt(0, None)
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    self._sql.execute(sql, connection, self.namespace, into, capture)
+            finally:
+                self.active_run = None
+        except BaseException as error:
+            self.active_run = None
             outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
             capture.output(_error(error))
         else:

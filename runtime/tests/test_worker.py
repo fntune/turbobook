@@ -17,6 +17,26 @@ TABLE_MIME = "application/vnd.turbobook.table+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
+def _can_import(module_name: str) -> bool:
+    if importlib.util.find_spec(module_name) is None:
+        return False
+    try:
+        __import__(module_name)
+    except Exception:
+        return False
+    return True
+
+
+def _assert_ready(message: dict[str, Any]) -> None:
+    assert message["event"] == "ready"
+    assert message["version"] == 1
+    assert isinstance(message["pid"], int) and message["pid"] > 0
+    assert message["python_version"] == (
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    )
+    assert isinstance(message["rss_bytes"], int) and message["rss_bytes"] > 0
+
+
 class Session:
     def __init__(self, connection: socket.socket) -> None:
         self.connection = connection
@@ -62,7 +82,7 @@ def session(tmp_path: Path) -> Iterator[Session]:
         endpoint.close()
         client = Session(connection)
         try:
-            assert client.read() == {"event": "ready", "version": 1}
+            _assert_ready(client.read())
             yield client
         finally:
             client.close()
@@ -141,7 +161,7 @@ def test_compile_error_and_system_exit_leave_worker_usable(session: Session) -> 
     assert output[0]["text"] == "42"
 
 
-@pytest.mark.skipif(importlib.util.find_spec("pandas") is None, reason="pandas is optional")
+@pytest.mark.skipif(not _can_import("pandas"), reason="pandas is optional")
 def test_pandas_table_bounds_and_duplicate_column_names(session: Session) -> None:
     session.send(
         "execute",
@@ -260,7 +280,7 @@ def test_traceback_strips_worker_frames_for_runtime_and_syntax_errors(
         endpoint.close()
         direct = Session(connection)
         try:
-            assert direct.read() == {"event": "ready", "version": 1}
+            _assert_ready(direct.read())
             direct.send("execute", "direct-err", source="1 / 0")
             outputs, outcome = direct.collect("direct-err")
             assert outcome == "failed"
