@@ -4,6 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{ffi::OsStrExt, net::UnixStream},
@@ -455,7 +456,7 @@ impl Config {
         let cwd = if let Some(parent) = path.as_deref().and_then(Path::parent) {
             parent.to_owned()
         } else {
-            std::env::current_dir()?
+            default_cwd()?
         };
         let explicit_python = python.map(std::path::absolute).transpose()?;
         let python = find_python_candidate(explicit_python.as_deref(), &cwd).unwrap_or_default();
@@ -471,6 +472,24 @@ impl Config {
     }
 }
 
+fn default_cwd() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    if cwd == Path::new("/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_dir()
+    {
+        return Ok(home);
+    }
+    Ok(cwd)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredPython {
+    pub path: PathBuf,
+    pub version: String,
+    pub label: String,
+}
+
 fn resolve_relative(path: &Path, base: &Path) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -480,57 +499,256 @@ fn resolve_relative(path: &Path, base: &Path) -> Result<PathBuf> {
     Ok(std::path::absolute(joined)?)
 }
 
+fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_embedded_python_version(name: &str) -> Option<(u32, u32, u32)> {
+    if let Some(version) = parse_version_tuple(name) {
+        return Some(version);
+    }
+    for segment in name.split(['-', '_']) {
+        if let Some(version) = parse_version_tuple(segment) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+fn is_system_bin(dir: &Path) -> bool {
+    dir == Path::new("/usr/bin") || dir == Path::new("/bin")
+}
+
+fn push_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+    if candidate.is_file() && seen.insert(candidate.clone()) {
+        out.push(candidate);
+    }
+}
+
+fn push_versioned_bins(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    push_candidate(out, seen, dir.join("python3"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut versioned: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("python3.") else {
+            continue;
+        };
+        if !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(minor) = rest.parse::<u32>()
+            && minor >= 12
+        {
+            versioned.push((minor, entry.path()));
+        }
+    }
+    versioned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in versioned {
+        push_candidate(out, seen, path);
+    }
+}
+
+type VersionedEntry = (Option<(u32, u32, u32)>, String, PathBuf);
+
+fn push_versioned_subdirs(
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    root: &Path,
+    rel_python: &str,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut found: Vec<VersionedEntry> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "Current" || name.starts_with('.') {
+            continue;
+        }
+        let version = parse_embedded_python_version(&name);
+        if let Some((major, minor, _)) = version
+            && (major < 3 || (major == 3 && minor < 12))
+        {
+            continue;
+        }
+        let candidate = entry.path().join(rel_python);
+        if candidate.is_file() {
+            found.push((version, name, candidate));
+        }
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, _, candidate) in found {
+        push_candidate(out, seen, candidate);
+    }
+}
+
+fn python_candidates_with_env(
+    cwd: &Path,
+    virtual_env: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(venv) = virtual_env {
+        push_candidate(&mut out, &mut seen, venv.join("bin/python"));
+        push_candidate(&mut out, &mut seen, venv.join("bin/python3"));
+    }
+
+    // Check project virtualenvs at cwd first, then walk up parent project folders.
+    for (depth, dir) in cwd.ancestors().enumerate() {
+        if depth > 0
+            && (dir == Path::new("/")
+                || dir == Path::new("/tmp")
+                || dir == Path::new("/private/tmp")
+                || home.is_some_and(|h| dir == h))
+        {
+            break;
+        }
+        for venv_dir in [".venv", "venv"] {
+            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python"));
+            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python3"));
+        }
+    }
+
+    let mut deferred_system = Vec::new();
+    if let Some(path) = path_var {
+        for directory in std::env::split_paths(path) {
+            if is_system_bin(&directory) {
+                deferred_system.push(directory);
+                continue;
+            }
+            for name in ["python3", "python"] {
+                push_candidate(&mut out, &mut seen, directory.join(name));
+            }
+        }
+    }
+
+    // Well-known macOS & Unix Python locations (essential when launched from Finder/Spotlight
+    // with minimal PATH=/usr/bin:/bin:/usr/sbin:/sbin).
+    if let Some(home) = home {
+        for rel in [
+            ".pyenv/shims/python3",
+            ".local/share/mise/shims/python3",
+            ".mise/shims/python3",
+            ".asdf/shims/python3",
+        ] {
+            push_candidate(&mut out, &mut seen, home.join(rel));
+        }
+    }
+
+    for dir in [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")] {
+        push_versioned_bins(&mut out, &mut seen, dir);
+    }
+    if let Some(home) = home {
+        push_versioned_bins(&mut out, &mut seen, &home.join(".local/bin"));
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join(".pyenv/versions"),
+            "bin/python3",
+        );
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join(".local/share/uv/python"),
+            "bin/python3",
+        );
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join("Library/Application Support/uv/python"),
+            "bin/python3",
+        );
+    }
+
+    push_versioned_subdirs(
+        &mut out,
+        &mut seen,
+        Path::new("/Library/Frameworks/Python.framework/Versions"),
+        "bin/python3",
+    );
+
+    if let Some(home) = home {
+        for rel in [
+            "miniforge3/bin/python3",
+            "mambaforge/bin/python3",
+            "miniconda3/bin/python3",
+            "anaconda3/bin/python3",
+            "micromamba/bin/python3",
+        ] {
+            push_candidate(&mut out, &mut seen, home.join(rel));
+        }
+    }
+    for path in [
+        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
+        "/opt/miniconda3/bin/python3",
+        "/opt/anaconda3/bin/python3",
+    ] {
+        push_candidate(&mut out, &mut seen, PathBuf::from(path));
+    }
+
+    // System bins come last: avoids Apple's /usr/bin/python3 (3.9) shadowing Homebrew/pyenv/uv
+    // on macOS while keeping Linux /usr/bin/python3 (3.12+) working seamlessly.
+    if deferred_system.is_empty() {
+        deferred_system.push(PathBuf::from("/usr/bin"));
+    }
+    for directory in deferred_system {
+        for name in ["python3", "python"] {
+            push_candidate(&mut out, &mut seen, directory.join(name));
+        }
+    }
+
+    out
+}
+
+fn python_candidates(cwd: &Path) -> Vec<PathBuf> {
+    let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    python_candidates_with_env(
+        cwd,
+        virtual_env.as_deref(),
+        path_var.as_deref(),
+        home.as_deref(),
+    )
+}
+
 pub fn find_python_candidate(python: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
     if let Some(python) = python {
         return resolve_relative(python, cwd).ok();
     }
-    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
-        let python = PathBuf::from(venv).join("bin/python");
-        if python.is_file() {
-            return Some(python);
-        }
-    }
-    let local = cwd.join(".venv/bin/python");
-    if local.is_file() {
-        return Some(local);
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            for name in ["python3", "python"] {
-                let candidate = directory.join(name);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    python_candidates(cwd).into_iter().next()
 }
 
 pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     if let Some(python) = python {
         return require_python(&resolve_relative(python, cwd)?, cwd);
     }
-    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
-        let python = PathBuf::from(venv).join("bin/python");
-        if python.is_file() {
-            return require_python(&python, cwd);
-        }
-    }
-    let local = cwd.join(".venv/bin/python");
-    if local.is_file() {
-        return require_python(&local, cwd);
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            for name in ["python3", "python"] {
-                let candidate = directory.join(name);
-                if candidate.is_file()
-                    && let Ok(path) = require_python(&candidate, cwd)
-                {
-                    return Ok(path);
-                }
-            }
+    for candidate in python_candidates(cwd) {
+        if let Ok(path) = require_python(&candidate, cwd) {
+            return Ok(path);
         }
     }
     bail!(
@@ -538,11 +756,61 @@ pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     )
 }
 
-fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
+fn is_virtualenv_python(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::parent)
+        .is_some_and(|env_root| env_root.join("pyvenv.cfg").is_file())
+}
+
+fn python_source_label(candidate: &Path, executable: &Path) -> String {
+    if is_virtualenv_python(executable) {
+        if let Some(name) = executable
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+        {
+            return name.to_owned();
+        }
+        return "venv".to_owned();
+    }
+    for path in [candidate, executable] {
+        let s = path.to_string_lossy();
+        if s.contains("/.pyenv/") {
+            return "pyenv".to_owned();
+        }
+        if s.contains("/uv/python/") {
+            return "uv".to_owned();
+        }
+        if s.contains("/opt/homebrew/") || s.contains("/usr/local/Cellar/") {
+            return "Homebrew".to_owned();
+        }
+        if s.contains("miniforge")
+            || s.contains("mambaforge")
+            || s.contains("miniconda")
+            || s.contains("anaconda")
+            || s.contains("micromamba")
+        {
+            return "conda".to_owned();
+        }
+        if s.contains("/Library/Frameworks/Python.framework/") {
+            return "Python.org".to_owned();
+        }
+        if s.contains("/mise/") || s.contains("/.mise/") {
+            return "mise".to_owned();
+        }
+        if s.contains("/.asdf/") {
+            return "asdf".to_owned();
+        }
+    }
+    "system".to_owned()
+}
+
+fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
     let output = Command::new(candidate)
         .args([
             "-c",
-            "import sys; print(sys.executable) if sys.version_info >= (3, 12) else sys.exit(1)",
+            "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n{sys.executable}') if sys.version_info >= (3, 12) else sys.exit(1)",
         ])
         .current_dir(cwd)
         .stderr(Stdio::null())
@@ -553,13 +821,52 @@ fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
         "{} must be Python 3.12 or later",
         candidate.display()
     );
-    let path = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let mut lines = stdout.lines();
+    let version = lines.next().unwrap_or("").trim().to_owned();
+    let path = PathBuf::from(lines.next().unwrap_or("").trim());
     ensure!(
-        path.is_absolute() && path.is_file(),
+        !version.is_empty() && path.is_absolute() && path.is_file(),
         "{} did not report a usable interpreter",
         candidate.display()
     );
+    Ok((version, path))
+}
+
+fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
+    let (_, path) = probe_python(candidate, cwd)?;
     Ok(path)
+}
+
+pub fn discover_pythons(cwd: &Path) -> Vec<DiscoveredPython> {
+    const MAX_DISCOVERED: usize = 8;
+    const MAX_PROBES: usize = 24;
+
+    let mut discovered = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for candidate in python_candidates(cwd).into_iter().take(MAX_PROBES) {
+        if discovered.len() >= MAX_DISCOVERED {
+            break;
+        }
+        let Ok((version, executable)) = probe_python(&candidate, cwd) else {
+            continue;
+        };
+        let dedup_key = if is_virtualenv_python(&executable) {
+            executable.clone()
+        } else {
+            fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone())
+        };
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+        let label = python_source_label(&candidate, &executable);
+        discovered.push(DiscoveredPython {
+            path: executable,
+            version,
+            label,
+        });
+    }
+    discovered
 }
 
 pub fn serve_if_requested() -> Result<bool> {
@@ -1025,6 +1332,81 @@ mod tests {
         // Only check .venv preference when VIRTUAL_ENV is not overriding it in the test env.
         if std::env::var_os("VIRTUAL_ENV").is_none() {
             assert_eq!(find_python_candidate(None, dir.path()), Some(venv_python));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn python_candidates_discovers_ancestor_venv_and_gui_locations_ahead_of_system_bin()
+    -> Result<()> {
+        let fake_home = tempfile::tempdir()?;
+        let project = fake_home.path().join("work/project");
+        let nested = project.join("notebooks");
+        fs::create_dir_all(&nested)?;
+
+        // Ancestor .venv wins for nested notebooks.
+        let ancestor_venv = project.join(".venv/bin/python");
+        fs::create_dir_all(ancestor_venv.parent().unwrap())?;
+        fs::write(&ancestor_venv, b"")?;
+
+        let candidates = python_candidates_with_env(
+            &nested,
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(fake_home.path()),
+        );
+        assert_eq!(candidates.first(), Some(&ancestor_venv));
+
+        // Without a project venv and with minimal macOS LaunchServices PATH,
+        // pyenv/uv/local-bin candidates are discovered ahead of /usr/bin/python3
+        // while <3.12 versions and *-config helpers are ignored.
+        let outside = tempfile::tempdir()?;
+        let pyenv_shim = fake_home.path().join(".pyenv/shims/python3");
+        let pyenv_old = fake_home.path().join(".pyenv/versions/3.11.9/bin/python3");
+        let pyenv_new = fake_home.path().join(".pyenv/versions/3.13.7/bin/python3");
+        let uv_old = fake_home
+            .path()
+            .join(".local/share/uv/python/cpython-3.11.15-macos-aarch64-none/bin/python3");
+        let uv_new = fake_home
+            .path()
+            .join(".local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3");
+        let local_py314 = fake_home.path().join(".local/bin/python3.14");
+        let local_config = fake_home.path().join(".local/bin/python3.14-config");
+        for path in [
+            &pyenv_shim,
+            &pyenv_old,
+            &pyenv_new,
+            &uv_old,
+            &uv_new,
+            &local_py314,
+            &local_config,
+        ] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"")?;
+        }
+
+        let gui_candidates = python_candidates_with_env(
+            outside.path(),
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(fake_home.path()),
+        );
+        assert_eq!(gui_candidates.first(), Some(&pyenv_shim));
+        assert!(gui_candidates.contains(&local_py314));
+        assert!(gui_candidates.contains(&pyenv_new));
+        assert!(gui_candidates.contains(&uv_new));
+        assert!(!gui_candidates.contains(&pyenv_old));
+        assert!(!gui_candidates.contains(&uv_old));
+        assert!(!gui_candidates.contains(&local_config));
+        if let Some(sys_pos) = gui_candidates
+            .iter()
+            .position(|p| p == Path::new("/usr/bin/python3"))
+        {
+            let pyenv_pos = gui_candidates
+                .iter()
+                .position(|p| p == &pyenv_shim)
+                .unwrap();
+            assert!(pyenv_pos < sys_pos);
         }
         Ok(())
     }

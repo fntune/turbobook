@@ -1890,6 +1890,12 @@ impl Notebook {
         } else {
             (colors.danger, "Disconnected".to_owned())
         };
+        let active_python = self
+            .state
+            .as_ref()
+            .map(|state| state.python.clone())
+            .unwrap_or_default();
+        let discovered = self.discovered_pythons.clone();
         let weak = cx.weak_entity();
         Button::new("kernel-pill")
             .accessibility_id("kernel-pill")
@@ -1922,52 +1928,82 @@ impl Notebook {
                 let above_cell = active_cell.clone();
                 let below_cell = active_cell.clone();
                 let has_cell = active_cell.is_some();
-                menu.item(PopupMenuItem::new("Run All").disabled(!connected).on_click(
+                let mut menu = menu
+                    .item(PopupMenuItem::new("Run All").disabled(!connected).on_click(
+                        move |_, window, cx| {
+                            let _ = w1.update(cx, |this, cx| {
+                                this.run_range(RunScope::All, None, window, cx)
+                            });
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("Run Above")
+                            .disabled(!connected || !has_cell)
+                            .on_click(move |_, window, cx| {
+                                let _ = w2.update(cx, |this, cx| {
+                                    this.run_range(RunScope::Above, above_cell.clone(), window, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Run Below")
+                            .disabled(!connected || !has_cell)
+                            .on_click(move |_, window, cx| {
+                                let _ = w3.update(cx, |this, cx| {
+                                    this.run_range(RunScope::Below, below_cell.clone(), window, cx)
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Restart Kernel")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    w4.update(cx, |this, cx| this.restart_kernel(None, window, cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Clear Outputs")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    w5.update(cx, |this, cx| this.clear_outputs(None, window, cx));
+                            }),
+                    )
+                    .separator();
+                if !discovered.is_empty() {
+                    let active_canon = if active_python.as_os_str().is_empty() {
+                        None
+                    } else {
+                        std::fs::canonicalize(&active_python).ok()
+                    };
+                    for item in discovered.iter().take(6) {
+                        let is_active = !active_python.as_os_str().is_empty()
+                            && (active_python == item.path
+                                || active_canon.as_ref().is_some_and(|canon| {
+                                    std::fs::canonicalize(&item.path)
+                                        .is_ok_and(|other| &other == canon)
+                                }));
+                        let prefix = if is_active { "✓ " } else { "" };
+                        let title = format!("{prefix}Python {} · {}", item.version, item.label);
+                        let target = item.path.clone();
+                        let wk = weak.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| {
+                                let path = target.clone();
+                                let _ = wk.update(cx, |this, cx| {
+                                    this.restart_kernel(Some(path), window, cx)
+                                });
+                            }));
+                    }
+                    menu = menu.separator();
+                }
+                menu.item(PopupMenuItem::new("Switch Interpreter…").on_click(
                     move |_, window, cx| {
-                        let _ = w1.update(cx, |this, cx| {
-                            this.run_range(RunScope::All, None, window, cx)
-                        });
+                        let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
                     },
                 ))
-                .item(
-                    PopupMenuItem::new("Run Above")
-                        .disabled(!connected || !has_cell)
-                        .on_click(move |_, window, cx| {
-                            let _ = w2.update(cx, |this, cx| {
-                                this.run_range(RunScope::Above, above_cell.clone(), window, cx)
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Run Below")
-                        .disabled(!connected || !has_cell)
-                        .on_click(move |_, window, cx| {
-                            let _ = w3.update(cx, |this, cx| {
-                                this.run_range(RunScope::Below, below_cell.clone(), window, cx)
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Restart Kernel")
-                        .disabled(!connected)
-                        .on_click(move |_, window, cx| {
-                            let _ = w4.update(cx, |this, cx| this.restart_kernel(None, window, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Clear Outputs")
-                        .disabled(!connected)
-                        .on_click(move |_, window, cx| {
-                            let _ = w5.update(cx, |this, cx| this.clear_outputs(None, window, cx));
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Switch Interpreter…").on_click(move |_, window, cx| {
-                        let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
-                    }),
-                )
                 .item(
                     PopupMenuItem::new("Session Details…").on_click(move |_, window, cx| {
                         let _ = w7.update(cx, |this, cx| this.session_details(window, cx));
@@ -1997,10 +2033,26 @@ impl Notebook {
                 .p_6()
                 .into_any_element()
         } else {
-            column()
+            let mut content = column()
                 .size_full()
                 .p_6()
-                .child(label("No Python interpreter selected", colors.foreground))
+                .gap(px(10.))
+                .child(label("No Python interpreter selected", colors.foreground));
+            if !self.discovered_pythons.is_empty() {
+                let mut found = row().flex_wrap().gap(px(8.));
+                for (index, item) in self.discovered_pythons.iter().take(4).enumerate() {
+                    let path = item.path.clone();
+                    let title = format!("Use Python {} ({})", item.version, item.label);
+                    found = found.child(make_button(
+                        ("discovered-python", index),
+                        title,
+                        move |this, window, cx| this.connect(Some(path.clone()), window, cx),
+                        cx,
+                    ));
+                }
+                content = content.child(found);
+            }
+            content
                 .child(
                     row()
                         .child(make_button(

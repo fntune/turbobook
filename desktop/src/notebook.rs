@@ -175,6 +175,7 @@ pub(crate) struct Notebook {
     pub message: Option<String>,
     saved_notice: Option<(String, Task<()>)>,
     pub connecting: bool,
+    pub discovered_pythons: Vec<turbobook::client::DiscoveredPython>,
     pub activity: bool,
     pub shell: crate::appearance::Shell,
     pub content_view: Option<Entity<crate::view::NotebookContent>>,
@@ -232,6 +233,7 @@ impl Notebook {
             message: None,
             saved_notice: None,
             connecting: false,
+            discovered_pythons: Vec::new(),
             activity: false,
             shell: Default::default(),
             content_view: None,
@@ -275,6 +277,7 @@ impl Notebook {
         self.connecting = true;
         self.message = None;
         self.saved_notice = None;
+        self.refresh_discovered_pythons(window, cx);
         cx.notify();
         let connection = cx
             .background_spawn(async move { Connection::open(path.as_deref(), python.as_deref()) });
@@ -1458,6 +1461,32 @@ impl Notebook {
             self.draft_timer.take();
             self.send_draft(window, cx);
         }
+    }
+
+    pub fn refresh_discovered_pythons(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let dir = std::env::current_dir().ok()?;
+                if dir == Path::new("/") {
+                    std::env::var_os("HOME").map(PathBuf::from).or(Some(dir))
+                } else {
+                    Some(dir)
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        let task = cx.background_spawn(async move { turbobook::client::discover_pythons(&cwd) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let pythons = task.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.discovered_pythons = pythons;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn interpreter_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
