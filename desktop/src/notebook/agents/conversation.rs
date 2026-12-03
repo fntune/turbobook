@@ -1356,49 +1356,65 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        let (copy_center, replace_center) = window
+        let (copy_centers, replace_centers) = window
             .update(cx, |_, window, _| {
                 let snaps = snapshots(window);
-                let labels: Vec<_> = snaps.iter().filter_map(|e| e.label()).collect();
-                assert_eq!(labels.iter().filter(|&&l| l == "Copy").count(), 2);
-                assert_eq!(labels.iter().filter(|&&l| l == "Replace Cell").count(), 2);
-                assert_eq!(labels.iter().filter(|&&l| l == "Insert Below").count(), 2);
-                let copy = snaps
+                let mut copy: Vec<_> = snaps
                     .iter()
-                    .find(|e| e.label() == Some("Copy"))
-                    .expect("Copy action button")
-                    .bounds()
-                    .center();
-                let replace = snaps
+                    .filter(|e| e.label() == Some("Copy"))
+                    .map(|e| e.bounds())
+                    .collect();
+                let mut replace: Vec<_> = snaps
                     .iter()
-                    .find(|e| e.label() == Some("Replace Cell"))
-                    .expect("Replace Cell action button")
-                    .bounds()
-                    .center();
-                (copy, replace)
+                    .filter(|e| e.label() == Some("Replace Cell"))
+                    .map(|e| e.bounds())
+                    .collect();
+                let insert_count = snaps
+                    .iter()
+                    .filter(|e| e.label() == Some("Insert Below"))
+                    .count();
+                assert_eq!(copy.len(), 2);
+                assert_eq!(replace.len(), 2);
+                assert_eq!(insert_count, 2);
+                copy.sort_by(|a, b| f32::from(a.origin.y).total_cmp(&f32::from(b.origin.y)));
+                replace.sort_by(|a, b| f32::from(a.origin.y).total_cmp(&f32::from(b.origin.y)));
+                (
+                    [copy[0].center(), copy[1].center()],
+                    [replace[0].center(), replace[1].center()],
+                )
             })
             .unwrap();
 
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_mouse_down(copy_center, MouseButton::Left, Default::default());
-        visual.simulate_mouse_up(copy_center, MouseButton::Left, Default::default());
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
-            Some("answer = 42".into())
-        );
+        for (index, expected) in [(0, "answer = 42"), (1, "SELECT 1")] {
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(copy_centers[index], MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(copy_centers[index], MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some(expected.into())
+            );
 
-        let mut visual = VisualTestContext::from_window(window.into(), cx);
-        visual.simulate_mouse_down(replace_center, MouseButton::Left, Default::default());
-        visual.simulate_mouse_up(replace_center, MouseButton::Left, Default::default());
-        cx.run_until_parked();
-        window
-            .update(cx, |notebook, _, cx| {
-                assert_eq!(
-                    notebook.fields["cell"].input.read(cx).value().as_ref(),
-                    "answer = 42"
-                );
-            })
-            .unwrap();
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(
+                replace_centers[index],
+                MouseButton::Left,
+                Default::default(),
+            );
+            visual.simulate_mouse_up(
+                replace_centers[index],
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.run_until_parked();
+            window
+                .update(cx, |notebook, _, cx| {
+                    assert_eq!(
+                        notebook.fields["cell"].input.read(cx).value().as_ref(),
+                        expected
+                    );
+                })
+                .unwrap();
+        }
     }
 }
