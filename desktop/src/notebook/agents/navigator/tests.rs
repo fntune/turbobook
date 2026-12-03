@@ -704,3 +704,147 @@ fn attention_reveals_a_paused_cell_outside_the_viewport_without_changing_the_dra
         })
         .unwrap();
 }
+
+#[test]
+fn outline_extracts_markdown_headings_and_skips_code_and_fences() {
+    let cells = vec![
+        (
+            "c1".into(),
+            CellKind::Markdown,
+            "# Overview\nIntro text\n```python\n# not a heading\n```\n## Data Prep ##".into(),
+        ),
+        (
+            "c2".into(),
+            CellKind::Code,
+            "# python comment\nx = 1".into(),
+        ),
+        (
+            "c3".into(),
+            CellKind::Markdown,
+            "### Model Evaluation\n~~~bash\n## skipped fence\n~~~\n#no-space".into(),
+        ),
+    ];
+    let headings = extract_outline_from_cells(&cells);
+    assert_eq!(
+        headings,
+        vec![
+            OutlineHeading {
+                cell_id: "c1".into(),
+                cell_index: 0,
+                level: 1,
+                title: "Overview".into(),
+            },
+            OutlineHeading {
+                cell_id: "c1".into(),
+                cell_index: 0,
+                level: 2,
+                title: "Data Prep".into(),
+            },
+            OutlineHeading {
+                cell_id: "c3".into(),
+                cell_index: 2,
+                level: 3,
+                title: "Model Evaluation".into(),
+            },
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn outline_tab_shows_live_headings_and_sidebar_handles_resize_widths(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, point, test::TestEventExt as _};
+
+    init(cx);
+    let project = cx.update(|cx| cx.new(|_| Project::with_threads("/project".into(), vec![])));
+    let window = book(1200., "outline.tb", project, cx);
+    window
+        .update(cx, |n, w, cx| {
+            let mut state = n.state.clone().unwrap();
+            state.event += 1;
+            state.cells[0].kind = CellKind::Markdown;
+            state.cells[0].source = "# Intro".into();
+            state.cells[0].revision = 2;
+            state.cells[1].kind = CellKind::Markdown;
+            state.cells[1].source = "## Results".into();
+            state.cells[1].revision = 2;
+            n.receive(state, w, cx);
+            n.show_outline(w, cx);
+            n.open_pane(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |n, w, cx| {
+            assert_eq!(n.shell.navigator_tab, NavigatorTab::Outline);
+            assert_eq!(n.outline_headings(cx).len(), 2);
+            // Jumping to heading cell activates it.
+            n.jump_to_cell("second", w, cx);
+            assert_eq!(n.active, "second");
+            assert_eq!(n.shell.left_width, 248.);
+            assert_eq!(n.shell.right_width, 320.);
+        })
+        .unwrap();
+
+    // Drag left resize handle (4px) to x=340, then clamp to min=180.
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let left_center = visual.update(|w, _| {
+        let handle = find(w, &[], &"left-sidebar-resize-handle".into()).unwrap();
+        assert_eq!(handle.bounds().size.width, px(4.));
+        handle.bounds().center()
+    });
+    visual.update(|w, cx| {
+        w.pointer_move(left_center, None, cx);
+        w.pointer_down(left_center, MouseButton::Left, cx);
+    });
+    visual.refresh().unwrap();
+    visual.update(|w, cx| {
+        w.pointer_move(point(px(340.), left_center.y), Some(MouseButton::Left), cx);
+    });
+    window
+        .update(cx, |n, _, _| assert_eq!(n.shell.left_width, 340.))
+        .unwrap();
+    visual.update(|w, cx| {
+        w.pointer_move(point(px(40.), left_center.y), Some(MouseButton::Left), cx);
+        w.pointer_up(point(px(40.), left_center.y), MouseButton::Left, cx);
+    });
+    window
+        .update(cx, |n, _, _| {
+            assert_eq!(n.shell.left_width, 180.);
+            assert_eq!(n.shell.resizing, None);
+        })
+        .unwrap();
+
+    // Drag right resize handle (4px) on 1200px window to x=750 (width=450), then clamp to min=260.
+    visual.refresh().unwrap();
+    let right_center = visual.update(|w, _| {
+        let handle = find(w, &[], &"right-sidebar-resize-handle".into()).unwrap();
+        assert_eq!(handle.bounds().size.width, px(4.));
+        handle.bounds().center()
+    });
+    visual.update(|w, cx| {
+        w.pointer_move(right_center, None, cx);
+        w.pointer_down(right_center, MouseButton::Left, cx);
+    });
+    visual.refresh().unwrap();
+    visual.update(|w, cx| {
+        w.pointer_move(point(px(750.), right_center.y), Some(MouseButton::Left), cx);
+    });
+    window
+        .update(cx, |n, _, _| assert_eq!(n.shell.right_width, 450.))
+        .unwrap();
+    visual.update(|w, cx| {
+        w.pointer_move(
+            point(px(1140.), right_center.y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        w.pointer_up(point(px(1140.), right_center.y), MouseButton::Left, cx);
+    });
+    window
+        .update(cx, |n, _, _| {
+            assert_eq!(n.shell.right_width, 260.);
+            assert_eq!(n.shell.resizing, None);
+        })
+        .unwrap();
+}

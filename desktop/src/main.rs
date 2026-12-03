@@ -1,7 +1,9 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod command_palette;
 mod connection;
+mod find_bar;
 mod notebook;
 mod output;
 mod preferences;
@@ -10,6 +12,7 @@ mod presentation;
 mod transcript;
 mod view;
 mod workspace;
+mod workspace_state;
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +21,7 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction,
     QuitMode, WindowBounds, WindowOptions, actions, point, px, size,
 };
-use notebook::Notebook;
+use notebook::{ExportFormat, Notebook};
 use url::Url;
 use workspace::Workspace;
 
@@ -29,6 +32,11 @@ actions!(
         OpenNotebook,
         SaveNotebook,
         SaveNotebookAs,
+        SaveNotebookClean,
+        ExportAsIpynb,
+        ExportAsPy,
+        ExportAsMd,
+        ExportAsHtml,
         NewNotebook,
         NewTab,
         NewCell,
@@ -38,6 +46,15 @@ actions!(
         PreviousTab,
         OpenSettings,
         OpenProject,
+        OpenCommandPalette,
+        OpenQuickOpen,
+        OpenFind,
+        OpenFindReplace,
+        FindNext,
+        FindPrevious,
+        SplitCellAtCursor,
+        MergeCellBelow,
+        ToggleOutline,
         AskActiveAgent,
         ShowProjectAgents,
         ToggleRightPane,
@@ -145,12 +162,12 @@ pub(crate) fn notebook_path_changed(handle: AnyWindowHandle, path: Option<&Path>
     refresh_recent(cx);
 }
 
-fn open(path: Option<PathBuf>, cx: &mut App) {
+fn workspace_window_options(cx: &mut App) -> WindowOptions {
     let mut base = gpui_kit::component::TitleBar::window_options();
     if let Some(titlebar) = base.titlebar.as_mut() {
         titlebar.traffic_light_position = Some(point(px(14.), px(14.)));
     }
-    let options = WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(1220.), px(780.)),
@@ -158,12 +175,34 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
         ))),
         window_min_size: Some(size(px(620.), px(380.))),
         ..base
-    };
+    }
+}
+
+fn open(path: Option<PathBuf>, cx: &mut App) {
+    let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new(path.clone(), window, cx))
     }) {
         Ok(handle) => {
             cx.global_mut::<Documents>().windows.push((handle, path));
+            cx.refresh_windows();
+            cx.activate(true);
+        }
+        Err(error) => eprintln!("Turbobook: {error:#}"),
+    }
+}
+
+fn open_restored(cx: &mut App) {
+    let state = workspace_state::WorkspaceState::current(cx);
+    let active_path = state.active_tab_path.clone();
+    let options = workspace_window_options(cx);
+    match appearance::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Workspace::new_restored(state, window, cx))
+    }) {
+        Ok(handle) => {
+            cx.global_mut::<Documents>()
+                .windows
+                .push((handle, active_path));
             cx.refresh_windows();
             cx.activate(true);
         }
@@ -275,7 +314,16 @@ fn notebook_url(value: &str) -> Option<PathBuf> {
         return None;
     }
     let path = url.to_file_path().ok()?;
-    path.extension()?.eq_ignore_ascii_case("tb").then_some(path)
+    let ext = path.extension()?;
+    (ext.eq_ignore_ascii_case("tb") || ext.eq_ignore_ascii_case("ipynb")).then_some(path)
+}
+
+pub(crate) fn open_new_window(cx: &mut App) {
+    cx.defer(|cx| open(None, cx));
+}
+
+pub(crate) fn pick_notebook_dialog(cx: &mut App) {
+    pick_notebook(cx);
 }
 
 fn show_file_error(detail: String, cx: &mut App) {
@@ -472,7 +520,7 @@ fn with_active_window(
     });
 }
 
-fn adjust_font_size(delta: Option<i8>, cx: &mut App) {
+pub(crate) fn adjust_font_size(delta: Option<i8>, cx: &mut App) {
     let next = match delta {
         Some(step) => preferences::FontSize::current(cx).stepped(step),
         None => preferences::FontSize::default(),
@@ -517,6 +565,15 @@ fn menu(cx: &mut App) {
     cx.set_global(Quitting(false));
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("cmd-p", OpenQuickOpen, None),
+        KeyBinding::new("cmd-f", OpenFind, None),
+        KeyBinding::new("cmd-alt-f", OpenFindReplace, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        KeyBinding::new("cmd-shift--", SplitCellAtCursor, None),
+        KeyBinding::new("cmd-shift-_", SplitCellAtCursor, None),
+        KeyBinding::new("cmd-shift-m", MergeCellBelow, None),
         KeyBinding::new("cmd-k", AskActiveAgent, None),
         KeyBinding::new("cmd-b", ShowProjectAgents, None),
         KeyBinding::new("cmd-shift-j", ShowProjectAgents, None),
@@ -610,6 +667,62 @@ fn menu(cx: &mut App) {
     });
     cx.on_action(|_: &SaveNotebookAs, cx| {
         with_active_notebook(cx, |book, window, cx| book.save(true, false, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebookClean, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save_clean(window, cx));
+    });
+    cx.on_action(|_: &ExportAsIpynb, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Ipynb, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsPy, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Py, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsMd, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Md, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsHtml, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Html, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenCommandPalette, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_palette(command_palette::PaletteMode::Commands, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenQuickOpen, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_palette(command_palette::PaletteMode::QuickOpen, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenFind, cx| {
+        with_active_notebook(cx, |book, window, cx| book.open_find_bar(false, window, cx));
+    });
+    cx.on_action(|_: &OpenFindReplace, cx| {
+        with_active_notebook(cx, |book, window, cx| book.open_find_bar(true, window, cx));
+    });
+    cx.on_action(|_: &FindNext, cx| {
+        with_active_notebook(cx, |book, window, cx| book.find_next(window, cx));
+    });
+    cx.on_action(|_: &FindPrevious, cx| {
+        with_active_notebook(cx, |book, window, cx| book.find_prev(window, cx));
+    });
+    cx.on_action(|_: &SplitCellAtCursor, cx| {
+        with_active_notebook(cx, |book, window, cx| book.split_active_cell(window, cx));
+    });
+    cx.on_action(|_: &MergeCellBelow, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.merge_active_cell_below(window, cx)
+        });
+    });
+    cx.on_action(|_: &ToggleOutline, cx| {
+        with_active_notebook(cx, |book, window, cx| book.show_outline(window, cx));
     });
     cx.on_action(|_: &OpenProject, cx| {
         with_active_notebook(cx, |book, window, cx| book.pick_project(window, cx));
@@ -723,6 +836,12 @@ fn install_menus(cx: &mut App) {
                 );
             MenuItem::action(label, OpenRecent(path.clone()))
         }));
+    let export = Menu::new("Export As").items([
+        MenuItem::action("Jupyter (.ipynb)…", ExportAsIpynb),
+        MenuItem::action("Python (.py)…", ExportAsPy),
+        MenuItem::action("Markdown (.md)…", ExportAsMd),
+        MenuItem::action("HTML (.html)…", ExportAsHtml),
+    ]);
     cx.set_menus([
         Menu::new("Turbobook").items([
             MenuItem::action("About Turbobook", About),
@@ -746,6 +865,8 @@ fn install_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Save", SaveNotebook),
             MenuItem::action("Save As…", SaveNotebookAs),
+            MenuItem::action("Save Clean", SaveNotebookClean),
+            MenuItem::submenu(export),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseNotebook),
             MenuItem::action("Close Window", CloseWindow),
@@ -758,6 +879,11 @@ fn install_menus(cx: &mut App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", OpenFind),
+            MenuItem::action("Find and Replace…", OpenFindReplace),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
         ]),
         Menu::new("Kernel").items([
             MenuItem::action("Run All Cells", RunAllCells),
@@ -767,7 +893,11 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Switch Interpreter…", SwitchInterpreter),
         ]),
         Menu::new("View").items([
+            MenuItem::action("Command Palette…", OpenCommandPalette),
+            MenuItem::action("Quick Open…", OpenQuickOpen),
+            MenuItem::separator(),
             MenuItem::action("Toggle Project Navigator", ShowProjectAgents),
+            MenuItem::action("Toggle Outline", ToggleOutline),
             MenuItem::action("Toggle Activity & Threads", ToggleRightPane),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
@@ -822,6 +952,9 @@ fn run() -> anyhow::Result<()> {
         if let Err(error) = preferences::init(cx) {
             eprintln!("Turbobook settings: {error:#}");
         }
+        if let Err(error) = workspace_state::init(cx) {
+            eprintln!("Turbobook workspace state: {error:#}");
+        }
         appearance::init(cx);
         cx.set_quit_mode(QuitMode::Default);
         menu(cx);
@@ -849,7 +982,7 @@ fn run() -> anyhow::Result<()> {
                     open_notebook(path, cx);
                 }
                 if cx.windows().is_empty() {
-                    open(None, cx);
+                    open_restored(cx);
                 }
             });
             while let Ok(path) = requests.recv().await {
@@ -988,6 +1121,14 @@ mod tests {
         assert_eq!(
             notebook_url("file://localhost/tmp/ANALYSIS.TB"),
             Some(PathBuf::from("/tmp/ANALYSIS.TB")),
+        );
+        assert_eq!(
+            notebook_url("file:///tmp/demo.ipynb"),
+            Some(PathBuf::from("/tmp/demo.ipynb")),
+        );
+        assert_eq!(
+            notebook_url("file://localhost/tmp/EXPERIMENT.IPYNB"),
+            Some(PathBuf::from("/tmp/EXPERIMENT.IPYNB")),
         );
         assert_eq!(notebook_url("file://remote/tmp/example.tb"), None);
         assert_eq!(notebook_url("https://example.org/example.tb"), None);
@@ -1259,5 +1400,94 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn projects_discover_ipynb_and_support_rename_duplicate_delete(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let proj = dir.path().join("ml_proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tb = proj.join("train.tb");
+        let ipynb = proj.join("eval.ipynb");
+        std::fs::write(&tb, b"{}").unwrap();
+        std::fs::write(&ipynb, b"{\"nbformat\":4,\"cells\":[]}").unwrap();
+
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new_offline(None, window, cx)),
+            )
+            .unwrap()
+        });
+
+        cx.update_window(handle, |root, window, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let proj_canon = proj.canonicalize().unwrap();
+            let discovered = ws.update(cx, |ws, cx| {
+                ws.add_project_folder(proj.clone(), window, cx);
+                ws.project_notebooks(&proj_canon)
+            });
+            assert_eq!(discovered.len(), 2);
+            assert!(
+                discovered
+                    .iter()
+                    .any(|p| p.file_name().unwrap() == "train.tb")
+            );
+            assert!(
+                discovered
+                    .iter()
+                    .any(|p| p.file_name().unwrap() == "eval.ipynb")
+            );
+
+            // Duplicate eval.ipynb -> eval copy.ipynb.
+            let dup = ws.update(cx, |ws, cx| {
+                ws.duplicate_notebook_file(
+                    &proj_canon.join("eval.ipynb"),
+                    Some(proj_canon.clone()),
+                    window,
+                    cx,
+                )
+                .unwrap()
+            });
+            assert!(dup.is_file());
+            assert_eq!(dup.file_name().unwrap(), "eval copy.ipynb");
+
+            // Rename eval copy.ipynb -> baseline (preserves .ipynb extension).
+            let renamed = ws.update(cx, |ws, cx| {
+                ws.rename_notebook_file(&dup, "baseline", window, cx)
+                    .unwrap()
+            });
+            assert!(!dup.exists());
+            assert!(renamed.is_file());
+            assert_eq!(renamed.file_name().unwrap(), "baseline.ipynb");
+
+            // Delete baseline.ipynb removes it from disk and updates workspace cleanly.
+            ws.update(cx, |ws, cx| {
+                ws.delete_notebook_file(&renamed, window, cx).unwrap()
+            });
+            assert!(!renamed.exists());
+        })
+        .unwrap();
     }
 }

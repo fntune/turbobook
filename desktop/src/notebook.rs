@@ -37,6 +37,35 @@ use crate::{
 
 mod agents;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportFormat {
+    Ipynb,
+    Py,
+    Md,
+    Html,
+}
+
+impl ExportFormat {
+    pub(crate) fn extension(self) -> &'static str {
+        match self {
+            Self::Ipynb => "ipynb",
+            Self::Py => "py",
+            Self::Md => "md",
+            Self::Html => "html",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct YankedCell {
+    pub kind: CellKind,
+    pub source: String,
+}
+
+#[derive(Default)]
+struct SharedCellClipboard(Option<YankedCell>);
+impl gpui_kit::Global for SharedCellClipboard {}
+
 pub(crate) const EMPTY_CELL: &str = "";
 
 pub(crate) struct Field {
@@ -180,6 +209,8 @@ pub(crate) struct Notebook {
     pub shell: crate::appearance::Shell,
     pub workspace: Option<gpui_kit::WeakEntity<crate::workspace::Workspace>>,
     pub content_view: Option<Entity<crate::view::NotebookContent>>,
+    pub palette: Option<crate::command_palette::CommandPalette>,
+    pub find_bar: Option<crate::find_bar::FindBar>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
     pub rows: Vec<String>,
@@ -188,7 +219,12 @@ pub(crate) struct Notebook {
     pub focus: FocusHandle,
     pub editing_mode: EditingMode,
     pub editing_markdown: Option<String>,
+    pub collapsed_cells: HashSet<String>,
+    pub collapsed_outputs: HashSet<String>,
     pub pending_delete: bool,
+    pub pending_yank: bool,
+    pub pending_fold: bool,
+    pub cell_clipboard: Option<YankedCell>,
     font_size: Pixels,
     viewport_width: Pixels,
     outputs: HashMap<OutputOwner, LoadedOutput>,
@@ -263,15 +299,25 @@ impl Notebook {
             .all(|field| field.input.read(cx).value().trim().is_empty())
     }
 
-    pub(crate) fn apply_chrome_state(
-        &mut self,
-        navigator_open: bool,
-        pane_open: bool,
-        pane_tab: PaneTab,
-    ) {
-        self.set_project_picker_open(navigator_open);
-        self.shell.pane_open = pane_open;
-        self.shell.tab = pane_tab;
+    pub(crate) fn apply_chrome_state(&mut self, chrome: crate::appearance::ChromeState) {
+        self.set_project_picker_open(chrome.navigator_open);
+        self.shell.navigator_tab = chrome.navigator_tab;
+        self.shell.pane_open = chrome.pane_open;
+        self.shell.tab = chrome.pane_tab;
+        self.shell.left_width = chrome.left_width;
+        self.shell.right_width = chrome.right_width;
+    }
+
+    pub(crate) fn persist_workspace_chrome(&self, cx: &mut Context<Self>) {
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+        {
+            cx.defer(move |cx| {
+                workspace.update(cx, |ws, cx| ws.sync_chrome_and_persist(cx));
+            });
+        }
     }
 
     pub(crate) fn unconnected(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
@@ -296,6 +342,8 @@ impl Notebook {
             shell: Default::default(),
             workspace: None,
             content_view: None,
+            palette: None,
+            find_bar: None,
             agents: Default::default(),
             scroll: ListState::new(0, ListAlignment::Top, px(260.)),
             rows: Vec::new(),
@@ -304,7 +352,12 @@ impl Notebook {
             focus: cx.focus_handle(),
             editing_mode: EditingMode::current(cx),
             editing_markdown: None,
+            collapsed_cells: HashSet::new(),
+            collapsed_outputs: HashSet::new(),
             pending_delete: false,
+            pending_yank: false,
+            pending_fold: false,
+            cell_clipboard: None,
             font_size: crate::preferences::FontSize::current(cx).px(),
             viewport_width: px(0.),
             outputs: HashMap::new(),
@@ -529,6 +582,7 @@ impl Notebook {
                     }
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
+                    self.sync_cell_collapse(&cell);
                     if let Some(current) = state.cells.get_mut(index).filter(|old| old.id == id) {
                         source_changed =
                             current.revision != cell.revision || current.kind != cell.kind;
@@ -540,6 +594,8 @@ impl Notebook {
                     }
                 }
                 CellChange::Delete { id } => {
+                    self.collapsed_cells.remove(&id);
+                    self.collapsed_outputs.remove(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
                         self.outputs.remove(&output.owner);
                     }
@@ -1159,7 +1215,7 @@ impl Notebook {
         self.state = Some(state);
     }
 
-    fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .state
             .as_ref()
@@ -1187,8 +1243,13 @@ impl Notebook {
         for id in missing {
             self.retain_deleted_field(&id, cx);
         }
+        self.collapsed_cells
+            .retain(|id| existing.contains(id.as_str()));
+        self.collapsed_outputs
+            .retain(|id| existing.contains(id.as_str()));
         for cell in &state.cells {
             self.sync_field(cell, window, cx);
+            self.sync_cell_collapse(cell);
         }
         self.set_state(state, window, cx);
         self.reconcile_rows(cx);
@@ -1300,7 +1361,7 @@ impl Notebook {
         self.rows = ids;
     }
 
-    fn remeasure(&self, id: &str) {
+    pub(crate) fn remeasure(&self, id: &str) {
         if let Some(index) = self.positions.get(id).copied() {
             self.scroll.remeasure_items(index..index + 1);
         }
@@ -1909,7 +1970,497 @@ impl Notebook {
             .pane_focus
             .as_ref()
             .is_some_and(|pane| pane.contains_focused(window, cx));
-        !pane_focused && !self.agents.has_focus(window, cx)
+        let overlay_focused = self
+            .palette
+            .as_ref()
+            .is_some_and(|palette| palette.has_focus(window, cx))
+            || self
+                .find_bar
+                .as_ref()
+                .is_some_and(|bar| bar.has_focus(window, cx));
+        !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
+    }
+
+    fn sync_cell_collapse(&mut self, cell: &Cell) {
+        if cell.collapsed {
+            self.collapsed_cells.insert(cell.id.clone());
+        } else {
+            self.collapsed_cells.remove(&cell.id);
+        }
+        if cell.output_collapsed {
+            self.collapsed_outputs.insert(cell.id.clone());
+        } else {
+            self.collapsed_outputs.remove(&cell.id);
+        }
+    }
+
+    pub fn is_cell_collapsed(&self, id: &str) -> bool {
+        self.collapsed_cells.contains(id)
+    }
+
+    pub fn is_output_collapsed(&self, id: &str) -> bool {
+        self.collapsed_outputs.contains(id)
+    }
+
+    pub fn set_cell_collapsed(&mut self, id: &str, collapsed: bool, cx: &mut Context<Self>) {
+        if id.is_empty() {
+            return;
+        }
+        let changed = if collapsed {
+            if self.editing_markdown.as_deref() == Some(id) {
+                self.editing_markdown = None;
+            }
+            self.collapsed_cells.insert(id.to_owned())
+        } else {
+            self.collapsed_cells.remove(id)
+        };
+        if changed {
+            if let Some(connection) = &self.connection {
+                let client = connection.client();
+                let cell_id = id.to_owned();
+                cx.background_spawn(async move {
+                    let _ = request(
+                        &client,
+                        Request::SetCellCollapsed {
+                            id: cell_id,
+                            collapsed: Some(collapsed),
+                            output_collapsed: None,
+                        },
+                    );
+                })
+                .detach();
+            }
+            self.remeasure(id);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_cell_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
+        let collapsed = !self.is_cell_collapsed(id);
+        self.set_cell_collapsed(id, collapsed, cx);
+    }
+
+    pub fn toggle_output_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id.is_empty() {
+            return;
+        }
+        let output_collapsed = if self.collapsed_outputs.remove(id) {
+            false
+        } else {
+            self.collapsed_outputs.insert(id.to_owned());
+            true
+        };
+        if let Some(connection) = &self.connection {
+            let client = connection.client();
+            let cell_id = id.to_owned();
+            cx.background_spawn(async move {
+                let _ = request(
+                    &client,
+                    Request::SetCellCollapsed {
+                        id: cell_id,
+                        collapsed: None,
+                        output_collapsed: Some(output_collapsed),
+                    },
+                );
+            })
+            .detach();
+        }
+        self.remeasure(id);
+        cx.notify();
+    }
+
+    pub fn yank_cell(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(cell) = self.cell(id) else {
+            return;
+        };
+        let kind = cell.kind;
+        let source = self
+            .fields
+            .get(id)
+            .map(|field| field.input.read(cx).value().to_string())
+            .unwrap_or_else(|| cell.source.clone());
+        let yanked = YankedCell { kind, source };
+        self.cell_clipboard = Some(yanked.clone());
+        cx.set_global(SharedCellClipboard(Some(yanked)));
+        self.pending_yank = false;
+        cx.notify();
+    }
+
+    pub fn yanked_cell(&self, cx: &App) -> Option<YankedCell> {
+        self.cell_clipboard.clone().or_else(|| {
+            cx.try_global::<SharedCellClipboard>()
+                .and_then(|clip| clip.0.clone())
+        })
+    }
+
+    pub fn paste_cell(&mut self, above: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(yanked) = self.yanked_cell(cx) else {
+            return;
+        };
+        self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        let index = if above {
+            self.positions
+                .get(&self.active)
+                .copied()
+                .unwrap_or_else(|| self.cell_count())
+                .min(self.cell_count())
+        } else {
+            self.positions
+                .get(&self.active)
+                .map(|row| (row + 1).min(self.cell_count()))
+                .unwrap_or_else(|| self.cell_count())
+        };
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                if !this.connected() {
+                    this.message = Some("Reconnect before pasting a cell.".into());
+                    cx.notify();
+                    return;
+                }
+                let kind = yanked.kind;
+                this.submit_cell(
+                    CellSubmission::Add {
+                        kind,
+                        source: yanked.source,
+                        index: Some(index),
+                        run: None,
+                    },
+                    Box::new(move |this, accepted, window, cx| {
+                        this.active = accepted.id.clone();
+                        this.reveal_row(&accepted.id, cx);
+                        if kind == CellKind::Markdown {
+                            this.editing_markdown = None;
+                            this.focus.focus(window, cx);
+                        } else {
+                            this.enter_now(&accepted.id, false, true, window, cx);
+                        }
+                    }),
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn split_active_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        let id = self.active.clone();
+        let Some(cell) = self.cell(&id) else {
+            return;
+        };
+        let kind = cell.kind;
+        let revision = cell.revision;
+        let row = self.row(&id);
+        let (source, cursor) = if let Some(field) = self.fields.get(&id) {
+            let input = field.input.read(cx);
+            (input.value().to_string(), input.cursor())
+        } else {
+            (cell.source.clone(), 0)
+        };
+        if !self.connected() {
+            self.message = Some("Reconnect to Python before splitting a cell.".into());
+            cx.notify();
+            return;
+        }
+        let (top, bottom) = split_source_at(&source, cursor);
+        // Structured cleanly around existing Edit+Add ops so it swaps directly to
+        // `Request::SplitCell` once core M4 protocol lands.
+        let edit_id = id.clone();
+        let edit_top = top.clone();
+        self.submit_cell(
+            CellSubmission::Edit {
+                cell: edit_id.clone(),
+                revision,
+                source: top,
+                run: None,
+            },
+            Box::new(move |this, accepted, window, cx| {
+                this.reconcile_publish_reply(&edit_id, edit_top, accepted, window, cx);
+                let insert_at = (row + 1).min(this.cell_count());
+                this.submit_cell(
+                    CellSubmission::Add {
+                        kind,
+                        source: bottom,
+                        index: Some(insert_at),
+                        run: None,
+                    },
+                    Box::new(move |this, added, window, cx| {
+                        if kind == CellKind::Markdown {
+                            this.editing_markdown = Some(added.id.clone());
+                        }
+                        this.enter_now(&added.id, true, true, window, cx);
+                    }),
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn merge_active_cell_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        let top_id = self.active.clone();
+        let row = self.row(&top_id);
+        let Some((top_rev, below_id, below_rev, top_src, below_src)) =
+            self.state.as_ref().and_then(|state| {
+                let top = state.cells.get(row)?;
+                if top.id != top_id {
+                    return None;
+                }
+                let below = state.cells.get(row + 1)?;
+                let top_src = self
+                    .fields
+                    .get(&top.id)
+                    .map(|f| f.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| top.source.clone());
+                let below_src = self
+                    .fields
+                    .get(&below.id)
+                    .map(|f| f.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| below.source.clone());
+                Some((
+                    top.revision,
+                    below.id.clone(),
+                    below.revision,
+                    top_src,
+                    below_src,
+                ))
+            })
+        else {
+            return;
+        };
+        if !self.connected() {
+            self.message = Some("Reconnect to Python before merging cells.".into());
+            cx.notify();
+            return;
+        }
+        let merged = merge_sources_pair(&top_src, &below_src);
+        let merged_check = merged.clone();
+        // Structured cleanly around existing Edit+Delete ops so it swaps directly to
+        // `Request::MergeCells` once core M4 protocol lands.
+        self.submit_cell(
+            CellSubmission::Edit {
+                cell: top_id.clone(),
+                revision: top_rev,
+                source: merged,
+                run: None,
+            },
+            Box::new(move |this, accepted, window, cx| {
+                this.reconcile_publish_reply(&top_id, merged_check, accepted, window, cx);
+                this.delete_cell_immediate(below_id, below_rev, false, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_cell_text_replacement(
+        &mut self,
+        id: &str,
+        new_source: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_field(id, window, cx);
+        if let Some(field) = self.fields.get_mut(id) {
+            let offset = replace_source(&field.input, &new_source, window, cx);
+            field.lines = visual_line_count(field.input.read(cx));
+            if field.editor.source() != new_source {
+                let insert = field.editor.mode() == Mode::Insert;
+                field.editor.sync(&new_source, offset, insert);
+            }
+        }
+        self.remeasure(id);
+        if self.active == id {
+            self.note_draft(window, cx);
+        }
+        if self.connected()
+            && let Some(cell) = self.cell(id)
+        {
+            let revision = cell.revision;
+            let cell_id = id.to_owned();
+            let submitted = new_source.clone();
+            self.remote(
+                move |client| {
+                    request(
+                        &client,
+                        Request::SubmitCell {
+                            submission: CellSubmission::Edit {
+                                cell: cell_id,
+                                revision,
+                                source: submitted,
+                                run: None,
+                            },
+                        },
+                    )
+                },
+                |this, result, _, _| {
+                    if let Err(error) = result {
+                        this.message = Some(explain(NotebookAction::Edit, &error));
+                    }
+                },
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish(
+            false,
+            Box::new(|this, window, cx| {
+                this.command(Request::RestartAndRunAll, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn undo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish(
+            false,
+            Box::new(|this, window, cx| {
+                this.command(Request::UndoStructure, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn redo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.publish(
+            false,
+            Box::new(|this, window, cx| {
+                this.command(Request::RedoStructure, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn save_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected() || self.state.is_none() {
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
+        self.publish(
+            false,
+            Box::new(|this, window, cx| {
+                this.choose_save_with_options(false, false, true, window, cx);
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub fn export_as(&mut self, format: ExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+        let directory = self
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = self
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let suggested = format!("{stem}.{}", format.extension());
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let title = stem.to_owned();
+        let saved_tb_source = self.path.clone().filter(|p| {
+            !self.is_dirty()
+                && p.is_file()
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tb"))
+        });
+        let live_cells = self.collect_live_cells(cx);
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(answer) = answer.await else { return };
+            let dest = match answer {
+                Ok(Some(path)) => path,
+                Ok(None) => return,
+                Err(error) => {
+                    let _ = weak.update_in(cx, |this, _, cx| {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let export_dest = dest.clone();
+            let result = cx
+                .background_spawn(async move {
+                    write_export_file(
+                        &export_dest,
+                        format,
+                        &title,
+                        saved_tb_source.as_deref(),
+                        &live_cells,
+                    )
+                })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.message = None;
+                    let name = dest
+                        .file_name()
+                        .unwrap_or(dest.as_os_str())
+                        .to_string_lossy();
+                    this.show_timed_notice(format!("Exported {name}"), window, cx);
+                    cx.notify();
+                }
+                Err(error) => {
+                    this.message = Some(format!("Export failed: {error:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn collect_live_cells(&self, cx: &App) -> Vec<(CellKind, String)> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        state
+            .cells
+            .iter()
+            .map(|cell| {
+                let source = self
+                    .fields
+                    .get(&cell.id)
+                    .map(|f| f.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| cell.source.clone());
+                (cell.kind, source)
+            })
+            .collect()
+    }
+
+    fn show_timed_notice(&mut self, text: String, window: &Window, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(Duration::from_secs(4));
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.saved_notice = None;
+                cx.notify();
+            });
+        });
+        self.saved_notice = Some((text, task));
     }
 
     pub fn enter(&mut self, id: &str, insert: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1994,6 +2545,11 @@ impl Notebook {
         field.editor.position(offset, insert);
         self.active = id.into();
         self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        if self.collapsed_cells.remove(id) {
+            self.remeasure(id);
+        }
         if reveal && !self.row_visible(self.row(id)) {
             self.scroll.scroll_to(ListOffset {
                 item_ix: self.row(id),
@@ -2634,6 +3190,16 @@ impl Notebook {
             self.pending_delete = false;
             cx.notify();
         }
+        if !(!field_focused && no_mods && key.key == "y") && self.pending_yank {
+            self.pending_yank = false;
+            cx.notify();
+        }
+        if !(!field_focused && no_mods && matches!(key.key.as_str(), "z" | "c" | "o" | "a"))
+            && self.pending_fold
+        {
+            self.pending_fold = false;
+            cx.notify();
+        }
         if vim && field_focused && self.active_prompt().is_some() {
             if let Some(edit_key) = editor_key(event)
                 && !modifiers.platform
@@ -2653,6 +3219,28 @@ impl Notebook {
             if self.cell(&self.active).is_some() {
                 let id = self.active.clone();
                 self.duplicate_cell(id, window, cx);
+            } else {
+                return;
+            }
+        } else if modifiers.platform
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && matches!(key.key.as_str(), "-" | "_")
+        {
+            if self.cell(&self.active).is_some() {
+                self.split_active_cell(window, cx);
+            } else {
+                return;
+            }
+        } else if modifiers.platform
+            && modifiers.shift
+            && !modifiers.control
+            && !modifiers.alt
+            && key.key.eq_ignore_ascii_case("m")
+        {
+            if self.cell(&self.active).is_some() {
+                self.merge_active_cell_below(window, cx);
             } else {
                 return;
             }
@@ -2703,11 +3291,19 @@ impl Notebook {
             match key.key.as_str() {
                 "enter" if no_mods => {
                     let id = self.active.clone();
+                    if self.collapsed_cells.remove(&id) {
+                        self.remeasure(&id);
+                    }
                     if active_is_markdown {
                         self.edit_markdown(&id, !vim, window, cx);
                     } else {
                         self.enter(&id, false, window, cx);
                     }
+                }
+                "a" if no_mods && self.pending_fold => {
+                    self.pending_fold = false;
+                    let id = self.active.clone();
+                    self.toggle_cell_collapsed(&id, cx);
                 }
                 "a" if no_mods => {
                     let id = self.active.clone();
@@ -2731,13 +3327,58 @@ impl Notebook {
                         return;
                     }
                 }
+                "y" if no_mods => {
+                    if self.cell(&self.active).is_some() {
+                        if self.pending_yank {
+                            let id = self.active.clone();
+                            self.yank_cell(&id, cx);
+                        } else {
+                            self.pending_yank = true;
+                            cx.notify();
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                "p" if no_mods => {
+                    if self.yanked_cell(cx).is_some() {
+                        self.paste_cell(false, window, cx);
+                    } else {
+                        return;
+                    }
+                }
+                "p" | "P" if modifiers.shift && !modifiers.control && !modifiers.alt => {
+                    if self.yanked_cell(cx).is_some() {
+                        self.paste_cell(true, window, cx);
+                    } else {
+                        return;
+                    }
+                }
+                "z" if no_mods => {
+                    if self.cell(&self.active).is_some() {
+                        self.pending_fold = true;
+                        cx.notify();
+                    } else {
+                        return;
+                    }
+                }
+                "c" if no_mods => {
+                    let id = self.active.clone();
+                    if self.pending_fold {
+                        self.pending_fold = false;
+                        self.set_cell_collapsed(&id, true, cx);
+                    } else {
+                        self.set_cell_kind(&id, CellKind::Code, window, cx);
+                    }
+                }
+                "o" if no_mods && self.pending_fold => {
+                    self.pending_fold = false;
+                    let id = self.active.clone();
+                    self.set_cell_collapsed(&id, false, cx);
+                }
                 "m" if no_mods => {
                     let id = self.active.clone();
                     self.set_cell_kind(&id, CellKind::Markdown, window, cx);
-                }
-                "y" if no_mods => {
-                    let id = self.active.clone();
-                    self.set_cell_kind(&id, CellKind::Code, window, cx);
                 }
                 "k" | "K" if modifiers.shift && !modifiers.control && !modifiers.alt => {
                     if self.cell(&self.active).is_some() {
@@ -2893,6 +3534,17 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.choose_save_with_options(save_as, close, false, window, cx);
+    }
+
+    fn choose_save_with_options(
+        &mut self,
+        save_as: bool,
+        close: bool,
+        strip_outputs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if save_as || self.path.is_none() {
             let directory = self
                 .path
@@ -2911,7 +3563,14 @@ impl Notebook {
             cx.spawn_in(window, async move |weak, cx| {
                 let Ok(answer) = answer.await else { return };
                 let _ = weak.update_in(cx, |this, window, cx| match answer {
-                    Ok(Some(path)) => this.save_snapshot(Some(path), true, close, window, cx),
+                    Ok(Some(path)) => this.save_snapshot_with_options(
+                        Some(path),
+                        true,
+                        close,
+                        strip_outputs,
+                        window,
+                        cx,
+                    ),
                     Err(error) => {
                         this.message = Some(explain(NotebookAction::ChooseFile, &error));
                         cx.notify();
@@ -2921,7 +3580,7 @@ impl Notebook {
             })
             .detach();
         } else {
-            self.save_snapshot(None, false, close, window, cx);
+            self.save_snapshot_with_options(None, false, close, strip_outputs, window, cx);
         }
     }
 
@@ -2934,18 +3593,26 @@ impl Notebook {
         }
     }
 
-    fn save_snapshot(
+    fn save_snapshot_with_options(
         &mut self,
         path: Option<PathBuf>,
         overwrite: bool,
         close: bool,
+        strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(revision) = self.state.as_ref().map(|state| state.revision) else {
             return;
         };
-        let save = Self::save_request(revision, path, overwrite);
+        let mut save = Self::save_request(revision, path, overwrite);
+        if let Request::Save {
+            strip_outputs: flag,
+            ..
+        } = &mut save
+        {
+            *flag = strip_outputs;
+        }
         self.remote(
             move |client| request(&client, save),
             move |this, result, window, cx| this.saved(result, close, window, cx),
@@ -2969,15 +3636,7 @@ impl Notebook {
                     .file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy();
-                let timer = cx.background_executor().timer(Duration::from_secs(4));
-                let task = cx.spawn_in(window, async move |weak, cx| {
-                    timer.await;
-                    let _ = weak.update_in(cx, |this, _, cx| {
-                        this.saved_notice = None;
-                        cx.notify();
-                    });
-                });
-                self.saved_notice = Some((format!("Saved {name}"), task));
+                self.show_timed_notice(format!("Saved {name}"), window, cx);
                 if close && !self.has_draft() {
                     self.close_after_draft = true;
                     if !self.finish_close_after_save(window, cx) {
@@ -3317,5 +3976,229 @@ fn editor_key(event: &KeyDownEvent) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, modifiers))
 }
 
+pub(crate) fn split_source_at(source: &str, byte_offset: usize) -> (String, String) {
+    let idx = source.floor_char_boundary(byte_offset.min(source.len()));
+    let mut top = &source[..idx];
+    let mut bottom = &source[idx..];
+    if let Some(stripped) = top.strip_suffix('\n') {
+        top = stripped;
+    } else if let Some(stripped) = bottom.strip_prefix('\n') {
+        bottom = stripped;
+    }
+    (top.to_owned(), bottom.to_owned())
+}
+
+pub(crate) fn merge_sources_pair(top: &str, bottom: &str) -> String {
+    if top.is_empty() {
+        bottom.to_owned()
+    } else if bottom.is_empty() {
+        top.to_owned()
+    } else {
+        format!("{top}\n{bottom}")
+    }
+}
+
+fn write_export_file(
+    dest: &Path,
+    format: ExportFormat,
+    title: &str,
+    saved_tb_source: Option<&Path>,
+    cells: &[(CellKind, String)],
+) -> Result<()> {
+    match format {
+        ExportFormat::Ipynb => {
+            if let Some(src) = saved_tb_source {
+                turbobook::ipynb::export_ipynb(src, Some(dest), true)?;
+                return Ok(());
+            }
+            let bytes = export_cells_ipynb(cells)?;
+            turbobook::write_atomic(dest, &bytes)?;
+        }
+        ExportFormat::Py => {
+            let text = export_cells_py(cells);
+            turbobook::write_atomic(dest, text.as_bytes())?;
+        }
+        ExportFormat::Md => {
+            let text = export_cells_md(cells);
+            turbobook::write_atomic(dest, text.as_bytes())?;
+        }
+        ExportFormat::Html => {
+            let text = export_cells_html(title, cells);
+            turbobook::write_atomic(dest, text.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn split_ipynb_lines(source: &str) -> Vec<serde_json::Value> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    source
+        .split_inclusive('\n')
+        .map(|line| serde_json::Value::String(line.to_owned()))
+        .collect()
+}
+
+pub(crate) fn export_cells_ipynb(cells: &[(CellKind, String)]) -> Result<Vec<u8>> {
+    let raw_cells: Vec<serde_json::Value> = cells
+        .iter()
+        .enumerate()
+        .map(|(idx, (kind, source))| match kind {
+            CellKind::Code => serde_json::json!({
+                "id": format!("cell-{}", idx + 1),
+                "cell_type": "code",
+                "execution_count": serde_json::Value::Null,
+                "metadata": {},
+                "source": split_ipynb_lines(source),
+                "outputs": [],
+            }),
+            CellKind::Markdown => serde_json::json!({
+                "id": format!("cell-{}", idx + 1),
+                "cell_type": "markdown",
+                "metadata": {},
+                "source": split_ipynb_lines(source),
+            }),
+            CellKind::Sql => serde_json::json!({
+                "id": format!("cell-{}", idx + 1),
+                "cell_type": "code",
+                "execution_count": serde_json::Value::Null,
+                "metadata": { "turbobook": { "type": "sql" } },
+                "source": split_ipynb_lines(source),
+                "outputs": [],
+            }),
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {
+                "name": "python",
+            },
+        },
+        "cells": raw_cells,
+    });
+    let mut bytes = serde_json::to_vec_pretty(&doc)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+pub(crate) fn export_cells_py(cells: &[(CellKind, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (kind, source)) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match kind {
+            CellKind::Code => {
+                out.push_str("# %%\n");
+                out.push_str(source);
+                if !source.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            CellKind::Markdown => {
+                out.push_str("# %% [markdown]\n");
+                for line in source.lines() {
+                    if line.is_empty() {
+                        out.push_str("#\n");
+                    } else {
+                        out.push_str("# ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+            CellKind::Sql => {
+                out.push_str("# %% [sql]\n");
+                for line in source.lines() {
+                    if line.is_empty() {
+                        out.push_str("#\n");
+                    } else {
+                        out.push_str("# ");
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn export_cells_md(cells: &[(CellKind, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (kind, source)) in cells.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        match kind {
+            CellKind::Markdown => out.push_str(source.trim_end()),
+            CellKind::Code => {
+                out.push_str("```python\n");
+                out.push_str(source.trim_end());
+                out.push_str("\n```");
+            }
+            CellKind::Sql => {
+                out.push_str("```sql\n");
+                out.push_str(source.trim_end());
+                out.push_str("\n```");
+            }
+        }
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn export_cells_html(title: &str, cells: &[(CellKind, String)]) -> String {
+    let mut body = String::new();
+    for (kind, source) in cells {
+        match kind {
+            CellKind::Markdown => {
+                body.push_str("<section class=\"cell md\"><pre class=\"md-src\">");
+                body.push_str(&escape_html(source));
+                body.push_str("</pre></section>\n");
+            }
+            CellKind::Code => {
+                body.push_str("<section class=\"cell code\"><pre><code>");
+                body.push_str(&escape_html(source));
+                body.push_str("</code></pre></section>\n");
+            }
+            CellKind::Sql => {
+                body.push_str("<section class=\"cell code sql\"><pre><code>");
+                body.push_str(&escape_html(source));
+                body.push_str("</code></pre></section>\n");
+            }
+        }
+    }
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff}}.cell{{margin:0 0 12px;border:1px solid rgba(0,0,0,.1);border-radius:0}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code{{background:#f7f7f8}}.md-src{{font-family:inherit;white-space:pre-wrap}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        escape_html(title)
+    )
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

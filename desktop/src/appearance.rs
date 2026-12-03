@@ -23,20 +23,75 @@ use gpui_kit::{
     InteractiveElement as _, StatefulInteractiveElement as _, prelude::FluentBuilder as _,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PaneTab {
     #[default]
     Activity,
     Threads,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NavigatorTab {
+    #[default]
+    Projects,
+    Outline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SidebarResize {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChromeState {
+    pub navigator_open: bool,
+    pub navigator_tab: NavigatorTab,
+    pub pane_open: bool,
+    pub pane_tab: PaneTab,
+    pub left_width: f32,
+    pub right_width: f32,
+}
+
+impl Default for ChromeState {
+    fn default() -> Self {
+        Self {
+            navigator_open: false,
+            navigator_tab: NavigatorTab::default(),
+            pane_open: false,
+            pane_tab: PaneTab::default(),
+            left_width: crate::workspace_state::DEFAULT_LEFT_WIDTH,
+            right_width: crate::workspace_state::DEFAULT_RIGHT_WIDTH,
+        }
+    }
+}
+
 pub(crate) struct Shell {
     pub pane_open: bool,
     pub pane_focus: Option<gpui_kit::FocusHandle>,
     pub pane_return_focus: Option<gpui_kit::FocusHandle>,
     pub tab: PaneTab,
+    pub navigator_tab: NavigatorTab,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub resizing: Option<SidebarResize>,
     pub selected_run: Option<String>,
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self {
+            pane_open: false,
+            pane_focus: None,
+            pane_return_focus: None,
+            tab: PaneTab::default(),
+            navigator_tab: NavigatorTab::default(),
+            left_width: crate::workspace_state::DEFAULT_LEFT_WIDTH,
+            right_width: crate::workspace_state::DEFAULT_RIGHT_WIDTH,
+            resizing: None,
+            selected_run: None,
+        }
+    }
 }
 
 impl Shell {
@@ -48,11 +103,16 @@ impl Shell {
         window.viewport_size().width >= px(900.)
     }
 
-    pub fn pane_width(window: &Window) -> gpui_kit::Pixels {
+    pub fn effective_left_width(&self) -> gpui_kit::Pixels {
+        px(crate::workspace_state::clamp_left_width(self.left_width))
+    }
+
+    pub fn effective_right_width(&self, window: &Window) -> gpui_kit::Pixels {
+        let clamped = crate::workspace_state::clamp_right_width(self.right_width);
         if Self::navigator_pinned(window) {
-            px(320.)
+            px(clamped)
         } else {
-            (window.viewport_size().width * 0.34).clamp(px(255.), px(320.))
+            (window.viewport_size().width * 0.34).clamp(px(255.), px(clamped))
         }
     }
 }

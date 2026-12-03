@@ -1,13 +1,18 @@
 use super::*;
-use crate::{agent_runtime::AgentThread, agent_ui::LiveTurn, appearance::Shell};
+use crate::{
+    agent_runtime::AgentThread,
+    agent_ui::LiveTurn,
+    appearance::{NavigatorTab, Shell, SidebarResize},
+};
 use gpui_kit::{
-    FocusHandle, KeyDownEvent, MouseButton, Role, ScrollStrategy, UniformListScrollHandle,
-    WeakEntity,
+    Anchor, CursorStyle, FocusHandle, KeyDownEvent, MouseButton, Role, ScrollStrategy,
+    UniformListScrollHandle, WeakEntity,
     assets::IconName,
     base::TestSupportExt as _,
     component::{
-        Disableable as _, Icon,
+        ActiveTheme as _, Disableable as _, Icon, Selectable as _,
         input::{Input, InputEvent},
+        menu::{DropdownMenu as _, PopupMenuItem},
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -18,8 +23,83 @@ use std::{array, ops::Range};
 #[cfg(test)]
 mod tests;
 
-const WIDTH: f32 = 248.;
+#[cfg(test)]
+const WIDTH: f32 = crate::workspace_state::DEFAULT_LEFT_WIDTH;
 const ROW_HEIGHT: f32 = 38.;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OutlineHeading {
+    pub cell_id: String,
+    pub cell_index: usize,
+    pub level: u8,
+    pub title: String,
+}
+
+pub(crate) fn extract_outline_from_cells(
+    cells: &[(String, CellKind, String)],
+) -> Vec<OutlineHeading> {
+    let mut headings = Vec::new();
+    for (cell_index, (cell_id, kind, source)) in cells.iter().enumerate() {
+        if *kind != CellKind::Markdown {
+            continue;
+        }
+        let mut in_fence = false;
+        let mut fence_char = '`';
+        let mut fence_len = 0_usize;
+        for line in source.lines() {
+            let trimmed_start = line.trim_start_matches(' ');
+            let leading_spaces = line.len() - trimmed_start.len();
+            if leading_spaces <= 3
+                && let Some(first) = trimmed_start.chars().next()
+                && (first == '`' || first == '~')
+            {
+                let count = trimmed_start.chars().take_while(|&c| c == first).count();
+                if count >= 3 {
+                    if !in_fence {
+                        in_fence = true;
+                        fence_char = first;
+                        fence_len = count;
+                        continue;
+                    } else if first == fence_char
+                        && count >= fence_len
+                        && trimmed_start[count..].trim().is_empty()
+                    {
+                        in_fence = false;
+                        continue;
+                    }
+                }
+            }
+            if in_fence || leading_spaces > 3 {
+                continue;
+            }
+            let hashes = trimmed_start.bytes().take_while(|&b| b == b'#').count();
+            if !(1..=6).contains(&hashes) {
+                continue;
+            }
+            let rest = &trimmed_start[hashes..];
+            if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+                continue;
+            }
+            let mut title = rest.trim();
+            // Strip optional ATX closing sequence (trailing '#' preceded by whitespace).
+            let without_hashes = title.trim_end_matches('#');
+            if without_hashes.len() < title.len()
+                && (without_hashes.is_empty() || without_hashes.ends_with([' ', '\t']))
+            {
+                title = without_hashes.trim();
+            }
+            if !title.is_empty() {
+                headings.push(OutlineHeading {
+                    cell_id: cell_id.clone(),
+                    cell_index,
+                    level: hashes as u8,
+                    title: title.to_owned(),
+                });
+            }
+        }
+    }
+    headings
+}
 
 #[derive(Clone, Copy)]
 enum Group {
@@ -186,6 +266,7 @@ pub(super) struct Navigator {
     search: Option<Entity<InputState>>,
     _search_subscription: Option<Subscription>,
     query: String,
+    rename_file: Option<(PathBuf, Entity<InputState>)>,
 }
 
 impl Navigator {
@@ -199,6 +280,7 @@ impl Navigator {
         self.search = None;
         self._search_subscription = None;
         self.query.clear();
+        self.rename_file = None;
     }
 
     pub(super) fn remove_target(&mut self, target: &ThreadId) {
@@ -215,6 +297,10 @@ impl Navigator {
         self.focus
             .as_ref()
             .is_some_and(|focus| focus.contains_focused(window, cx))
+            || self
+                .rename_file
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Notebook>) {
@@ -246,6 +332,50 @@ impl Notebook {
         self.agents.navigator.open = open;
     }
 
+    pub(crate) fn outline_headings(&self, cx: &App) -> Vec<OutlineHeading> {
+        let Some(state) = &self.state else {
+            return Vec::new();
+        };
+        let cells: Vec<(String, CellKind, String)> = state
+            .cells
+            .iter()
+            .map(|cell| {
+                let source = self
+                    .fields
+                    .get(&cell.id)
+                    .map(|field| field.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| cell.source.clone());
+                (cell.id.clone(), cell.kind, source)
+            })
+            .collect();
+        extract_outline_from_cells(&cells)
+    }
+
+    pub(crate) fn show_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agents.navigator.open && self.shell.navigator_tab == NavigatorTab::Outline {
+            self.close_project_picker(window, cx);
+            return;
+        }
+        self.shell.navigator_tab = NavigatorTab::Outline;
+        if !self.agents.navigator.open {
+            self.show_project_picker(window, cx);
+        } else {
+            self.persist_workspace_chrome(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn jump_to_cell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.collapsed_cells.remove(id) {
+            self.remeasure(id);
+        }
+        self.reveal_row(id, cx);
+        self.select_cell_command_mode(id, window, cx);
+        if self.agents.navigator.open && !Shell::navigator_pinned(window) {
+            self.close_project_picker(window, cx);
+        }
+    }
+
     pub(crate) fn show_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agents.navigator.open {
             self.close_project_picker(window, cx);
@@ -260,6 +390,7 @@ impl Notebook {
             navigator.cursor = None;
         }
         navigator.focus(window, cx);
+        self.persist_workspace_chrome(cx);
         cx.notify();
     }
 
@@ -299,12 +430,14 @@ impl Notebook {
     fn close_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let navigator = &mut self.agents.navigator;
         navigator.open = false;
+        navigator.rename_file = None;
         if !navigator
             .scope
             .as_ref()
             .is_some_and(|scope| scope.contains_focused(window, cx))
         {
             navigator.return_focus = None;
+            self.persist_workspace_chrome(cx);
             cx.notify();
             return;
         }
@@ -313,7 +446,107 @@ impl Notebook {
         } else {
             self.focus_active_cell(window, cx);
         }
+        self.persist_workspace_chrome(cx);
         cx.notify();
+    }
+
+    fn begin_rename_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
+        input.read(cx).focus_handle(cx).focus(window, cx);
+        self.agents.navigator.rename_file = Some((path, input));
+        cx.notify();
+    }
+
+    fn cancel_rename_file(&mut self, cx: &mut Context<Self>) {
+        if self.agents.navigator.rename_file.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_rename_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((old_path, input)) = self.agents.navigator.rename_file.take() else {
+            return;
+        };
+        let new_name = input.read(cx).value().to_string();
+        if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+            let result = workspace.update(cx, |ws, cx| {
+                ws.rename_notebook_file(&old_path, &new_name, window, cx)
+            });
+            if let Err(error) = result {
+                self.message = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn duplicate_file(
+        &mut self,
+        path: PathBuf,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+            let result = workspace.update(cx, |ws, cx| {
+                ws.duplicate_notebook_file(&path, project, window, cx)
+            });
+            if let Err(error) = result {
+                self.message = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn reveal_file_in_finder(&mut self, path: &Path, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Err(error) = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn()
+            {
+                self.message = Some(format!("Reveal failed: {error}"));
+                cx.notify();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (path, cx);
+        }
+    }
+
+    fn confirm_delete_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Delete notebook?",
+            Some(&name),
+            &["Delete", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if let Some(workspace) = this.workspace.as_ref().and_then(WeakEntity::upgrade) {
+                    let result =
+                        workspace.update(cx, |ws, cx| ws.delete_notebook_file(&path, window, cx));
+                    if let Err(error) = result {
+                        this.message = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn select_agent(
@@ -346,6 +579,7 @@ impl Notebook {
         if self.agents.navigator.open && !Shell::navigator_pinned(window) {
             self.close_project_picker(window, cx);
         } else {
+            self.persist_workspace_chrome(cx);
             cx.notify();
         }
     }
@@ -420,6 +654,211 @@ impl Notebook {
         cx.stop_propagation();
     }
 
+    fn render_file_menu_button(
+        &self,
+        id: impl Into<ElementId>,
+        row_group: SharedString,
+        file_path: PathBuf,
+        project: Option<PathBuf>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let weak = cx.weak_entity();
+        div()
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new(id)
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label("Notebook actions")
+                    .opacity(0.)
+                    .group_hover(row_group, |el| el.opacity(1.))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let p1 = file_path.clone();
+                        let p2 = file_path.clone();
+                        let p3 = file_path.clone();
+                        let p4 = file_path.clone();
+                        let proj = project.clone();
+                        let w1 = weak.clone();
+                        let w2 = weak.clone();
+                        let w3 = weak.clone();
+                        let w4 = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("Rename…").on_click(move |_, window, cx| {
+                                let _ = w1.update(cx, |this, cx| {
+                                    this.begin_rename_file(p1.clone(), window, cx)
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Duplicate").on_click(move |_, window, cx| {
+                                let _ = w2.update(cx, |this, cx| {
+                                    this.duplicate_file(p2.clone(), proj.clone(), window, cx)
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Reveal in Finder").on_click(move |_, _, cx| {
+                                let _ =
+                                    w3.update(cx, |this, cx| this.reveal_file_in_finder(&p3, cx));
+                            }),
+                        )
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Delete…").on_click(move |_, window, cx| {
+                                let _ = w4.update(cx, |this, cx| {
+                                    this.confirm_delete_file(p4.clone(), window, cx)
+                                });
+                            }),
+                        )
+                    }),
+            )
+    }
+
+    fn render_inline_rename(
+        &self,
+        input: &Entity<InputState>,
+        colors: Colors,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex_1()
+            .min_w_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !event.keystroke.modifiers.modified() {
+                    if event.keystroke.key == "enter" {
+                        this.commit_rename_file(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if event.keystroke.key == "escape" {
+                        this.cancel_rename_file(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .child(
+                Input::new(input)
+                    .small()
+                    .bg(colors.ink(0.05))
+                    .aria_label("Rename notebook"),
+            )
+    }
+
+    fn render_outline(&self, colors: Colors, cx: &Context<Self>) -> gpui_kit::Stateful<Div> {
+        let headings = self.outline_headings(cx);
+        if headings.is_empty() {
+            return div()
+                .id("notebook-outline-empty")
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_3()
+                .child(
+                    div()
+                        .size(px(28.))
+                        .bg(colors.ink(0.05))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(colors.muted)
+                        .child(Icon::new(IconName::BookOpen).xsmall()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child("No headings"),
+                );
+        }
+        let mut list = div()
+            .id("notebook-outline-list")
+            .role(Role::List)
+            .aria_label("Document outline")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap(px(1.));
+        for (idx, heading) in headings.into_iter().enumerate() {
+            let active = self.active == heading.cell_id;
+            let cell_id = heading.cell_id.clone();
+            let indent = px(6. + f32::from(heading.level.saturating_sub(1).min(3)) * 12.);
+            let level_tag = match heading.level {
+                1 => "#",
+                2 => "##",
+                3 => "###",
+                _ => "####",
+            };
+            let cell_badge = format!("{:02}", heading.cell_index + 1);
+            list = list.child(
+                div()
+                    .id(("outline-heading", idx))
+                    .h(px(26.))
+                    .pl(indent)
+                    .pr(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .when(active, |el| el.bg(colors.plate_fill(true)))
+                    .hover(|el| el.bg(colors.ink(0.07)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.jump_to_cell(&cell_id, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .text_color(if active {
+                                colors.accent
+                            } else {
+                                colors.ink(0.38)
+                            })
+                            .child(level_tag),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(if heading.level == 1 || active {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                colors.foreground
+                            } else {
+                                colors.ink(0.84)
+                            })
+                            .child(heading.title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(px(10.))
+                            .text_color(colors.muted)
+                            .child(cell_badge),
+                    ),
+            );
+        }
+        list
+    }
+
     pub(crate) fn render_project_picker(
         &mut self,
         colors: Colors,
@@ -428,6 +867,9 @@ impl Notebook {
     ) -> AnyElement {
         self.bind_project(window, cx);
         let pinned = Shell::navigator_pinned(window);
+        let left_width = self.shell.effective_left_width();
+        let left_resizing = self.shell.resizing == Some(SidebarResize::Left);
+        let nav_tab = self.shell.navigator_tab;
         let navigator = &mut self.agents.navigator;
         let focus = navigator.focus_handle(cx);
         let scope = navigator
@@ -439,6 +881,7 @@ impl Notebook {
                 if this.agents.navigator.open && !Shell::navigator_pinned(window) {
                     this.agents.navigator.open = false;
                     this.agents.navigator.return_focus = None;
+                    this.agents.navigator.rename_file = None;
                     cx.notify();
                 }
             }));
@@ -471,7 +914,11 @@ impl Notebook {
             .aria_label("Project Navigator")
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    this.close_project_picker(window, cx);
+                    if this.agents.navigator.rename_file.is_some() {
+                        this.cancel_rename_file(cx);
+                    } else {
+                        this.close_project_picker(window, cx);
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -481,11 +928,12 @@ impl Notebook {
             .flex_col()
             .flex_shrink_0()
             .min_h_0()
-            .w(px(WIDTH))
+            .w(left_width)
             .h_full()
             .border_r_1()
             .border_color(colors.stroke())
             .bg(colors.frame)
+            .when(pinned, |pane| pane.relative())
             .when(!pinned, |pane| {
                 pane.absolute()
                     .left_0()
@@ -498,36 +946,59 @@ impl Notebook {
             (p.root.clone(), p.creating, p.catalog_revision)
         });
         let workspace = self.workspace.as_ref().and_then(WeakEntity::upgrade);
-        let header_title = if workspace.is_some() {
-            "Projects".to_owned()
-        } else {
-            project_meta
-                .as_ref()
-                .and_then(|(root, _, _)| root.file_name())
-                .map_or_else(
-                    || "Projects".into(),
-                    |name| name.to_string_lossy().into_owned(),
+        let nav_tabs = [
+            (NavigatorTab::Projects, "nav-tab-projects", "Projects"),
+            (NavigatorTab::Outline, "nav-tab-outline", "Outline"),
+        ];
+        let segmented = nav_tabs.into_iter().fold(
+            row().gap(px(2.)).p(px(2.)).bg(colors.ink(0.05)),
+            |bar, (tab, id, name)| {
+                let active_tab = nav_tab == tab;
+                bar.child(
+                    Button::new(id)
+                        .small()
+                        .ghost()
+                        .h(px(22.))
+                        .px(px(6.))
+                        .when(active_tab, |b| b.bg(colors.plate_fill(true)))
+                        .selected(active_tab)
+                        .toggled(active_tab)
+                        .accessibility_label(name)
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(if active_tab {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if active_tab {
+                                    colors.foreground
+                                } else {
+                                    colors.muted
+                                })
+                                .child(name),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.shell.navigator_tab = tab;
+                            this.persist_workspace_chrome(cx);
+                            cx.notify();
+                        })),
                 )
-        };
+            },
+        );
         let mut header = row()
             .flex_nowrap()
             .h(px(36.))
             .flex_shrink_0()
-            .px_3()
+            .px_2()
             .border_b_1()
             .border_color(colors.stroke())
             .justify_between()
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(colors.ink(0.88))
-                    .child(header_title),
-            )
-            .child(
+            .child(segmented)
+            .child(div().flex_1());
+        if nav_tab == NavigatorTab::Projects {
+            header = header.child(
                 Button::new("open-project-folder")
                     .small()
                     .ghost()
@@ -536,24 +1007,28 @@ impl Notebook {
                     .tooltip("Add Project Folder (⌘⇧O)")
                     .on_click(cx.listener(|this, _, window, cx| this.pick_project(window, cx))),
             );
-        if let Some((_, creating, catalog_revision)) = project_meta {
-            header = header.child(
-                Button::new("new-thread")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Plus)
-                    .accessibility_label("New project thread")
-                    .tooltip("New Thread")
-                    .disabled(creating)
-                    .on_click(cx.listener(|this, _, window, cx| this.create_thread(window, cx))),
-            );
-            if navigator.revision != Some(catalog_revision)
-                && let Some(entity) = &self.agents.project
-            {
-                let project = entity.read(cx);
-                navigator.catalog = Arc::new(Catalog::from_project(project, &navigator.query));
-                navigator.revision = Some(catalog_revision);
+            if let Some((_, creating, _)) = project_meta {
+                header = header.child(
+                    Button::new("new-thread")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Plus)
+                        .accessibility_label("New project thread")
+                        .tooltip("New Thread")
+                        .disabled(creating)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.create_thread(window, cx)),
+                        ),
+                );
             }
+        }
+        if let Some((_, _, catalog_revision)) = project_meta
+            && navigator.revision != Some(catalog_revision)
+            && let Some(entity) = &self.agents.project
+        {
+            let project = entity.read(cx);
+            navigator.catalog = Arc::new(Catalog::from_project(project, &navigator.query));
+            navigator.revision = Some(catalog_revision);
         }
         if !pinned {
             header = header.child(
@@ -568,6 +1043,49 @@ impl Notebook {
                     ),
             );
         }
+
+        let resize_handle = div()
+            .id("left-sidebar-resize-handle")
+            .accessibility_id("left-sidebar-resize-handle")
+            .test_support()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .w(px(4.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .when(left_resizing, |el| el.bg(colors.accent.opacity(0.45)))
+            .hover(|s| s.bg(colors.accent.opacity(0.35)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.shell.resizing = Some(SidebarResize::Left);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
+
+        if nav_tab == NavigatorTab::Outline {
+            pane = pane
+                .child(header)
+                .child(self.render_outline(colors, cx))
+                .child(resize_handle);
+            let pane = pane.test_support().track_focus(&scope);
+            return if pinned {
+                pane.into_any_element()
+            } else {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(div().absolute().inset_0().occlude().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.close_project_picker(window, cx)),
+                    ))
+                    .child(pane)
+                    .into_any_element()
+            };
+        }
+
         let rows = navigator.catalog.clone();
         let scroll = navigator.scroll.clone();
         let cursor = navigator
@@ -578,6 +1096,7 @@ impl Notebook {
         let highlighted = focus.is_focused(window).then_some(cursor).flatten();
         let search = navigator.search.clone();
         let searching = !navigator.query.is_empty();
+        let rename_target = navigator.rename_file.clone();
         let body = if self.agents.project.is_none() {
             div().into_any_element()
         } else if rows.rows.is_empty() {
@@ -778,15 +1297,51 @@ impl Notebook {
                         let ws_tab = workspace.clone();
                         let tab_id = tab.id;
                         let is_active = tab.active;
+                        let is_ipynb = tab
+                            .path
+                            .as_deref()
+                            .is_some_and(crate::workspace::is_ipynb_path);
+                        let row_group = SharedString::from(format!("sidebar-tab-grp-{tab_id}"));
+                        let renaming = tab.path.as_ref().and_then(|p| {
+                            rename_target
+                                .as_ref()
+                                .filter(|(rp, _)| {
+                                    crate::workspace::same_notebook_path(Some(rp.as_path()), p)
+                                })
+                                .map(|(_, input)| input)
+                        });
+                        if let Some(rename_input) = renaming {
+                            tree = tree.child(
+                                div()
+                                    .id(("sidebar-tab-rename", tab_id))
+                                    .h(px(28.))
+                                    .pl(px(22.))
+                                    .pr(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .child(self.render_inline_rename(rename_input, colors, cx)),
+                            );
+                            continue;
+                        }
+                        let menu_btn = tab.path.clone().map(|file_path| {
+                            self.render_file_menu_button(
+                                ("sidebar-tab-menu", tab_id),
+                                row_group.clone(),
+                                file_path,
+                                Some(root.clone()),
+                                cx,
+                            )
+                        });
                         tree = tree.child(
                             div()
                                 .id(("sidebar-tab", tab_id))
+                                .group(row_group)
                                 .h(px(26.))
                                 .pl(px(22.))
-                                .pr(px(8.))
+                                .pr(px(6.))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(5.))
                                 .cursor_pointer()
                                 .when(is_active, |el| el.bg(colors.plate_fill(true)))
                                 .hover(|el| el.bg(colors.ink(0.07)))
@@ -823,6 +1378,18 @@ impl Notebook {
                                         })
                                         .child(tab.title.clone()),
                                 )
+                                .when(is_ipynb, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.))
+                                            .bg(colors.ink(0.06))
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(9.))
+                                            .text_color(colors.muted)
+                                            .child("ipynb"),
+                                    )
+                                })
                                 .when(tab.dirty, |el| {
                                     el.child(
                                         div()
@@ -831,7 +1398,8 @@ impl Notebook {
                                             .rounded_full()
                                             .bg(colors.accent),
                                     )
-                                }),
+                                })
+                                .children(menu_btn),
                         );
                     }
                     for (file_idx, file_path) in disk_files.into_iter().enumerate() {
@@ -840,22 +1408,52 @@ impl Notebook {
                         }) {
                             continue;
                         }
+                        let file_key = project_idx * 1024 + file_idx;
+                        let renaming = rename_target
+                            .as_ref()
+                            .filter(|(rp, _)| {
+                                crate::workspace::same_notebook_path(Some(rp.as_path()), &file_path)
+                            })
+                            .map(|(_, input)| input);
+                        if let Some(rename_input) = renaming {
+                            tree = tree.child(
+                                div()
+                                    .id(("sidebar-file-rename", file_key))
+                                    .h(px(28.))
+                                    .pl(px(22.))
+                                    .pr(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .child(self.render_inline_rename(rename_input, colors, cx)),
+                            );
+                            continue;
+                        }
                         let file_name = file_path.file_name().map_or_else(
                             || file_path.display().to_string(),
                             |n| n.to_string_lossy().into_owned(),
                         );
+                        let is_ipynb = crate::workspace::is_ipynb_path(&file_path);
                         let ws_open = workspace.clone();
                         let open_path = file_path.clone();
                         let open_root = root.clone();
+                        let row_group = SharedString::from(format!("sidebar-file-grp-{file_key}"));
+                        let menu_btn = self.render_file_menu_button(
+                            ("sidebar-file-menu", file_key),
+                            row_group.clone(),
+                            file_path,
+                            Some(root.clone()),
+                            cx,
+                        );
                         tree = tree.child(
                             div()
-                                .id(("sidebar-file", project_idx * 1024 + file_idx))
+                                .id(("sidebar-file", file_key))
+                                .group(row_group)
                                 .h(px(26.))
                                 .pl(px(22.))
-                                .pr(px(8.))
+                                .pr(px(6.))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
+                                .gap(px(5.))
                                 .cursor_pointer()
                                 .hover(|el| el.bg(colors.ink(0.06)))
                                 .on_click(move |_, window, cx| {
@@ -882,7 +1480,20 @@ impl Notebook {
                                         .text_size(px(12.))
                                         .text_color(colors.muted)
                                         .child(file_name),
-                                ),
+                                )
+                                .when(is_ipynb, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(4.))
+                                            .bg(colors.ink(0.06))
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(px(9.))
+                                            .text_color(colors.muted)
+                                            .child("ipynb"),
+                                    )
+                                })
+                                .child(menu_btn),
                         );
                     }
                 }
@@ -1154,7 +1765,8 @@ impl Notebook {
                     .child(body)
                     .test_support()
                     .track_focus(&focus),
-            );
+            )
+            .child(resize_handle);
         let pane = pane.test_support().track_focus(&scope);
         if pinned {
             pane.into_any_element()

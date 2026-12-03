@@ -3,7 +3,7 @@ use turbobook::protocol::{Cursor, SessionState};
 
 use super::*;
 
-pub(super) fn state(revision: u64, source: &str) -> Snapshot {
+pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
     Snapshot {
         id: "test".into(),
         path: None,
@@ -1962,4 +1962,131 @@ fn markdown_focus_and_edit_state_stay_consistent_across_switches_recovery_and_in
             );
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "x = 1\ny = 2");
+        snapshot.cells.push(Cell {
+            id: "second".into(),
+            kind: CellKind::Markdown,
+            source: "# Notes\nDetails".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // Enter cell command mode with Ctrl+D.
+    cx.simulate_keystrokes(*window, "ctrl-d");
+
+    // zc collapses, zo expands, za toggles; output collapse toggles independently.
+    cx.simulate_keystrokes(*window, "z c");
+    window
+        .update(cx, |n, _, _| {
+            assert!(n.is_cell_collapsed("cell"));
+            assert!(!n.pending_fold);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "z o");
+    window
+        .update(cx, |n, _, _| {
+            assert!(!n.is_cell_collapsed("cell"));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "z a");
+    window
+        .update(cx, |n, _, cx| {
+            assert!(n.is_cell_collapsed("cell"));
+            n.toggle_output_collapsed("cell", cx);
+            assert!(n.is_output_collapsed("cell"));
+            n.toggle_output_collapsed("cell", cx);
+            assert!(!n.is_output_collapsed("cell"));
+            n.set_cell_collapsed("cell", false, cx);
+        })
+        .unwrap();
+
+    // yy yanks active cell into internal clipboard; p & P dispatch paste below/above.
+    cx.simulate_keystrokes(*window, "y");
+    window
+        .update(cx, |n, _, _| assert!(n.pending_yank))
+        .unwrap();
+    cx.simulate_keystrokes(*window, "y");
+    window
+        .update(cx, |n, _, cx| {
+            assert!(!n.pending_yank);
+            assert_eq!(
+                n.yanked_cell(cx),
+                Some(YankedCell {
+                    kind: CellKind::Code,
+                    source: "x = 1\ny = 2".into(),
+                })
+            );
+        })
+        .unwrap();
+    for keys in ["p", "shift-p", "cmd-shift--", "cmd-shift-m"] {
+        window.update(cx, |n, _, _| n.message = None).unwrap();
+        cx.simulate_keystrokes(*window, keys);
+        window
+            .update(cx, |n, _, _| {
+                assert!(
+                    n.message.is_some(),
+                    "expected {keys} to dispatch cell operation"
+                );
+            })
+            .unwrap();
+    }
+
+    // Pure split/merge helpers handle line boundaries & UTF-8 cleanly.
+    assert_eq!(
+        split_source_at("a = 1\nb = 2", 6),
+        ("a = 1".into(), "b = 2".into())
+    );
+    assert_eq!(
+        split_source_at("a = 1\nb = 2", 5),
+        ("a = 1".into(), "b = 2".into())
+    );
+    assert_eq!(
+        split_source_at("héllo world", 6),
+        ("héllo".into(), " world".into())
+    );
+    assert_eq!(merge_sources_pair("a = 1", "b = 2"), "a = 1\nb = 2");
+    assert_eq!(merge_sources_pair("", "b = 2"), "b = 2");
+
+    // Export formatters produce valid .ipynb, .py, .md, and zero-radius .html.
+    let cells = vec![
+        (CellKind::Markdown, "# Demo\nHello <world>".into()),
+        (CellKind::Code, "x = 42\nprint(x)".into()),
+    ];
+    let py = export_cells_py(&cells);
+    assert!(py.contains("# %% [markdown]\n# # Demo\n"));
+    assert!(py.contains("# %%\nx = 42\nprint(x)\n"));
+
+    let md = export_cells_md(&cells);
+    assert!(md.contains("# Demo\nHello <world>\n\n```python\nx = 42\nprint(x)\n```"));
+
+    let html = export_cells_html("Demo", &cells);
+    assert!(html.contains("border-radius:0"));
+    assert!(html.contains("&lt;world&gt;"));
+
+    let ipynb_bytes = export_cells_ipynb(&cells).unwrap();
+    let ipynb_val: serde_json::Value = serde_json::from_slice(&ipynb_bytes).unwrap();
+    assert_eq!(ipynb_val["nbformat"], 4);
+    assert_eq!(ipynb_val["cells"][0]["cell_type"], "markdown");
+    assert_eq!(ipynb_val["cells"][1]["cell_type"], "code");
 }

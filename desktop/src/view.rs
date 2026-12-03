@@ -32,11 +32,15 @@ use turbobook::{
 };
 
 use crate::{
-    AskActiveAgent, ClearAllOutputs, CloseNotebook, OpenProject, RestartKernel, RunAllCells,
-    SaveNotebook, SaveNotebookAs, ShowProjectAgents, ShowSessionDetails, ToggleRightPane,
+    AskActiveAgent, ClearAllOutputs, CloseNotebook, ExportAsHtml, ExportAsIpynb, ExportAsMd,
+    ExportAsPy, FindNext, FindPrevious, MergeCellBelow, OpenCommandPalette, OpenFind,
+    OpenFindReplace, OpenProject, OpenQuickOpen, RestartKernel, RunAllCells, SaveNotebook,
+    SaveNotebookAs, SaveNotebookClean, ShowProjectAgents, ShowSessionDetails, SplitCellAtCursor,
+    ToggleOutline, ToggleRightPane,
     agent_ui::ThreadId,
-    appearance::{Colors, PaneTab, Shell},
-    notebook::{Notebook, OutputItem, OutputView, RunView},
+    appearance::{Colors, PaneTab, Shell, SidebarResize},
+    command_palette::PaletteMode,
+    notebook::{ExportFormat, Notebook, OutputItem, OutputView, RunView},
     output::{PresentedOutput, Preview, StreamChannel, highlight_traceback, parse_ansi},
     preferences::{EditingMode, Preferences},
     transcript::{Pane, Transcript},
@@ -677,6 +681,7 @@ impl Notebook {
             .pane_focus
             .get_or_insert_with(|| cx.focus_handle())
             .focus(window, cx);
+        self.persist_workspace_chrome(cx);
         cx.notify();
     }
 
@@ -699,7 +704,61 @@ impl Notebook {
                 self.focus_active_cell(window, cx);
             }
         }
+        self.persist_workspace_chrome(cx);
         cx.notify();
+    }
+
+    fn handle_sidebar_resize_move(
+        &mut self,
+        event: &gpui_kit::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(side) = self.shell.resizing else {
+            return;
+        };
+        if !event.dragging() {
+            self.end_sidebar_resize(cx);
+            return;
+        }
+        let changed = match side {
+            SidebarResize::Left => {
+                let next = crate::workspace_state::clamp_left_width(f32::from(event.position.x));
+                let changed = (self.shell.left_width - next).abs() > 0.5;
+                self.shell.left_width = next;
+                changed
+            }
+            SidebarResize::Right => {
+                let viewport = f32::from(window.viewport_size().width);
+                let next = crate::workspace_state::clamp_right_width(
+                    viewport - f32::from(event.position.x),
+                );
+                let changed = (self.shell.right_width - next).abs() > 0.5;
+                self.shell.right_width = next;
+                changed
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.shell.resizing.take().is_some() {
+            let left = self.shell.left_width;
+            let right = self.shell.right_width;
+            if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+                cx.defer(move |cx| {
+                    workspace.update(cx, |ws, cx| ws.set_sidebar_widths(left, right, cx));
+                });
+            } else if crate::workspace_state::WorkspaceState::has_persistence(cx) {
+                let mut state = crate::workspace_state::WorkspaceState::current(cx);
+                state.left_sidebar_width = left;
+                state.right_sidebar_width = right;
+                let _ = state.save(cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn reveal_notebook_cell(
@@ -996,11 +1055,13 @@ impl Notebook {
         let active = self.active == id;
         let position = index + 1;
         let cell_count = self.state.as_ref().map_or(0, |state| state.cells.len());
+        let cell_collapsed = self.is_cell_collapsed(&id);
+        let output_collapsed = self.is_output_collapsed(&id);
         let is_markdown = self
             .cell(&id)
             .is_some_and(|cell| cell.kind == CellKind::Markdown);
-        let markdown_editing = is_markdown && self.is_markdown_editing(&id);
-        let lines = if !is_markdown || markdown_editing {
+        let markdown_editing = is_markdown && self.is_markdown_editing(&id) && !cell_collapsed;
+        let lines = if !cell_collapsed && (!is_markdown || markdown_editing) {
             self.sync_visual_lines(&id, window, cx)
         } else {
             self.fields[&id].lines
@@ -1026,6 +1087,10 @@ impl Notebook {
         let mut tools = row().gap(px(2.));
         let hint: SharedString = if active && self.pending_delete {
             "d again to delete".into()
+        } else if active && self.pending_yank {
+            "y again to yank".into()
+        } else if active && self.pending_fold {
+            "zc / zo".into()
         } else if field.conflict.is_some() || deleted {
             "Conflict".into()
         } else if markdown_editing {
@@ -1045,6 +1110,7 @@ impl Notebook {
             let cell_kind = cell.kind;
             let can_move_up = index > 0;
             let can_move_down = index + 1 < cell_count;
+            let can_merge_below = index + 1 < cell_count;
             let weak = cx.weak_entity();
             let toggle_id = target.clone();
             let next_kind = if cell_kind == CellKind::Markdown {
@@ -1068,7 +1134,7 @@ impl Notebook {
                             "Convert to Markdown"
                         })
                         .tooltip(if cell_kind == CellKind::Markdown {
-                            "Convert to Code (y)"
+                            "Convert to Code (c)"
                         } else {
                             "Convert to Markdown (m)"
                         }),
@@ -1091,6 +1157,7 @@ impl Notebook {
                         let move_up = target.clone();
                         let move_down = target.clone();
                         let duplicate = target.clone();
+                        let collapse_id = target.clone();
                         let convert = target.clone();
                         let run_above = target.clone();
                         let run_below = target.clone();
@@ -1108,10 +1175,18 @@ impl Notebook {
                         let w9 = weak.clone();
                         let w10 = weak.clone();
                         let w11 = weak.clone();
+                        let w12 = weak.clone();
+                        let w13 = weak.clone();
+                        let w14 = weak.clone();
                         let convert_label = if cell_kind == CellKind::Markdown {
                             "Convert to Code"
                         } else {
                             "Convert to Markdown"
+                        };
+                        let collapse_label = if cell_collapsed {
+                            "Expand Cell"
+                        } else {
+                            "Collapse Cell"
                         };
                         let menu = menu
                             .item(PopupMenuItem::new("Insert Cell Above").on_click(
@@ -1164,6 +1239,28 @@ impl Notebook {
                                     });
                                 },
                             ))
+                            .item(PopupMenuItem::new("Split Cell at Cursor").on_click(
+                                move |_, window, cx| {
+                                    let _ = w12
+                                        .update(cx, |this, cx| this.split_active_cell(window, cx));
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Merge Cell Below")
+                                    .disabled(!can_merge_below)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w13.update(cx, |this, cx| {
+                                            this.merge_active_cell_below(window, cx)
+                                        });
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new(collapse_label).on_click(move |_, _, cx| {
+                                    let _ = w14.update(cx, |this, cx| {
+                                        this.toggle_cell_collapsed(&collapse_id, cx)
+                                    });
+                                }),
+                            )
                             .separator()
                             .item(PopupMenuItem::new(convert_label).on_click(
                                 move |_, window, cx| {
@@ -1228,7 +1325,64 @@ impl Notebook {
             );
         }
         let click_target = id.clone();
-        let code = if is_markdown && !markdown_editing {
+        let code = if cell_collapsed {
+            let source = field.input.read(cx).value().to_string();
+            let total_lines = source.lines().count().max(1);
+            let preview_line = source
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("Empty cell")
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let line_badge = if total_lines == 1 {
+                "1 line".to_owned()
+            } else {
+                format!("{total_lines} lines")
+            };
+            let expand_id = id.clone();
+            div()
+                .id((
+                    ElementId::from("collapsed-cell-preview"),
+                    SharedString::from(id.clone()),
+                ))
+                .min_w_0()
+                .flex_1()
+                .h(px(26.))
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(colors.ink(0.04)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_cell_collapsed(&expand_id, false, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(12.))
+                        .text_color(colors.muted)
+                        .child(preview_line),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .bg(colors.ink(0.05))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(10.))
+                        .text_color(colors.muted)
+                        .child(line_badge),
+                )
+                .into_any_element()
+        } else if is_markdown && !markdown_editing {
             let source = field.input.read(cx).value();
             let preview: AnyElement = if source.trim().is_empty() {
                 div()
@@ -1530,8 +1684,9 @@ impl Notebook {
             format!("{position:02}")
         };
         let gutter_target = id.clone();
+        let collapse_target = id.clone();
         let mut header_left = row()
-            .gap(px(6.))
+            .gap(px(5.))
             .min_w_0()
             .on_mouse_down(
                 MouseButton::Left,
@@ -1539,6 +1694,44 @@ impl Notebook {
                     this.select_cell_command_mode(&gutter_target, window, cx);
                 }),
             )
+            .when(!id.is_empty(), |r| {
+                r.child(
+                    div()
+                        .id((
+                            ElementId::from("toggle-cell-collapse"),
+                            SharedString::from(id.clone()),
+                        ))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_color(colors.muted)
+                        .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if cell_collapsed {
+                                "Expand cell (zo)"
+                            } else {
+                                "Collapse cell (zc)"
+                            })
+                            .build(w, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_cell_collapsed(&collapse_target, cx);
+                        }))
+                        .child(
+                            Icon::new(if cell_collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .xsmall(),
+                        ),
+                )
+            })
             .child(
                 div()
                     .px(px(5.))
@@ -1618,7 +1811,8 @@ impl Notebook {
                     .child(hint),
             );
         }
-        let plain_markdown_preview = is_markdown && !markdown_editing && !active && !focused;
+        let plain_markdown_preview =
+            is_markdown && !markdown_editing && !active && !focused && !cell_collapsed;
         let (header, preview_tools) = if plain_markdown_preview {
             (None, Some(tools))
         } else {
@@ -1637,6 +1831,7 @@ impl Notebook {
             )
         };
         let has_output_well = run_summary.is_some() || output.is_some() || has_activity;
+        let output_toggle_id = id.clone();
         let inline_ask = self.render_inline(&id, window, cx);
         let edits = self.render_edits(&id, window, cx);
         let card = column()
@@ -1668,26 +1863,93 @@ impl Notebook {
                 div()
                     .flex()
                     .items_start()
-                    .when(is_markdown && !markdown_editing, |body| body.px_2().py_1())
-                    .when(!is_markdown || markdown_editing, |body| body.py(px(4.)))
+                    .when(cell_collapsed, |body| body.py_0())
+                    .when(
+                        !cell_collapsed && is_markdown && !markdown_editing,
+                        |body| body.px_2().py_1(),
+                    )
+                    .when(
+                        !cell_collapsed && (!is_markdown || markdown_editing),
+                        |body| body.py(px(4.)),
+                    )
                     .child(code)
                     .children(preview_tools.map(|t| div().pt_1().child(t))),
             )
             .when(has_body, |card| card.child(div().px_3().pb_2().child(body)))
             .when(has_output_well, |card| {
-                card.child(
-                    column()
-                        .min_w_0()
-                        .gap(px(6.))
-                        .px_3()
-                        .py_2()
-                        .border_t_1()
-                        .border_color(colors.hairline())
-                        .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
-                        .children(run_summary)
-                        .children(output)
-                        .when(has_activity, |well| well.child(activity)),
-                )
+                if output_collapsed {
+                    card.child(
+                        div()
+                            .id((
+                                ElementId::from("toggle-output-collapse"),
+                                SharedString::from(id.clone()),
+                            ))
+                            .h(px(24.))
+                            .px_3()
+                            .border_t_1()
+                            .border_color(colors.hairline())
+                            .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(colors.ink(0.05)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_output_collapsed(&output_toggle_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_color(colors.muted)
+                                    .child(Icon::new(IconName::ChevronRight).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child("Output hidden"),
+                            ),
+                    )
+                } else {
+                    card.child(
+                        column()
+                            .relative()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .px_3()
+                            .py_2()
+                            .border_t_1()
+                            .border_color(colors.hairline())
+                            .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                            .child(
+                                div()
+                                    .id((
+                                        ElementId::from("toggle-output-collapse"),
+                                        SharedString::from(id.clone()),
+                                    ))
+                                    .absolute()
+                                    .top(px(4.))
+                                    .right(px(6.))
+                                    .size(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(colors.muted)
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |d| d.opacity(1.))
+                                    .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                                    .tooltip(|w, cx| Tooltip::new("Collapse output").build(w, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_output_collapsed(&output_toggle_id, cx);
+                                    }))
+                                    .child(Icon::new(IconName::ChevronDown).xsmall()),
+                            )
+                            .children(run_summary)
+                            .children(output)
+                            .when(has_activity, |well| well.child(activity)),
+                    )
+                }
             })
             .when(inline_ask.is_some() || edits.is_some(), |card| {
                 card.child(column().px_3().pb_2().children(inline_ask).children(edits))
@@ -2775,6 +3037,8 @@ impl Render for Notebook {
                 PaneTab::Activity => self.render_activity(colors, window, cx).into_any_element(),
                 PaneTab::Threads => self.render_agent_detail(window, cx),
             };
+            let right_resizing = self.shell.resizing == Some(SidebarResize::Right);
+            let right_width = self.shell.effective_right_width(window);
             let focus = self
                 .shell
                 .pane_focus
@@ -2799,10 +3063,11 @@ impl Render for Notebook {
                 .flex_col()
                 .flex_shrink_0()
                 .h_full()
-                .w(Shell::pane_width(window))
+                .w(right_width)
                 .border_l_1()
                 .border_color(colors.stroke())
                 .bg(colors.frame)
+                .when(Shell::pane_pinned(window), |pane| pane.relative())
                 .when(!Shell::pane_pinned(window), |pane| {
                     pane.absolute()
                         .top_0()
@@ -2813,6 +3078,28 @@ impl Render for Notebook {
                 })
                 .child(header)
                 .child(content)
+                .child(
+                    div()
+                        .id("right-sidebar-resize-handle")
+                        .accessibility_id("right-sidebar-resize-handle")
+                        .test_support()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(4.))
+                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                        .when(right_resizing, |el| el.bg(colors.accent.opacity(0.45)))
+                        .hover(|s| s.bg(colors.accent.opacity(0.35)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.shell.resizing = Some(SidebarResize::Right);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        ),
+                )
         });
         let navigator = navigator_open.then(|| self.render_project_picker(colors, window, cx));
         let (pinned, picker) = if navigator_pinned {
@@ -2820,14 +3107,68 @@ impl Render for Notebook {
         } else {
             (None, navigator)
         };
+        let find_bar = self.render_find_bar(colors, cx);
+        let palette = self.render_palette(colors, cx);
         let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .text_color(colors.foreground)
+            .when(self.shell.resizing.is_some(), |el| {
+                el.cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+            })
+            .on_mouse_move(cx.listener(Self::handle_sidebar_resize_move))
+            .capture_any_mouse_up(cx.listener(|this, event: &gpui_kit::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    this.end_sidebar_resize(cx);
+                }
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+            )
             .track_focus(&self.focus)
             .capture_action(cx.listener(Self::source_enter))
             .capture_key_down(cx.listener(Self::keyboard))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_palette(PaletteMode::Commands, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
+                this.open_palette(PaletteMode::QuickOpen, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &OpenFind, window, cx| this.open_find_bar(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &OpenFindReplace, window, cx| {
+                this.open_find_bar(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(window, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.find_prev(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleOutline, window, cx| this.show_outline(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SplitCellAtCursor, window, cx| {
+                this.split_active_cell(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| {
+                this.merge_active_cell_below(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SaveNotebookClean, window, cx| this.save_clean(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ExportAsIpynb, window, cx| {
+                this.export_as(ExportFormat::Ipynb, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExportAsPy, window, cx| {
+                this.export_as(ExportFormat::Py, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExportAsMd, window, cx| {
+                this.export_as(ExportFormat::Md, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ExportAsHtml, window, cx| {
+                this.export_as(ExportFormat::Html, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &AskActiveAgent, window, cx| {
                     this.ask_active_agent(window, cx)
@@ -2878,6 +3219,7 @@ impl Render for Notebook {
                     .child(
                         div()
                             .id("notebook-page")
+                            .relative()
                             .role(gpui_kit::Role::Region)
                             .aria_label("Notebook")
                             .test_support()
@@ -2886,7 +3228,8 @@ impl Render for Notebook {
                             .flex_1()
                             .min_w_0()
                             .bg(colors.surface)
-                            .child(main.cached(div().flex_1().min_h_0().w_full().style().clone())),
+                            .child(main.cached(div().flex_1().min_h_0().w_full().style().clone()))
+                            .children(find_bar),
                     )
                     .when(pane_open && !Shell::pane_pinned(window), |layout| {
                         layout.child(div().absolute().inset_0().occlude().on_mouse_down(
@@ -3029,10 +3372,31 @@ impl Render for Notebook {
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(px(10.))
                             .text_color(colors.ink(0.38))
-                            .child("⇧↩  ⌘K"),
+                            .child("⇧↩  ⌘K  ⌘⇧P"),
                     ),
             );
-        root = root.child(status_bar);
+        root = root
+            .child(status_bar)
+            .when(self.shell.resizing.is_some(), |root| {
+                root.child(
+                    div()
+                        .id("sidebar-resize-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
+                        .on_mouse_move(cx.listener(Self::handle_sidebar_resize_move))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.end_sidebar_resize(cx)),
+                        ),
+                )
+            })
+            .children(palette);
         root
     }
 }
