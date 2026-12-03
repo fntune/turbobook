@@ -1,4 +1,5 @@
 //! Local ACP sessions and private project conversation history.
+mod acp;
 #[cfg(test)]
 mod real;
 mod recovery;
@@ -9,7 +10,7 @@ mod transport;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{File, OpenOptions},
@@ -557,27 +558,37 @@ impl Work {
             .context("the agent view closed")
     }
 
-    fn update(&mut self, update: &Value) -> Result<()> {
-        let field = |key: &str| update[key].as_str();
-        match field("sessionUpdate") {
-            Some("agent_message_chunk") => {
-                if let Some(text) = update["content"]["text"].as_str() {
+    fn update(&mut self, update: &acp::SessionUpdate) -> Result<()> {
+        match update {
+            acp::SessionUpdate::AgentMessageChunk { content } => {
+                if let Some(text) = content.text.as_deref() {
                     self.turn.response.push_str(text);
                     self.send(TurnEvent::Text(text.into()))?;
                 }
             }
-            Some("tool_call" | "tool_call_update") => {
-                if let (Some(id), Some(title)) = (field("toolCallId"), field("title")) {
+            acp::SessionUpdate::ToolCall {
+                tool_call_id,
+                title,
+                status,
+            }
+            | acp::SessionUpdate::ToolCallUpdate {
+                tool_call_id,
+                title,
+                status,
+            } => {
+                if let (Some(id), Some(title)) = (tool_call_id.as_deref(), title.as_deref()) {
                     self.tool_titles.insert(id.into(), title.into());
                 }
-                if field("title").is_some() || field("status").is_some() {
-                    let name = field("title")
+                if title.is_some() || status.is_some() {
+                    let name = title
+                        .as_deref()
                         .or_else(|| {
-                            field("toolCallId")
+                            tool_call_id
+                                .as_deref()
                                 .and_then(|id| self.tool_titles.get(id).map(String::as_str))
                         })
                         .unwrap_or("Agent tool");
-                    let label = match field("status").and_then(tool_status) {
+                    let label = match status.and_then(acp::ToolCallStatus::label) {
                         Some(status) => format!("{name} · {status}"),
                         None => name.into(),
                     };
@@ -587,18 +598,16 @@ impl Work {
                 }
                 self.receipts()?;
             }
-            Some("plan") => {
-                if let Some(entries) = update["entries"].as_array() {
-                    let steps = entries
-                        .iter()
-                        .filter_map(|s| s["content"].as_str())
-                        .collect::<Vec<_>>();
-                    if !steps.is_empty() {
-                        self.activity(steps.join("\n"))?;
-                    }
+            acp::SessionUpdate::Plan { entries } => {
+                let steps = entries
+                    .iter()
+                    .filter_map(|entry| entry.content.as_deref())
+                    .collect::<Vec<_>>();
+                if !steps.is_empty() {
+                    self.activity(steps.join("\n"))?;
                 }
             }
-            _ => {}
+            acp::SessionUpdate::Other => {}
         }
         if self.last_save.elapsed() >= Duration::from_secs(1) {
             self.save()?;
@@ -622,23 +631,42 @@ impl Work {
         Ok(())
     }
 
-    fn prompt(&self, embedded: bool) -> Vec<Value> {
+    fn prompt(&self, embedded: bool) -> Vec<acp::PromptContentBlock> {
         let c = &self.turn.context;
         let instructions = if self.turn.inline {
             "Use the turbobook MCP edit_cell tool for the selected cell at its supplied revision. Apply the requested edit. Never write the notebook file directly."
         } else {
             "Use the turbobook MCP tools for notebook actions. Specify the notebook and revision required by each tool. Never write the notebook file directly."
         };
-        let mut parts = vec![json!({"type":"text","text":instructions})];
+        let mut parts = vec![acp::PromptContentBlock::Text {
+            text: instructions.into(),
+        }];
         if let Some(path) = &c.notebook {
-            parts.push(json!({"type":"text","text":format!("Notebook context: {}",json!({"notebook":path,"cell":c.cell,"revision":c.revision}))}));
+            parts.push(acp::PromptContentBlock::Text {
+                text: format!(
+                    "Notebook context: {}",
+                    json!({"notebook": path, "cell": c.cell, "revision": c.revision})
+                ),
+            });
         }
         for a in &c.attachments {
             parts.push(if embedded {
-                json!({"type":"resource","resource":{"uri":a.uri,"mimeType":"text/plain","text":a.text}})
-            } else { json!({"type":"text","text":format!("{} ({})\n{}", a.title, a.uri, a.text)}) });
+                acp::PromptContentBlock::Resource {
+                    resource: acp::EmbeddedResource {
+                        uri: a.uri.clone(),
+                        mime_type: "text/plain".into(),
+                        text: a.text.clone(),
+                    },
+                }
+            } else {
+                acp::PromptContentBlock::Text {
+                    text: format!("{} ({})\n{}", a.title, a.uri, a.text),
+                }
+            });
         }
-        parts.push(json!({"type":"text","text":self.turn.prompt}));
+        parts.push(acp::PromptContentBlock::Text {
+            text: self.turn.prompt.clone(),
+        });
         parts
     }
 }

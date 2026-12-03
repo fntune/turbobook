@@ -267,6 +267,41 @@ impl Notebook {
     }
 
     pub(super) fn send_thread(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !fresh {
+            if self.agents.runtime_context.pending_thread_send == Some(self.generation) {
+                return;
+            }
+            let Some(ThreadId(id)) = self.agents.selected.as_ref() else {
+                return;
+            };
+            let Some(input) = self
+                .agents
+                .thread_prompt
+                .as_ref()
+                .filter(|_| self.agents.composer_thread.as_deref() == Some(id.as_str()))
+            else {
+                return;
+            };
+            if input.read(cx).value().trim().is_empty() {
+                return;
+            }
+            if self.agents.runtime_context.enabled && self.needs_runtime_vars_refresh() {
+                self.agents.runtime_context.pending_thread_send = Some(self.generation);
+                self.fetch_runtime_vars_then(
+                    Box::new(|this, window, cx| {
+                        this.agents.runtime_context.pending_thread_send = None;
+                        this.dispatch_thread_send(false, window, cx);
+                    }),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.dispatch_thread_send(fresh, window, cx);
+    }
+
+    fn dispatch_thread_send(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.agents.project.clone() else {
             return;
         };
@@ -302,7 +337,13 @@ impl Notebook {
             if text.trim().is_empty() {
                 return;
             }
-            let attachments = p.attachments.get(&id).cloned().unwrap_or_default();
+            let mut attachments = p.attachments.get(&id).cloned().unwrap_or_default();
+            if self.agents.runtime_context.enabled
+                && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
+                && !attachments.iter().any(|item| item.uri == runtime_ctx.uri)
+            {
+                attachments.push(runtime_ctx);
+            }
             (
                 text,
                 TurnContext {
@@ -383,6 +424,86 @@ impl Notebook {
                 p.turn_changed(&ThreadId(id), false, cx);
             }
         });
+    }
+
+    pub(super) fn plan_insert_code_below(
+        &self,
+        code: String,
+        language: Option<&str>,
+    ) -> (usize, CellSubmission) {
+        let kind = conversation::cell_kind_for_language(language);
+        let index = self
+            .positions
+            .get(&self.active)
+            .map(|row| (row + 1).min(self.cell_count()))
+            .unwrap_or_else(|| self.cell_count());
+        (
+            index,
+            CellSubmission::Add {
+                kind,
+                source: code,
+                index: Some(index),
+                run: None,
+            },
+        )
+    }
+
+    pub(super) fn replace_active_cell_with_code(
+        &mut self,
+        code: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if !self.active.is_empty()
+            && (self.cell(&self.active).is_some() || self.fields.contains_key(&self.active))
+        {
+            self.active.clone()
+        } else if self.fields.contains_key(EMPTY_CELL) {
+            EMPTY_CELL.to_owned()
+        } else if let Some(first) = self.rows.first() {
+            first.clone()
+        } else {
+            EMPTY_CELL.to_owned()
+        };
+        self.apply_cell_text_replacement(&target, code, window, cx);
+        if self.cell(&target).is_some() {
+            self.reveal_notebook_cell(&target, window, cx);
+        }
+    }
+
+    pub(super) fn insert_code_below_active_cell(
+        &mut self,
+        code: String,
+        language: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                if !this.connected() {
+                    this.message = Some("Reconnect before inserting a cell.".into());
+                    cx.notify();
+                    return;
+                }
+                let (_, submission) = this.plan_insert_code_below(code, language.as_deref());
+                this.submit_cell(
+                    submission,
+                    Box::new(move |this, accepted, window, cx| {
+                        this.active = accepted.id.clone();
+                        this.reveal_row(&accepted.id, cx);
+                        this.enter_now(&accepted.id, false, true, window, cx);
+                    }),
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -590,6 +711,7 @@ impl Notebook {
                     .unwrap_or_else(|| prompt("Message this agent…", window, cx)),
             );
             self.agents.composer_thread = Some(id.to_owned());
+            self.refresh_runtime_context(window, cx);
         }
         self.agents
             .thread_prompt
@@ -741,7 +863,7 @@ impl Notebook {
                     .get_mut(target)
                     .expect("conversation exists");
                 if let Some(body) =
-                    conversation.cached_markdown(index, &id, revision, text, colors.panel, cx)
+                    conversation.cached_markdown(index, &id, revision, text, colors, cx)
                 {
                     body
                 } else {
@@ -1009,22 +1131,28 @@ impl Notebook {
         let weak = cx.weak_entity();
         let colors = Colors::from(cx);
         let mut controls = row().justify_between().child(
-            Button::new("attach-context")
-                .small()
-                .ghost()
-                .label("Attach…")
-                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
-                    let cell = weak.clone();
-                    let notebook = weak.clone();
-                    menu.item(
-                        PopupMenuItem::new("Current cell").on_click(move |_, _, cx| {
-                            let _ = cell.update(cx, |n, cx| n.attach_context(false, cx));
+            row()
+                .child(
+                    Button::new("attach-context")
+                        .small()
+                        .ghost()
+                        .label("Attach…")
+                        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
+                            let cell = weak.clone();
+                            let notebook = weak.clone();
+                            menu.item(PopupMenuItem::new("Current cell").on_click(
+                                move |_, _, cx| {
+                                    let _ = cell.update(cx, |n, cx| n.attach_context(false, cx));
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Notebook").on_click(move |_, _, cx| {
+                                    let _ = notebook.update(cx, |n, cx| n.attach_context(true, cx));
+                                }),
+                            )
                         }),
-                    )
-                    .item(PopupMenuItem::new("Notebook").on_click(move |_, _, cx| {
-                        let _ = notebook.update(cx, |n, cx| n.attach_context(true, cx));
-                    }))
-                }),
+                )
+                .child(self.render_runtime_context_chip("thread-runtime-context", cx)),
         );
         if !busy {
             controls = controls.child(
@@ -1329,6 +1457,64 @@ mod tests {
                             .ends_with("From a different Python session")
                     );
                 }
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn code_block_replace_and_insert_plan_target_active_cell_and_sql_kind(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.receive(crate::notebook::tests::state(1, "x = 1"), window, cx);
+            notebook.enter_now("cell", false, false, window, cx);
+            notebook
+        });
+
+        window
+            .update(cx, |book, window, cx| {
+                book.replace_active_cell_with_code("x = 42\nprint(x)".into(), window, cx);
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).value().as_ref(),
+                    "x = 42\nprint(x)"
+                );
+
+                let (py_idx, py_sub) = book.plan_insert_code_below("y = 2".into(), Some("python"));
+                assert_eq!(py_idx, 1);
+                assert_eq!(
+                    py_sub,
+                    CellSubmission::Add {
+                        kind: CellKind::Code,
+                        source: "y = 2".into(),
+                        index: Some(1),
+                        run: None,
+                    }
+                );
+
+                let (sql_idx, sql_sub) =
+                    book.plan_insert_code_below("SELECT * FROM users".into(), Some("sql"));
+                assert_eq!(sql_idx, 1);
+                assert_eq!(
+                    sql_sub,
+                    CellSubmission::Add {
+                        kind: CellKind::Sql,
+                        source: "SELECT * FROM users".into(),
+                        index: Some(1),
+                        run: None,
+                    }
+                );
+
+                book.insert_code_below_active_cell(
+                    "SELECT 1".into(),
+                    Some("sql".into()),
+                    window,
+                    cx,
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Reconnect"))
+                );
             })
             .unwrap();
     }

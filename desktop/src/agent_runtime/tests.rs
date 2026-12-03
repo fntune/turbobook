@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 use std::{
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
@@ -634,5 +635,86 @@ fn a_bound_path_can_receive_context_before_the_first_save() -> Result<()> {
     fs::remove_file(&f.book)?;
     fs::create_dir(&f.book)?;
     assert!(f.context().validate(&f.store.project, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn unknown_auth_method_types_map_to_agent_while_filtering_env_and_terminal() -> Result<()> {
+    let f = Fixture::new("auth_types")?;
+    let rt = f.runtime();
+    let id = f.store.create("Auth Types", f.adapter.clone())?.id;
+    let turn = f.start(&rt, Some(&id), "extra-updates", false)?;
+    let (request_id, options) = match turn.events.recv_blocking()? {
+        TurnEvent::Permission {
+            request_id,
+            options,
+            ..
+        } => (request_id, options),
+        other => anyhow::bail!("expected auth permission prompt, got {other:?}"),
+    };
+    assert_eq!(
+        options,
+        vec![
+            ("custom-agent".into(), "Custom SSO".into()),
+            ("std-agent".into(), "Agent login".into()),
+            ("legacy-agent".into(), "Legacy login".into()),
+        ]
+    );
+    // Select the auth method whose wire `"type"` was an unrecognized `"oauth_pkce"`.
+    turn.answer(&request_id, Some("custom-agent"))?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let auth_packets = f.packets("authenticate")?;
+    assert_eq!(auth_packets.len(), 1);
+    assert_eq!(auth_packets[0]["params"]["methodId"], "custom-agent");
+    assert_eq!(f.store.read(&id)?.turns[0].response, "extra-updates");
+    Ok(())
+}
+
+#[test]
+fn permission_denial_sends_cancelled_outcome_and_extra_fields_are_tolerated() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let id = f.store.create("Deny permission", f.adapter.clone())?.id;
+    let turn = f.start(&rt, Some(&id), "permission", false)?;
+    let request_id = match turn.events.recv_blocking()? {
+        TurnEvent::Permission {
+            request_id,
+            title,
+            options,
+        } => {
+            assert_eq!(title, "Read fixture");
+            assert_eq!(options, vec![("one".into(), "Allow once".into())]);
+            request_id
+        }
+        other => anyhow::bail!("expected tool permission prompt, got {other:?}"),
+    };
+    turn.answer(&request_id, None)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    assert_eq!(f.store.read(&id)?.turns[0].response, "denied");
+    let wire: Vec<Value> = fs::read_to_string(f.store.project.join("wire.jsonl"))?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<_, _>>()?;
+    assert!(wire.iter().any(|packet| {
+        packet.get("id") == Some(&Value::String("approval".into()))
+            && packet["result"]["outcome"]["outcome"] == "cancelled"
+    }));
+    Ok(())
+}
+
+#[test]
+fn cancellation_during_auth_prompt_stops_before_authenticating() -> Result<()> {
+    let f = Fixture::new("auth_types")?;
+    let rt = f.runtime();
+    let id = f.store.create("Cancel Auth", f.adapter.clone())?.id;
+    let turn = f.start(&rt, Some(&id), "hello", false)?;
+    assert!(matches!(
+        turn.events.recv_blocking()?,
+        TurnEvent::Permission { .. }
+    ));
+    turn.cancel()?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Cancelled);
+    assert!(f.packets("authenticate")?.is_empty());
+    assert!(f.packets("session/prompt")?.is_empty());
     Ok(())
 }
