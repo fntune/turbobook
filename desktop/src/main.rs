@@ -239,27 +239,31 @@ fn pick_notebook(cx: &mut App) {
 }
 
 fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
-    let _ = handle.update(cx, |root, window, cx| {
-        match root.downcast::<gpui_kit::base::Root>() {
-            Ok(root) => {
-                let view = root.read(cx).view().clone();
-                if let Ok(notebook) = view.downcast::<Notebook>() {
-                    if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+    // Defer so actions triggered inside an active window's keystroke dispatch
+    // (such as Cmd+Q / Cmd+W) never hit a re-entrant window borrow failure.
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            match root.downcast::<gpui_kit::base::Root>() {
+                Ok(root) => {
+                    let view = root.read(cx).view().clone();
+                    if let Ok(notebook) = view.downcast::<Notebook>() {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    } else {
                         window.remove_window();
                     }
-                } else {
-                    window.remove_window();
                 }
+                Err(root) => match root.downcast::<Notebook>() {
+                    Ok(notebook) => {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    }
+                    Err(_) => window.remove_window(),
+                },
             }
-            Err(root) => match root.downcast::<Notebook>() {
-                Ok(notebook) => {
-                    if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
-                        window.remove_window();
-                    }
-                }
-                Err(_) => window.remove_window(),
-            },
-        }
+        });
     });
 }
 
@@ -271,25 +275,48 @@ fn close_all_windows(cx: &mut App) {
 
 fn with_active_notebook(
     cx: &mut App,
-    action: impl FnOnce(&mut Notebook, &mut gpui_kit::Window, &mut gpui_kit::Context<Notebook>),
+    action: impl FnOnce(&mut Notebook, &mut gpui_kit::Window, &mut gpui_kit::Context<Notebook>)
+    + 'static,
 ) {
-    let handle = cx.active_window().or_else(|| {
-        cx.try_global::<Documents>()
-            .and_then(|docs| docs.windows.last().map(|(handle, _)| *handle))
-    });
+    let handle = cx
+        .active_window()
+        .or_else(|| {
+            cx.try_global::<Documents>()
+                .and_then(|docs| docs.windows.last().map(|(handle, _)| *handle))
+        })
+        .or_else(|| cx.windows().last().copied());
     let Some(handle) = handle else {
         return;
     };
     let mut action = Some(action);
-    let _ = handle.update(cx, |root, window, cx| {
-        let notebook = match root.downcast::<gpui_kit::base::Root>() {
-            Ok(root) => root.read(cx).view().clone().downcast::<Notebook>().ok(),
-            Err(root) => root.downcast::<Notebook>().ok(),
-        };
-        if let Some(notebook) = notebook {
-            let f = action.take().unwrap();
-            notebook.update(cx, |book, cx| f(book, window, cx));
-        }
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            let notebook = match root.downcast::<gpui_kit::base::Root>() {
+                Ok(root) => root.read(cx).view().clone().downcast::<Notebook>().ok(),
+                Err(root) => root.downcast::<Notebook>().ok(),
+            };
+            if let Some(notebook) = notebook {
+                let f = action.take().unwrap();
+                notebook.update(cx, |book, cx| f(book, window, cx));
+            }
+        });
+    });
+}
+
+fn with_active_window(
+    cx: &mut App,
+    action: impl FnOnce(&mut gpui_kit::Window, &mut App) + 'static,
+) {
+    let Some(handle) = cx.active_window().or_else(|| cx.windows().last().copied()) else {
+        return;
+    };
+    let mut action = Some(action);
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(f) = action.take() {
+                f(window, cx);
+            }
+        });
     });
 }
 
@@ -314,18 +341,15 @@ fn show_about(cx: &mut App) {
         "Version {}\nNative Python notebook for terminal, Mac, and coding agents.",
         env!("CARGO_PKG_VERSION")
     );
-    let handle = cx.active_window().or_else(|| cx.windows().first().copied());
-    if let Some(handle) = handle {
-        let _ = handle.update(cx, |_, window, cx| {
-            drop(window.prompt(
-                gpui_kit::PromptLevel::Info,
-                "Turbobook",
-                Some(&detail),
-                &["OK"],
-                cx,
-            ));
-        });
-    }
+    with_active_window(cx, move |window, cx| {
+        drop(window.prompt(
+            gpui_kit::PromptLevel::Info,
+            "Turbobook",
+            Some(&detail),
+            &["OK"],
+            cx,
+        ));
+    });
 }
 
 fn request_quit(cx: &mut App) {
@@ -363,33 +387,27 @@ fn menu(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &About, cx| show_about(cx));
-    cx.on_action(|_: &OpenSettings, cx| appearance::open_settings(cx));
-    cx.on_action(|_: &NewNotebook, cx| open(None, cx));
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(appearance::open_settings));
+    cx.on_action(|_: &NewNotebook, cx| cx.defer(|cx| open(None, cx)));
     cx.on_action(|_: &OpenNotebook, cx| pick_notebook(cx));
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &MinimizeWindow, cx| {
-        if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, _| window.minimize_window());
-        }
+        with_active_window(cx, |window, _| window.minimize_window());
     });
     cx.on_action(|_: &ZoomWindow, cx| {
-        if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, _| window.zoom_window());
-        }
+        with_active_window(cx, |window, _| window.zoom_window());
     });
     cx.on_action(|_: &ToggleFullScreen, cx| {
-        if let Some(handle) = cx.active_window() {
-            let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
-        }
+        with_active_window(cx, |window, _| window.toggle_fullscreen());
     });
     cx.on_action(|_: &ZoomIn, cx| adjust_font_size(Some(1), cx));
     cx.on_action(|_: &ZoomOut, cx| adjust_font_size(Some(-1), cx));
     cx.on_action(|_: &ResetZoom, cx| adjust_font_size(None, cx));
     cx.on_action(|action: &OpenUrl, cx| cx.open_url(action.0));
     cx.on_action(|_: &CloseNotebook, cx| {
-        if let Some(handle) = cx.active_window() {
+        if let Some(handle) = cx.active_window().or_else(|| cx.windows().last().copied()) {
             close_window_handle(handle, cx);
         }
     });
@@ -785,11 +803,13 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
         let prefs_path = dir.path().join("settings.json");
         cx.update(|cx| {
             gpui_kit::init(cx);
             preferences::load(prefs_path, cx).unwrap();
             appearance::init(cx);
+            menu(cx);
             appearance::open_window(WindowOptions::default(), cx, |_, cx| {
                 cx.new(|cx| Notebook::unconnected(None, cx))
             })
@@ -799,6 +819,75 @@ mod tests {
             // Neither window has a focused child element; Quit/Cmd+Q must still close both.
             close_all_windows(cx);
         });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_q_and_cmd_b_work_from_window_keyboard_dispatch(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Notebook::unconnected(None, cx))
+            })
+            .unwrap()
+        });
+        // Toggle left navigator with Cmd+B even when no child inside Notebook was clicked.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-b", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert!(book.read(cx).project_picker_open());
+        })
+        .unwrap();
+
+        // Cmd+, opens Settings; pressing Cmd+, again inside Settings reuses it instead of duplicating.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-,", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let settings_handle = cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 2);
+            cx.windows()
+                .into_iter()
+                .find(|window| *window != handle)
+                .unwrap()
+        });
+        cx.update_window(settings_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-,", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+
+        // Cmd+W closes Settings without closing the notebook window.
+        cx.update_window(settings_handle, |_, window, cx| {
+            window.press("cmd-w", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        // Cmd+Q closes the window and triggers quit cleanly.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-q", cx);
+        })
+        .unwrap();
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows().is_empty()));
     }
