@@ -200,6 +200,7 @@ fn native_background(cx: &App) -> WindowBackgroundAppearance {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Colors {
+    pub dark: bool,
     pub surface: Hsla,
     pub frame: Hsla,
     pub overlay: Hsla,
@@ -218,11 +219,44 @@ impl Colors {
         Self::material(Material::current(cx), cx)
     }
 
+    /// Translucent foreground ink, matching MonoCode's `content(alpha)` system.
+    pub fn ink(self, alpha: f32) -> Hsla {
+        self.foreground.opacity(alpha)
+    }
+
+    /// Structural outer/panel hairline separator (MonoCode `--color-stroke`).
+    pub fn stroke(self) -> Hsla {
+        self.ink(if self.dark { 0.08 } else { 0.09 })
+    }
+
+    /// Quiet inner divider between code and output or grouped rows.
+    pub fn hairline(self) -> Hsla {
+        self.ink(if self.dark { 0.05 } else { 0.06 })
+    }
+
+    /// Elevated card surface for code cells and settings groups.
+    pub fn card_fill(self, active: bool) -> Hsla {
+        if self.dark {
+            self.ink(if active { 0.05 } else { 0.025 })
+        } else {
+            let lift = if active { 0.14 } else { 0.06 };
+            Hsla::from(rgb(0xffffff)).opacity((self.surface.a + lift).clamp(0.18, 1.))
+        }
+    }
+
+    /// Translucent plate fill for titlebar pills, segmented tracks, and active rows.
+    pub fn plate_fill(self, active: bool) -> Hsla {
+        self.ink(if active { 0.10 } else { 0.05 })
+    }
+
     fn material(material: Material, cx: &App) -> Self {
         let dark = cx.theme().is_dark();
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        let paper = color(0xf7f7f7, 0x1c1c1e);
-        let chrome = color(0xf0f0ef, 0x141416);
+        // MonoCode-aligned obsidian dark (#0e0e10 shell / #151517 canvas)
+        // and crisp paper light (#f2f2f4 shell / #fafafb canvas).
+        let paper = color(0xfafafb, 0x151517);
+        let chrome = color(0xf2f2f4, 0x0e0e10);
+        let foreground = color(0x1f1f22, 0xebebeb);
         let reduce = reduced(cx);
         let workspace = material == Material::Workspace && !reduce;
         let tint = if workspace {
@@ -235,23 +269,24 @@ impl Colors {
             f32::from(WorkspaceOpacity::for_mode(dark).percent()) / 100.
         };
         Self {
+            dark,
             surface: paper.opacity(if workspace { tint } else { 1. }),
             frame: chrome.opacity(if reduce { 1. } else { tint }),
             // Floating panes and dialogs cover other text in the same window.
-            overlay: color(0xf5f5f4, 0x26272a).opacity(if workspace { 0.96 } else { 1. }),
-            foreground: color(0x222225, 0xebebea),
-            muted: color(0x5c5c61, 0xa8a8b0),
+            overlay: color(0xffffff, 0x1c1c1f).opacity(if workspace { 0.96 } else { 1. }),
+            foreground,
+            muted: color(0x6e6e73, 0x969696),
             panel: if workspace {
                 let boost = (1.0 - tint).clamp(0.0, 1.0) * 0.14;
-                color(0xf2f2f2, 0x262629).opacity((if dark { 0.16 } else { 0.14 }) + boost)
+                foreground.opacity((if dark { 0.07 } else { 0.06 }) + boost)
             } else {
-                color(0xebebea, 0x2c2c2f)
+                color(0xf1f1f3, 0x1e1e21)
             },
-            border: color(0xd2d2d1, 0x45454a),
-            accent: color(0x305eb4, 0x9dbffc),
-            success: color(0x1f7a3f, 0x6ee7a0),
-            warning: color(0x974109, 0xf5ad7e),
-            danger: color(0x9b2828, 0xffa3a3),
+            border: foreground.opacity(if dark { 0.10 } else { 0.11 }),
+            accent: color(0x2563eb, 0x4da3f5),
+            success: color(0x15803d, 0x6ee7b7),
+            warning: color(0xb45309, 0xffb900),
+            danger: color(0xdc2626, 0xf87171),
         }
     }
 }
@@ -300,17 +335,19 @@ fn apply_theme(cx: &mut App) {
         theme.background = colors.overlay;
         theme.foreground = colors.foreground;
         theme.muted_foreground = colors.muted;
+        theme.accent = colors.accent;
+        theme.ring = colors.accent.opacity(0.55);
         theme.mono_font_size = font_size;
         theme.table = nested;
-        theme.table_even = colors.panel;
-        theme.table_head = colors.panel;
-        theme.table_foot = colors.panel;
-        theme.table_hover = colors.panel;
+        theme.table_even = colors.ink(if colors.dark { 0.025 } else { 0.022 });
+        theme.table_head = colors.ink(if colors.dark { 0.05 } else { 0.04 });
+        theme.table_foot = colors.ink(if colors.dark { 0.04 } else { 0.03 });
+        theme.table_hover = colors.ink(0.06);
         let editor = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
         editor.editor_background = Some(nested);
         // Wrapped source cannot scroll beneath the line numbers.
         editor.editor_gutter_background = Some(nested);
-        editor.editor_active_line = Some(colors.panel);
+        editor.editor_active_line = Some(colors.ink(if colors.dark { 0.045 } else { 0.032 }));
     });
 }
 
@@ -659,23 +696,28 @@ impl Settings {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let colors = Colors::material(material, cx);
+        let preview = Colors::material(material, cx);
+        let current = Colors::from(cx);
         let miniature = div()
             .flex()
             .flex_col()
-            .h(px(50.))
+            .h(px(46.))
             .w_full()
             .border_1()
-            .rounded(px(5.))
-            .border_color(colors.border)
+            .rounded(px(7.))
+            .border_color(if selected {
+                current.accent.opacity(0.65)
+            } else {
+                current.stroke()
+            })
             .overflow_hidden()
             .child(
                 div()
-                    .h(px(12.))
+                    .h(px(11.))
                     .w_full()
-                    .bg(colors.frame)
+                    .bg(preview.frame)
                     .border_b_1()
-                    .border_color(colors.border),
+                    .border_color(preview.stroke()),
             )
             .child(
                 div()
@@ -684,18 +726,31 @@ impl Settings {
                     .child(
                         div()
                             .flex_1()
-                            .bg(colors.surface)
+                            .bg(preview.surface)
                             .px_2()
                             .py_1()
-                            .child(div().w(px(46.)).h(px(3.)).bg(colors.muted))
-                            .child(div().mt_1().w(px(32.)).h(px(3.)).bg(colors.muted)),
+                            .child(
+                                div()
+                                    .w(px(44.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(preview.ink(0.35)),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .w(px(30.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(preview.ink(0.2)),
+                            ),
                     )
                     .child(
                         div()
-                            .w(px(35.))
-                            .bg(colors.frame)
+                            .w(px(34.))
+                            .bg(preview.frame)
                             .border_l_1()
-                            .border_color(colors.border),
+                            .border_color(preview.stroke()),
                     ),
             );
         div()
@@ -744,18 +799,35 @@ impl Settings {
         OpacityPreview::set(None, cx);
     }
 
-    fn opacity_control(&self, cx: &mut Context<Self>) -> Div {
+    fn opacity_control(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let disabled = reduced(cx);
         let ring = cx.theme().ring;
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .mt_2()
-            .child(format!(
-                "Background opacity · {}%",
-                self.opacity.read(cx).value().end()
-            ))
+            .pt_2()
+            .border_t_1()
+            .border_color(colors.hairline())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(colors.foreground)
+                            .child("Background opacity"),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(colors.muted)
+                            .child(format!("{}%", self.opacity.read(cx).value().end())),
+                    ),
+            )
             .child(
                 div()
                     // Disabling during a press must discard the track's pending drag.
@@ -818,7 +890,7 @@ impl Settings {
             )
     }
 
-    fn theme_control(&self, cx: &mut Context<Self>) -> Div {
+    fn theme_control(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let current = ThemePreference::current(cx);
         let themes = [
             (ThemePreference::System, "System"),
@@ -827,14 +899,43 @@ impl Settings {
         ];
         div()
             .flex()
-            .flex_col()
-            .gap_1()
-            .mt_2()
-            .child("Theme")
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
             .child(
-                themes
-                    .into_iter()
-                    .fold(div().flex().gap_2(), |bar, (theme, title)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(colors.foreground)
+                            .child("Theme"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child("System follows macOS appearance."),
+                    ),
+            )
+            .child(
+                themes.into_iter().fold(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(8.))
+                        .bg(colors.ink(0.05)),
+                    |bar, (theme, title)| {
                         bar.child(
                             Button::new(title)
                                 .small()
@@ -845,7 +946,8 @@ impl Settings {
                                     this.set_theme(theme, cx);
                                 })),
                         )
-                    }),
+                    },
+                ),
             )
     }
 
@@ -859,64 +961,129 @@ impl Settings {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .child("Cell editing")
-            .child(modes.into_iter().fold(div().flex().gap_2(), |bar, (mode, title)| {
-                bar.child(Button::new(title).small().label(title)
-                    .selected(mode == current)
-                    .toggled(mode == current)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_editing_mode(mode, cx))))
-            }))
-            .child(div().text_sm().text_color(colors.muted).child(
-                "Vim uses Normal and Insert modes. Standard uses regular Mac editing keys. Use Shift–Return or Command–Return to run the selected cell in either mode.",
-            ))
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .mt_3()
-                    .child(format!("Code font size · {} px", font_size.points()))
+                    .px_3()
+                    .py_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .justify_between()
+                            .gap_3()
                             .child(
-                                Button::new("font-size-decrease")
-                                    .small()
-                                    .label("−")
-                                    .accessibility_label("Decrease font size")
-                                    .disabled(font_size.points() <= MIN_FONT_SIZE)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_font_size(font_size.stepped(-1), cx);
-                                    })),
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child("Cell editing"),
                             )
-                            .child(
-                                Button::new("font-size-increase")
-                                    .small()
-                                    .label("+")
-                                    .accessibility_label("Increase font size")
-                                    .disabled(font_size.points() >= MAX_FONT_SIZE)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_font_size(font_size.stepped(1), cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("font-size-reset")
-                                    .small()
-                                    .label("Default")
-                                    .disabled(font_size.points() == DEFAULT_FONT_SIZE)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.set_font_size(FontSize::default(), cx);
-                                    })),
-                            ),
+                            .child(modes.into_iter().fold(
+                                div().flex().gap_1().p_1().rounded(px(8.)).bg(colors.ink(0.05)),
+                                |bar, (mode, title)| {
+                                    bar.child(
+                                        Button::new(title)
+                                            .small()
+                                            .label(title)
+                                            .selected(mode == current)
+                                            .toggled(mode == current)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_editing_mode(mode, cx)
+                                            })),
+                                    )
+                                },
+                            )),
                     )
+                    .child(div().text_xs().text_color(colors.muted).child(
+                        "Vim uses Normal and Insert modes. Standard uses regular Mac editing keys. Use Shift–Return or Command–Return to run the selected cell in either mode.",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_3()
+                    .py_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
                     .child(
                         div()
-                            .text_sm()
-                            .text_color(colors.muted)
-                            .child("Adjusts the monospace font size used in code cells."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(colors.foreground)
+                                            .child("Code font size"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .child("Monospace size used in code cells."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .child(format!("{} px", font_size.points())),
+                                    )
+                                    .child(
+                                        Button::new("font-size-decrease")
+                                            .small()
+                                            .label("−")
+                                            .accessibility_label("Decrease font size")
+                                            .disabled(font_size.points() <= MIN_FONT_SIZE)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_font_size(font_size.stepped(-1), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("font-size-increase")
+                                            .small()
+                                            .label("+")
+                                            .accessibility_label("Increase font size")
+                                            .disabled(font_size.points() >= MAX_FONT_SIZE)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_font_size(font_size.stepped(1), cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("font-size-reset")
+                                            .small()
+                                            .label("Default")
+                                            .disabled(font_size.points() == DEFAULT_FONT_SIZE)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_font_size(FontSize::default(), cx);
+                                            })),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -950,22 +1117,37 @@ impl Render for Settings {
             .text_color(colors.foreground)
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &CloseNotebook, window, _| window.remove_window()))
-            .child(TitleBar::new().bg(colors.frame).child("Settings"))
+            .child(
+                TitleBar::new()
+                    .h(px(40.))
+                    .bg(colors.frame)
+                    .border_color(colors.stroke())
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child("Settings"),
+                    ),
+            )
             .child(
                 div()
                     .id("settings-content")
                     .tab_group()
                     .size_full()
                     .overflow_y_scroll()
-                    .p_5()
+                    .px_5()
+                    .py_4()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .bg(colors.surface)
                     .child(
                         div()
                             .flex()
-                            .gap_2()
+                            .gap_1()
+                            .p_1()
+                            .rounded(px(8.))
+                            .bg(colors.ink(0.05))
                             .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
                             .child(self.tab(SettingsPage::Editor, "Editor", cx))
                             .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx)),
@@ -975,39 +1157,61 @@ impl Render for Settings {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .mt_2()
-                            .child("Window translucency")
                             .child(
                                 div()
                                     .flex()
-                                    .gap_3()
-                                    .child(self.choice(
-                                        Material::Frame,
-                                        "Sidebar & toolbar only",
-                                        material == Material::Frame,
-                                        cx,
-                                    ))
-                                    .child(self.choice(
-                                        Material::Workspace,
-                                        "Entire window",
-                                        material == Material::Workspace,
-                                        cx,
-                                    )),
+                                    .flex_col()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(colors.stroke())
+                                    .bg(colors.card_fill(false))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(colors.foreground)
+                                            .child("Window translucency"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_3()
+                                            .child(self.choice(
+                                                Material::Frame,
+                                                "Sidebar & toolbar only",
+                                                material == Material::Frame,
+                                                cx,
+                                            ))
+                                            .child(self.choice(
+                                                Material::Workspace,
+                                                "Entire window",
+                                                material == Material::Workspace,
+                                                cx,
+                                            )),
+                                    )
+                                    .children(
+                                        (material == Material::Workspace)
+                                            .then(|| self.opacity_control(colors, cx)),
+                                    )
+                                    .children(reduced(cx).then(|| {
+                                        div()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .child("Reduce Transparency is on in macOS.")
+                                    })),
                             )
-                            .children(
-                                (material == Material::Workspace).then(|| self.opacity_control(cx)),
-                            )
-                            .children(reduced(cx).then(|| {
-                                div()
-                                    .text_sm()
-                                    .text_color(colors.muted)
-                                    .child("Reduce Transparency is on in macOS.")
-                            }))
-                            .child(self.theme_control(cx)),
-                        SettingsPage::Editor => self.editing(colors, cx).mt_2(),
-                        SettingsPage::LocalAgent => self.local_agent(colors, cx).mt_2(),
+                            .child(self.theme_control(colors, cx)),
+                        SettingsPage::Editor => self.editing(colors, cx),
+                        SettingsPage::LocalAgent => self.local_agent(colors, cx),
                     })
-                    .children(self.notice.clone().map(|text| div().text_sm().child(text))),
+                    .children(
+                        self.notice
+                            .clone()
+                            .map(|text| div().text_xs().text_color(colors.muted).child(text)),
+                    ),
             )
     }
 }

@@ -41,14 +41,15 @@ use crate::{
     transcript::{Pane, Transcript},
 };
 
-const CONTENT_WIDTH: f32 = 900.;
+const CONTENT_WIDTH: f32 = 840.;
 const MAX_OUTPUT_HEIGHT: f32 = 300.;
 const COLUMN_WIDTH: f32 = 156.;
 const TABLE_HEADER_HEIGHT: f32 = 42.;
-const GUTTER_WIDTH: f32 = 46.;
+const TITLE_BAR_HEIGHT: f32 = 40.;
+const PANE_HEADER_HEIGHT: f32 = 36.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
-const RADIUS: f32 = 8.;
+const RADIUS: f32 = 10.;
 
 fn label(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_sm().text_color(color).child(text.into())
@@ -233,8 +234,23 @@ impl RenderOnce for TableOutput {
         let state = window.use_state(cx, |window, cx| preview_state(self.preview, window, cx));
         column()
             .min_w_0()
-            .child(label(caption.clone(), self.colors.muted))
-            .child(preview_table(&state, caption, rows))
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(self.colors.muted)
+                    .child(caption.clone()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(self.colors.stroke())
+                    .overflow_hidden()
+                    .child(preview_table(&state, caption, rows)),
+            )
     }
 }
 
@@ -331,12 +347,13 @@ fn stderr_section(content: AnyElement, colors: Colors) -> AnyElement {
     column()
         .gap_1()
         .pl_3()
-        .pr_2()
-        .py_1()
+        .pr_3()
+        .py_2()
+        .border_1()
+        .border_color(colors.danger.opacity(0.22))
         .border_l_2()
-        .border_color(colors.danger)
         .bg(colors.danger.opacity(0.06))
-        .rounded_r(px(6.))
+        .rounded(px(8.))
         .child(
             div()
                 .text_xs()
@@ -412,10 +429,11 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
                 .gap_1()
                 .px_3()
                 .py_2()
+                .border_1()
+                .border_color(colors.danger.opacity(0.24))
                 .border_l_2()
-                .border_color(colors.danger)
                 .bg(colors.danger.opacity(0.08))
-                .rounded_r(px(6.))
+                .rounded(px(8.))
                 .child(
                     div()
                         .id("error-summary")
@@ -447,18 +465,27 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
             let ratio = plot.width as f32 / plot.height as f32;
             let width = (MAX_OUTPUT_HEIGHT * ratio).min(plot.width as f32);
             div()
-                .id("plot-output")
-                .role(gpui_kit::Role::Image)
-                .aria_label("Python plot")
-                .w(px(width))
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(gpui_kit::rgb(0xffffff))
                 .max_w_full()
-                .aspect_ratio(ratio)
-                .max_h(px(MAX_OUTPUT_HEIGHT))
-                .overflow_hidden()
                 .child(
-                    img(plot.image.clone())
-                        .size_full()
-                        .object_fit(ObjectFit::Contain),
+                    div()
+                        .id("plot-output")
+                        .role(gpui_kit::Role::Image)
+                        .aria_label("Python plot")
+                        .w(px(width))
+                        .max_w_full()
+                        .aspect_ratio(ratio)
+                        .max_h(px(MAX_OUTPUT_HEIGHT))
+                        .overflow_hidden()
+                        .child(
+                            img(plot.image.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Contain),
+                        ),
                 )
                 .into_any_element()
         }
@@ -1005,7 +1032,7 @@ impl Notebook {
                     .focus(|item| item.opacity(1.))
             })
         };
-        let mut tools = column().items_center().gap_0();
+        let mut tools = row().gap(px(2.));
         let hint: SharedString = if active && self.pending_delete {
             "Press d again to delete cell".into()
         } else if field.conflict.is_some() || deleted {
@@ -1282,6 +1309,9 @@ impl Notebook {
                 )
                 .into_any_element()
         };
+        let has_body = deleted
+            || field.conflict.is_some()
+            || (active && self.editing_mode == EditingMode::Vim && field.editor.prompt().is_some());
         let mut body = column().min_w_0();
         if active
             && self.editing_mode == EditingMode::Vim
@@ -1447,11 +1477,13 @@ impl Notebook {
             })
             .flatten();
         let mut activity = column();
+        let mut has_activity = false;
         for run in indexed
             .into_iter()
             .flat_map(|index| &index.waiting)
             .filter_map(|id| self.runs.get(id))
         {
+            has_activity = true;
             let run_id = SharedString::from(run.run.id.clone());
             activity = activity.child(
                 div()
@@ -1466,6 +1498,7 @@ impl Notebook {
                 .filter(|view| view.run.cell.as_deref() == Some(&id))
         {
             if pause.reason == PauseReason::SourceChanged {
+                has_activity = true;
                 activity = activity.child(source_change(
                     Some(&run.run),
                     pause,
@@ -1474,6 +1507,7 @@ impl Notebook {
                     cx,
                 ));
             } else if pause.reason == PauseReason::RunFailed {
+                has_activity = true;
                 activity = activity.child(
                     row()
                         .child(label("Paused after error", colors.warning))
@@ -1509,11 +1543,9 @@ impl Notebook {
             format!("{position:02}")
         };
         let gutter_target = id.clone();
-        let mut gutter = column()
-            .items_center()
-            .w(px(GUTTER_WIDTH))
-            .flex_shrink_0()
-            .pt_1()
+        let mut header_left = row()
+            .gap(px(6.))
+            .min_w_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -1522,23 +1554,36 @@ impl Notebook {
             )
             .child(
                 div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .when(active || interrupt.is_some(), |badge| {
+                        badge.bg(if interrupt.is_some() {
+                            colors.accent.opacity(0.14)
+                        } else {
+                            colors.ink(0.07)
+                        })
+                    })
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
+                    .text_size(px(11.))
                     .text_color(if interrupt.is_some() {
                         colors.accent
+                    } else if active {
+                        colors.foreground
                     } else {
                         colors.muted
                     })
                     .child(gutter_label),
             );
         if is_markdown {
-            gutter = gutter.child(
+            header_left = header_left.child(
                 div()
-                    .px_1()
+                    .px(px(5.))
+                    .py(px(1.))
                     .rounded(px(4.))
-                    .bg(colors.panel)
+                    .bg(colors.ink(0.06))
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_xs()
+                    .text_size(px(10.))
                     .text_color(colors.muted)
                     .child("MD"),
             );
@@ -1549,7 +1594,7 @@ impl Notebook {
             } else {
                 (IconName::Play, "Run cell (⇧↩ or ⌘↩)")
             };
-            gutter = gutter.child(icon_button("run", icon, title).on_click(cx.listener(
+            header_left = header_left.child(icon_button("run", icon, title).on_click(cx.listener(
                 move |this, _, window, cx| {
                     if let Some(id) = &interrupt {
                         this.command(Request::Interrupt { id: id.clone() }, window, cx);
@@ -1559,37 +1604,112 @@ impl Notebook {
                 },
             )));
         }
-        let row_content = row()
-            .items_start()
-            .gap(px(TIGHT_SPACE))
-            .py_2()
-            .pr_3()
-            .rounded(px(RADIUS))
-            .border_l_2()
-            .border_color(if active {
-                colors.accent
-            } else {
-                gpui_kit::transparent_black()
-            })
-            .when(active, |row| row.bg(colors.panel.opacity(0.45)))
-            .child(gutter)
-            .child(
-                column()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(row().items_start().child(code).child(tools))
-                    .when(!hint.is_empty(), |b| {
-                        b.child(div().text_xs().text_color(colors.muted).child(hint))
-                    })
-                    .child(body)
-                    .children(run_summary)
-                    .children(result_status.map(|status| label(status, colors.muted)))
-                    .children(output)
-                    .child(activity)
-                    .children(self.render_inline(&id, window, cx))
-                    .children(self.render_edits(&id, window, cx)),
+        if let Some(status) = result_status {
+            header_left = header_left.child(
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.))
+                    .text_color(colors.muted)
+                    .truncate()
+                    .child(status),
             );
+        }
+        if !hint.is_empty() {
+            header_left = header_left.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(if active && self.pending_delete {
+                        colors.warning.opacity(0.14)
+                    } else {
+                        colors.ink(0.05)
+                    })
+                    .text_size(px(11.))
+                    .text_color(if active && self.pending_delete {
+                        colors.warning
+                    } else {
+                        colors.muted
+                    })
+                    .child(hint),
+            );
+        }
+        let plain_markdown_preview = is_markdown && !markdown_editing && !active && !focused;
+        let (header, preview_tools) = if plain_markdown_preview {
+            (None, Some(tools))
+        } else {
+            (
+                Some(
+                    row()
+                        .h(px(30.))
+                        .px_3()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(colors.hairline())
+                        .child(header_left)
+                        .child(tools),
+                ),
+                None,
+            )
+        };
+        let has_output_well = run_summary.is_some() || output.is_some() || has_activity;
+        let inline_ask = self.render_inline(&id, window, cx);
+        let edits = self.render_edits(&id, window, cx);
+        let card = column()
+            .gap_0()
+            .min_w_0()
+            .rounded(px(RADIUS))
+            .border_1()
+            .when(plain_markdown_preview, |card| {
+                card.border_color(gpui_kit::transparent_black())
+                    .hover(|s| s.border_color(colors.stroke()))
+            })
+            .when(!plain_markdown_preview, |card| {
+                card.bg(colors.card_fill(active))
+                    .border_color(if active {
+                        colors.accent.opacity(0.45)
+                    } else {
+                        colors.stroke()
+                    })
+                    .hover(|s| {
+                        s.border_color(if active {
+                            colors.accent.opacity(0.6)
+                        } else {
+                            colors.ink(0.16)
+                        })
+                    })
+                    .when(active && !colors.dark, |card| card.shadow_xs())
+            })
+            .children(header)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .px_2()
+                    .py_1()
+                    .child(code)
+                    .children(preview_tools.map(|t| div().pt_1().child(t))),
+            )
+            .when(has_body, |card| card.child(div().px_3().pb_2().child(body)))
+            .when(has_output_well, |card| {
+                card.child(
+                    column()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .px_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(colors.hairline())
+                        .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                        .rounded_b(px(RADIUS))
+                        .children(run_summary)
+                        .children(output)
+                        .when(has_activity, |well| well.child(activity)),
+                )
+            })
+            .when(inline_ask.is_some() || edits.is_some(), |card| {
+                card.child(column().px_3().pb_2().children(inline_ask).children(edits))
+            });
         div()
             .id((ElementId::from("cell"), SharedString::from(id.clone())))
             .group(group)
@@ -1597,12 +1717,9 @@ impl Notebook {
             .w_full()
             .max_w(px(CONTENT_WIDTH))
             .mx_auto()
-            .px(px(SPACE))
-            .py_1()
-            .when(index != 0, |cell| {
-                cell.border_t_1().border_color(colors.border.opacity(0.55))
-            })
-            .child(row_content)
+            .px_4()
+            .py(px(5.))
+            .child(card)
             .into_any_element()
     }
 
@@ -1717,44 +1834,55 @@ impl Notebook {
             || format!("{title} · {status}"),
             |actor| format!("{title} · {actor} · {status}"),
         );
-        Button::new((
-            ElementId::from("activity-run"),
-            SharedString::from(id.clone()),
-        ))
-        .ghost()
-        .w_full()
-        .h(px(47.))
-        .rounded_none()
-        .justify_start()
-        .accessibility_label(text)
-        .toggled(selected)
-        .when(selected, |button| button.bg(colors.panel))
-        .child(
-            div()
+        div()
+            .px_2()
+            .py(px(1.))
+            .child(
+                Button::new((
+                    ElementId::from("activity-run"),
+                    SharedString::from(id.clone()),
+                ))
+                .ghost()
                 .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
+                .h(px(44.))
+                .rounded(px(6.))
+                .justify_start()
+                .accessibility_label(text)
+                .toggled(selected)
+                .when(selected, |button| button.bg(colors.plate_fill(true)))
                 .child(
-                    row()
-                        .justify_between()
-                        .child(label(title, colors.foreground))
-                        .child(div().text_xs().text_color(colors.muted).child(status)),
-                )
-                .children(actor.map(|actor| {
                     div()
-                        .text_xs()
-                        .text_color(colors.muted)
-                        .truncate()
-                        .child(actor)
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.foreground)
+                                        .child(title),
+                                )
+                                .child(div().text_xs().text_color(colors.muted).child(status)),
+                        )
+                        .children(actor.map(|actor| {
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .truncate()
+                                .child(actor)
+                        })),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shell.selected_run =
+                        (this.shell.selected_run.as_ref() != Some(&id)).then(|| id.clone());
+                    cx.notify();
                 })),
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.shell.selected_run =
-                (this.shell.selected_run.as_ref() != Some(&id)).then(|| id.clone());
-            cx.notify();
-        }))
-        .into_any_element()
+            )
+            .into_any_element()
     }
 
     pub(crate) fn run_detail(
@@ -1901,6 +2029,12 @@ impl Notebook {
             .accessibility_id("kernel-pill")
             .small()
             .ghost()
+            .h(px(24.))
+            .px_2()
+            .rounded_md()
+            .bg(colors.plate_fill(false))
+            .border_1()
+            .border_color(colors.stroke())
             .dropdown_caret(true)
             .accessibility_label(format!("Kernel status: {text}"))
             .tooltip("Kernel & interpreter actions")
@@ -1910,9 +2044,10 @@ impl Notebook {
                     .child(div().size(px(7.)).rounded_full().bg(dot_color))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(colors.foreground)
-                            .max_w(px(160.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.ink(0.9))
+                            .max_w(px(164.))
                             .truncate()
                             .child(text),
                     ),
@@ -2115,7 +2250,7 @@ impl Render for Notebook {
                 |name| name.to_string_lossy().into_owned(),
             );
         let dirty = self.state.as_ref().is_some_and(|state| state.dirty()) || self.has_draft();
-        let mut controls = row().gap_1();
+        let mut controls = row().gap(px(6.));
         if connected {
             controls = controls.child(
                 icon_button("add", IconName::Plus, "Add Cell")
@@ -2127,6 +2262,7 @@ impl Render for Notebook {
             controls = controls.child(attention);
         }
         controls = controls
+            .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(colors.stroke()))
             .child(
                 icon_button(
                     "project-picker-toggle",
@@ -2158,23 +2294,37 @@ impl Render for Notebook {
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
             );
         let bar = TitleBar::new()
-            .h(px(38.))
+            .h(px(TITLE_BAR_HEIGHT))
             .bg(colors.frame)
-            .border_color(colors.border)
-            .pr_2()
+            .border_color(colors.stroke())
+            .pr_3()
             .child(
                 row()
                     .min_w_0()
-                    .gap_1()
+                    .gap(px(8.))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
                             .truncate()
                             .child(title),
                     )
                     .when(dirty, |title| {
-                        title.child(div().text_xs().text_color(colors.muted).child("Edited"))
+                        title.child(
+                            row()
+                                .gap(px(5.))
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(colors.ink(0.06))
+                                .child(div().size(px(5.)).rounded_full().bg(colors.accent))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .child("Edited"),
+                                ),
+                        )
                     }),
             )
             .child(controls);
@@ -2194,7 +2344,13 @@ impl Render for Notebook {
                 (PaneTab::Threads, "Threads"),
             ];
             let header = tabs.into_iter().fold(
-                row().gap_1().h(px(40.)).px_2().flex_shrink_0(),
+                row()
+                    .gap_1()
+                    .h(px(PANE_HEADER_HEIGHT))
+                    .px_2()
+                    .border_b_1()
+                    .border_color(colors.stroke())
+                    .flex_shrink_0(),
                 |bar, (tab, name)| {
                     bar.child(
                         Button::new(name)
@@ -2240,7 +2396,7 @@ impl Render for Notebook {
                 .h_full()
                 .w(Shell::pane_width(window))
                 .border_l_1()
-                .border_color(colors.border)
+                .border_color(colors.stroke())
                 .bg(colors.frame)
                 .when(!Shell::pane_pinned(window), |pane| {
                     pane.absolute()
@@ -2354,7 +2510,7 @@ impl Render for Notebook {
                 column()
                     .gap_0()
                     .border_t_1()
-                    .border_color(colors.border)
+                    .border_color(colors.stroke())
                     .bg(colors.frame)
                     .when(disconnected, |footer| {
                         footer.child(

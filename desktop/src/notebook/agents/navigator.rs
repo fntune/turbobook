@@ -479,7 +479,7 @@ impl Notebook {
             .w(px(WIDTH))
             .h_full()
             .border_r_1()
-            .border_color(colors.border)
+            .border_color(colors.stroke())
             .bg(colors.frame)
             .when(!pinned, |pane| {
                 pane.absolute()
@@ -497,17 +497,20 @@ impl Notebook {
             );
         let mut header = row()
             .flex_nowrap()
-            .h(px(40.))
+            .h(px(36.))
             .flex_shrink_0()
-            .px_2()
+            .px_3()
+            .border_b_1()
+            .border_color(colors.stroke())
             .justify_between()
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .truncate()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(colors.ink(0.88))
                     .child(project_name),
             );
         if let Some(project) = project {
@@ -626,11 +629,11 @@ impl Notebook {
             .children(search.map(|input| {
                 div()
                     .border_t_1()
-                    .border_color(colors.border)
+                    .border_color(colors.stroke())
                     .p_2()
                     .child(
                         Input::new(&input)
-                            .bg(colors.panel)
+                            .bg(colors.ink(0.04))
                             .aria_label("Search threads"),
                     )
                     .capture_key_down(cx.listener(|notebook, event: &KeyDownEvent, window, cx| {
