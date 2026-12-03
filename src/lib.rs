@@ -1,9 +1,11 @@
 pub mod client;
+pub mod connections;
 pub mod editor;
 pub mod feedback;
 mod history;
 pub mod ipynb;
 mod journal;
+pub mod lsp;
 pub mod mcp;
 pub mod protocol;
 mod session;
