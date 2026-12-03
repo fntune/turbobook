@@ -472,7 +472,7 @@ impl Notebook {
                     self.enter_with_focus(&id, false, false, false, window, cx);
                     self.focus.focus(window, cx);
                 }
-                Some((id, CellKind::Code)) => {
+                Some((id, CellKind::Code | CellKind::Sql)) => {
                     self.enter_now(&id, false, false, window, cx);
                 }
                 None => {
@@ -2930,6 +2930,7 @@ impl Notebook {
             revision,
             path,
             overwrite,
+            strip_outputs: false,
         }
     }
 
@@ -3224,6 +3225,7 @@ fn cell_language(kind: CellKind) -> &'static str {
     match kind {
         CellKind::Code => "python",
         CellKind::Markdown => "plaintext",
+        CellKind::Sql => "sql",
     }
 }
 
@@ -3231,6 +3233,7 @@ fn cell_placeholder(kind: CellKind) -> &'static str {
     match kind {
         CellKind::Code => "Write Python…",
         CellKind::Markdown => "Write Markdown…",
+        CellKind::Sql => "Write SQL…",
     }
 }
 

@@ -154,8 +154,48 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "set_cell_type",
-        "Change one cell's type between code and markdown at the specified source revision.",
+        "Change one cell's type between code, markdown, and sql at the specified source revision.",
         &["notebook", "cell", "revision", "type"],
+    ),
+    (
+        "split_cell",
+        "Split one cell at a UTF-8 byte offset and insert the lower half right below.",
+        &["notebook", "cell", "offset", "revision?"],
+    ),
+    (
+        "merge_cells",
+        "Merge one cell with the next cell below, joining their sources with a newline.",
+        &["notebook", "cell", "revision?"],
+    ),
+    (
+        "set_cell_collapsed",
+        "Collapse or expand a cell's source and/or output.",
+        &["notebook", "cell", "collapsed?", "output_collapsed?"],
+    ),
+    (
+        "set_sql_meta",
+        "Set optional SQL connection name and target DataFrame variable name on a cell.",
+        &["notebook", "cell", "connection?", "into?"],
+    ),
+    (
+        "undo_structure",
+        "Undo the most recent structural cell change.",
+        &["notebook"],
+    ),
+    (
+        "redo_structure",
+        "Redo the most recently undone structural cell change.",
+        &["notebook"],
+    ),
+    (
+        "restart_and_run_all",
+        "Restart the live kernel and queue all executable cells in order.",
+        &["notebook"],
+    ),
+    (
+        "variables",
+        "List live user variables in the running Python kernel.",
+        &["notebook"],
     ),
 ];
 
@@ -167,14 +207,16 @@ fn listed_tools() -> Vec<Value> {
             let key = field.trim_end_matches('?');
             let schema = match key {
                 "revision" => json!({"type":"integer","minimum":1}),
-                "index" => json!({"type":"integer","minimum":0}),
-                "type" => json!({"type":"string","enum":["code","markdown"]}),
+                "index" | "offset" => json!({"type":"integer","minimum":0}),
+                "collapsed" | "output_collapsed" => json!({"type":"boolean"}),
+                "connection" | "into" => json!({"type":"string"}),
+                "type" => json!({"type":"string","enum":["code","markdown","sql"]}),
                 "direction" => json!({"type":"string","enum":["up","down"]}),
                 "python" => json!({"type":"string","minLength":1,"description":"Optional Python 3.12+ interpreter path."}),
                 "source" => json!({"type":"string"}),
                 "request_id" => json!({"type":"string","minLength":1,"maxLength":256,
                     "description":"Unique request ID. Reuse the same ID and input when retrying."}),
-                "notebook" => json!({"type":"string","minLength":1,"description":"Explicit .tb path inside this project, absolute or project-relative. Open it in Turbobook or run turbobook session start PATH before using these tools."}),
+                "notebook" => json!({"type":"string","minLength":1,"description":"Explicit .tb or .ipynb path inside this project, absolute or project-relative. Open it in Turbobook or run turbobook session start PATH before using these tools."}),
                 _ => json!({"type":"string","minLength":1}),
             };
             properties.insert(key.into(), schema);
@@ -284,6 +326,41 @@ enum Tool {
         #[serde(rename = "type")]
         kind: CellKind,
     },
+    SplitCell {
+        notebook: PathBuf,
+        cell: String,
+        offset: usize,
+        revision: Option<u64>,
+    },
+    MergeCells {
+        notebook: PathBuf,
+        cell: String,
+        revision: Option<u64>,
+    },
+    SetCellCollapsed {
+        notebook: PathBuf,
+        cell: String,
+        collapsed: Option<bool>,
+        output_collapsed: Option<bool>,
+    },
+    SetSqlMeta {
+        notebook: PathBuf,
+        cell: String,
+        connection: Option<String>,
+        into: Option<String>,
+    },
+    UndoStructure {
+        notebook: PathBuf,
+    },
+    RedoStructure {
+        notebook: PathBuf,
+    },
+    RestartAndRunAll {
+        notebook: PathBuf,
+    },
+    Variables {
+        notebook: PathBuf,
+    },
 }
 
 impl Tool {
@@ -304,7 +381,15 @@ impl Tool {
             | Self::RunBelow { notebook, .. }
             | Self::MoveCell { notebook, .. }
             | Self::DuplicateCell { notebook, .. }
-            | Self::SetCellType { notebook, .. } => notebook,
+            | Self::SetCellType { notebook, .. }
+            | Self::SplitCell { notebook, .. }
+            | Self::MergeCells { notebook, .. }
+            | Self::SetCellCollapsed { notebook, .. }
+            | Self::SetSqlMeta { notebook, .. }
+            | Self::UndoStructure { notebook }
+            | Self::RedoStructure { notebook }
+            | Self::RestartAndRunAll { notebook }
+            | Self::Variables { notebook } => notebook,
         }
     }
 
@@ -319,7 +404,10 @@ impl Tool {
                 "inline scope belongs to another notebook"
             );
             match self {
-                Self::ReadNotebook { .. } | Self::GetRun { .. } | Self::GetEdit { .. } => {}
+                Self::ReadNotebook { .. }
+                | Self::GetRun { .. }
+                | Self::GetEdit { .. }
+                | Self::Variables { .. } => {}
                 Self::EditCell {
                     cell: id, revision, ..
                 } if id == cell && *revision == base => {}
@@ -336,7 +424,10 @@ impl Tool {
     fn changes_notebook(&self) -> bool {
         !matches!(
             self,
-            Self::ReadNotebook { .. } | Self::GetRun { .. } | Self::GetEdit { .. }
+            Self::ReadNotebook { .. }
+                | Self::GetRun { .. }
+                | Self::GetEdit { .. }
+                | Self::Variables { .. }
         )
     }
 
@@ -471,6 +562,44 @@ impl Tool {
                 revision,
                 kind,
             },
+            Self::SplitCell {
+                cell,
+                offset,
+                revision,
+                ..
+            } => Request::SplitCell {
+                id: cell,
+                offset,
+                expected_revision: revision,
+            },
+            Self::MergeCells { cell, revision, .. } => Request::MergeCells {
+                id: cell,
+                expected_revision: revision,
+            },
+            Self::SetCellCollapsed {
+                cell,
+                collapsed,
+                output_collapsed,
+                ..
+            } => Request::SetCellCollapsed {
+                id: cell,
+                collapsed,
+                output_collapsed,
+            },
+            Self::SetSqlMeta {
+                cell,
+                connection,
+                into,
+                ..
+            } => Request::SetSqlMeta {
+                id: cell,
+                connection,
+                into,
+            },
+            Self::UndoStructure { .. } => Request::UndoStructure,
+            Self::RedoStructure { .. } => Request::RedoStructure,
+            Self::RestartAndRunAll { .. } => Request::RestartAndRunAll,
+            Self::Variables { .. } => Request::Variables,
         })
     }
 }
@@ -478,12 +607,24 @@ impl Tool {
 fn result_for(reply: Reply) -> Result<Value> {
     Ok(match reply {
         Reply::NotebookCells { revision, cells } => json!({"revision":revision,"cells":cells}),
+        Reply::Snapshot(snapshot) => {
+            json!({"revision":snapshot.revision,"cells":snapshot.cells})
+        }
+        Reply::Variables(variables) => json!({"variables":variables}),
         Reply::EditApplied {
             cell,
             revision,
             edit,
         } => json!({"cell":cell,"revision":revision,"edit":edit}),
-        Reply::Cell(cell) => json!({"cell":cell.id,"revision":cell.revision,"type":cell.kind}),
+        Reply::Cell(cell) => json!({
+            "cell":cell.id,
+            "revision":cell.revision,
+            "type":cell.kind,
+            "collapsed":cell.collapsed,
+            "output_collapsed":cell.output_collapsed,
+            "sql_connection":cell.sql_connection,
+            "sql_into":cell.sql_into,
+        }),
         Reply::RunState { run, pause } => {
             json!({"run":run.id,"cell":run.cell,"revision":run.revision,"outcome":run.outcome,"pause":pause})
         }
@@ -537,10 +678,10 @@ fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
     let path = storage::absolute(&project.join(tool.path()))?;
     ensure!(
         path.starts_with(project)
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tb")),
-        "notebook must be a .tb file inside the project"
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("tb") || ext.eq_ignore_ascii_case("ipynb")
+            }),
+        "notebook must be a .tb or .ipynb file inside the project"
     );
     tool.authorize(&scope, project, &path)?;
     let action = tool.changes_notebook();

@@ -69,6 +69,10 @@ pub(crate) enum Entry {
         kind: CellKind,
         revision: u64,
     },
+    SetMeta {
+        id: String,
+        meta: Map<String, Value>,
+    },
     Start {
         run: String,
     },
@@ -254,6 +258,7 @@ pub(crate) fn read(
             | Entry::ClearOutputs { .. }
             | Entry::Move { .. }
             | Entry::SetKind { .. }
+            | Entry::SetMeta { .. }
                 if base_changed => {}
             Entry::Draft {
                 actor,
@@ -361,6 +366,15 @@ pub(crate) fn read(
                 }
                 cell.set_source_revision(revision);
                 state.revisions.insert(id, revision);
+            }
+            Entry::SetMeta { id, meta } => {
+                let cell = state
+                    .notebook
+                    .cells
+                    .iter_mut()
+                    .find(|cell| cell.id == id)
+                    .context("unknown cell for metadata update")?;
+                cell.meta = meta;
             }
             Entry::Start { run } => state.active = Some(run),
             Entry::Finish { result, unknown } => {

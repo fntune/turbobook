@@ -85,6 +85,11 @@ enum Command {
         path: Option<PathBuf>,
         #[arg(long, help = "Overwrite an existing destination file on Save As")]
         overwrite: bool,
+        #[arg(
+            long,
+            help = "Strip outputs and execution metadata from the saved file without clearing live outputs"
+        )]
+        clean: bool,
     },
     /// Import a Jupyter .ipynb notebook into a .tb file.
     Import {
@@ -94,14 +99,18 @@ enum Command {
         #[arg(long, help = "Overwrite an existing output file")]
         force: bool,
     },
-    /// Export a .tb notebook into a Jupyter .ipynb file.
+    /// Export a notebook into Jupyter (.ipynb), Python (.py), Markdown (.md), or HTML (.html).
     Export {
         file: PathBuf,
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
+        #[arg(long, value_enum, help = "Output format (py, md, html, or ipynb)")]
+        format: Option<CliExportFormat>,
         #[arg(long, help = "Overwrite an existing output file")]
         force: bool,
     },
+    /// Inspect live user variables in the running Python kernel.
+    Vars,
     /// Run a saved notebook in a fresh interpreter.
     Verify { file: PathBuf },
     /// Restore or discard work from an interrupted session.
@@ -112,9 +121,29 @@ enum Command {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum CliExportFormat {
+    Py,
+    Md,
+    Html,
+    Ipynb,
+}
+
+impl From<CliExportFormat> for turbobook::export::ExportFormat {
+    fn from(format: CliExportFormat) -> Self {
+        match format {
+            CliExportFormat::Py => Self::Py,
+            CliExportFormat::Md => Self::Md,
+            CliExportFormat::Html => Self::Html,
+            CliExportFormat::Ipynb => Self::Ipynb,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum CliCellKind {
     Code,
     Markdown,
+    Sql,
 }
 
 impl From<CliCellKind> for CellKind {
@@ -122,6 +151,7 @@ impl From<CliCellKind> for CellKind {
         match kind {
             CliCellKind::Code => Self::Code,
             CliCellKind::Markdown => Self::Markdown,
+            CliCellKind::Sql => Self::Sql,
         }
     }
 }
@@ -150,8 +180,13 @@ enum SessionCommand {
         )]
         previews: bool,
     },
-    /// Restart the Python kernel (optionally switching interpreter via --python).
-    Restart,
+    /// Restart the Python kernel (optionally switching interpreter via --python or running all cells).
+    Restart {
+        #[arg(long, help = "Queue all executable cells after restarting")]
+        run_all: bool,
+        #[arg(long, requires = "run_all")]
+        detach: bool,
+    },
     Stop {
         #[arg(long)]
         force: bool,
@@ -236,6 +271,40 @@ enum CellCommand {
         #[arg(long, help = "Cell revision returned by cell get ID")]
         revision: u64,
     },
+    /// Split a cell at a UTF-8 byte offset, inserting the lower half below.
+    Split {
+        id: String,
+        #[arg(long)]
+        offset: usize,
+        #[arg(long, help = "Expected cell revision")]
+        revision: Option<u64>,
+    },
+    /// Merge a cell with the next cell below.
+    Merge {
+        id: String,
+        #[arg(long, help = "Expected cell revision")]
+        revision: Option<u64>,
+    },
+    /// Collapse or expand a cell's source or output.
+    Collapse {
+        id: String,
+        #[arg(long)]
+        collapsed: Option<bool>,
+        #[arg(long)]
+        output_collapsed: Option<bool>,
+    },
+    /// Set SQL connection and target DataFrame variable metadata on a cell.
+    SqlMeta {
+        id: String,
+        #[arg(long)]
+        connection: Option<String>,
+        #[arg(long)]
+        into: Option<String>,
+    },
+    /// Undo the most recent structural cell change.
+    Undo,
+    /// Redo the most recently undone structural cell change.
+    Redo,
     Run {
         id: String,
         #[arg(long, help = "Cell revision returned by cell get ID")]
@@ -464,10 +533,19 @@ fn execute(
             command: SessionCommand::Status { metadata, previews },
         } => session_status(&connect()?, metadata, previews),
         Command::Session {
-            command: SessionCommand::Restart,
+            command: SessionCommand::Restart { run_all, detach },
         } => {
-            let python = python.as_deref().map(std::path::absolute).transpose()?;
-            request(&connect()?, Request::RestartKernel { python }, false)
+            let client = connect()?;
+            if run_all {
+                if let Some(python) = python.as_deref() {
+                    let python = Some(std::path::absolute(python)?);
+                    client.call(Request::RestartKernel { python })?.checked()?;
+                }
+                request(&client, Request::RestartAndRunAll, !detach)
+            } else {
+                let python = python.as_deref().map(std::path::absolute).transpose()?;
+                request(&client, Request::RestartKernel { python }, false)
+            }
         }
         Command::Session {
             command: SessionCommand::Stop { force },
@@ -584,6 +662,55 @@ fn execute(
                     Request::DuplicateCell { cell: id, revision },
                     false,
                 ),
+                CellCommand::Split {
+                    id,
+                    offset,
+                    revision,
+                } => request(
+                    &client,
+                    Request::SplitCell {
+                        id,
+                        offset,
+                        expected_revision: revision,
+                    },
+                    false,
+                ),
+                CellCommand::Merge { id, revision } => request(
+                    &client,
+                    Request::MergeCells {
+                        id,
+                        expected_revision: revision,
+                    },
+                    false,
+                ),
+                CellCommand::Collapse {
+                    id,
+                    collapsed,
+                    output_collapsed,
+                } => request(
+                    &client,
+                    Request::SetCellCollapsed {
+                        id,
+                        collapsed,
+                        output_collapsed,
+                    },
+                    false,
+                ),
+                CellCommand::SqlMeta {
+                    id,
+                    connection,
+                    into,
+                } => request(
+                    &client,
+                    Request::SetSqlMeta {
+                        id,
+                        connection,
+                        into,
+                    },
+                    false,
+                ),
+                CellCommand::Undo => request(&client, Request::UndoStructure, false),
+                CellCommand::Redo => request(&client, Request::RedoStructure, false),
                 CellCommand::Run {
                     id,
                     revision,
@@ -721,12 +848,14 @@ fn execute(
             revision,
             path,
             overwrite,
+            clean,
         } => request(
             &connect()?,
             Request::Save {
                 revision,
                 path,
                 overwrite,
+                strip_outputs: clean,
             },
             false,
         ),
@@ -741,11 +870,18 @@ fn execute(
         Command::Export {
             file,
             output,
+            format,
             force,
         } => {
-            let report = turbobook::ipynb::export_ipynb(&file, output.as_deref(), force)?;
+            let report = turbobook::export::export_file(
+                &file,
+                output.as_deref(),
+                format.map(Into::into),
+                force,
+            )?;
             print("exported", json!(report))
         }
+        Command::Vars => request(&connect()?, Request::Variables, false),
         Command::Verify { file } => {
             let chosen = if python.is_some() {
                 python

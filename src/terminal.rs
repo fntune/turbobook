@@ -867,11 +867,13 @@ impl Notebook {
                     ));
                     lines.extend(highlight::render_markdown_lines(&cell.source, colored));
                 }
-                CellKind::Code => {
-                    let mut header = vec![Span::styled(
-                        format!("In [{}]:", index + 1),
-                        style_code_header(),
-                    )];
+                CellKind::Code | CellKind::Sql => {
+                    let prefix = if cell.kind == CellKind::Sql {
+                        format!("SQL [{}]:", index + 1)
+                    } else {
+                        format!("In [{}]:", index + 1)
+                    };
+                    let mut header = vec![Span::styled(prefix, style_code_header())];
                     if cell.previous_session {
                         header.push(Span::styled(" · saved result", style_muted()));
                     }
@@ -1205,7 +1207,7 @@ impl Notebook {
         let mut attempt = 0;
         let (id, expect_cell_rev, mutated_seq, is_markdown_submit) = loop {
             let kind = self.active_kind();
-            let should_execute = run && kind == CellKind::Code;
+            let should_execute = run && kind.is_executable();
             let is_markdown_submit = run && kind == CellKind::Markdown;
             let before_seq = self.cursor.sequence;
             let request_id = should_execute.then(|| uuid::Uuid::new_v4().simple().to_string());
@@ -1344,6 +1346,7 @@ impl Notebook {
                 revision: self.state.revision,
                 path: path.clone(),
                 overwrite,
+                strip_outputs: false,
             };
             let action = Action::for_request(&request);
             match self.request_raw(request) {
@@ -1478,6 +1481,7 @@ impl Notebook {
         let label = match kind {
             CellKind::Code => "Code",
             CellKind::Markdown => "Markdown",
+            CellKind::Sql => "SQL",
         };
         if let Some(target) = self.target.clone() {
             if target.kind == kind {
@@ -2657,7 +2661,7 @@ fn editor_lines(
     let source = editor.source();
     let selection = editor.selection();
     let highlights = match kind {
-        CellKind::Code => highlight::highlight_python_spans(&source, colored),
+        CellKind::Code | CellKind::Sql => highlight::highlight_python_spans(&source, colored),
         CellKind::Markdown => highlight::highlight_markdown_spans(&source, colored),
     };
     let width = usize::from(width.max(1));
@@ -2956,6 +2960,7 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                         let placeholder = match notebook.active_kind() {
                             CellKind::Code => "Write Python… (/ for commands)",
                             CellKind::Markdown => "Write Markdown… (Ctrl+Enter to render)",
+                            CellKind::Sql => "Write SQL… (/ for commands)",
                         };
                         vec![Line::from(vec![
                             Span::styled("┃ ", rail),
@@ -3014,6 +3019,7 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                     let (kind_label, kind_style) = match cell.kind {
                         CellKind::Code => ("code", style_muted()),
                         CellKind::Markdown => ("md", style_green()),
+                        CellKind::Sql => ("sql", style_emphasis()),
                     };
                     spans.push(Span::styled(kind_label, kind_style));
                 } else {

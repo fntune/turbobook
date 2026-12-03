@@ -576,3 +576,67 @@ def test_restart_kernel_resolves_relative_python_against_caller_cwd(cli: App) ->
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert result_text(cli.call("eval", "--stdin", "--request-id", "rel-ok", source="6 * 7")["run"]) == "42"
+
+
+def test_direct_ipynb_clean_save_multi_export_and_structure_ops(cli: App) -> None:
+    ipynb = cli.root / "live.ipynb"
+    cli.call("session", "start", str(ipynb), "--python", sys.executable, attach=False)
+
+    def nb(*args: str, source: str | None = None) -> Any:
+        return cli.call("--notebook", str(ipynb), *args, source=source, attach=False)
+
+    # Add code, sql, and markdown cells; split/merge/collapse/sql-meta/undo/redo
+    c1 = nb("cell", "add", "--stdin", source="a = 10\nb = a + 5\nb")
+    lower = nb("cell", "split", c1["id"], "--offset", "6", "--revision", "1")
+    assert lower["source"] == "b = a + 5\nb"
+    merged = nb("cell", "merge", c1["id"], "--revision", "2")
+    assert merged["source"] == "a = 10\nb = a + 5\nb"
+
+    # Undo merge -> 2 cells, Redo merge -> 1 cell
+    assert len(nb("cell", "undo")["cells"]) == 2
+    assert len(nb("cell", "redo")["cells"]) == 1
+
+    # Collapse flags & SQL metadata
+    collapsed = nb("cell", "collapse", c1["id"], "--collapsed", "true", "--output-collapsed", "true")
+    assert collapsed["collapsed"] is True and collapsed["output_collapsed"] is True
+    sql = nb("cell", "add", "--stdin", "--type", "sql", source="SELECT 1")
+    sql = nb("cell", "sql-meta", sql["id"], "--connection", "local", "--into", "df_sql")
+    assert sql["sql_connection"] == "local" and sql["sql_into"] == "df_sql"
+    nb("cell", "delete", sql["id"], "--revision", "1")
+
+    # Run via restart --run-all and check vars command
+    runs = nb("session", "restart", "--run-all")["runs"]
+    assert len(runs) == 1
+    assert result_text(runs[0]) == "15"
+    assert isinstance(nb("vars"), list)
+
+    # Clean save writes stripped .ipynb while keeping live outputs intact
+    rev = nb("session", "status")["revision"]
+    nb("save", "--revision", str(rev), "--clean")
+    disk = json.loads(ipynb.read_text(encoding="utf-8"))
+    assert disk["nbformat"] == 4
+    assert disk["cells"][0]["outputs"] == []
+    assert disk["cells"][0]["execution_count"] is None
+    live_cell = nb("cell", "get", c1["id"])
+    assert len(live_cell["outputs"]) == 1
+    assert live_cell["exec_count"] == 1
+
+    # Full save persists outputs directly in .ipynb
+    nb("save", "--revision", str(rev))
+    disk_full = json.loads(ipynb.read_text(encoding="utf-8"))
+    assert disk_full["cells"][0]["execution_count"] == 1
+    assert len(disk_full["cells"][0]["outputs"]) == 1
+
+    # Multi-format export (.py, .md, .html, .ipynb) directly from .ipynb
+    for fmt, needle in [
+        ("py", "# %%"),
+        ("md", "```python"),
+        ("html", "border-radius: 0;"),
+        ("ipynb", '"nbformat": 4'),
+    ]:
+        out_path = cli.root / f"out.{fmt}"
+        report = cli.call("export", str(ipynb), "--format", fmt, "-o", str(out_path), attach=False)
+        assert report["format"] == fmt
+        assert needle in out_path.read_text(encoding="utf-8")
+
+    nb("session", "stop")

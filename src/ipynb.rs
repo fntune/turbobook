@@ -59,7 +59,7 @@ pub fn export_ipynb(input: &Path, output: Option<&Path>, force: bool) -> Result<
     })
 }
 
-fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+pub(crate) fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
     if force {
         return storage::write_atomic(path, bytes);
     }
@@ -82,7 +82,7 @@ fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
     }
 }
 
-fn parse_ipynb(document: &Value) -> Result<Notebook> {
+pub(crate) fn parse_ipynb(document: &Value) -> Result<Notebook> {
     let root = document
         .as_object()
         .context("expected top-level JSON object in .ipynb")?;
@@ -117,12 +117,24 @@ fn parse_ipynb(document: &Value) -> Result<Notebook> {
             .get("cell_type")
             .and_then(Value::as_str)
             .context("missing cell_type in .ipynb cell")?;
-        let (kind, is_raw) = match cell_type {
+        let (mut kind, is_raw) = match cell_type {
             "code" => (CellKind::Code, false),
             "markdown" => (CellKind::Markdown, false),
             "raw" => (CellKind::Markdown, true),
             other => bail!("unsupported .ipynb cell_type {other}"),
         };
+        let mut tb_meta = None;
+        let mut ipynb_cell_meta = obj
+            .get("metadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(Value::Object(tb)) = ipynb_cell_meta.remove("turbobook") {
+            if kind == CellKind::Code && tb.get("type").and_then(Value::as_str) == Some("sql") {
+                kind = CellKind::Sql;
+            }
+            tb_meta = Some(tb);
+        }
         let id = match obj.get("id").and_then(Value::as_str) {
             Some(candidate) if !candidate.is_empty() && used_ids.insert(candidate.to_owned()) => {
                 candidate.to_owned()
@@ -140,13 +152,25 @@ fn parse_ipynb(document: &Value) -> Result<Notebook> {
             cell.meta
                 .insert("ipynb_cell_type".into(), Value::String("raw".into()));
         }
-        if let Some(cell_meta) = obj.get("metadata").and_then(Value::as_object)
-            && !cell_meta.is_empty()
-        {
-            cell.meta
-                .insert("ipynb".into(), Value::Object(cell_meta.clone()));
+        if let Some(tb) = tb_meta {
+            if let Some(conn) = tb.get("connection").and_then(Value::as_str) {
+                cell.set_sql_connection(Some(conn.to_owned()));
+            }
+            if let Some(into) = tb.get("into").and_then(Value::as_str) {
+                cell.set_sql_into(Some(into.to_owned()));
+            }
+            if tb.get("collapsed").and_then(Value::as_bool) == Some(true) {
+                cell.set_collapsed(true);
+            }
+            if tb.get("output_collapsed").and_then(Value::as_bool) == Some(true) {
+                cell.set_output_collapsed(true);
+            }
         }
-        if kind == CellKind::Code {
+        if !ipynb_cell_meta.is_empty() {
+            cell.meta
+                .insert("ipynb".into(), Value::Object(ipynb_cell_meta));
+        }
+        if kind.is_executable() {
             if let Some(exec_count) = obj.get("execution_count").and_then(Value::as_u64) {
                 cell.meta
                     .insert("exec_count".into(), Value::from(exec_count));
@@ -247,7 +271,7 @@ fn import_output(value: &Value) -> Result<Option<Output>> {
     }
 }
 
-fn build_ipynb(notebook: &Notebook) -> Value {
+pub(crate) fn build_ipynb(notebook: &Notebook) -> Value {
     let mut metadata = notebook
         .metadata
         .get("ipynb")
@@ -278,16 +302,46 @@ fn build_ipynb(notebook: &Notebook) -> Value {
     })
 }
 
+pub(crate) fn build_ipynb_string(notebook: &Notebook) -> Result<String> {
+    let document = build_ipynb(notebook);
+    let mut text = serde_json::to_string_pretty(&document)?;
+    text.push('\n');
+    Ok(text)
+}
+
+pub(crate) fn build_ipynb_bytes(notebook: &Notebook) -> Result<Vec<u8>> {
+    Ok(build_ipynb_string(notebook)?.into_bytes())
+}
+
 fn export_cell(cell: &StoredCell) -> Value {
-    let cell_meta = cell
+    let mut cell_meta = cell
         .meta
         .get("ipynb")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    let mut tb_meta = Map::new();
+    if cell.kind == CellKind::Sql {
+        tb_meta.insert("type".into(), Value::String("sql".into()));
+        if let Some(conn) = cell.sql_connection() {
+            tb_meta.insert("connection".into(), Value::String(conn));
+        }
+        if let Some(into) = cell.sql_into() {
+            tb_meta.insert("into".into(), Value::String(into));
+        }
+    }
+    if cell.collapsed() {
+        tb_meta.insert("collapsed".into(), Value::Bool(true));
+    }
+    if cell.output_collapsed() {
+        tb_meta.insert("output_collapsed".into(), Value::Bool(true));
+    }
+    if !tb_meta.is_empty() {
+        cell_meta.insert("turbobook".into(), Value::Object(tb_meta));
+    }
     let source = split_lines(&cell.source);
     match cell.kind {
-        CellKind::Code => {
+        CellKind::Code | CellKind::Sql => {
             let exec_count = cell.exec_count().map(Value::from).unwrap_or(Value::Null);
             let outputs: Vec<Value> = cell
                 .outputs

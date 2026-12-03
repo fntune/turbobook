@@ -29,10 +29,19 @@ impl Action {
             | Request::ClearOutputs { .. }
             | Request::MoveCell { .. }
             | Request::DuplicateCell { .. }
-            | Request::SetCellKind { .. } => Self::Edit,
+            | Request::SetCellKind { .. }
+            | Request::SplitCell { .. }
+            | Request::MergeCells { .. }
+            | Request::SetCellCollapsed { .. }
+            | Request::SetSqlMeta { .. }
+            | Request::UndoStructure
+            | Request::RedoStructure => Self::Edit,
             Request::Delete { .. } => Self::Delete,
             Request::Recover { .. } => Self::Recover,
-            Request::Run { .. } | Request::Eval { .. } | Request::RunRange { .. } => Self::Run,
+            Request::Run { .. }
+            | Request::Eval { .. }
+            | Request::RunRange { .. }
+            | Request::RestartAndRunAll => Self::Run,
             Request::RestartKernel { python: Some(_) } => Self::Connect,
             Request::RestartKernel { python: None }
             | Request::Resume { .. }

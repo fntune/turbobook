@@ -12,8 +12,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct Notebook {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Notebook {
     #[serde(deserialize_with = "version_one")]
     pub version: u32,
     #[serde(default)]
@@ -44,8 +44,8 @@ fn version_one<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error>
     )))
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct StoredCell {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct StoredCell {
     pub id: String,
     #[serde(default, rename = "type", deserialize_with = "cell_kind")]
     pub kind: CellKind,
@@ -63,6 +63,7 @@ fn cell_kind<'de, D: serde::Deserializer<'de>>(de: D) -> Result<CellKind, D::Err
     match kind.as_str() {
         "" | "code" => Ok(CellKind::Code),
         "markdown" => Ok(CellKind::Markdown),
+        "sql" => Ok(CellKind::Sql),
         other => Err(serde::de::Error::custom(format!(
             "unsupported cell type {other}"
         ))),
@@ -74,7 +75,6 @@ fn nullable_outputs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<Outpu
 }
 
 impl StoredCell {
-    #[cfg(test)]
     pub fn new(source: String) -> Self {
         Self::new_with_kind(CellKind::Code, source)
     }
@@ -129,6 +129,75 @@ impl StoredCell {
         self.meta.get("exec_ms").and_then(Value::as_u64)
     }
 
+    pub fn sql_connection(&self) -> Option<String> {
+        self.meta
+            .get("connection")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub fn set_sql_connection(&mut self, connection: Option<String>) {
+        match connection.filter(|value| !value.is_empty()) {
+            Some(value) => {
+                self.meta.insert("connection".into(), Value::String(value));
+            }
+            None => {
+                self.meta.remove("connection");
+            }
+        }
+    }
+
+    pub fn sql_into(&self) -> Option<String> {
+        self.meta
+            .get("into")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub fn set_sql_into(&mut self, into: Option<String>) {
+        match into.filter(|value| !value.is_empty()) {
+            Some(value) => {
+                self.meta.insert("into".into(), Value::String(value));
+            }
+            None => {
+                self.meta.remove("into");
+            }
+        }
+    }
+
+    pub fn collapsed(&self) -> bool {
+        self.meta
+            .get("collapsed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_collapsed(&mut self, collapsed: bool) {
+        if collapsed {
+            self.meta.insert("collapsed".into(), Value::Bool(true));
+        } else {
+            self.meta.remove("collapsed");
+        }
+    }
+
+    pub fn output_collapsed(&self) -> bool {
+        self.meta
+            .get("output_collapsed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_output_collapsed(&mut self, collapsed: bool) {
+        if collapsed {
+            self.meta
+                .insert("output_collapsed".into(), Value::Bool(true));
+        } else {
+            self.meta.remove("output_collapsed");
+        }
+    }
+
     pub fn clear_result(&mut self) {
         self.outputs.clear();
         self.meta.remove("exec_count");
@@ -149,14 +218,29 @@ impl StoredCell {
             previous_session: previous,
             exec_count: self.exec_count(),
             exec_ms: self.exec_ms(),
+            collapsed: self.collapsed(),
+            output_collapsed: self.output_collapsed(),
+            sql_connection: self.sql_connection(),
+            sql_into: self.sql_into(),
         }
     }
 }
 
-pub(crate) fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
+pub fn is_ipynb_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+}
+
+pub fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
     let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let notebook: Notebook =
-        serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
+    let notebook = if is_ipynb_path(path) {
+        let document: Value =
+            serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
+        crate::ipynb::parse_ipynb(&document)
+            .with_context(|| format!("convert {}", path.display()))?
+    } else {
+        serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?
+    };
     let mut ids = HashSet::new();
     for cell in &notebook.cells {
         ensure!(
@@ -177,6 +261,20 @@ pub(crate) fn notebook_bytes(notebook: &mut Notebook) -> Result<Vec<u8>> {
         .metadata
         .insert("modified".into(), Value::String(now));
     json_bytes(notebook)
+}
+
+pub(crate) fn notebook_bytes_for_path(path: &Path, notebook: &mut Notebook) -> Result<Vec<u8>> {
+    if is_ipynb_path(path) {
+        crate::ipynb::build_ipynb_bytes(notebook)
+    } else {
+        notebook_bytes(notebook)
+    }
+}
+
+pub fn write_notebook(path: &Path, notebook: &mut Notebook) -> Result<String> {
+    let bytes = notebook_bytes_for_path(path, notebook)?;
+    write_atomic(path, &bytes)?;
+    Ok(digest(&bytes))
 }
 
 pub(crate) fn digest(data: &[u8]) -> String {
@@ -402,6 +500,104 @@ mod tests {
             .map(|entry| entry.path)
             .collect();
         assert_eq!(reordered, vec![first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn direct_ipynb_read_write_round_trip_preserves_sql_and_collapse_meta() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Analysis.IPYNB");
+        assert!(is_ipynb_path(&path));
+        assert!(!is_ipynb_path(&dir.path().join("demo.tb")));
+
+        let mut md = StoredCell::new_with_kind(CellKind::Markdown, "# Heading".into());
+        md.id = "c-md".into();
+        md.set_collapsed(true);
+
+        let mut code = StoredCell::new_with_kind(CellKind::Code, "x = 42\nx".into());
+        code.id = "c-code".into();
+        code.set_output_collapsed(true);
+        code.meta.insert("exec_count".into(), Value::from(2));
+        code.outputs.push(Output {
+            kind: "execute_result".into(),
+            text: Some("42".into()),
+            data: std::collections::BTreeMap::from([("text/plain".into(), "42".into())]),
+            ..Default::default()
+        });
+
+        let mut sql = StoredCell::new_with_kind(CellKind::Sql, "SELECT 1 AS n".into());
+        sql.id = "c-sql".into();
+        sql.set_sql_connection(Some("warehouse".into()));
+        sql.set_sql_into(Some("result_df".into()));
+        sql.set_collapsed(true);
+        sql.set_output_collapsed(true);
+
+        let mut nb = Notebook {
+            cells: vec![md, code, sql],
+            ..Notebook::default()
+        };
+        let written_hash = write_notebook(&path, &mut nb)?;
+
+        // Must be valid nbformat 4 JSON on disk.
+        let raw: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(raw["nbformat"], 4);
+        assert_eq!(raw["cells"][2]["cell_type"], "code");
+
+        // Transparent read_notebook converts back losslessly.
+        let (loaded, read_hash) = read_notebook(&path)?;
+        assert_eq!(read_hash, written_hash);
+        assert_eq!(loaded.cells.len(), 3);
+        assert_eq!(loaded.cells[0].kind, CellKind::Markdown);
+        assert!(loaded.cells[0].collapsed());
+        assert!(!loaded.cells[0].output_collapsed());
+
+        assert_eq!(loaded.cells[1].kind, CellKind::Code);
+        assert!(!loaded.cells[1].collapsed());
+        assert!(loaded.cells[1].output_collapsed());
+        assert_eq!(loaded.cells[1].exec_count(), Some(2));
+        assert_eq!(loaded.cells[1].outputs[0].text.as_deref(), Some("42"));
+
+        assert_eq!(loaded.cells[2].kind, CellKind::Sql);
+        assert_eq!(
+            loaded.cells[2].sql_connection().as_deref(),
+            Some("warehouse")
+        );
+        assert_eq!(loaded.cells[2].sql_into().as_deref(), Some("result_df"));
+        assert!(loaded.cells[2].collapsed());
+        assert!(loaded.cells[2].output_collapsed());
+        Ok(())
+    }
+
+    #[test]
+    fn tb_round_trip_preserves_sql_kind_meta_and_collapsed_flags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("queries.tb");
+        let mut sql = StoredCell::new_with_kind(CellKind::Sql, "SELECT * FROM events".into());
+        sql.id = "sql-1".into();
+        sql.set_sql_connection(Some("prod_ro".into()));
+        sql.set_sql_into(Some("events_df".into()));
+        sql.set_collapsed(true);
+        sql.set_output_collapsed(true);
+
+        let mut nb = Notebook {
+            cells: vec![sql],
+            ..Notebook::default()
+        };
+        write_notebook(&path, &mut nb)?;
+        let (loaded, _) = read_notebook(&path)?;
+        let cell = &loaded.cells[0];
+        assert_eq!(cell.kind, CellKind::Sql);
+        assert_eq!(cell.sql_connection().as_deref(), Some("prod_ro"));
+        assert_eq!(cell.sql_into().as_deref(), Some("events_df"));
+        assert!(cell.collapsed());
+        assert!(cell.output_collapsed());
+
+        let view = cell.view(1, None, false);
+        assert_eq!(view.kind, CellKind::Sql);
+        assert_eq!(view.sql_connection.as_deref(), Some("prod_ro"));
+        assert_eq!(view.sql_into.as_deref(), Some("events_df"));
+        assert!(view.collapsed);
+        assert!(view.output_collapsed);
         Ok(())
     }
 }

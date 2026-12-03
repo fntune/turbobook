@@ -416,6 +416,131 @@ impl Client {
         }
     }
 
+    pub fn split_cell(
+        &self,
+        id: String,
+        offset: usize,
+        expected_revision: Option<u64>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SplitCell {
+                id,
+                offset,
+                expected_revision,
+            })?
+            .checked()?
+        else {
+            bail!("invalid split cell reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn merge_cells(&self, id: String, expected_revision: Option<u64>) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::MergeCells {
+                id,
+                expected_revision,
+            })?
+            .checked()?
+        else {
+            bail!("invalid merge cells reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn set_cell_collapsed(
+        &self,
+        id: String,
+        collapsed: Option<bool>,
+        output_collapsed: Option<bool>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SetCellCollapsed {
+                id,
+                collapsed,
+                output_collapsed,
+            })?
+            .checked()?
+        else {
+            bail!("invalid set cell collapsed reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn set_sql_meta(
+        &self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SetSqlMeta {
+                id,
+                connection,
+                into,
+            })?
+            .checked()?
+        else {
+            bail!("invalid set sql meta reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn undo_structure(&self) -> Result<Snapshot> {
+        let Reply::Snapshot(snapshot) = self.call(Request::UndoStructure)?.checked()? else {
+            bail!("invalid undo structure reply");
+        };
+        Ok(snapshot)
+    }
+
+    pub fn redo_structure(&self) -> Result<Snapshot> {
+        let Reply::Snapshot(snapshot) = self.call(Request::RedoStructure)?.checked()? else {
+            bail!("invalid redo structure reply");
+        };
+        Ok(snapshot)
+    }
+
+    pub fn restart_and_run_all(&self) -> Result<Vec<Run>> {
+        let Reply::Runs(runs) = self.call(Request::RestartAndRunAll)?.checked()? else {
+            bail!("invalid restart and run all reply");
+        };
+        Ok(runs)
+    }
+
+    pub fn variables(&self) -> Result<Vec<VarInfo>> {
+        let Reply::Variables(vars) = self.call(Request::Variables)?.checked()? else {
+            bail!("invalid variables reply");
+        };
+        Ok(vars)
+    }
+
+    pub fn complete(&self, cell: String, line: usize, col: usize) -> Result<Vec<CompletionItem>> {
+        let Reply::Completions(items) = self
+            .call(Request::Complete { cell, line, col })?
+            .checked()?
+        else {
+            bail!("invalid completions reply");
+        };
+        Ok(items)
+    }
+
+    pub fn stdin_reply(&self, run: String, text: String) -> Result<()> {
+        let Reply::Ok = self.call(Request::StdinReply { run, text })?.checked()? else {
+            bail!("invalid stdin reply");
+        };
+        Ok(())
+    }
+
+    pub fn widget_update(&self, widget_id: String, value: serde_json::Value) -> Result<()> {
+        let Reply::Ok = self
+            .call(Request::WidgetUpdate { widget_id, value })?
+            .checked()?
+        else {
+            bail!("invalid widget update reply");
+        };
+        Ok(())
+    }
+
     fn stream(&self) -> Result<UnixStream> {
         UnixStream::connect(self.socket())
             .with_context(|| format!("connect to session {}", self.id))
@@ -743,12 +868,20 @@ pub fn find_python_candidate(python: Option<&Path>, cwd: &Path) -> Option<PathBu
 }
 
 pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+    let (_, path) = resolve_python_with_version(python, cwd)?;
+    Ok(path)
+}
+
+pub(crate) fn resolve_python_with_version(
+    python: Option<&Path>,
+    cwd: &Path,
+) -> Result<(String, PathBuf)> {
     if let Some(python) = python {
-        return require_python(&resolve_relative(python, cwd)?, cwd);
+        return probe_python(&resolve_relative(python, cwd)?, cwd);
     }
     for candidate in python_candidates(cwd) {
-        if let Ok(path) = require_python(&candidate, cwd) {
-            return Ok(path);
+        if let Ok(found) = probe_python(&candidate, cwd) {
+            return Ok(found);
         }
     }
     bail!(
@@ -831,11 +964,6 @@ fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
         candidate.display()
     );
     Ok((version, path))
-}
-
-fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
-    let (_, path) = probe_python(candidate, cwd)?;
-    Ok(path)
 }
 
 pub fn discover_pythons(cwd: &Path) -> Vec<DiscoveredPython> {
@@ -1427,6 +1555,11 @@ mod tests {
             recovery_available: false,
             recovered_drafts: vec![],
             unknown_runs: vec![],
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {
