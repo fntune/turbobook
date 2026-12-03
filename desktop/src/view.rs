@@ -50,7 +50,6 @@ const TITLE_BAR_HEIGHT: f32 = 40.;
 const PANE_HEADER_HEIGHT: f32 = 36.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
-const RADIUS: f32 = 10.;
 
 fn label(text: impl Into<SharedString>, color: Hsla) -> Div {
     div().text_sm().text_color(color).child(text.into())
@@ -246,7 +245,6 @@ impl RenderOnce for TableOutput {
                 div()
                     .w_full()
                     .min_w_0()
-                    .rounded(px(8.))
                     .border_1()
                     .border_color(self.colors.stroke())
                     .overflow_hidden()
@@ -354,7 +352,6 @@ fn stderr_section(content: AnyElement, colors: Colors) -> AnyElement {
         .border_color(colors.danger.opacity(0.22))
         .border_l_2()
         .bg(colors.danger.opacity(0.06))
-        .rounded(px(8.))
         .child(
             div()
                 .text_xs()
@@ -434,7 +431,6 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
                 .border_color(colors.danger.opacity(0.24))
                 .border_l_2()
                 .bg(colors.danger.opacity(0.08))
-                .rounded(px(8.))
                 .child(
                     div()
                         .id("error-summary")
@@ -467,7 +463,6 @@ fn output(data: Arc<PresentedOutput>, colors: Colors, cx: &App) -> AnyElement {
             let width = (MAX_OUTPUT_HEIGHT * ratio).min(plot.width as f32);
             div()
                 .p_2()
-                .rounded(px(8.))
                 .border_1()
                 .border_color(colors.stroke())
                 .bg(gpui_kit::rgb(0xffffff))
@@ -587,7 +582,6 @@ fn source_change(
     column()
         .p_3()
         .bg(colors.panel)
-        .rounded(px(RADIUS))
         .child(label("Cell changed while waiting to run", colors.warning))
         .child(
             row()
@@ -844,13 +838,10 @@ impl Notebook {
             .dropdown_caret(multiple)
             .accessibility_label(format!("Needs attention, {count} items"))
             .child(
-                row().gap_1().child("Needs attention").child(
-                    div()
-                        .rounded_full()
-                        .px_1()
-                        .bg(colors.warning.opacity(0.16))
-                        .child(count),
-                ),
+                row()
+                    .gap_1()
+                    .child("Needs attention")
+                    .child(div().px_1().bg(colors.warning.opacity(0.16)).child(count)),
             );
         if !multiple {
             let (label, target) = items.into_iter().next().unwrap();
@@ -957,7 +948,6 @@ impl Notebook {
             }))
             .children(by.map(|by| {
                 div()
-                    .rounded_full()
                     .px_2()
                     .bg(colors.panel)
                     .text_xs()
@@ -1266,7 +1256,6 @@ impl Notebook {
                 .flex_1()
                 .px_2()
                 .py_1()
-                .rounded(px(6.))
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1358,7 +1347,6 @@ impl Notebook {
                 column()
                     .p_3()
                     .bg(colors.panel)
-                    .rounded(px(RADIUS))
                     .child(label(note, colors.warning))
                     .children(published.map(|source| {
                         column()
@@ -1555,7 +1543,6 @@ impl Notebook {
                 div()
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded(px(4.))
                     .when(active || interrupt.is_some(), |badge| {
                         badge.bg(if interrupt.is_some() {
                             colors.accent.opacity(0.14)
@@ -1579,7 +1566,6 @@ impl Notebook {
                 div()
                     .px(px(5.))
                     .py(px(1.))
-                    .rounded(px(4.))
                     .bg(colors.ink(0.06))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(px(10.))
@@ -1618,7 +1604,6 @@ impl Notebook {
                 div()
                     .px(px(6.))
                     .py(px(1.))
-                    .rounded_full()
                     .bg(if active && self.pending_delete {
                         colors.warning.opacity(0.14)
                     } else {
@@ -1657,7 +1642,6 @@ impl Notebook {
         let card = column()
             .gap_0()
             .min_w_0()
-            .rounded(px(RADIUS))
             .border_1()
             .when(plain_markdown_preview, |card| {
                 card.border_color(gpui_kit::transparent_black())
@@ -1700,7 +1684,6 @@ impl Notebook {
                         .border_t_1()
                         .border_color(colors.hairline())
                         .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
-                        .rounded_b(px(RADIUS))
                         .children(run_summary)
                         .children(output)
                         .when(has_activity, |well| well.child(activity)),
@@ -1746,7 +1729,6 @@ impl Notebook {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(10.))
-                                .rounded(px(6.))
                                 .border_1()
                                 .border_color(colors.hairline())
                                 .icon(IconName::Plus)
@@ -1762,7 +1744,6 @@ impl Notebook {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(10.))
-                                .rounded(px(6.))
                                 .border_1()
                                 .border_color(colors.hairline())
                                 .icon(IconName::Plus)
@@ -1851,8 +1832,9 @@ impl Notebook {
                             .child(
                                 div()
                                     .size(px(28.))
-                                    .rounded_full()
                                     .bg(colors.ink(0.05))
+                                    .border_1()
+                                    .border_color(colors.stroke())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1864,7 +1846,6 @@ impl Notebook {
                                 div()
                                     .px(px(6.))
                                     .py(px(2.))
-                                    .rounded(px(4.))
                                     .border_1()
                                     .border_color(colors.stroke())
                                     .bg(colors.ink(0.03))
@@ -1948,7 +1929,6 @@ impl Notebook {
                 .ghost()
                 .w_full()
                 .h(px(48.))
-                .rounded(px(7.))
                 .justify_start()
                 .accessibility_label(text)
                 .toggled(selected)
@@ -2021,7 +2001,6 @@ impl Notebook {
                                     div()
                                         .flex_shrink_0()
                                         .px(px(5.))
-                                        .rounded_full()
                                         .bg(colors.ink(0.06))
                                         .text_size(px(10.))
                                         .text_color(colors.muted)
@@ -2104,7 +2083,6 @@ impl Notebook {
                 div()
                     .px_2()
                     .py_1()
-                    .rounded(px(6.))
                     .border_1()
                     .border_color(colors.hairline())
                     .bg(colors.ink(if colors.dark { 0.03 } else { 0.025 }))
@@ -2237,7 +2215,6 @@ impl Notebook {
             .ghost()
             .h(px(24.))
             .px_2()
-            .rounded_md()
             .bg(colors.plate_fill(false))
             .border_1()
             .border_color(colors.stroke())
@@ -2498,7 +2475,6 @@ impl Render for Notebook {
                         .min_w(px(72.))
                         .max_w(px(180.))
                         .px(px(8.))
-                        .rounded(px(6.))
                         .flex()
                         .items_center()
                         .gap(px(6.))
@@ -2561,7 +2537,6 @@ impl Render for Notebook {
                                 .id(("tab-close", tab_id))
                                 .size(px(16.))
                                 .flex_shrink_0()
-                                .rounded(px(4.))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2724,11 +2699,7 @@ impl Render for Notebook {
                 (PaneTab::Threads, "Threads"),
             ];
             let segmented = tabs.into_iter().fold(
-                row()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(7.))
-                    .bg(colors.ink(0.05)),
+                row().gap(px(2.)).p(px(2.)).bg(colors.ink(0.05)),
                 |bar, (tab, name)| {
                     let active_tab = self.shell.tab == tab;
                     let show_count = tab == PaneTab::Activity && run_count > 0;
@@ -2738,7 +2709,6 @@ impl Render for Notebook {
                             .ghost()
                             .h(px(22.))
                             .px_2()
-                            .rounded(px(5.))
                             .when(active_tab, |b| b.bg(colors.plate_fill(true)))
                             .selected(active_tab)
                             .toggled(active_tab)
@@ -2765,7 +2735,6 @@ impl Render for Notebook {
                                         r.child(
                                             div()
                                                 .px(px(4.))
-                                                .rounded_full()
                                                 .bg(colors.ink(0.08))
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_size(px(10.))
@@ -3036,7 +3005,6 @@ impl Render for Notebook {
                             .id("status-editing-mode")
                             .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(4.))
                             .cursor_pointer()
                             .text_size(px(11.))
                             .text_color(colors.muted)

@@ -337,6 +337,8 @@ fn apply_theme(cx: &mut App) {
         theme.muted_foreground = colors.muted;
         theme.accent = colors.accent;
         theme.ring = colors.accent.opacity(0.55);
+        theme.radius = px(0.);
+        theme.radius_lg = px(0.);
         theme.mono_font_size = font_size;
         theme.table = nested;
         theme.table_even = colors.ink(if colors.dark { 0.025 } else { 0.022 });
@@ -704,7 +706,6 @@ impl Settings {
             .h(px(46.))
             .w_full()
             .border_1()
-            .rounded(px(7.))
             .border_color(if selected {
                 current.accent.opacity(0.65)
             } else {
@@ -729,21 +730,8 @@ impl Settings {
                             .bg(preview.surface)
                             .px_2()
                             .py_1()
-                            .child(
-                                div()
-                                    .w(px(44.))
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .bg(preview.ink(0.35)),
-                            )
-                            .child(
-                                div()
-                                    .mt_1()
-                                    .w(px(30.))
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .bg(preview.ink(0.2)),
-                            ),
+                            .child(div().w(px(44.)).h(px(3.)).bg(preview.ink(0.35)))
+                            .child(div().mt_1().w(px(30.)).h(px(3.)).bg(preview.ink(0.2))),
                     )
                     .child(
                         div()
@@ -834,7 +822,6 @@ impl Settings {
                     .id(("opacity-slider", usize::from(disabled)))
                     .border_1()
                     .border_color(transparent_black())
-                    .rounded(px(4.))
                     .when(!disabled, |control| {
                         control
                             .tab_index(0)
@@ -904,7 +891,6 @@ impl Settings {
             .gap_3()
             .px_3()
             .py_2()
-            .rounded(px(10.))
             .border_1()
             .border_color(colors.stroke())
             .bg(colors.card_fill(false))
@@ -927,28 +913,21 @@ impl Settings {
                             .child("System follows macOS appearance."),
                     ),
             )
-            .child(
-                themes.into_iter().fold(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .p_1()
-                        .rounded(px(8.))
-                        .bg(colors.ink(0.05)),
-                    |bar, (theme, title)| {
-                        bar.child(
-                            Button::new(title)
-                                .small()
-                                .label(title)
-                                .selected(theme == current)
-                                .toggled(theme == current)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_theme(theme, cx);
-                                })),
-                        )
-                    },
-                ),
-            )
+            .child(themes.into_iter().fold(
+                div().flex().gap_1().p_1().bg(colors.ink(0.05)),
+                |bar, (theme, title)| {
+                    bar.child(
+                        Button::new(title)
+                            .small()
+                            .label(title)
+                            .selected(theme == current)
+                            .toggled(theme == current)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_theme(theme, cx);
+                            })),
+                    )
+                },
+            ))
     }
 
     fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -969,7 +948,6 @@ impl Settings {
                     .gap_2()
                     .px_3()
                     .py_3()
-                    .rounded(px(10.))
                     .border_1()
                     .border_color(colors.stroke())
                     .bg(colors.card_fill(false))
@@ -987,7 +965,7 @@ impl Settings {
                                     .child("Cell editing"),
                             )
                             .child(modes.into_iter().fold(
-                                div().flex().gap_1().p_1().rounded(px(8.)).bg(colors.ink(0.05)),
+                                div().flex().gap_1().p_1().bg(colors.ink(0.05)),
                                 |bar, (mode, title)| {
                                     bar.child(
                                         Button::new(title)
@@ -1013,7 +991,6 @@ impl Settings {
                     .gap_2()
                     .px_3()
                     .py_3()
-                    .rounded(px(10.))
                     .border_1()
                     .border_color(colors.stroke())
                     .bg(colors.card_fill(false))
@@ -1146,7 +1123,6 @@ impl Render for Settings {
                             .flex()
                             .gap_1()
                             .p_1()
-                            .rounded(px(8.))
                             .bg(colors.ink(0.05))
                             .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
                             .child(self.tab(SettingsPage::Editor, "Editor", cx))
@@ -1164,7 +1140,6 @@ impl Render for Settings {
                                     .gap_2()
                                     .px_3()
                                     .py_2()
-                                    .rounded(px(10.))
                                     .border_1()
                                     .border_color(colors.stroke())
                                     .bg(colors.card_fill(false))

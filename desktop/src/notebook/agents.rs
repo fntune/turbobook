@@ -919,7 +919,6 @@ impl Notebook {
                 .bg(colors.panel)
                 .border_1()
                 .border_color(colors.border)
-                .rounded(px(6.))
                 .p(px(8.))
                 .child(div().text_xs().text_color(colors.muted).child(format!(
                     "{scope}{}",
