@@ -23,10 +23,12 @@ use url::Url;
 actions!(
     turbobook,
     [
+        About,
         OpenNotebook,
         SaveNotebook,
         SaveNotebookAs,
         NewNotebook,
+        NewCell,
         CloseNotebook,
         OpenSettings,
         OpenProject,
@@ -37,6 +39,16 @@ actions!(
         RunAllCells,
         RestartKernel,
         ClearAllOutputs,
+        SwitchInterpreter,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        Hide,
+        HideOthers,
+        ShowAll,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         Quit
     ]
 );
@@ -44,6 +56,24 @@ actions!(
 #[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
 #[action(namespace = turbobook, no_json)]
 struct OpenRecent(PathBuf);
+
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = turbobook, no_json)]
+struct OpenUrl(&'static str);
+
+#[derive(Default)]
+struct Quitting(bool);
+impl Global for Quitting {}
+
+pub(crate) fn cancel_quit(cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        cx.global_mut::<Quitting>().0 = false;
+    }
+}
+
+pub(crate) fn new_notebook_window(cx: &mut App) {
+    open(None, cx);
+}
 
 #[derive(Default)]
 struct Documents {
@@ -208,37 +238,200 @@ fn pick_notebook(cx: &mut App) {
     .detach();
 }
 
+fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
+    let _ = handle.update(cx, |root, window, cx| {
+        match root.downcast::<gpui_kit::base::Root>() {
+            Ok(root) => {
+                let view = root.read(cx).view().clone();
+                if let Ok(notebook) = view.downcast::<Notebook>() {
+                    if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                        window.remove_window();
+                    }
+                } else {
+                    window.remove_window();
+                }
+            }
+            Err(root) => match root.downcast::<Notebook>() {
+                Ok(notebook) => {
+                    if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                        window.remove_window();
+                    }
+                }
+                Err(_) => window.remove_window(),
+            },
+        }
+    });
+}
+
 fn close_all_windows(cx: &mut App) {
     for handle in cx.windows() {
+        close_window_handle(handle, cx);
+    }
+}
+
+fn with_active_notebook(
+    cx: &mut App,
+    action: impl FnOnce(&mut Notebook, &mut gpui_kit::Window, &mut gpui_kit::Context<Notebook>),
+) {
+    let handle = cx.active_window().or_else(|| {
+        cx.try_global::<Documents>()
+            .and_then(|docs| docs.windows.last().map(|(handle, _)| *handle))
+    });
+    let Some(handle) = handle else {
+        return;
+    };
+    let mut action = Some(action);
+    let _ = handle.update(cx, |root, window, cx| {
+        let notebook = match root.downcast::<gpui_kit::base::Root>() {
+            Ok(root) => root.read(cx).view().clone().downcast::<Notebook>().ok(),
+            Err(root) => root.downcast::<Notebook>().ok(),
+        };
+        if let Some(notebook) = notebook {
+            let f = action.take().unwrap();
+            notebook.update(cx, |book, cx| f(book, window, cx));
+        }
+    });
+}
+
+fn adjust_font_size(delta: Option<i8>, cx: &mut App) {
+    let next = match delta {
+        Some(step) => preferences::FontSize::current(cx).stepped(step),
+        None => preferences::FontSize::default(),
+    };
+    let mut prefs = preferences::Preferences::current(cx);
+    let stored = (next.points() != preferences::DEFAULT_FONT_SIZE).then_some(next);
+    if prefs.font_size == stored {
+        return;
+    }
+    prefs.font_size = stored;
+    if let Err(error) = prefs.save(cx) {
+        eprintln!("Turbobook font size: {error:#}");
+    }
+}
+
+fn show_about(cx: &mut App) {
+    let detail = format!(
+        "Version {}\nNative Python notebook for terminal, Mac, and coding agents.",
+        env!("CARGO_PKG_VERSION")
+    );
+    let handle = cx.active_window().or_else(|| cx.windows().first().copied());
+    if let Some(handle) = handle {
         let _ = handle.update(cx, |_, window, cx| {
-            window.dispatch_action(Box::new(CloseNotebook), cx)
+            drop(window.prompt(
+                gpui_kit::PromptLevel::Info,
+                "Turbobook",
+                Some(&detail),
+                &["OK"],
+                cx,
+            ));
         });
     }
 }
 
+fn request_quit(cx: &mut App) {
+    if cx.windows().is_empty() {
+        cx.quit();
+        return;
+    }
+    cx.set_global(Quitting(true));
+    close_all_windows(cx);
+}
+
 fn menu(cx: &mut App) {
+    cx.set_global(Quitting(false));
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-k", AskActiveAgent, None),
+        KeyBinding::new("cmd-b", ShowProjectAgents, None),
         KeyBinding::new("cmd-shift-j", ShowProjectAgents, None),
         KeyBinding::new("cmd-alt-b", ToggleRightPane, None),
         KeyBinding::new("cmd-n", NewNotebook, None),
         KeyBinding::new("cmd-o", OpenNotebook, None),
+        KeyBinding::new("cmd-shift-o", OpenProject, None),
         KeyBinding::new("cmd-s", SaveNotebook, None),
         KeyBinding::new("cmd-shift-s", SaveNotebookAs, None),
         KeyBinding::new("cmd-w", CloseNotebook, None),
+        KeyBinding::new("cmd-alt-r", RunAllCells, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ResetZoom, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
+    cx.on_action(|_: &About, cx| show_about(cx));
     cx.on_action(|_: &OpenSettings, cx| appearance::open_settings(cx));
     cx.on_action(|_: &NewNotebook, cx| open(None, cx));
     cx.on_action(|_: &OpenNotebook, cx| pick_notebook(cx));
-    cx.on_action(|_: &Quit, cx| {
-        if cx.windows().is_empty() {
-            cx.quit();
-        } else {
-            close_all_windows(cx);
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        if let Some(handle) = cx.active_window() {
+            let _ = handle.update(cx, |_, window, _| window.minimize_window());
         }
     });
+    cx.on_action(|_: &ZoomWindow, cx| {
+        if let Some(handle) = cx.active_window() {
+            let _ = handle.update(cx, |_, window, _| window.zoom_window());
+        }
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        if let Some(handle) = cx.active_window() {
+            let _ = handle.update(cx, |_, window, _| window.toggle_fullscreen());
+        }
+    });
+    cx.on_action(|_: &ZoomIn, cx| adjust_font_size(Some(1), cx));
+    cx.on_action(|_: &ZoomOut, cx| adjust_font_size(Some(-1), cx));
+    cx.on_action(|_: &ResetZoom, cx| adjust_font_size(None, cx));
+    cx.on_action(|action: &OpenUrl, cx| cx.open_url(action.0));
+    cx.on_action(|_: &CloseNotebook, cx| {
+        if let Some(handle) = cx.active_window() {
+            close_window_handle(handle, cx);
+        }
+    });
+    cx.on_action(|_: &NewCell, cx| {
+        with_active_notebook(cx, |book, window, cx| book.add_cell(None, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebook, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save(false, false, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebookAs, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save(true, false, window, cx));
+    });
+    cx.on_action(|_: &OpenProject, cx| {
+        with_active_notebook(cx, |book, window, cx| book.pick_project(window, cx));
+    });
+    cx.on_action(|_: &ShowProjectAgents, cx| {
+        with_active_notebook(cx, |book, window, cx| book.show_project_picker(window, cx));
+    });
+    cx.on_action(|_: &ToggleRightPane, cx| {
+        with_active_notebook(cx, |book, window, cx| book.toggle_pane(window, cx));
+    });
+    cx.on_action(|_: &ShowSessionDetails, cx| {
+        with_active_notebook(cx, |book, window, cx| book.session_details(window, cx));
+    });
+    cx.on_action(|_: &RunAllCells, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.run_range(turbobook::protocol::RunScope::All, None, window, cx)
+        });
+    });
+    cx.on_action(|_: &RestartKernel, cx| {
+        with_active_notebook(cx, |book, window, cx| book.restart_kernel(None, window, cx));
+    });
+    cx.on_action(|_: &ClearAllOutputs, cx| {
+        with_active_notebook(cx, |book, window, cx| book.clear_outputs(None, window, cx));
+    });
+    cx.on_action(|_: &SwitchInterpreter, cx| {
+        with_active_notebook(cx, |book, window, cx| book.switch_interpreter(window, cx));
+    });
+    cx.on_action(|_: &AskActiveAgent, cx| {
+        with_active_notebook(cx, |book, window, cx| book.ask_active_agent(window, cx));
+    });
+    cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.on_action(|action: &OpenRecent, cx| {
         let path = &action.0;
         if cx
@@ -266,6 +459,9 @@ fn menu(cx: &mut App) {
         {
             cx.global_mut::<Documents>().windows.remove(index);
             cx.refresh_windows();
+        }
+        if cx.try_global::<Quitting>().is_some_and(|q| q.0) && cx.windows().is_empty() {
+            cx.quit();
         }
     })
     .detach();
@@ -320,12 +516,20 @@ fn install_menus(cx: &mut App) {
         }));
     cx.set_menus([
         Menu::new("Turbobook").items([
+            MenuItem::action("About Turbobook", About),
+            MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Hide Turbobook", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Turbobook", Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("New Notebook", NewNotebook),
+            MenuItem::action("New Cell", NewCell),
+            MenuItem::separator(),
             MenuItem::action("Open Notebook…", OpenNotebook),
             MenuItem::submenu(recent),
             MenuItem::action("Open Project Folder…", OpenProject),
@@ -333,7 +537,7 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Save", SaveNotebook),
             MenuItem::action("Save As…", SaveNotebookAs),
             MenuItem::separator(),
-            MenuItem::action("Close Notebook", CloseNotebook),
+            MenuItem::action("Close Window", CloseNotebook),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -348,14 +552,35 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Run All Cells", RunAllCells),
             MenuItem::action("Restart Kernel", RestartKernel),
             MenuItem::action("Clear All Outputs", ClearAllOutputs),
+            MenuItem::separator(),
+            MenuItem::action("Switch Interpreter…", SwitchInterpreter),
         ]),
         Menu::new("View").items([
-            MenuItem::action("Project Navigator", ShowProjectAgents),
-            MenuItem::action("Activity & Threads", ToggleRightPane),
-            MenuItem::action("Python technical details…", ShowSessionDetails),
+            MenuItem::action("Toggle Project Navigator", ShowProjectAgents),
+            MenuItem::action("Toggle Activity & Threads", ToggleRightPane),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ResetZoom),
+            MenuItem::separator(),
+            MenuItem::action("Python Session Details…", ShowSessionDetails),
+            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
         ]),
         // AppKit maintains its window list in the menu registered with this name.
-        Menu::new("Window"),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::action("Zoom", ZoomWindow),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action(
+                "Turbobook on GitHub",
+                OpenUrl("https://github.com/fntune/turbobook"),
+            ),
+            MenuItem::action(
+                "Report an Issue…",
+                OpenUrl("https://github.com/fntune/turbobook/issues/new"),
+            ),
+        ]),
     ]);
 }
 
@@ -374,6 +599,8 @@ fn run() -> anyhow::Result<()> {
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open(None, cx);
+        } else {
+            cx.activate(true);
         }
     });
     app.run(move |cx| {
@@ -382,7 +609,7 @@ fn run() -> anyhow::Result<()> {
             eprintln!("Turbobook settings: {error:#}");
         }
         appearance::init(cx);
-        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.set_quit_mode(QuitMode::Default);
         menu(cx);
         #[cfg(target_os = "macos")]
         {
@@ -392,6 +619,7 @@ fn run() -> anyhow::Result<()> {
                     if cx.windows().is_empty() {
                         return true;
                     }
+                    cx.set_global(Quitting(true));
                     close_all_windows(cx);
                     false
                 })
@@ -550,5 +778,58 @@ mod tests {
         assert_eq!(notebook_url("file://remote/tmp/example.tb"), None);
         assert_eq!(notebook_url("https://example.org/example.tb"), None);
         assert_eq!(notebook_url("file:///tmp/example.txt"), None);
+    }
+
+    #[gpui_kit::test]
+    fn close_all_windows_closes_unfocused_root_notebook_and_settings_windows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_path = dir.path().join("settings.json");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            appearance::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Notebook::unconnected(None, cx))
+            })
+            .unwrap();
+            appearance::open_settings(cx);
+            assert_eq!(cx.windows().len(), 2);
+            // Neither window has a focused child element; Quit/Cmd+Q must still close both.
+            close_all_windows(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn zoom_actions_adjust_and_reset_font_size(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_path = dir.path().join("settings.json");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE
+            );
+            adjust_font_size(Some(1), cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE + 1
+            );
+            adjust_font_size(Some(-2), cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE - 1
+            );
+            adjust_font_size(None, cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE
+            );
+        });
     }
 }

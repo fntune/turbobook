@@ -212,6 +212,7 @@ impl Notebook {
         });
         set_document_title(path.as_deref(), window);
         let mut this = Self::unconnected(path, cx);
+        this.focus.focus(window, cx);
         this.connect(None, window, cx);
         this
     }
@@ -2928,6 +2929,7 @@ impl Notebook {
             return false;
         }
         if self.publishing {
+            crate::cancel_quit(cx);
             self.message = Some("The session is publishing the current cell.".into());
             cx.notify();
             return false;
@@ -2999,7 +3001,7 @@ impl Notebook {
                             }),
                         );
                     }
-                    _ => {}
+                    _ => crate::cancel_quit(cx),
                 }
             });
         })

@@ -756,12 +756,34 @@ impl Notebook {
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_2()
+            .p_3()
             .text_sm()
             .text_color(colors.foreground);
         let Some(project) = self.agents.project.clone() else {
             return pane
-                .child("Save this notebook or open a project folder to start a thread.")
+                .child(
+                    stack()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                        .child(div().text_xs().text_color(colors.muted).child(
+                            "Save this notebook or open a project folder to start a thread.",
+                        ))
+                        .child(
+                            row().child(
+                                action(
+                                    "threads-open-folder",
+                                    "Open Folder…",
+                                    Self::pick_project,
+                                    cx,
+                                )
+                                .secondary(),
+                            ),
+                        ),
+                )
                 .into_any_element();
         };
         if let Some(error) = &project.read(cx).error {
@@ -799,13 +821,21 @@ impl Notebook {
         let Some(target) = self.agents.selected.clone() else {
             let p = project.read(cx);
             if p.threads.is_empty() && p.live.is_empty() {
-                pane = pane.child(
-                    div()
-                        .text_color(colors.muted)
-                        .child("Start a thread with a local agent."),
-                );
+                let mut card = stack()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted)
+                            .child("Start a thread with a local agent."),
+                    );
                 if !p.creating {
-                    pane = pane.child(
+                    card = card.child(
                         row().child(
                             action(
                                 "empty-new-thread",
@@ -817,11 +847,33 @@ impl Notebook {
                         ),
                     );
                 }
+                pane = pane.child(card);
             } else {
                 pane = pane.child(
-                    div()
-                        .text_color(colors.muted)
-                        .child("Select a thread in the project navigator."),
+                    stack()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(colors.muted)
+                                .child("Select a thread in the project navigator."),
+                        )
+                        .child(
+                            row().child(
+                                action(
+                                    "threads-open-navigator",
+                                    "Open Navigator",
+                                    Self::show_project_picker,
+                                    cx,
+                                )
+                                .secondary(),
+                            ),
+                        ),
                 );
             }
             return pane.into_any_element();
@@ -921,7 +973,8 @@ impl Notebook {
         };
         let input = self.ensure_thread_composer(id, window, cx);
         let weak = cx.weak_entity();
-        let mut controls = row().child(
+        let colors = Colors::from(cx);
+        let mut controls = row().justify_between().child(
             Button::new("attach-context")
                 .small()
                 .ghost()
@@ -960,7 +1013,7 @@ impl Notebook {
             stack()
                 .child(
                     Input::new(input)
-                        .bg(Colors::from(cx).panel)
+                        .bg(colors.ink(0.04))
                         .aria_label("Thread name"),
                 )
                 .capture_action(cx.listener(|n, _: &Enter, w, cx| {
@@ -994,6 +1047,8 @@ impl Notebook {
                         .role(Role::Heading)
                         .flex_1()
                         .min_w_0()
+                        .text_size(px(13.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .truncate()
                         .child(title),
                 )
@@ -1025,38 +1080,61 @@ impl Notebook {
                         }),
                 )
         };
-        pane.child(header)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(Colors::from(cx).muted)
-                    .child(agent_name),
-            )
-            .children(source.map(|source| row().child(source)))
-            .child(body)
-            .children(retry.then(|| {
-                stack()
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("The agent will start without earlier messages."),
-                    )
-                    .child(
-                        row().child(
-                            action(
-                                "agent-continue",
-                                "Resend message",
-                                |n, w, cx| n.send_thread(true, w, cx),
-                                cx,
-                            )
-                            .secondary(),
-                        ),
-                    )
-            }))
+        let composer_dock = stack()
+            .gap_1()
+            .p_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(true))
             .child(attachments)
             .child(self.composer(&input, false, cx))
-            .child(controls)
-            .into_any_element()
+            .child(controls);
+        pane.child(
+            stack()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(colors.hairline())
+                .child(header)
+                .child(
+                    row()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(colors.ink(0.06))
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .child(agent_name),
+                        )
+                        .children(source),
+                ),
+        )
+        .child(body)
+        .children(retry.then(|| {
+            stack()
+                .child(
+                    div()
+                        .text_xs()
+                        .child("The agent will start without earlier messages."),
+                )
+                .child(
+                    row().child(
+                        action(
+                            "agent-continue",
+                            "Resend message",
+                            |n, w, cx| n.send_thread(true, w, cx),
+                            cx,
+                        )
+                        .secondary(),
+                    ),
+                )
+        }))
+        .child(composer_dock)
+        .into_any_element()
     }
 }
 

@@ -82,7 +82,7 @@ fn project_picker_builds_rows_for_the_viewport_and_exposes_selection(cx: &mut Te
                 assert!((8..30).contains(&rows), "row elements: {rows}");
             }
             let pane = find(window, &[], &"project-navigator".into()).unwrap();
-            assert_eq!(pane.bounds().size.width, px(200.));
+            assert_eq!(pane.bounds().size.width, px(WIDTH));
             let list = find(window, &[], &"project-agent-list-focus".into()).unwrap();
             assert_eq!(list.role(), Some(Role::ListBox));
             assert_eq!(list.label(), Some("Project agents"));

@@ -17,7 +17,7 @@ use std::{array, ops::Range};
 #[cfg(test)]
 mod tests;
 
-const WIDTH: f32 = 200.;
+const WIDTH: f32 = 248.;
 const ROW_HEIGHT: f32 = 38.;
 
 #[derive(Clone, Copy)]
@@ -512,6 +512,11 @@ impl Notebook {
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(colors.ink(0.88))
                     .child(project_name),
+            )
+            .child(
+                action("open-project-folder", "Folder", Self::pick_project, cx)
+                    .accessibility_label("Open project folder")
+                    .tooltip("Open Project Folder (⌘⇧O)"),
             );
         if let Some(project) = project {
             header = header.child(
@@ -543,7 +548,34 @@ impl Notebook {
         let search = navigator.search.clone();
         let searching = !navigator.query.is_empty();
         let body = if self.agents.project.is_none() {
-            picker_notice("Save the notebook or open a project folder.", colors).into_any_element()
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .m_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child("Save the notebook or open a project folder."),
+                )
+                .child(
+                    row().child(
+                        action(
+                            "navigator-open-folder",
+                            "Open Folder…",
+                            Self::pick_project,
+                            cx,
+                        )
+                        .secondary(),
+                    ),
+                )
+                .into_any_element()
         } else if rows.rows.is_empty() {
             if searching {
                 picker_notice("No threads match your search.", colors).into_any_element()
@@ -565,61 +597,115 @@ impl Notebook {
             )
         };
         let project_root = project.map(|project| &project.root);
-        let notebooks = crate::notebook_windows(cx)
-            .filter(|(handle, path)| {
-                *handle == window.window_handle()
-                    || path
-                        .as_ref()
-                        .zip(project_root)
-                        .is_some_and(|(p, root)| p.starts_with(root))
-            })
-            .map(|(handle, path)| {
-                let current = handle == window.window_handle();
-                let title = path.as_ref().and_then(|p| p.file_name()).map_or_else(
-                    || "Untitled".to_owned(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                Button::new(SharedString::from(format!(
-                    "notebook-window-{}",
-                    handle.window_id().as_u64()
-                )))
-                .small()
-                .ghost()
-                .w_full()
-                .justify_start()
-                .label(title)
-                .when_some(path, |button, path| {
-                    let folder = path.parent().and_then(Path::file_name).map_or_else(
-                        || "Project folder".to_owned(),
-                        |name| format!("Folder · {}", name.to_string_lossy()),
-                    );
-                    button.tooltip(folder)
+        let notebooks =
+            crate::notebook_windows(cx)
+                .filter(|(handle, path)| {
+                    *handle == window.window_handle()
+                        || path
+                            .as_ref()
+                            .zip(project_root)
+                            .is_some_and(|(p, root)| p.starts_with(root))
                 })
-                .toggled(current)
-                .on_click(cx.listener(move |notebook, _, w, cx| {
-                    if current && !Shell::navigator_pinned(w) {
-                        notebook.close_project_picker(w, cx);
-                    } else {
-                        crate::focus_notebook(handle, cx);
-                    }
-                }))
-            })
-            .collect::<Vec<_>>();
+                .map(|(handle, path)| {
+                    let current = handle == window.window_handle();
+                    let title = path.as_ref().and_then(|p| p.file_name()).map_or_else(
+                        || "Untitled".to_owned(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    Button::new(SharedString::from(format!(
+                        "notebook-window-{}",
+                        handle.window_id().as_u64()
+                    )))
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(6.))
+                    .justify_start()
+                    .when(current, |button| button.bg(colors.plate_fill(true)))
+                    .accessibility_label(title.clone())
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .w_full()
+                            .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(
+                                if current {
+                                    colors.accent
+                                } else {
+                                    colors.ink(0.22)
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(if current {
+                                        gpui_kit::FontWeight::MEDIUM
+                                    } else {
+                                        gpui_kit::FontWeight::NORMAL
+                                    })
+                                    .text_color(if current {
+                                        colors.foreground
+                                    } else {
+                                        colors.ink(0.82)
+                                    })
+                                    .child(title),
+                            ),
+                    )
+                    .when_some(path, |button, path| {
+                        let folder = path.parent().and_then(Path::file_name).map_or_else(
+                            || "Project folder".to_owned(),
+                            |name| format!("Folder · {}", name.to_string_lossy()),
+                        );
+                        button.tooltip(folder)
+                    })
+                    .toggled(current)
+                    .on_click(cx.listener(move |notebook, _, w, cx| {
+                        if current && !Shell::navigator_pinned(w) {
+                            notebook.close_project_picker(w, cx);
+                        } else {
+                            crate::focus_notebook(handle, cx);
+                        }
+                    }))
+                })
+                .collect::<Vec<_>>();
         let notebooks = (!notebooks.is_empty()).then(|| {
             div()
                 .id("open-notebooks")
                 .role(Role::List)
                 .aria_label("Open notebooks")
-                .max_h(px(152.))
+                .max_h(px(164.))
                 .overflow_y_scroll()
                 .px_2()
-                .pb_2()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
                 .child(
-                    div()
+                    row()
+                        .justify_between()
                         .px_1()
-                        .text_xs()
-                        .text_color(colors.muted)
-                        .child("Open notebooks"),
+                        .pb(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(colors.muted)
+                                .child("Open notebooks"),
+                        )
+                        .child(
+                            Button::new("navigator-new-notebook")
+                                .small()
+                                .ghost()
+                                .label("+")
+                                .accessibility_label("New notebook")
+                                .tooltip("New Notebook (⌘N)")
+                                .on_click(|_, _, cx| crate::new_notebook_window(cx)),
+                        ),
                 )
                 .children(notebooks)
         });
@@ -708,11 +794,11 @@ fn project_rows(
                     .w_full()
                     .flex()
                     .items_end()
-                    .px_2()
+                    .px_3()
                     .pb_1()
-                    .text_xs()
+                    .text_size(px(11.))
                     .text_color(colors.muted)
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .child(group.label())
                     .into_any_element(),
                 Row::Agent(group, entry) => render_entry(
@@ -805,47 +891,60 @@ fn render_entry(
         .when(cursor, |row| row.aria_active_descendant())
         .h(px(ROW_HEIGHT))
         .w_full()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .min_w_0()
-        .px_2()
-        .border_l_2()
-        .border_color(if cursor {
-            colors.accent
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .when(selected, |row| row.bg(colors.panel))
-        .hover(|row| row.bg(colors.panel))
+        .px(px(6.))
+        .py(px(1.))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-        .child(
-            row()
-                .flex_nowrap()
-                .children((!matches!(group, Group::History)).then(|| {
-                    div().flex_shrink_0().size(px(6.)).rounded_full().bg(
-                        if matches!(group, Group::Attention) {
-                            colors.warning
-                        } else {
-                            colors.accent
-                        },
-                    )
-                }))
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_sm()
-                        .truncate()
-                        .child(entry.title.clone()),
-                ),
-        )
-        .child(detail.text_xs().text_color(colors.muted))
         .on_click(move |_, window, cx| {
             let _ = notebook.update(cx, |notebook, cx| {
                 notebook.activate_agent(target.clone(), window, cx)
             });
         })
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .min_w_0()
+                .px_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if cursor {
+                    colors.accent.opacity(0.55)
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .when(selected, |row| row.bg(colors.plate_fill(true)))
+                .hover(|row| row.bg(colors.ink(0.07)))
+                .child(
+                    row()
+                        .flex_nowrap()
+                        .gap(px(6.))
+                        .children((!matches!(group, Group::History)).then(|| {
+                            div().flex_shrink_0().size(px(6.)).rounded_full().bg(
+                                if matches!(group, Group::Attention) {
+                                    colors.warning
+                                } else {
+                                    colors.accent
+                                },
+                            )
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .font_weight(if selected {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .truncate()
+                                .child(entry.title.clone()),
+                        ),
+                )
+                .child(detail.text_size(px(11.)).text_color(colors.muted)),
+        )
         .test_support()
         .into_any_element()
 }

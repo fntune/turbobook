@@ -664,7 +664,7 @@ enum AttentionTarget {
 }
 
 impl Notebook {
-    fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.pane_open {
             self.close_pane(window, cx);
         } else {
@@ -685,7 +685,7 @@ impl Notebook {
         cx.notify();
     }
 
-    fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shell.pane_open = false;
         let previous = self
             .shell
@@ -719,7 +719,7 @@ impl Notebook {
         self.reveal_row(id, cx);
     }
 
-    fn session_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn session_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.state.as_ref() else {
             self.interpreter_help(window, cx);
             return;
@@ -1785,11 +1785,33 @@ impl Notebook {
         section
             .when(self.activity_rows.is_empty(), |section| {
                 section.when(selected.is_none(), |section| {
-                    section.child(label("No runs yet.", colors.muted).p_3())
+                    section.child(
+                        column()
+                            .gap_1()
+                            .m_3()
+                            .p_3()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .bg(colors.ink(if colors.dark { 0.025 } else { 0.02 }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child("No runs yet."),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .child("Press ⇧↩ in any code cell to run it."),
+                            ),
+                    )
                 })
             })
             .when(!self.activity_rows.is_empty(), |section| {
-                section.child(content)
+                section.child(div().flex_1().min_h_0().py_1().child(content))
             })
             .children(selected.map(|id| self.run_detail(&id, colors, window, cx)))
     }
@@ -1830,6 +1852,21 @@ impl Notebook {
         let title = self.run_title(run);
         let actor = self.actor_label(&run.actor, view.kind);
         let status = run_status(run);
+        let dot_color = match run.outcome {
+            Some(Outcome::Succeeded) => colors.success,
+            Some(Outcome::Failed) => colors.danger,
+            Some(Outcome::Interrupted | Outcome::Unknown) => colors.warning,
+            Some(Outcome::Canceled) => colors.muted,
+            None if run.started => colors.accent,
+            None => colors.ink(0.35),
+        };
+        let duration = run.duration_ms.map(format_duration);
+        let snippet: Option<String> = run
+            .source
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| line.chars().take(60).collect());
         let text = actor.map_or_else(
             || format!("{title} · {status}"),
             |actor| format!("{title} · {actor} · {status}"),
@@ -1844,8 +1881,8 @@ impl Notebook {
                 ))
                 .ghost()
                 .w_full()
-                .h(px(44.))
-                .rounded(px(6.))
+                .h(px(48.))
+                .rounded(px(7.))
                 .justify_start()
                 .accessibility_label(text)
                 .toggled(selected)
@@ -1856,25 +1893,75 @@ impl Notebook {
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .child(
                             row()
+                                .gap(px(6.))
                                 .justify_between()
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(colors.foreground)
-                                        .child(title),
+                                    row()
+                                        .gap(px(6.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.foreground)
+                                                .truncate()
+                                                .child(title),
+                                        ),
                                 )
-                                .child(div().text_xs().text_color(colors.muted).child(status)),
+                                .child(
+                                    row()
+                                        .gap(px(4.))
+                                        .flex_shrink_0()
+                                        .children(duration.map(|ms| {
+                                            div()
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted)
+                                                .child(ms)
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.muted)
+                                                .child(status),
+                                        ),
+                                ),
                         )
-                        .children(actor.map(|actor| {
-                            div()
-                                .text_xs()
-                                .text_color(colors.muted)
-                                .truncate()
-                                .child(actor)
-                        })),
+                        .child(
+                            row()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .children(snippet.map(|line| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .truncate()
+                                        .child(line)
+                                }))
+                                .children(actor.map(|actor| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .rounded_full()
+                                        .bg(colors.ink(0.06))
+                                        .text_size(px(10.))
+                                        .text_color(colors.muted)
+                                        .child(actor)
+                                })),
+                        ),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.shell.selected_run =
@@ -1904,8 +1991,8 @@ impl Notebook {
             return column()
                 .p_3()
                 .border_t_1()
-                .border_color(colors.border)
-                .bg(colors.panel)
+                .border_color(colors.stroke())
+                .bg(colors.card_fill(false))
                 .child(
                     row()
                         .justify_between()
@@ -1937,11 +2024,26 @@ impl Notebook {
             .child(
                 row()
                     .justify_between()
-                    .child(label(header, colors.foreground))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.foreground)
+                            .child(header),
+                    )
                     .children(closer),
             )
             .child(self.run_summary(view, Pane::Activity, colors, cx))
-            .child(output_text(source, colors, cx))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(colors.hairline())
+                    .bg(colors.ink(if colors.dark { 0.03 } else { 0.025 }))
+                    .child(output_text(source, colors, cx)),
+            )
             .when(outputs.count != 0, |detail| {
                 detail.child(output_list(
                     &outputs,
@@ -1964,13 +2066,13 @@ impl Notebook {
             .flex_shrink_0()
             .p_3()
             .border_t_1()
-            .border_color(colors.border)
-            .bg(colors.panel)
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
             .child(body)
             .into_any_element()
     }
 
-    fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: false,
             directories: true,
@@ -2275,7 +2377,7 @@ impl Render for Notebook {
                 )
                 .accessibility_id("project-picker-toggle")
                 .toggled(navigator_open)
-                .tooltip("Project Navigator (⌘⇧J)")
+                .tooltip("Project Navigator (⌘B)")
                 .on_click(cx.listener(|this, _, window, cx| this.show_project_picker(window, cx))),
             )
             .child(
@@ -2339,26 +2441,62 @@ impl Render for Notebook {
             })
             .clone();
         let pane = pane_open.then(|| {
+            let run_count = self.activity_rows.len();
             let tabs = [
                 (PaneTab::Activity, "Activity"),
                 (PaneTab::Threads, "Threads"),
             ];
-            let header = tabs.into_iter().fold(
+            let segmented = tabs.into_iter().fold(
                 row()
-                    .gap_1()
-                    .h(px(PANE_HEADER_HEIGHT))
-                    .px_2()
-                    .border_b_1()
-                    .border_color(colors.stroke())
-                    .flex_shrink_0(),
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(7.))
+                    .bg(colors.ink(0.05)),
                 |bar, (tab, name)| {
+                    let active_tab = self.shell.tab == tab;
+                    let show_count = tab == PaneTab::Activity && run_count > 0;
                     bar.child(
                         Button::new(name)
                             .small()
                             .ghost()
-                            .label(name)
-                            .selected(self.shell.tab == tab)
-                            .toggled(self.shell.tab == tab)
+                            .h(px(22.))
+                            .px_2()
+                            .rounded(px(5.))
+                            .when(active_tab, |b| b.bg(colors.plate_fill(true)))
+                            .selected(active_tab)
+                            .toggled(active_tab)
+                            .accessibility_label(name)
+                            .child(
+                                row()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(if active_tab {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active_tab {
+                                                colors.foreground
+                                            } else {
+                                                colors.muted
+                                            })
+                                            .child(name),
+                                    )
+                                    .when(show_count, |r| {
+                                        r.child(
+                                            div()
+                                                .px(px(4.))
+                                                .rounded_full()
+                                                .bg(colors.ink(0.08))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(10.))
+                                                .text_color(colors.muted)
+                                                .child(run_count.to_string()),
+                                        )
+                                    }),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.shell.tab = tab;
                                 cx.notify();
@@ -2366,6 +2504,27 @@ impl Render for Notebook {
                     )
                 },
             );
+            let header = row()
+                .gap_1()
+                .h(px(PANE_HEADER_HEIGHT))
+                .px_2()
+                .border_b_1()
+                .border_color(colors.stroke())
+                .flex_shrink_0()
+                .child(segmented)
+                .child(div().flex_1())
+                .child(
+                    icon_button(
+                        "session-details",
+                        IconName::Info,
+                        "Python technical details",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.session_details(window, cx))),
+                )
+                .child(
+                    dismiss_button("close-right-panel", "Close Activity & Threads")
+                        .on_click(cx.listener(|this, _, window, cx| this.close_pane(window, cx))),
+                );
             let content = match self.shell.tab {
                 PaneTab::Activity => self.render_activity(colors, window, cx).into_any_element(),
                 PaneTab::Threads => self.render_agent_detail(window, cx),
@@ -2406,18 +2565,7 @@ impl Render for Notebook {
                         .bg(colors.overlay)
                         .shadow_md()
                 })
-                .child(
-                    header.child(div().flex_1()).child(
-                        icon_button(
-                            "session-details",
-                            IconName::Info,
-                            "Python technical details",
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.session_details(window, cx)),
-                        ),
-                    ),
-                )
+                .child(header)
                 .child(content)
         });
         let navigator = navigator_open.then(|| self.render_project_picker(colors, window, cx));
