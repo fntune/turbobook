@@ -9,6 +9,8 @@ Jupyter wants a browser tab and a mouse. turbobook is a Go binary and a small Py
 [![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+The [native Mac notebook and Rust terminal](docs/native-notebook.md) share a live Python session with the agent CLI, VS Code, and Zed. Build the Mac app with `./scripts/bundle-mac.sh`. The quick start and limits below are for the Go terminal editor.
+
 ![turbobook with three Python cells run, their output shown under each cell, and the last cell open in vim normal mode](docs/hero.svg)
 
 *A real session, captured with tmux in a 100x22 terminal on [`examples/demo.tb`](examples/demo.tb). Look at cell 3: it uses `p50` from cell 2, because all three cells ran in one kernel. The status line shows vim normal mode after `3w`. Re-render it with [`scripts/hero.sh`](scripts/hero.sh).*

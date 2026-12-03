@@ -19,3 +19,7 @@ __pycache__/
 
 # OS
 .DS_Store
+
+# Native notebook build output
+/target
+/desktop/target

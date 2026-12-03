@@ -1,0 +1,1212 @@
+use gpui_kit::TestAppContext;
+use turbobook::protocol::{Cursor, SessionState};
+
+use super::*;
+
+pub(super) fn state(revision: u64, source: &str) -> Snapshot {
+    Snapshot {
+        id: "test".into(),
+        path: None,
+        lifetime: Lifetime::Editor,
+        python: "/usr/local/bin/python3".into(),
+        revision,
+        saved_revision: 0,
+        cells: vec![Cell {
+            id: "cell".into(),
+            source: source.into(),
+            revision,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+        }],
+        active: None,
+        pending: Vec::new(),
+        pause: None,
+        drafts: Vec::new(),
+        editor_count: 1,
+        recovery_available: false,
+        recovered_drafts: Vec::new(),
+        unknown_runs: Vec::new(),
+        event: revision,
+    }
+}
+
+fn accepted_cell(id: &str, revision: u64, sequence: u64, source: &str) -> Reply {
+    Reply::AcceptedCell(AcceptedCell {
+        cursor: Cursor {
+            session: "test".into(),
+            sequence,
+        },
+        id: id.into(),
+        revision,
+        source: source.into(),
+    })
+}
+
+#[gpui_kit::test]
+fn stream_output_keeps_channel_order_across_replies(cx: &mut TestAppContext) {
+    use StreamChannel::{Stderr, Stdout};
+    let owner = OutputOwner::Run { id: "run".into() };
+    cx.update(|cx| {
+        let mut loaded = LoadedOutput::default();
+        loaded.append(
+            vec![PresentedOutput::Stream(Stdout, "one".into())],
+            &owner,
+            cx,
+        );
+        let OutputItem::Stream(_, initial) = &loaded.values[0] else {
+            panic!("missing stdout")
+        };
+        let first_id = initial.entity_id();
+        loaded.append(
+            vec![
+                PresentedOutput::Stream(Stdout, " line\n".into()),
+                PresentedOutput::Stream(Stderr, "error".into()),
+                PresentedOutput::Stream(Stderr, "\n".into()),
+                PresentedOutput::Text("result".into()),
+                PresentedOutput::Stream(Stdout, "last".into()),
+            ],
+            &owner,
+            cx,
+        );
+        assert_eq!(loaded.received, 6);
+        let [
+            OutputItem::Stream(Stdout, first),
+            OutputItem::Stream(Stderr, _),
+            OutputItem::Result(value),
+            OutputItem::Stream(Stdout, last),
+        ] = &loaded.values[..]
+        else {
+            panic!("stream order changed")
+        };
+        assert_eq!(first.entity_id(), first_id);
+        assert_ne!(first.entity_id(), last.entity_id());
+        assert!(matches!(value.as_ref(), PresentedOutput::Text(text) if text == "result"));
+    });
+}
+
+#[gpui_kit::test]
+fn output_completion_uses_the_pending_request_across_disconnects(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "1"), window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let range = OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 1,
+                },
+                count: 1,
+            };
+            let pending = Arc::new(());
+            notebook.outputs.insert(
+                range.owner.clone(),
+                LoadedOutput {
+                    pending: Some(pending.clone()),
+                    requested: range.count,
+                    ..Default::default()
+                },
+            );
+            notebook.stream_frame(Err(anyhow::anyhow!("subscription lost")), window, cx);
+            notebook.complete_output(
+                &range.owner,
+                &pending,
+                Ok(vec![PresentedOutput::Text("first".into())]),
+                window,
+                cx,
+            );
+            assert!(matches!(
+                notebook.output(&range, window, cx).values.as_slice(),
+                [OutputItem::Result(output)]
+                    if matches!(output.as_ref(), PresentedOutput::Text(text) if text == "first")
+            ));
+            let replacement = Arc::new(());
+            notebook.outputs.insert(
+                range.owner.clone(),
+                LoadedOutput {
+                    pending: Some(replacement.clone()),
+                    requested: range.count,
+                    ..Default::default()
+                },
+            );
+            notebook.complete_output(
+                &range.owner,
+                &pending,
+                Err(anyhow::anyhow!("stale result")),
+                window,
+                cx,
+            );
+            let output = notebook.output(&range, window, cx);
+            assert!(output.loading && output.error.is_none());
+            notebook.complete_output(
+                &range.owner,
+                &replacement,
+                Ok(vec![PresentedOutput::Text("second".into())]),
+                window,
+                cx,
+            );
+            assert!(matches!(
+                notebook.output(&range, window, cx).values.as_slice(),
+                [OutputItem::Result(output)]
+                    if matches!(output.as_ref(), PresentedOutput::Text(text) if text == "second")
+            ));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn only_visible_live_transcripts_refresh_ahead_of_render(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut fixture = state(1, "value = 10");
+        let first = fixture.cells[0].clone();
+        fixture.cells.extend((1..40).map(|index| Cell {
+            id: format!("cell-{index}"),
+            ..first.clone()
+        }));
+        fixture.active = Some("run".into());
+        notebook.receive(fixture, window, cx);
+        let mut run = scratch("run");
+        run.cell = Some("cell".into());
+        run.outcome = None;
+        notebook.upsert_run(run, true);
+        notebook
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |notebook, window, cx| {
+            let range = &mut notebook.runs.get_mut("run").unwrap().outputs;
+            range.count = 2;
+            let range = range.clone();
+            assert!(notebook.visible_stream_range("run", window).is_none());
+            assert!(notebook.output(&range, window, cx).loading);
+
+            let loaded = notebook.outputs.get_mut(&range.owner).unwrap();
+            loaded.append(
+                vec![PresentedOutput::Stream(
+                    StreamChannel::Stdout,
+                    "first\n".into(),
+                )],
+                &range.owner,
+                cx,
+            );
+            assert_eq!(notebook.visible_stream_range("run", window), Some(&range));
+
+            notebook.scroll.scroll_to(ListOffset {
+                item_ix: 25,
+                offset_in_item: px(0.),
+            });
+            assert!(notebook.visible_stream_range("run", window).is_none());
+            notebook.shell.selected_run = Some("run".into());
+            notebook.activity = true;
+            notebook.shell.pane_open = true;
+            assert_eq!(notebook.visible_stream_range("run", window), Some(&range));
+            notebook.shell.tab = PaneTab::Threads;
+            assert!(notebook.visible_stream_range("run", window).is_none());
+
+            notebook.shell.tab = PaneTab::Activity;
+            notebook.outputs.get_mut(&range.owner).unwrap().append(
+                vec![PresentedOutput::Text("result".into())],
+                &range.owner,
+                cx,
+            );
+            assert!(notebook.visible_stream_range("run", window).is_none());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn remote_cell_change_keeps_a_local_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "price = 100\nrounding = 2"), window, cx);
+        notebook.active = "cell".into();
+        notebook.ensure_field("cell", window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.clone();
+            input.update(cx, |input, cx| {
+                input.replace_all("price = 90\nrounding = 2", window, cx);
+            });
+            notebook.receive(state(2, "price = 100\nrounding = 3"), window, cx);
+            assert_eq!(
+                notebook.fields["cell"].input.read(cx).value().as_ref(),
+                "price = 90\nrounding = 2"
+            );
+            assert_eq!(notebook.fields["cell"].revision, Some(1));
+            assert_eq!(notebook.state.as_ref().unwrap().cells[0].revision, 2);
+            assert_eq!(notebook.active, "cell");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn clean_cells_adopt_new_source_and_preserve_the_caret(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "x = 'é🙂'"), window, cx);
+        notebook.active = "cell".into();
+        notebook.ensure_field("cell", window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.clone();
+            input.update(cx, |field, cx| field.set_selected_range(7..7, cx));
+            notebook.receive(state(2, "x = 'é🙂漢'"), window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), "x = 'é🙂漢'");
+            assert_eq!(input.read(cx).cursor(), 7);
+            assert_eq!(notebook.fields["cell"].revision, Some(2));
+        })
+        .unwrap();
+}
+#[gpui_kit::test]
+fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "first = 1\nsecond = 2"), window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "/ s e c");
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(
+                notebook
+                    .editor
+                    .prompt()
+                    .as_ref()
+                    .map(|(_, search)| search.as_str()),
+                Some("sec")
+            );
+            assert!(
+                notebook.message.is_none(),
+                "Run tried to use the disconnected session"
+            );
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "ctrl-enter");
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.read(cx);
+            assert_eq!(notebook.editor.mode(), Mode::Normal);
+            assert!(notebook.editor.prompt().is_none());
+            assert_eq!(input.cursor(), 10);
+            assert!(input.focus_handle(cx).is_focused(window));
+            assert!(
+                notebook.message.is_none(),
+                "Run tried to use the disconnected session"
+            );
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "/ i escape");
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.read(cx);
+            assert_eq!(notebook.editor.mode(), Mode::Normal);
+            assert_eq!(input.cursor(), 10);
+            assert!(input.focus_handle(cx).is_focused(window));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn standard_editing_uses_native_keys_and_scopes_run_shortcuts(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::preferences::Preferences {
+            editing_mode: EditingMode::Standard,
+            ..Default::default()
+        });
+    });
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "x = 1"), window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "end i escape h");
+    for shortcut in ["shift-enter", "cmd-enter"] {
+        window.update(cx, |book, _, _| book.message = None).unwrap();
+        cx.simulate_keystrokes(*window, shortcut);
+        window
+            .update(cx, |book, _, cx| {
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).value().as_ref(),
+                    "x = 1ih"
+                );
+                assert_eq!(
+                    book.message.as_deref(),
+                    Some("Reconnect to Python before running a cell.")
+                );
+            })
+            .unwrap();
+    }
+    window
+        .update(cx, |book, window, cx| {
+            book.dismiss_notice(cx);
+            book.open_pane(window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "shift-enter cmd-enter");
+    window
+        .update(cx, |book, _, _| assert!(book.message.is_none()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn result_and_python_technical_details_copy_to_clipboard(cx: &mut TestAppContext) {
+    use gpui_kit::{KeyBinding, base::Root, test::TestWindowExt as _};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys([KeyBinding::new(
+            "cmd-alt-i",
+            crate::ShowSessionDetails,
+            None,
+        )]);
+    });
+    let window = cx.open_window(gpui_kit::size(px(900.), px(520.)), |window, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snapshot = state(1, "x = 1");
+            snapshot.cells[0].result_revision = Some(1);
+            book.receive(snapshot, window, cx);
+            book.enter_now("cell", false, false, window, cx);
+            book
+        });
+        Root::new(book, window, cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("result-details", cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("copy-technical-details", cx);
+    })
+    .unwrap();
+    let details = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(details.contains("Actor ID: Unknown"));
+    assert!(details.contains("Cell ID: cell"));
+    assert!(details.contains("Source revision: 1"));
+    cx.simulate_keystrokes(*window, "escape");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.simulate_keystrokes(*window, "cmd-alt-i");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        window.click("copy-technical-details", cx);
+    })
+    .unwrap();
+    let details = cx.read_from_clipboard().unwrap().text().unwrap();
+    assert!(details.contains("Python path: /usr/local/bin/python3"));
+    assert!(details.contains("Session ID: test"));
+}
+
+#[gpui_kit::test]
+fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
+    use turbobook::protocol::{CellState, Cursor, Output};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut fixture = state(1, "");
+        fixture.cells = (0..160)
+            .map(|index| Cell {
+                id: format!("cell-{index}"),
+                source: "value = 10".into(),
+                revision: 1,
+                outputs: Vec::new(),
+                result_revision: None,
+                result_actor: None,
+                previous_session: false,
+            })
+            .collect();
+        notebook.receive(fixture, window, cx);
+        notebook.enter_now("cell-14", true, false, window, cx);
+        notebook.scroll.scroll_to(ListOffset {
+            item_ix: 13,
+            offset_in_item: px(19.),
+        });
+        notebook
+    });
+    cx.run_until_parked();
+    let (before, top) = window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell-14"].input.clone();
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(Some(8..10), "候補", Some(0..1), window, cx);
+            });
+            assert!(
+                notebook.fields.len() < 30,
+                "The notebook mounted too many editors."
+            );
+            let top = notebook.scroll.logical_scroll_top();
+            let y = notebook.scroll.bounds_for_item(top.item_ix).unwrap().top();
+            assert_eq!(notebook.rows[top.item_ix], "cell-13");
+            (y, top)
+        })
+        .unwrap();
+    let marked = window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell-14"].input.clone();
+            let marked = input.update(cx, |input, cx| input.marked_text_range(window, cx));
+            assert!(marked.is_some());
+            let range = OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell-12".into(),
+                    generation: 2,
+                },
+                count: 1,
+            };
+            notebook.outputs.insert(
+                range.owner.clone(),
+                LoadedOutput {
+                    pending: None,
+                    values: vec![OutputItem::Result(Arc::new(PresentedOutput::prepare(
+                        Output {
+                            text: Some("one line of output\n".repeat(25)),
+                            ..Output::default()
+                        },
+                    )))],
+                    received: 1,
+                    requested: 1,
+                    error: None,
+                },
+            );
+            notebook.stream_frame(
+                Ok(StreamFrame::Change(Box::new(SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "run_finished".into(),
+                    actor: None,
+                    edit: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 12,
+                        cell: CellState {
+                            id: "cell-12".into(),
+                            source: "value = 10".into(),
+                            revision: 1,
+                            outputs: range,
+                            result_revision: Some(1),
+                            result_actor: None,
+                            previous_session: false,
+                        },
+                    }),
+                    run: None,
+                }))),
+                window,
+                cx,
+            );
+            cx.notify();
+            marked
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |notebook, window, cx| {
+            let after = notebook.scroll.logical_scroll_top();
+            assert_eq!(notebook.rows[after.item_ix], "cell-13");
+            assert_eq!(after.offset_in_item, top.offset_in_item);
+            let bound = notebook.scroll.bounds_for_item(after.item_ix).unwrap();
+            assert!((bound.top() - before).abs() <= px(1.));
+            let input = notebook.fields["cell-14"].input.clone();
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(input.read(cx).value().as_ref(), "value = 候補");
+            assert_eq!(
+                input.update(cx, |input, cx| input.marked_text_range(window, cx)),
+                marked
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn continuous_edits_flush_the_latest_draft_at_the_first_deadline(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(700.), px(500.)), |_, cx| {
+        Notebook::unconnected(None, cx)
+    });
+    for revision in 0..4 {
+        window
+            .update(cx, |notebook, window, cx| {
+                notebook.pending_draft = Some(LocalDraft {
+                    cell: None,
+                    base_revision: None,
+                    base: "".into(),
+                    source: Rope::from(format!("print({revision})").as_str()),
+                });
+                notebook.start_draft_timer(window, cx, |notebook, _, _| {
+                    let draft = notebook.pending_draft.clone().unwrap();
+                    notebook.message = Some(Draft::from(draft).source);
+                });
+                assert!(notebook.message.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(40));
+        cx.run_until_parked();
+    }
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.message.as_deref(), Some("print(3)"));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn late_edit_ack_keeps_the_newest_published_source(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "value = 10"), window, cx);
+        notebook.enter_now("cell", true, false, window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.clone();
+            input.update(cx, |input, cx| {
+                input.replace_all("value = 11", window, cx);
+                input.set_selected_range(8..10, cx);
+            });
+            notebook.receive(state(3, "value = 12"), window, cx);
+            assert_eq!(input.read(cx).value().as_ref(), "value = 11");
+            notebook.published(
+                Ok(accepted_cell("cell", 2, 2, "value = 11")),
+                Box::new(|notebook, accepted, window, cx| {
+                    assert!(notebook.reconcile_publish_reply(
+                        "cell",
+                        "value = 11".into(),
+                        accepted,
+                        window,
+                        cx
+                    ));
+                }),
+                window,
+                cx,
+            );
+            assert_eq!(input.read(cx).value().as_ref(), "value = 12");
+            assert_eq!(input.read(cx).selected_range(), 8..10);
+            assert_eq!(notebook.fields["cell"].revision, Some(3));
+            assert!(!notebook.has_draft());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleted_cell_releases_an_in_flight_publish_with_its_draft_intact(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "value = 10"), window, cx);
+        notebook.enter_now("cell", true, false, window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["cell"].input.clone();
+            input.update(cx, |input, cx| input.replace_all("value = 11", window, cx));
+            notebook.note_draft(window, cx);
+            notebook.publishing = true;
+            notebook.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    edit: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "cell".into() }),
+                    run: None,
+                },
+                window,
+                cx,
+            );
+            notebook.published(
+                Ok(accepted_cell("cell", 2, 2, "value = 11")),
+                Box::new(|_, _, _, _| panic!("The deleted cell cannot complete publication.")),
+                window,
+                cx,
+            );
+            assert!(!notebook.publishing);
+            assert!(!notebook.rows.is_empty());
+            assert!(notebook.has_draft());
+            assert_eq!(input.read(cx).value().as_ref(), "value = 11");
+            assert!(
+                notebook
+                    .message
+                    .as_ref()
+                    .is_some_and(|message| message.contains("was deleted"))
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    for (draft_cell, deleted, revision) in [("cell", "cell", 2), (EMPTY_CELL, "new", 1)] {
+        let window = cx.add_window(|window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.receive(state(1, "value = 10"), window, cx);
+            notebook.enter_now(draft_cell, true, false, window, cx);
+            notebook
+        });
+        window
+            .update(cx, |notebook, window, cx| {
+                let input = notebook.fields[draft_cell].input.clone();
+                input.update(cx, |input, cx| input.replace_all("value = 11", window, cx));
+                notebook.note_draft(window, cx);
+                notebook.publishing = true;
+                notebook.published(
+                    Ok(accepted_cell(deleted, revision, 2, "value = 11")),
+                    Box::new(|_, _, _, _| panic!("The deleted cell cannot complete publication.")),
+                    window,
+                    cx,
+                );
+                assert!(notebook.publishing);
+                assert!(notebook.has_draft());
+
+                notebook.project(
+                    Projection {
+                        cursor: Cursor {
+                            session: "test".into(),
+                            sequence: 3,
+                        },
+                        state: SessionState {
+                            path: None,
+                            lifetime: Lifetime::Editor,
+                            python: "/usr/local/bin/python3".into(),
+                            revision: 3,
+                            saved_revision: 0,
+                            active: None,
+                            pending: Vec::new(),
+                            pause: None,
+                            drafts: Vec::new(),
+                            editor_count: 1,
+                            recovery_available: false,
+                            recovered_drafts: Vec::new(),
+                            unknown_runs: Vec::new(),
+                        },
+                        cells: Vec::new(),
+                        runs: Vec::new(),
+                    },
+                    window,
+                    cx,
+                );
+                assert!(!notebook.publishing);
+                assert!(notebook.has_draft());
+                assert_eq!(input.read(cx).text(), "value = 11");
+                assert!(notebook.message.as_deref().unwrap().contains("was deleted"));
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn an_editor_can_open_one_of_two_recovered_drafts_for_the_same_cell(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut fixture = state(1, "base");
+        fixture.recovered_drafts = ["first draft", "second draft"]
+            .into_iter()
+            .map(|source| Draft {
+                cell: Some("cell".into()),
+                base_revision: Some(1),
+                base: "base".into(),
+                source: source.into(),
+            })
+            .collect();
+        notebook.receive(fixture, window, cx);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let drafts = notebook.state.as_ref().unwrap().recovered_drafts.clone();
+            notebook.open_recovered_draft(drafts[1].clone(), window, cx);
+            assert_eq!(
+                notebook.fields["cell"].input.read(cx).text(),
+                "second draft"
+            );
+            notebook.open_recovered_draft(drafts[0].clone(), window, cx);
+            assert_eq!(
+                notebook.fields["cell"].input.read(cx).text(),
+                "second draft"
+            );
+            assert_eq!(notebook.active, "cell");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppContext) {
+    use turbobook::protocol::{CellState, Cursor};
+
+    cx.update(gpui_kit::init);
+    let (sender, receiver) = async_channel::bounded(2);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "value = 10"), window, cx);
+        notebook.subscribe(receiver, window, cx);
+        notebook
+    });
+    cx.simulate_window_visibility_change(*window, gpui_kit::WindowVisibility::Hidden);
+    for generation in [2, 3] {
+        sender
+            .try_send(Ok(StreamFrame::Change(Box::new(SessionChange {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence: generation,
+                },
+                kind: "run_finished".into(),
+                actor: None,
+                edit: None,
+                state: None,
+                cell: Some(CellChange::Upsert {
+                    index: 0,
+                    cell: CellState {
+                        id: "cell".into(),
+                        source: "value = 10".into(),
+                        revision: 1,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "cell".into(),
+                                generation,
+                            },
+                            count: 1,
+                        },
+                        result_revision: Some(1),
+                        result_actor: None,
+                        previous_session: false,
+                    },
+                }),
+                run: None,
+            }))))
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        window
+            .update(cx, |notebook, _, _| {
+                assert_eq!(notebook.cell("cell").unwrap().revision, 1);
+                assert_eq!(
+                    notebook.cell_outputs["cell"].owner,
+                    OutputOwner::Cell {
+                        id: "cell".into(),
+                        generation
+                    },
+                );
+            })
+            .unwrap();
+    }
+}
+
+pub(super) fn scratch(id: &str) -> RunState {
+    use turbobook::protocol::{Actor, Outcome};
+
+    RunState {
+        id: id.into(),
+        cell: None,
+        revision: None,
+        source: "2 + 2".into(),
+        actor: Actor {
+            id: "cli".into(),
+            kind: ActorKind::Cli,
+        },
+        started: true,
+        outcome: Some(Outcome::Succeeded),
+        outputs: OutputRange {
+            owner: OutputOwner::Run { id: id.into() },
+            count: 0,
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn scratch_output_updates_state_without_redrawing_closed_activity(cx: &mut TestAppContext) {
+    use turbobook::protocol::Cursor;
+
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "value = 10"), window, cx);
+        notebook.shell.pane_open = false;
+        notebook.upsert_run(scratch("scratch"), true);
+        notebook
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            let append = |sequence| SessionChange {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence,
+                },
+                kind: "run_output".into(),
+                actor: None,
+                edit: None,
+                state: None,
+                cell: None,
+                run: Some(RunChange::Output {
+                    id: "scratch".into(),
+                    outputs: OutputRange {
+                        owner: OutputOwner::Run {
+                            id: "scratch".into(),
+                        },
+                        count: sequence as usize,
+                    },
+                }),
+            };
+            assert!(!notebook.apply(append(2), window, cx));
+            assert_eq!(notebook.runs["scratch"].outputs.count, 2);
+            notebook.activity = true;
+            assert!(notebook.apply(append(3), window, cx));
+            assert_eq!(notebook.runs["scratch"].outputs.count, 3);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn activity_measures_only_nearby_runs(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "value = 10"), window, cx);
+        for index in 0..400 {
+            notebook.upsert_run(scratch(&format!("scratch-{index}")), false);
+        }
+        notebook.activity_scroll.reset(notebook.activity_rows.len());
+        notebook.activity = true;
+        notebook.shell.pane_open = true;
+        notebook
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(notebook.scratch_count, 400);
+            assert_eq!(notebook.activity_rows[0], "scratch-399");
+            assert!(notebook.activity_scroll.bounds_for_item(0).is_some());
+            assert!(notebook.activity_scroll.bounds_for_item(25).is_none());
+            assert!(notebook.activity_scroll.bounds_for_item(399).is_none());
+        })
+        .unwrap();
+}
+
+#[test]
+fn closing_reports_only_the_work_that_this_window_will_stop() {
+    let mut snapshot = state(3, "x = 1");
+    snapshot.active = Some("active".into());
+    snapshot.pending = vec!["first".into(), "second".into()];
+    let detail = CloseFacts::new(&snapshot, false, true).detail();
+    assert_eq!(
+        detail,
+        "This notebook has unsaved edits. Closing stops the active run. Closing cancels 2 queued runs."
+    );
+    snapshot.editor_count = 2;
+    assert!(!CloseFacts::new(&snapshot, false, true).needs_prompt());
+    assert_eq!(
+        CloseFacts::new(&snapshot, true, true).detail(),
+        "This notebook has unsaved edits."
+    );
+    snapshot.editor_count = 1;
+    snapshot.lifetime = Lifetime::Headless;
+    assert!(!CloseFacts::new(&snapshot, false, true).needs_prompt());
+    assert!(
+        CloseFacts::new(&snapshot, false, false)
+            .detail()
+            .contains("unknown")
+    );
+    assert!(recovery_detail(1).contains("unknown outcome"));
+    assert!(recovery_detail(3).contains("3 previous runs"));
+    assert!(!recovery_detail(0).contains("unknown"));
+}
+
+#[gpui_kit::test]
+fn offline_focus_and_close_preserve_unsaved_edits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snapshot = state(3, "x = 1");
+        let mut other = snapshot.cells[0].clone();
+        other.id = "other".into();
+        snapshot.cells.push(other);
+        book.receive(snapshot, window, cx);
+        book.enter_now("cell", true, false, window, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, window, cx| {
+            let input = book.fields["cell"].input.clone();
+            input.update(cx, |field, cx| field.set_value("x = 2", window, cx));
+            book.note_draft(window, cx);
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, window, cx| {
+            assert!(book.source_readonly("other"));
+            book.fields["other"]
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "shift-enter i");
+    window
+        .update(cx, |book, window, cx| {
+            assert!(
+                book.fields["other"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(book.fields["other"].input.read(cx).text(), "x = 1");
+            assert_eq!(book.fields["cell"].input.read(cx).text(), "x = 2");
+            assert!(book.has_draft());
+            book.save(false, false, window, cx);
+            assert_eq!(
+                book.message.as_deref(),
+                Some("Reconnect to Python before saving this notebook.")
+            );
+            assert!(!book.ask_close(window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let (title, text) = cx.pending_prompt().unwrap();
+    assert_eq!(title, "Close notebook?");
+    assert!(text.contains("Reconnect to save your edits before closing."));
+    assert_eq!(
+        CloseFacts::new(&state(3, "x = 1"), true, false)
+            .choices()
+            .iter()
+            .map(CloseChoice::label)
+            .collect::<Vec<_>>(),
+        ["Reconnect", "Close Without Saving", "Keep Open"],
+    );
+    cx.simulate_prompt_answer("Keep Open");
+    window
+        .update(cx, |book, _, _| assert!(book.has_draft()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn save_notice_uses_the_file_name_and_expires(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
+    window
+        .update(cx, |book, window, cx| {
+            book.saved(
+                Ok(Reply::Saved {
+                    revision: 1,
+                    path: "/notebooks/Temperatures.tb".into(),
+                    drafts: vec![],
+                }),
+                false,
+                window,
+                cx,
+            );
+            assert_eq!(book.saved_notice(), Some("Saved Temperatures.tb"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| assert!(book.saved_notice().is_none()))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn failed_and_unconfirmed_saves_keep_the_window_open(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let handle = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
+    for (outcome, expected) in [
+        (
+            Err(anyhow::anyhow!("Disk is full")),
+            "Could not save the notebook.",
+        ),
+        (Ok(Reply::Ok), "The session did not confirm the save."),
+    ] {
+        handle
+            .update(cx, |book, window, cx| {
+                book.saved(outcome, true, window, cx);
+                assert!(!book.close_after_draft);
+                assert_eq!(book.message.as_deref(), Some(expected));
+            })
+            .unwrap();
+        assert_eq!(cx.windows().len(), 1);
+    }
+}
+
+#[gpui_kit::test]
+fn typing_updates_private_drafts_and_only_notifies_for_visible_changes(cx: &mut TestAppContext) {
+    use std::{cell::Cell as Counter, rc::Rc};
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|w, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "x = 1"), w, cx);
+        notebook.enter_now("cell", true, false, w, cx);
+        notebook
+    });
+    cx.run_until_parked();
+    let count = Rc::new(Counter::new(0));
+    let _observer = window
+        .update(cx, |_, _, cx| {
+            let count = count.clone();
+            let entity = cx.entity();
+            App::observe(cx, &entity, move |_, _| count.set(count.get() + 1))
+        })
+        .unwrap();
+
+    cx.simulate_input(*window, "#");
+    window
+        .update(cx, |n, _, _| {
+            assert_eq!(
+                n.pending_draft.as_ref().unwrap().source.to_string(),
+                "#x = 1"
+            );
+            assert_eq!(
+                count.get(),
+                1,
+                "offline editing makes the other sources read-only"
+            );
+        })
+        .unwrap();
+    cx.simulate_input(*window, " ");
+    assert_eq!(
+        count.get(),
+        1,
+        "further private typing only changes the edited field"
+    );
+    cx.simulate_keystrokes(*window, "backspace");
+    assert_eq!(count.get(), 1);
+    cx.simulate_keystrokes(*window, "backspace");
+    window
+        .update(cx, |n, _, _| {
+            assert!(!n.has_draft());
+            assert_eq!(count.get(), 2);
+            n.state.as_mut().unwrap().saved_revision = 1;
+        })
+        .unwrap();
+    // On a saved notebook the same edit first shows the unsaved title, then clears it.
+    cx.simulate_input(*window, "#");
+    assert_eq!(count.get(), 3);
+    cx.simulate_keystrokes(*window, "backspace");
+    assert_eq!(count.get(), 4);
+    window
+        .update(cx, |n, _, _| {
+            let state = n.state.as_mut().unwrap();
+            state.saved_revision = 0;
+            state.cells[0].result_revision = Some(1);
+        })
+        .unwrap();
+    // A private edit also changes the result's source label on an unsaved notebook.
+    cx.simulate_input(*window, "#");
+    assert_eq!(count.get(), 5);
+    cx.simulate_keystrokes(*window, "backspace");
+    assert_eq!(count.get(), 6);
+    window
+        .update(cx, |n, w, cx| {
+            n.state.as_mut().unwrap().cells[0].result_revision = None;
+            n.open_inline("cell", w, cx);
+            n.fields["cell"]
+                .input
+                .read(cx)
+                .focus_handle(cx)
+                .focus(w, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let before = count.get();
+    cx.simulate_input(*window, "#");
+    assert_eq!(
+        count.get(),
+        before + 1,
+        "the ask form must expose Publish draft and ask"
+    );
+}
+
+#[gpui_kit::test]
+fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.add_window(|w, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "x = 1"), w, cx);
+        notebook
+    });
+    window
+        .update(cx, |n, w, cx| {
+            let mut meta = SessionState {
+                path: None,
+                lifetime: Lifetime::Editor,
+                python: "/other/python".into(),
+                revision: 1,
+                saved_revision: 0,
+                active: None,
+                pending: vec![],
+                pause: None,
+                drafts: vec!["cell".into()],
+                editor_count: 2,
+                recovery_available: false,
+                recovered_drafts: vec![],
+                unknown_runs: vec![],
+            };
+            let change = |meta: &SessionState, sequence| SessionChange {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence,
+                },
+                kind: "draft_changed".into(),
+                actor: None,
+                edit: None,
+                cell: None,
+                run: None,
+                state: Some(meta.clone()),
+            };
+            assert!(!n.apply(change(&meta, 2), w, cx));
+            let state = n.state.as_ref().unwrap();
+            assert_eq!(state.event, 2);
+            assert_eq!(state.editor_count, 2);
+            assert_eq!(state.drafts, ["cell"]);
+            assert_eq!(state.python, meta.python);
+            meta.drafts.clear();
+            assert!(!n.apply(change(&meta, 3), w, cx));
+            assert!(n.state.as_ref().unwrap().drafts.is_empty());
+            meta.saved_revision = meta.revision;
+            assert!(n.apply(change(&meta, 4), w, cx));
+            meta.pending.push("queued".into());
+            assert!(n.apply(change(&meta, 5), w, cx));
+            meta.unknown_runs.push("lost".into());
+            assert!(n.apply(change(&meta, 6), w, cx));
+        })
+        .unwrap();
+}
