@@ -1,0 +1,19 @@
+pub mod client;
+pub mod editor;
+pub mod feedback;
+mod history;
+mod journal;
+pub mod mcp;
+pub mod protocol;
+mod session;
+mod storage;
+mod worker;
+
+pub fn verify(
+    path: &std::path::Path,
+    python: Option<&std::path::Path>,
+) -> anyhow::Result<serde_json::Value> {
+    session::verify(path, python)
+}
+
+pub use storage::{absolute, state_dir, write_atomic};

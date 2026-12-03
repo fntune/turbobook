@@ -1,0 +1,27 @@
+[package]
+name = "turbobook"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+
+[features]
+default = ["terminal"]
+terminal = ["dep:ratatui"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+diffy = "0.4"
+libc = "0.2"
+modalkit = "=0.0.32"
+ratatui = { version = "=0.30.2", features = ["scrolling-regions"], optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }

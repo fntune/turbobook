@@ -1,133 +1,89 @@
 # turbobook
 
-> A vim-native notebook for Python that lives in your terminal.
+turbobook is a Python notebook that runs in your terminal, with vim keybindings and a live Python kernel.
+It is for you if you work in vim and the terminal and want notebook-style exploration without a browser tab or a mouse.
 
-```bash
-turbobook analysis.tb
-```
+[![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-turbobook puts notebook cells, a live Python kernel and real vim editing in one terminal window. No browser tab, no Electron app, no mouse. Open a file, move between cells with `j` and `k`, edit with the motions your fingers already know, and run a cell with `Ctrl+Enter`.
+The [native Mac notebook and Rust terminal](docs/native-notebook.md) share a live Python session with the agent CLI, VS Code, and Zed. Build the Mac app with `./scripts/bundle-mac.sh`. The release and build instructions below apply to the Go terminal editor.
 
----
+![turbobook with three Python cells run, their output shown under each cell, and the last cell open in vim normal mode](docs/hero.svg)
 
-## Why turbobook
-
-Notebooks are the fastest way to explore data, but the tools around them pull you out of the editor. Browser notebooks want the mouse, and most of their vim modes map a few keys without letting operators and motions combine. turbobook starts from the other end: an editor first, with a kernel attached.
-
-- **Vim that composes.** Operators take counts and motions, so `d2w`, `c$`, `y}` and `dt)` do what you expect, with vim's inclusive, exclusive and linewise rules.
-- **A kernel that remembers.** One Python process stays up for the whole session, so variables, imports and loaded data carry over from cell to cell.
-- **Run from anywhere.** `Ctrl+Enter` runs the focused cell whether you are navigating, typing or selecting.
-- **Files that diff.** Notebooks are `.tb` files: indented JSON with a stable random ID per cell, so reordering or rerunning cells keeps `git diff` readable.
-- **Small and local.** A single Go binary plus a standard-library Python runtime. Nothing to sign in to, and nothing left running after you quit.
-
----
+*turbobook on [`examples/demo.tb`](examples/demo.tb) in a 100x22 terminal: all three cells have run in one kernel, so later cells use variables from earlier ones, and the last cell is open in vim normal mode after `3w`. Captured from a real session with tmux; re-render it with [`scripts/hero.sh`](scripts/hero.sh).*
 
 ## Install
 
 You need:
 
-- **Go 1.24 or newer** to build.
 - **Python 3.12 or newer**, available as `python` on your `PATH`. An activated virtual environment works, and its packages are what your cells can import.
 - **macOS or Linux.** The kernel talks over a Unix socket, so Windows is not supported.
+
+### Download a release
+
+Prebuilt archives for Linux and macOS (amd64 and arm64) are published on the [Releases page](https://github.com/fntune/turbobook/releases) once a version is tagged. Until the first release is out, build from source below.
+
+```bash
+VERSION=v0.1.0                     # pick a version from the Releases page
+OS=linux ARCH=amd64                # or OS=darwin, ARCH=arm64
+NAME=turbobook_${VERSION}_${OS}_${ARCH}
+curl -LO https://github.com/fntune/turbobook/releases/download/$VERSION/$NAME.tar.gz
+curl -LO https://github.com/fntune/turbobook/releases/download/$VERSION/$NAME.tar.gz.sha256
+sha256sum -c $NAME.tar.gz.sha256   # on macOS: shasum -a 256 -c $NAME.tar.gz.sha256
+tar -xzf $NAME.tar.gz              # unpacks the binary and its runtime/ folder
+export PATH="$PWD/$NAME:$PATH"     # add this to your shell profile to keep it
+```
+
+### Build from source
+
+You also need **Go 1.24 or newer**.
 
 ```bash
 git clone https://github.com/fntune/turbobook
 cd turbobook
-go build -o turbobook .
+go build -o turbobook .            # builds ./turbobook
+export PATH="$PWD:$PATH"           # add this to your shell profile to keep it
 ```
 
-Keep the binary next to the `runtime/` folder in the clone, because that is where turbobook looks for its Python runtime. To run it from anywhere, add the clone to your `PATH`:
-
-```bash
-export PATH="$PWD:$PATH"   # add this to your shell profile to keep it
-```
-
----
+Either way, keep the binary next to its `runtime/` folder, because that is where turbobook looks for its Python runtime. Put the folder on your `PATH` rather than copying the binary somewhere else.
 
 ## Quick start
 
 ```bash
-turbobook               # splash screen with your recent notebooks
-turbobook analysis.tb   # open an existing notebook
+turbobook                          # splash screen: n for a new notebook, or pick a recent one
+turbobook examples/demo.tb         # open a notebook (run this from the clone)
 ```
 
-1. Press `a` to add a cell below the focused one. You land in insert mode.
+1. In a new notebook, press `a` to add a cell below the focused one. You land in insert mode.
 2. Type `x = 41` and press `Ctrl+Enter` to run it.
 3. Press `Esc` for vim normal mode, then `Ctrl+D` to leave the cell.
 4. Press `a` again, type `x + 1` and run it. The kernel still knows `x`, so you get `42`.
 5. Type `:w analysis.tb` to save, then `:q` to quit.
 
----
+If your terminal can't send `Ctrl+Enter`, use `Ctrl+J`. All keys and commands are in [docs/keys.md](docs/keys.md).
 
-## Keys
+## What you get
 
-### Between cells
+- **Vim that composes.** Operators take counts and motions, so `d2w`, `c$`, `y}` and `dt)` do what you expect, with vim's inclusive, exclusive and linewise rules.
+- **A kernel that remembers.** One Python process stays up for the whole session, so variables, imports and loaded data carry over from cell to cell.
+- **Run from anywhere.** `Ctrl+Enter` runs the focused cell whether you are moving between cells, typing or selecting.
+- **Files that diff.** Notebooks are `.tb` files: indented JSON with a stable random ID per cell, so reordering or rerunning cells keeps `git diff` readable. See [docs/format.md](docs/format.md).
+- **Small and local.** A single Go binary plus a Python runtime that uses only the standard library. Nothing to sign in to, and nothing left running after you quit.
 
-| Key | Action |
-|-----|--------|
-| `j` / `k` (or arrows) | Move focus down / up |
-| `Enter` | Edit the focused cell (opens in vim normal mode) |
-| `Ctrl+Enter` | Run the focused cell |
-| `a` / `b` | Add a cell below / above and start typing |
-| `dd` | Delete the focused cell |
-| `:` | Command line |
+## How it compares
 
-### Inside a cell
+- **Jupyter in a browser.** Jupyter has the ecosystem: rich output such as plots and HTML, widgets, many kernels and `.ipynb` everywhere. Vim editing comes from an extension. turbobook gives you less: Python only, text output only, its own file format. In return it runs in the terminal you already have open, and nothing needs the mouse.
+- **Notebook plugins for vim and neovim.** These give you your own editor, config and plugins, which turbobook can't match. You assemble the setup yourself, usually on top of Jupyter. turbobook needs no configuration, but its vim is a reimplementation of a subset, not vim itself.
+- **Other terminal notebooks.** Tools such as euporie and nbterm run Jupyter notebooks and kernels in the terminal. turbobook doesn't speak Jupyter. It starts from vim editing and its own small Python runtime instead.
 
-Normal mode works like vim. `Esc` returns to normal mode, and `Ctrl+D` leaves the cell.
+If you need plots, other languages or `.ipynb` files, use one of those. If you want to stay in the terminal and edit cells with vim motions, try turbobook.
 
-| Group | Keys |
-|-------|------|
-| Motions | `h` `j` `k` `l` `w` `b` `e` `W` `B` `E` `0` `^` `$` `gg` `G` `{` `}` |
-| Operators | `d` `c` `y` with a count and any motion, plus `dd` `cc` `yy` `D` `C` `Y` |
-| Find and till | `f` `F` `t` `T` and a character, then `;` / `,` to repeat |
-| Insert | `i` `a` `I` `A` `o` `O` |
-| Visual | `v` for characters, `V` for lines, then an operator |
-| Edit | `x` `r` `~` `J` `p` `P` |
-| Search | `/` forward, `?` backward, `n` / `N` to step through matches |
+## Status
 
-Some terminals can't send `Ctrl+Enter` as its own key. `Ctrl+J` does the same thing.
+Working alpha. Vim editing, cell management, kernel execution and the `.tb` format work today. Text objects such as `iw` and `ip`, and undo, are not in yet. On the roadmap: code completion through a language server, SQL cells, and commands that write or fix a cell with AI.
 
-### Commands
-
-| Command | Action |
-|---------|--------|
-| `:w` | Save, including cell outputs |
-| `:w path.tb` | Save to a new path |
-| `:wq` | Save and quit |
-| `:q` | Quit (refuses if there are unsaved changes) |
-| `:q!` | Quit without saving |
-
----
-
-## The `.tb` format
-
-A notebook is plain JSON, written with indentation so changes show up line by line:
-
-```json
-{
-  "version": 1,
-  "metadata": {
-    "title": "analysis",
-    "modified": "2026-01-01T12:00:00Z"
-  },
-  "cells": [
-    {
-      "id": "3f2a1c8b-...",
-      "type": "code",
-      "source": "import pandas as pd\ndf = pd.read_csv('data.csv')",
-      "outputs": [],
-      "meta": { "exec_count": 1, "exec_ms": 42 }
-    }
-  ]
-}
-```
-
-Each cell keeps its random ID for life, so moving or rerunning a cell changes only the lines that belong to it.
-
----
-
-## How it works
+<details>
+<summary>How it works</summary>
 
 ```
 turbobook (Go binary)
@@ -147,22 +103,18 @@ Python runtime (child process)
 
 The vim layer has no side effects. Every key press is a function from the current state and buffer to a new state, a new buffer and an action, and the UI carries out the action. That keeps the editor easy to test with plain Go unit tests.
 
----
-
-## Status
-
-Working alpha. Vim editing, cell management, kernel execution and the `.tb` format work today. Text objects such as `iw` and `ip`, and undo, are not in yet. On the roadmap: code completion through a language server, SQL cells, and commands that write or fix a cell with AI.
-
----
+</details>
 
 ## Development
 
 ```bash
-go test ./...                # Go unit tests
-python -m pytest             # Python runtime tests (needs pytest)
+go vet ./...                       # static checks
+go test ./...                      # Go unit tests
+python -m pip install pytest       # once, for the runtime tests
+python -m pytest                   # Python runtime tests (runtime/tests)
 ```
 
----
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 

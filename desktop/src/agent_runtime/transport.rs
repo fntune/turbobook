@@ -1,0 +1,593 @@
+use super::{TurnEvent, TurnStatus, UserError, Work, disable_scope};
+use crate::preferences::AdapterConfig;
+use anyhow::{Context, Result, anyhow, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+pub(super) enum Input {
+    Packet(Result<Value>, SyncSender<()>),
+    WriteFailed(std::io::Error),
+    Cancel(String),
+    Answer {
+        turn: String,
+        request: String,
+        option: Option<String>,
+    },
+}
+
+struct Process {
+    child: Child,
+    outbox: SyncSender<Vec<u8>>,
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+    stderr_done: Option<Receiver<()>>,
+}
+
+const STDERR_LIMIT: usize = 8 * 1024;
+
+#[cfg(test)]
+#[test]
+fn stderr_keeps_only_the_tail() {
+    let input = [vec![b'a'; STDERR_LIMIT * 3], b"last message\n".to_vec()].concat();
+    let tail = Mutex::new(VecDeque::new());
+    read_stderr(input.as_slice(), &tail);
+    let expected = &input[input.len() - STDERR_LIMIT..];
+    assert_eq!(tail.into_inner().unwrap().make_contiguous(), expected);
+}
+
+fn read_stderr(mut reader: impl Read, tail: &Mutex<VecDeque<u8>>) {
+    let mut bytes = [0; 4096];
+    loop {
+        match reader.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(count) => {
+                let mut tail = tail.lock().expect("agent stderr");
+                let discard = (tail.len() + count).saturating_sub(STDERR_LIMIT);
+                tail.drain(..discard);
+                tail.extend(&bytes[..count]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                eprintln!("Turbobook agent stderr: {error}");
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // The adapter and its tool servers are launched in a dedicated process group.
+        unsafe {
+            libc::killpg(self.child.id() as i32, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+    }
+}
+
+#[derive(Debug)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+impl fmt::Display for RpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (ACP {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+#[derive(Debug)]
+struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("The agent turn was cancelled.")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+struct Permission {
+    id: Value,
+    options: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy)]
+enum Reopen {
+    Load,
+    Resume,
+}
+
+pub(super) struct Transport {
+    process: Option<Process>,
+    directory: TempDir,
+    pub(super) tx: Sender<Input>,
+    rx: Receiver<Input>,
+    next_id: u64,
+    session: Option<String>,
+    pub(super) last_turn: Option<String>,
+    reopen: Option<Reopen>,
+    embedded: bool,
+    auth: Vec<(String, String)>,
+    permissions: HashMap<String, Permission>,
+}
+
+impl Transport {
+    pub(super) fn new(dir: &Path) -> Result<Self> {
+        let (tx, rx) = mpsc::channel();
+        Ok(Self {
+            process: None,
+            directory: tempfile::Builder::new().prefix("agent-").tempdir_in(dir)?,
+            tx,
+            rx,
+            next_id: 0,
+            session: None,
+            last_turn: None,
+            reopen: None,
+            embedded: false,
+            auth: Vec::new(),
+            permissions: HashMap::new(),
+        })
+    }
+
+    pub(super) fn scope(&self) -> PathBuf {
+        self.directory.path().join("scope")
+    }
+    pub(super) fn can_reopen(&self) -> bool {
+        self.reopen.is_some()
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        self.process.is_some() && self.session.is_some()
+    }
+
+    fn launch(&mut self, agent: &AdapterConfig, project: &Path) -> Result<()> {
+        let mut child = Command::new(&agent.executable)
+            .args(&agent.arguments)
+            .current_dir(project)
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("start {}", agent.executable.display()))
+            .context(UserError(
+                "The agent did not start. Check the agent in Settings.",
+            ))?;
+        let mut input = child.stdin.take().expect("piped adapter input");
+        let output = child.stdout.take().expect("piped adapter output");
+        let (outbox, outgoing) = mpsc::sync_channel::<Vec<u8>>(32);
+        let stderr = child.stderr.take().expect("piped adapter errors");
+        let tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_LIMIT)));
+        let (done, stderr_done) = mpsc::channel();
+        self.process = Some(Process {
+            child,
+            outbox,
+            stderr: tail.clone(),
+            stderr_done: Some(stderr_done),
+        });
+        thread::Builder::new()
+            .name("agent-error-reader".into())
+            .spawn(move || {
+                read_stderr(stderr, &tail);
+                let _ = done.send(());
+            })?;
+        // Keep cancellation available when the adapter stops reading a large prompt.
+        let errors = self.tx.clone();
+        thread::Builder::new()
+            .name("agent-protocol-writer".into())
+            .spawn(move || {
+                for packet in outgoing {
+                    if let Err(error) = input.write_all(&packet) {
+                        let _ = errors.send(Input::WriteFailed(error));
+                        break;
+                    }
+                }
+            })?;
+        let tx = self.tx.clone();
+        thread::Builder::new()
+            .name("agent-protocol-reader".into())
+            .spawn(move || {
+                let mut lines = BufReader::new(output);
+                let mut bytes = Vec::new();
+                loop {
+                    bytes.clear();
+                    let packet = (|| -> Result<Value> {
+                        // Bound a single protocol message, including an adapter that never writes a newline.
+                        lines
+                            .by_ref()
+                            .take(16 * 1024 * 1024)
+                            .read_until(b'\n', &mut bytes)?;
+                        ensure!(
+                            !bytes.is_empty(),
+                            UserError("The agent closed its connection.")
+                        );
+                        ensure!(
+                            bytes.ends_with(b"\n"),
+                            "Incomplete or oversized ACP message."
+                        );
+                        serde_json::from_slice(&bytes).context("invalid ACP message")
+                    })();
+                    let done = packet.is_err();
+                    // Backpressure prevents a fast adapter from queuing all of its output in memory.
+                    let (ack, ready) = mpsc::sync_channel(0);
+                    if tx.send(Input::Packet(packet, ack)).is_err() || ready.recv().is_err() || done
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(())
+    }
+
+    pub(super) fn run(
+        &mut self,
+        agent: &AdapterConfig,
+        helper: &Path,
+        new_session: bool,
+        work: &mut Work,
+    ) -> Result<TurnStatus> {
+        match self.run_inner(agent, helper, new_session, work) {
+            Err(e) if e.is::<Cancelled>() => {
+                self.process.take();
+                Ok(TurnStatus::Cancelled)
+            }
+            Err(error) => {
+                if let Some(mut process) = self.process.take() {
+                    let exited = process.child.try_wait().ok().flatten();
+                    let stderr = process.stderr.clone();
+                    // Drop the process before waiting for its pipes to close.
+                    let done = process.stderr_done.take();
+                    drop(process);
+                    if let Some(done) = done {
+                        let _ = done.recv_timeout(Duration::from_millis(100));
+                    }
+                    let mut tail = stderr.lock().expect("agent stderr");
+                    if !tail.is_empty() {
+                        eprintln!(
+                            "Turbobook agent stderr{exited_hint}: {}",
+                            String::from_utf8_lossy(tail.make_contiguous()),
+                            exited_hint =
+                                exited.map_or(String::new(), |status| format!(" ({status})"))
+                        );
+                    }
+                }
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    fn run_inner(
+        &mut self,
+        agent: &AdapterConfig,
+        helper: &Path,
+        new_session: bool,
+        work: &mut Work,
+    ) -> Result<TurnStatus> {
+        if self.process.is_none() {
+            self.launch(agent, &work.store.project)?;
+            let init = self.call("initialize",json!({
+                "protocolVersion":1,"clientCapabilities":{},
+                "clientInfo":{"name":"turbobook","title":"Turbobook","version":env!("CARGO_PKG_VERSION")}
+            }),work)?;
+            ensure!(
+                init["protocolVersion"] == 1,
+                UserError("This agent is incompatible. Choose a different agent in Settings.")
+            );
+            let caps = &init["agentCapabilities"];
+            self.reopen = if caps["sessionCapabilities"]["resume"].is_object() {
+                Some(Reopen::Resume)
+            } else if caps["loadSession"] == true {
+                Some(Reopen::Load)
+            } else {
+                None
+            };
+            self.embedded = caps["promptCapabilities"]["embeddedContext"] == true;
+            self.auth = init["authMethods"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| a["type"].as_str().is_none_or(|kind| kind == "agent"))
+                .filter_map(|a| Some((a["id"].as_str()?.into(), a["name"].as_str()?.into())))
+                .collect();
+            let existing = work.row.session.clone().filter(|_| !new_session);
+            let env = ["TURBOBOOK_STATE_DIR", "TURBOBOOK_RUNTIME_DIR"]
+                .into_iter()
+                .filter_map(|name| {
+                    std::env::var(name)
+                        .ok()
+                        .map(|value| json!({"name":name,"value":value}))
+                })
+                .collect::<Vec<_>>();
+            let mut args = json!({"cwd":work.store.project, "mcpServers":[{
+                "name":"turbobook","command":helper,"args":["mcp","--project",work.store.project,"--scope-file",self.scope()],"env":env
+            }]});
+            let method = if let Some(session) = &existing {
+                args["sessionId"] = json!(session);
+                match self.reopen {
+                    Some(Reopen::Resume) => "session/resume",
+                    Some(Reopen::Load) => "session/load",
+                    None => {
+                        return Ok(TurnStatus::NeedsNewSession(
+                            "This agent cannot load its earlier messages.".into(),
+                        ));
+                    }
+                }
+            } else {
+                "session/new"
+            };
+            let mut result = self.call(method, args.clone(), work);
+            if result.as_ref().is_err_and(|err| {
+                err.downcast_ref::<RpcError>()
+                    .is_some_and(|e| e.code == -32000)
+            }) {
+                self.authenticate(work)?;
+                result = self.call(method, args, work);
+            }
+            let data = match result {
+                Err(e)
+                    if existing.is_some()
+                        && e.downcast_ref::<RpcError>()
+                            .is_some_and(|e| e.code != -32000) =>
+                {
+                    eprintln!("Turbobook agent conversation: {e:#}");
+                    return Ok(TurnStatus::NeedsNewSession(
+                        "The agent could not load its earlier messages.".into(),
+                    ));
+                }
+                other => other?,
+            };
+            self.session = Some(match existing {
+                Some(session) => session,
+                None => data["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("agent returned no session ID")?
+                    .to_owned(),
+            });
+        }
+        let session = self.session.clone().context("missing active ACP session")?;
+        work.activate(&session)?;
+        let result = self.call(
+            "session/prompt",
+            json!({"sessionId":session,"prompt":work.prompt(self.embedded)}),
+            work,
+        )?;
+        let stop = result["stopReason"]
+            .as_str()
+            .context("agent returned no stop reason")?;
+        match stop {
+            "end_turn" => Ok(TurnStatus::Complete),
+            "cancelled" => Ok(TurnStatus::Cancelled),
+            "max_tokens" => Ok(TurnStatus::Failed(
+                "The agent reached its reply length limit.".into(),
+            )),
+            "max_turn_requests" => Ok(TurnStatus::Failed(
+                "The agent reached its request limit.".into(),
+            )),
+            "refusal" => Ok(TurnStatus::Failed(
+                "The agent declined this request.".into(),
+            )),
+            other => {
+                eprintln!("Turbobook agent stop reason: {other}");
+                Ok(TurnStatus::Failed(
+                    "The agent stopped before it finished the reply.".into(),
+                ))
+            }
+        }
+    }
+
+    fn authenticate(&mut self, work: &mut Work) -> Result<()> {
+        ensure!(
+            !self.auth.is_empty(),
+            UserError("Sign in with the selected agent, then send a new message.")
+        );
+        let request = uuid::Uuid::new_v4().to_string();
+        work.send(TurnEvent::Permission {
+            request_id: request.clone(),
+            title: "Sign in with the selected agent".into(),
+            options: self.auth.clone(),
+        })?;
+        loop {
+            match self.rx.recv()? {
+                Input::Cancel(turn) if turn == work.turn.id => return Err(Cancelled.into()),
+                Input::Answer {
+                    turn,
+                    request: id,
+                    option,
+                } if turn == work.turn.id && request == id => {
+                    let method = option.ok_or(Cancelled)?;
+                    ensure!(
+                        self.auth.iter().any(|(id, _)| id == &method),
+                        "Unknown authentication method."
+                    );
+                    self.call("authenticate", json!({"methodId":method}), work)?;
+                    return Ok(());
+                }
+                Input::WriteFailed(error) => return Err(error).context("send the ACP message"),
+                Input::Packet(packet, ack) => {
+                    let _ = ack.send(());
+                    let packet = packet?;
+                    self.incoming(&packet, false, work)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn write(&mut self, message: &Value) -> Result<()> {
+        let mut packet = serde_json::to_vec(message)?;
+        packet.push(b'\n');
+        self.process
+            .as_ref()
+            .context("agent disconnected")?
+            .outbox
+            .try_send(packet)
+            .map_err(|_| anyhow!("The agent stopped reading ACP messages."))
+    }
+
+    fn call(&mut self, method: &str, params: Value, work: &mut Work) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(&json!({"jsonrpc":"2.0","method":method,"id":id,"params":params}))?;
+        let prompt = method == "session/prompt";
+        let mut cancelled = false;
+        let mut deadline = if prompt || method == "authenticate" {
+            None
+        } else {
+            Some(Instant::now() + Duration::from_secs(60))
+        };
+        loop {
+            let input = match deadline {
+                Some(until) if until <= Instant::now() => {
+                    if cancelled {
+                        return Err(Cancelled.into());
+                    }
+                    return Err(anyhow!("agent request {method} timed out"))
+                        .context(UserError("The agent did not respond in time."));
+                }
+                Some(until) => self
+                    .rx
+                    .recv_timeout(until.saturating_duration_since(Instant::now()))
+                    .map_err(|e| {
+                        if cancelled {
+                            anyhow!(Cancelled)
+                        } else {
+                            anyhow!(e)
+                                .context(format!("agent request {method}"))
+                                .context(UserError("The agent did not respond in time."))
+                        }
+                    })?,
+                None => self.rx.recv()?,
+            };
+            match input {
+                Input::Cancel(turn) if turn == work.turn.id && !cancelled => {
+                    cancelled = true;
+                    disable_scope(&self.scope())?;
+                    if !prompt {
+                        return Err(Cancelled.into());
+                    }
+                    self.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}}))?;
+                    for (_, permission) in std::mem::take(&mut self.permissions) {
+                        self.respond(permission, None)?;
+                    }
+                    deadline = Some(Instant::now() + Duration::from_secs(3));
+                }
+                Input::Answer {
+                    turn,
+                    request,
+                    option,
+                } if turn == work.turn.id => {
+                    if let Some(permission) = self.permissions.remove(&request) {
+                        self.respond(permission, option.as_deref())?;
+                    }
+                }
+                Input::WriteFailed(error) => return Err(error).context("send the ACP message"),
+                Input::Packet(packet, ack) => {
+                    let _ = ack.send(());
+                    let packet = packet?;
+                    ensure!(
+                        packet["jsonrpc"] == "2.0",
+                        "Invalid JSON-RPC version from the agent."
+                    );
+                    if packet.get("method").is_some() {
+                        self.incoming(&packet, prompt && !cancelled, work)?;
+                    } else if packet["id"].as_u64() == Some(id) {
+                        for (_, permission) in std::mem::take(&mut self.permissions) {
+                            self.respond(permission, None)?;
+                        }
+                        if let Some(err) = packet.get("error") {
+                            if cancelled {
+                                return Err(Cancelled.into());
+                            }
+                            return Err(RpcError {
+                                code: err["code"].as_i64().unwrap_or(-32603),
+                                message: err["message"]
+                                    .as_str()
+                                    .unwrap_or("Agent request failed")
+                                    .to_owned(),
+                            }
+                            .into());
+                        }
+                        return Ok(packet
+                            .get("result")
+                            .context("missing ACP response result")?
+                            .clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn respond(&mut self, permission: Permission, option: Option<&str>) -> Result<()> {
+        let selected = option.filter(|id| permission.options.iter().any(|(valid, _)| valid == id));
+        let outcome = match selected {
+            Some(id) => json!({"outcome":"selected","optionId":id}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        self.write(&json!({"jsonrpc":"2.0","id":permission.id,"result":{"outcome":outcome}}))
+    }
+
+    fn incoming(&mut self, packet: &Value, active: bool, work: &mut Work) -> Result<()> {
+        let method = packet["method"].as_str().context("invalid ACP method")?;
+        let params = &packet["params"];
+        let active = active
+            && params["sessionId"]
+                .as_str()
+                .is_some_and(|s| Some(s) == self.session.as_deref());
+        if let Some(id) = packet.get("id") {
+            if method != "session/request_permission" {
+                return self.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method not supported"}}));
+            }
+            let options = params["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|opt| {
+                    Some((
+                        opt["optionId"].as_str()?.into(),
+                        opt["name"].as_str()?.into(),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let permission = Permission {
+                id: id.clone(),
+                options: options.clone(),
+            };
+            if !active || options.is_empty() {
+                return self.respond(permission, None);
+            }
+            let request = uuid::Uuid::new_v4().to_string();
+            self.permissions.insert(request.clone(), permission);
+            let title = params["toolCall"]["title"]
+                .as_str()
+                .unwrap_or("Agent tool permission");
+            work.send(TurnEvent::Permission {
+                request_id: request,
+                title: title.into(),
+                options,
+            })?;
+        } else if method == "session/update" && active {
+            work.update(&params["update"])?;
+        }
+        Ok(())
+    }
+}
