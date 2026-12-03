@@ -33,5 +33,3 @@ A notebook is plain JSON, written with two-space indentation so changes show up 
 | `cells[].meta` | Optional `exec_count`, `exec_ms` and `collapsed` |
 
 Each cell keeps its random ID for life, so moving or rerunning a cell changes only the lines that belong to it.
-
-**Known issue.** turbobook currently saves each cell's `type` as an empty string and leaves out `metadata.created`, so it can't reopen a file it saved. The [README's Limits section](../README.md#limits) has a one-line repair until the save code is fixed.

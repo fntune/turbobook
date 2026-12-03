@@ -39,7 +39,7 @@ Your first notebook, from the splash screen:
 2. Type `x = 41` and press `Ctrl+J` to run it.
 3. Press `Esc` for normal mode, then `Ctrl+D` to leave the cell.
 4. Press `a`, type `x + 1` and run it. The kernel still knows `x`, so you get `42`.
-5. `:w analysis.tb` saves the notebook with its outputs, and `:q` quits. Reopening a saved file needs a one-line fix for now, see [Limits](#limits).
+5. `:w analysis.tb` saves the notebook with its outputs, and `:q` quits.
 
 Every key and command is in [docs/keys.md](docs/keys.md).
 
@@ -96,7 +96,6 @@ Python runtime (child process, runtime/turbobook_runtime)
 
 ## Limits
 
-- **Saved notebooks don't reopen yet.** Saving writes each cell's `type` as an empty string, and the loader only accepts `"code"`, so opening a file turbobook saved fails with `type must be "code"`. Saving also drops `metadata.created`. Until that is fixed, repair a file with `sed -i 's/"type": ""/"type": "code"/' analysis.tb` (on macOS, `sed -i ''` instead of `sed -i`).
 - **You can't stop a running cell.** There is no interrupt key, and `Ctrl+C` quits turbobook instead. If you quit while a cell runs, its Python process keeps going until the cell ends.
 - **Output arrives when the cell finishes**, not line by line as it prints.
 - **Text only.** Results show as `repr()`. No plots, images, HTML or widgets.
