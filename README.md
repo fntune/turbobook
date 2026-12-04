@@ -5,7 +5,7 @@
 [![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`turbobook` is a native Rust CLI and inline terminal notebook (inspired by [fx](https://github.com/vercel-labs/fx)), paired with a native macOS GPUI app and a local session daemon. Completed cells stream directly into your terminal scrollback while the active prompt grows inline with syntax highlighting, Vim motions, Markdown cells, and a `/` slash command palette. Open the same `.tb` file in the terminal, Mac app, CLI, MCP client, VS Code, or Zed and share one live Python kernel.
+`turbobook` is a native Rust CLI and inline terminal notebook (inspired by [fx](https://github.com/vercel-labs/fx)), paired with a native macOS GPUI app and a local session daemon. Completed cells stream directly into your terminal scrollback while the active prompt grows inline with syntax highlighting, Vim motions, Markdown & SQL cells, `Ctrl+G` Overview mode, and a `/` slash command palette. Open the same `.tb` or `.ipynb` file in the terminal, Mac app, CLI, MCP client, VS Code, or Zed and share one live Python kernel.
 
 ![turbobook inline terminal notebook with a rendered Markdown cell, executed Python cells with timing badges, and a syntax-highlighted inline prompt](./docs/hero.svg)
 
@@ -36,7 +36,7 @@ cargo build --release --locked
 
 ### Native Mac app (GPUI)
 
-Requires Apple Silicon macOS with Xcode installed:
+Download the prebuilt Apple Silicon `Turbobook-*.app.zip` from [GitHub Releases](https://github.com/fntune/turbobook/releases/latest), or build from source (requires Apple Silicon macOS with Xcode):
 
 ```sh
 ./scripts/bundle-mac.sh
@@ -56,14 +56,14 @@ turbobook analysis.tb              # open or create analysis.tb
 Inside the inline terminal:
 
 - **Write & run:** Type Python in the growing `┃ ` prompt and press `Ctrl+Enter` (or `Ctrl+J`) to run. Completed cells and outputs stay in normal terminal scrollback.
-- **Slash commands:** Type `/` on an empty prompt (or press `Ctrl+P` anywhere) for `/run`, `/all`, `/above`, `/below`, `/restart`, `/clear`, `/md`, `/code`, `/dup`, `/move`, `/delete`, `/save`, `/export`, and more.
-- **Vim & cell navigation:** Press `Esc` for Vim Normal mode, then `Ctrl+D` to navigate cells (`j`/`k` select, `Enter` edit, `a`/`b` insert below/above, `J`/`K` move, `c` duplicate, `m`/`y` Markdown/code, `x` clear output, `dd` delete).
-- **Save & quit:** `:w [path]` (or `:w!` to overwrite), `:wq`, `:q`, `:q!`.
-- **Import & export `.ipynb`:**
+- **Slash commands & Overview:** Type `/` on an empty prompt (or press `Ctrl+P` anywhere) for `/run`, `/all`, `/above`, `/below`, `/restart`, `/clear`, `/md`, `/code`, `/sql`, `/dup`, `/move`, `/delete`, `/save`, `/save-clean`, `/export`, and more. Press `Ctrl+G` to toggle between inline REPL and Full-Overview TUI mode.
+- **Vim & cell navigation:** Press `Esc` for Vim Normal mode, then `Ctrl+D` to navigate cells (`j`/`k` select, `Enter` edit, `a`/`b` insert below/above, `J`/`K` move, `c` duplicate, `m`/`y`/`s` Markdown/code/SQL, `x` clear output, `dd` delete).
+- **Save, Save Clean & SQL:** `:w [path]` (or `:w!` to overwrite), `:w-clean` (strip outputs on disk while keeping live outputs), `:connect <name>`, `:connections`, `:schema [table]`, `:wq`, `:q`, `:q!`.
+- **Direct `.ipynb` & multi-format export:** Open `.ipynb` notebooks directly (`turbobook report.ipynb`), or convert/export to `.py`, `.md`, standalone `.html`, or `.ipynb`:
 
 ```sh
-turbobook import report.ipynb                 # writes report.tb
-turbobook export report.tb -o report.ipynb    # exports nbformat v4 .ipynb
+turbobook import report.ipynb                             # writes report.tb
+turbobook export report.tb --format html -o report.html   # exports py, md, html, or ipynb
 ```
 
 - **Open the same live session in the Mac app:** Open `analysis.tb` in `Turbobook.app` (or via Finder / **File → Open Notebook…**). Both surfaces attach to the same running Python interpreter and variables in real time.
@@ -99,7 +99,7 @@ turbobook --notebook analysis.tb save --revision <N>
 
 ### Connect via MCP (`turbobook mcp`)
 
-`turbobook mcp` exposes **16 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`) over stdio JSON-RPC.
+`turbobook mcp` exposes **26 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `restart_and_run_all`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`, `split_cell`, `merge_cells`, `set_cell_collapsed`, `set_sql_meta`, `undo_structure`, `redo_structure`, `variables`, `connections`, `schema`) over stdio JSON-RPC.
 
 Create an owner-only scope file (`chmod 600`) identifying the agent actor, start or open your notebook session, and register the server in Claude Code, Codex, or any MCP client:
 
@@ -135,10 +135,10 @@ All surfaces talk over a local Unix socket to one session daemon per notebook, w
 
 | Surface | What it does | Entry point |
 | --- | --- | --- |
-| **Inline Terminal** | Scrollback-native Rust TUI with Python syntax highlighting, Markdown cells, Vim editing, and `/` slash palette | `turbobook [file.tb]` |
-| **Agent CLI** | Structured JSON commands for cells, scratch eval, queue control, push `watch`, `.ipynb` bridge, and `verify` | `turbobook <subcommand>` |
-| **MCP Server** | 16 scoped JSON-RPC stdio tools over live project notebooks | `turbobook mcp --project DIR --scope-file FILE` |
-| **Mac App (GPUI)** | Native macOS notebook with rich DataFrame tables, Matplotlib PNGs, Markdown preview, kernel pill, dark/light themes, and ACP agent threads | `./scripts/bundle-mac.sh` |
+| **Inline Terminal** | Scrollback-native Rust TUI with Python/SQL highlighting, Markdown cells, `Ctrl+G` Overview toggle, Vim editing, and `/` slash palette | `turbobook [file.tb\|file.ipynb]` |
+| **Agent CLI** | Structured JSON commands for cells, scratch eval, `vars`, `complete`, `connections`, `schema`, push `watch`, multi-format `export`, and `verify` | `turbobook <subcommand>` |
+| **MCP Server** | 26 scoped JSON-RPC stdio tools over live project notebooks | `turbobook mcp --project DIR --scope-file FILE` |
+| **Mac App (GPUI)** | Native macOS notebook with multi-tab projects, Variable Explorer, Data/Schema explorer, hybrid runtime+LSP autocomplete, SQL cells, rich DataFrame/Plot/SVG/JSON/LaTeX outputs, `_tb` widgets, and ACP agent threads | `./scripts/bundle-mac.sh` |
 | **VS Code & Zed** | Run existing cells in a live Turbobook session from your editor | [VS Code](integrations/vscode/README.md) · [Zed](integrations/zed/README.md) |
 
 ---
