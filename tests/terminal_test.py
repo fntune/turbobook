@@ -34,6 +34,7 @@ class TerminalTest(unittest.TestCase):
             "while IFS= read -r _; do :; done"
         )
         self.tmux("new-session", "-d", "-x", "84", "-y", "16", "-s", "notebook", self.command)
+        self.tmux("set-option", "-s", "escape-time", "10")
 
     def cleanup(self) -> None:
         self.tmux("kill-server", check=False)
@@ -86,12 +87,12 @@ class TerminalTest(unittest.TestCase):
         self.keys("Escape", "/", "s")
         self.assert_visible("/s")
         self.keys("C-j")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.assertEqual(self.cli("run", "list")["data"], [])
         self.keys("/", "s")
         self.assert_visible("/s")
         self.keys("C-c")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys("C-d")
         self.assert_visible("Cell 1 of 1")
         self.keys(":", "Escape")
@@ -117,7 +118,7 @@ class TerminalTest(unittest.TestCase):
         original = self.cli("cell", "list")["data"]["cells"][1]["id"]
 
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys("C-d")
         self.assert_visible("Cell 2 of 2")
         self.keys("Enter", "$", "v")
@@ -128,7 +129,7 @@ class TerminalTest(unittest.TestCase):
         self.assert_visible("\n43", history=True)
 
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":", "w", "Enter")
         self.assert_visible("Saved")
         document = json.loads(self.notebook.read_text(encoding="utf-8"))
@@ -189,7 +190,7 @@ class TerminalTest(unittest.TestCase):
         for text in ("Original code", "41 + 1", "Updated code", "41 + 2"):
             self.assertIn(text, choices)
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":")
         self.paste("resolve current")
         self.keys("Enter")
@@ -200,7 +201,7 @@ class TerminalTest(unittest.TestCase):
         self.assert_visible("Insert")
         self.paste("x = 41")
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":")
         self.paste(f"wq {self.root}")
         self.keys("Enter")
@@ -237,7 +238,7 @@ class TerminalTest(unittest.TestCase):
 
         # Toggle existing cell Markdown -> Code -> Markdown via Cells navigation (y / m).
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys("C-d")
         self.assert_visible("Cell 1 of 1")
         self.keys("y")
@@ -376,7 +377,7 @@ class TerminalTest(unittest.TestCase):
 
         # Cells mode: duplicate (c), move up (K), clear single cell output (x).
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys("C-d")
         self.assert_visible("Cell 2 of 2")
         self.keys("c")
@@ -423,7 +424,7 @@ class TerminalTest(unittest.TestCase):
 
         # :w-clean writes source-only file on disk without clearing live outputs.
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":")
         self.paste("w-clean")
         self.keys("Enter")
@@ -465,6 +466,7 @@ class TerminalTest(unittest.TestCase):
             "while IFS= read -r _; do :; done"
         )
         self.tmux("new-session", "-d", "-x", "84", "-y", "18", "-s", "notebook", self.command)
+        self.tmux("set-option", "-s", "escape-time", "10")
 
         self.assert_visible("Insert")
         self.paste("x = 7\nx")
@@ -473,7 +475,7 @@ class TerminalTest(unittest.TestCase):
 
         # :connections lists both implicit local and configured term_db.
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":")
         self.paste("connections")
         self.keys("Enter")
@@ -522,7 +524,7 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual(len(self.cli("cell", "list")["data"]["cells"]), 2)
 
         self.keys("Escape")
-        self.assert_visible("Normal")
+        self.assert_visible("Normal · ")
         self.keys(":", "w", "Enter")
         self.assert_visible("Saved")
         self.keys(":", "q", "Enter")
