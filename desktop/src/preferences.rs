@@ -6,8 +6,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::{App, Global};
+use gpui_kit::{App, Global, Pixels, px};
 use serde::{Deserialize, Serialize};
+use turbobook::lsp::LspBackend;
+
+pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
+pub(crate) const MIN_FONT_SIZE: u8 = 11;
+pub(crate) const MAX_FONT_SIZE: u8 = 24;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,6 +20,72 @@ pub(crate) enum Material {
     Frame,
     #[default]
     Workspace,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .map_or(Self::default(), |prefs| prefs.theme)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub(crate) struct FontSize(u8);
+
+impl Default for FontSize {
+    fn default() -> Self {
+        Self(DEFAULT_FONT_SIZE)
+    }
+}
+
+impl FontSize {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Preferences>()
+            .and_then(|prefs| prefs.font_size)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn points(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn px(self) -> Pixels {
+        px(f32::from(self.0))
+    }
+
+    pub(crate) fn stepped(self, delta: i8) -> Self {
+        let next = (i16::from(self.0) + i16::from(delta))
+            .clamp(i16::from(MIN_FONT_SIZE), i16::from(MAX_FONT_SIZE)) as u8;
+        Self(next)
+    }
+}
+
+impl From<FontSize> for u8 {
+    fn from(value: FontSize) -> Self {
+        value.0
+    }
+}
+
+impl TryFrom<u8> for FontSize {
+    type Error = &'static str;
+
+    fn try_from(points: u8) -> Result<Self, Self::Error> {
+        if (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&points) {
+            Ok(Self(points))
+        } else {
+            Err("Font size must be between 11 and 24 px.")
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,10 +164,21 @@ pub(crate) struct Preferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_opacity: Option<WorkspaceOpacity>,
     #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<FontSize>,
+    #[serde(default)]
     pub editing_mode: EditingMode,
+    #[serde(default)]
+    pub lsp_backend: LspBackend,
     pub adapter: Option<AdapterConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_folders: Vec<PathBuf>,
+}
+
+pub(crate) fn current_lsp_backend(cx: &App) -> LspBackend {
+    cx.try_global::<Preferences>()
+        .map_or(LspBackend::Auto, |prefs| prefs.lsp_backend)
 }
 
 impl Global for Preferences {}
@@ -151,6 +233,15 @@ impl Preferences {
             return Ok(());
         }
         self.project_folders.push(root.into());
+        self.save(cx)
+    }
+
+    pub(crate) fn forget_project(mut self, root: &Path, cx: &mut App) -> Result<()> {
+        let before = self.project_folders.len();
+        self.project_folders.retain(|old| old != root);
+        if self.project_folders.len() == before {
+            return Ok(());
+        }
         self.save(cx)
     }
 

@@ -1,0 +1,322 @@
+# Turbobook — Agent Reference (llms.txt)
+
+> Self-contained specification for coding agents driving live Turbobook Python notebooks over the CLI or MCP server.
+> Verified against Turbobook v0.2.0 (`src/cli.rs`, `src/mcp.rs`, `src/session.rs`, `src/protocol.rs`, `src/ipynb.rs`).
+
+## 1. Mental Model
+
+- **One live session daemon per notebook.** Terminal, Mac app (GPUI), CLI, MCP, VS Code, and Zed all attach over a local Unix socket to the same Python 3.12+ interpreter and share live variables, cell revisions, and outputs.
+- **Structured JSON everywhere.** Every CLI subcommand prints newline-delimited JSON envelopes to stdout (`{"version":1,"type":"<kind>","data":...}` or `{"version":1,"type":"ok"}`). There is no `--json` flag on `turbobook` — JSON is always on.
+- **Stable IDs + optimistic concurrency.** Cells have permanent UUIDs (`id`) and monotonically increasing source `revision` numbers (starting at `1`). Mutations require the reviewed cell `revision`; `save` requires the reviewed notebook `revision`.
+- **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict.
+- **Session lifetimes.** Sessions started by an editor (`lifetime: "editor"`) close when the last editor detaches. Sessions started by `turbobook session start` (`lifetime: "headless"`) stay alive until `turbobook session stop`. Attaching to an open notebook joins the existing session and preserves its lifetime.
+
+---
+
+## 2. Global CLI Flags & Exit Codes
+
+### Invocation
+
+```sh
+turbobook [FILE]                                     # open interactive inline terminal
+turbobook [GLOBAL_FLAGS] <SUBCOMMAND> [ARGS...]      # structured JSON agent CLI
+```
+
+### Global Flags
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--notebook <PATH>` | auto if 1 session open | Target session by `.tb` path (conflicts with `--session`). |
+| `--session <ID>` | auto if 1 session open | Target session by session ID. |
+| `--python <PATH>` | venv / `.venv` / `PATH` | Python 3.12+ interpreter path (used by terminal, `session start`, `session restart`, `verify`). |
+| `--actor <NAME>` | `cli` | Actor identifier recorded in run history, edit history, and output provenance. |
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success, accepted request, or `verify` passed. |
+| `1` | Waited Python run ended in `failed`, `interrupted`, or `canceled`, or `verify` failed. |
+| `2` | Request rejected: invalid arguments, stale revision, conflict, not found, or policy refusal. |
+| `3` | Waited run returned while the execution queue is paused (`outcome` is `null`). |
+| `4` | Client/connection failure, daemon error, or `unknown` execution outcome. |
+
+---
+
+## 3. Exact CLI Reference (`src/cli.rs`)
+
+### Session Management
+
+```sh
+turbobook session start [FILE] [--metadata]          # start headless session (optional --python, --notebook)
+turbobook session list                               # list all running sessions
+turbobook session status [--metadata] [--previews]   # full snapshot, or lightweight metadata (+ bounded previews)
+turbobook session restart [--python PATH]            # restart Python kernel (optionally switch interpreter)
+turbobook session stop [--force]                     # stop session (--force discards unsaved edits & stops runs)
+```
+
+- `--previews` requires `--metadata`.
+- `session status --metadata` returns `{"id", "path", "revision", "saved_revision", "cells": [...]}` with output counts/references instead of full output payloads.
+
+### Cell Operations
+
+```sh
+turbobook cell list                                  # list notebook revision, cells, and active drafts
+turbobook cell get <ID> [--metadata]                 # full cell, or --metadata for {session, id, revision}
+turbobook cell locate <NUMBER>                       # resolve 1-based cell number to {session, id, revision}
+
+turbobook cell add --stdin [--type code|markdown] [--index N] \
+  [--run --request-id KEY [--detach]]                # insert cell (0-based --index; default appends)
+
+turbobook cell edit <ID> --revision N --stdin \
+  [--run --request-id KEY [--detach]]                # replace source at reviewed revision
+
+turbobook cell set-type <ID> --revision N <code|markdown>  # switch cell kind (code <-> markdown)
+turbobook cell delete <ID> --revision N              # delete cell at reviewed revision
+turbobook cell clear <ID>                            # clear outputs & exec metadata on one cell
+turbobook cell clear --all                           # clear outputs & exec metadata on all cells
+
+turbobook cell move <ID> --revision N --up           # move cell up by one position
+turbobook cell move <ID> --revision N --down         # move cell down by one position
+turbobook cell move <ID> --revision N --to <INDEX>   # move cell to 0-based index
+turbobook cell duplicate <ID> --revision N           # copy cell (source + type, no outputs) directly below
+
+turbobook cell run <ID> --revision N --request-id KEY [--detach] [--metadata]
+turbobook cell run-all --request-id KEY [--detach]   # queue all code cells top-to-bottom
+turbobook cell run-above <ID> --request-id KEY [--detach]  # queue code cells strictly above ID
+turbobook cell run-below <ID> --request-id KEY [--detach]  # queue ID (if code) and code cells below it
+
+turbobook cell export <ID> <FILE> [--output N]       # write PNG output (0-based --output, default 0; no clobber)
+turbobook cell table <ID> [--output N]               # print structured table preview JSON (default --output 0)
+```
+
+- `--stdin` is required on `cell add`, `cell edit`, and `eval`. Source limit is 4 MiB.
+- `--run` requires `--request-id`; `--detach` requires `--run` (on `add`/`edit`) and returns immediately without waiting for completion.
+- Default behavior on `cell run`, `cell run-all`, `cell run-above`, `cell run-below`, and `eval` (without `--detach`) is to **wait** until execution finishes or the queue pauses.
+
+### Scratch Evaluation, Runs & Queue
+
+```sh
+turbobook eval --stdin --request-id KEY [--detach]   # run Python in live kernel without creating a cell
+
+turbobook run list                                   # list all session runs
+turbobook run get <ID>                               # full run record and outputs
+turbobook run preview <ID>                           # bounded output previews + total output count
+turbobook run wait <ID>                              # wait for a detached run to finish or pause
+turbobook run keep <ID>                              # promote completed scratch run into a notebook cell (no rerun)
+turbobook run interrupt <ID>                         # send KeyboardInterrupt to an active run
+turbobook run cancel <ID>                            # cancel a queued (not yet started) run
+turbobook run resolve <PAUSE> <submitted|current|cancel> [--revision N]
+turbobook run export <ID> <FILE> [--output N]        # export PNG output from a run (0-based --output)
+turbobook run table <ID> [--output N]                # print structured table preview JSON from a run
+
+turbobook queue                                      # inspect {active, pending, pause}
+turbobook queue resume <PAUSE>                       # resume queue paused after run_failed or worker_lost
+```
+
+### Event Stream, Persistence, `.ipynb` Bridge, Verification & Recovery
+
+```sh
+turbobook watch [--after N]                          # push-stream ordered session events as NDJSON (default after=0)
+turbobook save --revision N [--path FILE] [--overwrite]  # atomic write of reviewed notebook revision
+turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # lossless nbformat v4 .ipynb -> .tb
+turbobook export <FILE.tb> [-o|--output FILE.ipynb] [--force]   # lossless .tb -> nbformat v4.5 .ipynb
+turbobook verify <FILE.tb>                           # run saved .tb top-to-bottom in a fresh Python interpreter
+turbobook recover <restore|discard>                  # restore or discard local crash-recovery WAL
+```
+
+---
+
+## 4. MCP Server Reference (`src/mcp.rs`)
+
+### Starting the Server
+
+```sh
+turbobook mcp --project /abs/path/to/project --scope-file /abs/path/to/private/scope.json
+```
+
+- Speaks MCP JSON-RPC 2.0 over stdio (`initialize`, `ping`, `tools/list`, `tools/call`).
+- `--project` must be an existing directory. Every tool call's `notebook` argument must resolve to a `.tb` file inside `--project` that already has a live session (`turbobook session start PATH` or open in Terminal / Mac app).
+- `--scope-file` is re-read on every tool call. It must be a regular file (symlinks rejected via `O_NOFOLLOW`), owned by the current UID, and mode `0600` (`chmod 600`). Deleting the file immediately revokes access.
+- Scope JSON schema (`deny_unknown_fields`):
+  - General project scope: `{"actor": "my-agent"}`
+  - Inline cell scope (restricts writes/runs to one cell at a reviewed revision):
+    `{"actor": "my-agent", "notebook": "analysis.tb", "session": "<session_id>", "cell": "<cell_id>", "revision": 3}`
+  - Managed Mac app agent turns also set `"turn_id"` and hold an OS file lock on `<scope_file>.<turn_id>.lock` as a live lease.
+
+### Exact 16 MCP Tools
+
+All tool input schemas enforce `"additionalProperties": false`. Arguments marked with `?` are optional. Every successful call returns both `content[0].text` (JSON string) and `structuredContent` (JSON object) augmented with `"notebook"` and `"session"`.
+
+| # | Tool Name | Arguments (`?` = optional) | Behavior & Return Shape |
+| --- | --- | --- | --- |
+| 1 | `read_notebook` | `notebook`, `cell?` | Read live cell IDs, types, sources, revisions, `exec_count`/`exec_ms`, and output references. Supply `cell` to read one cell. Returns `{revision, cells}`. |
+| 2 | `add_cell` | `notebook`, `source`, `request_id`, `type?` | Append a `"code"` (default) or `"markdown"` cell. Returns `{cell, revision, edit}`. |
+| 3 | `edit_cell` | `notebook`, `cell`, `revision`, `source`, `request_id` | Replace source of `cell` at `revision`. Returns `{cell, revision, edit}`. |
+| 4 | `delete_cell` | `notebook`, `cell`, `revision`, `request_id` | Delete `cell` at `revision`. Returns `{cell, revision, edit}`. |
+| 5 | `run_cell` | `notebook`, `cell`, `revision`, `request_id` | Queue `cell` at `revision` asynchronously. Returns `{run, cell, revision, outcome, pause}`. Poll with `get_run`. |
+| 6 | `run_scratch` | `notebook`, `source`, `request_id` | Queue scratch Python without adding a cell. Returns `{run, cell, revision, outcome, pause}`. Poll with `get_run`. |
+| 7 | `get_run` | `notebook`, `run` | Read submitted source, status, `duration_ms`, output count, `pause`, and bounded output previews. Returns `{run, cell, revision, detail, pause, outputs}`. |
+| 8 | `get_edit` | `notebook`, `edit` | Read edit author, before/after revisions, and previous/replacement source. Returns `{edit, cell, revision, detail}`. |
+| 9 | `restart_kernel` | `notebook`, `python?` | Restart live Python worker, optionally switching to `python` (relative to `--project` or absolute). Returns `{ok: true}`. |
+| 10 | `clear_outputs` | `notebook`, `cell?` | Clear outputs & exec metadata on one `cell` or all cells when `cell` is omitted. Returns `{ok: true}`. |
+| 11 | `run_all` | `notebook`, `request_id` | Queue all code cells top-to-bottom (skipping Markdown cells). Returns `{runs: [{run, cell, revision, outcome}, ...]}`. |
+| 12 | `run_above` | `notebook`, `cell`, `request_id` | Queue all code cells strictly above `cell`. Returns `{runs: [...]}`. |
+| 13 | `run_below` | `notebook`, `cell`, `request_id` | Queue `cell` (if code) and all code cells below it. Returns `{runs: [...]}`. |
+| 14 | `move_cell` | `notebook`, `cell`, `revision`, `direction?`, `index?` | Move `cell` at `revision` using **either** `direction` (`"up"` or `"down"`) **or** 0-based `index`. Returns `{ok: true}`. |
+| 15 | `duplicate_cell` | `notebook`, `cell`, `revision` | Duplicate `cell` at `revision` directly below it (copies `type` & `source`, fresh UUID, no outputs). Returns `{cell, revision, type}`. |
+| 16 | `set_cell_type` | `notebook`, `cell`, `revision`, `type` | Switch `cell` at `revision` to `"code"` or `"markdown"`. Converting to Markdown clears outputs. Returns `{cell, revision, type}`. |
+
+**Inline scope authorization:** When the scope file pins `cell` + `revision`, only `read_notebook`, `get_run`, `get_edit`, `edit_cell` (on that cell at `revision`), `run_cell` (on that cell at `revision` or the replacement accepted from the same actor), and `clear_outputs` (on that cell) are permitted.
+
+---
+
+## 5. Shared Session Semantics
+
+### Revisions & Concurrency
+
+- **Cell revision (`cell.revision`):** Starts at `1`. Increments by `1` whenever source changes (`edit`) or cell kind changes (`set-type`). Unchanged no-op edits/set-types do not increment revision. `cell move` requires the current cell revision to guard against stale views, moves the cell without changing its source revision, and increments the notebook revision.
+- **Notebook revision (`snapshot.revision`):** Increments on structural edits, source edits, cell moves, cell kind changes, output clears, and completed cell executions. `save --revision N` refuses if the notebook advanced past `N` (`notebook_changed`), ensuring you only persist reviewed state.
+- **Save safety:** `save --path FILE` refuses if `FILE` already exists unless `--overwrite` is passed. `save` atomically writes `.tb` JSON and reports any cells with unpublished private drafts (`drafts`).
+
+### Queue & Pause Semantics
+
+Execution is FIFO on one Python worker per session. A `pause` object (`{id, run, reason, submitted_revision, current_revision}`) halts dequeuing of subsequent runs in three situations:
+
+1. **`run_failed`:** A run failed or was interrupted while additional runs are waiting in `pending`. Inspect the error, then call `turbobook queue resume <PAUSE>` (or cancel pending runs).
+2. **`source_changed`:** A queued cell was edited after being queued and before execution started. Compare `submitted_revision` vs `current_revision` and call:
+   - `turbobook run resolve <PAUSE> submitted` (run originally submitted code),
+   - `turbobook run resolve <PAUSE> current --revision <current_revision>` (run latest cell code), or
+   - `turbobook run resolve <PAUSE> cancel` (drop the queued run).
+3. **`worker_lost`:** The Python worker process exited unexpectedly. Active run becomes `outcome: "unknown"` (recorded in `unknown_runs`). Inspect side effects before resuming (`queue resume <PAUSE>`) or restarting (`session restart`).
+
+### Markdown Cells
+
+- Stored with `"type": "markdown"` (code cells use `"type": "code"`).
+- Cannot be executed directly: `cell add --type markdown --run`, `cell edit --run` on a Markdown cell, and `cell run` on a Markdown cell are rejected (exit `2`).
+- `cell run-all`, `cell run-above`, `cell run-below`, and MCP `run_all`/`run_above`/`run_below` automatically skip Markdown cells.
+- Converting a code cell to Markdown (`cell set-type ID --revision N markdown` / `set_cell_type`) clears its outputs, `exec_count`, `exec_ms`, `result_revision`, and `result_actor`, and increments its revision.
+
+### Execution Metadata, Restart & Clear
+
+- Every completed code cell run records:
+  - `exec_count`: 1-based execution counter within the current kernel lifetime (reset to `0` on `session restart` / `restart_kernel`).
+  - `exec_ms`: cell execution duration in milliseconds (`duration_ms` on `Run`/`RunState`).
+  - `result_revision` & `result_actor`: exact cell revision and actor that produced the output.
+  - `previous_session`: `true` for results loaded from disk before running in the current kernel.
+- `session restart` / `restart_kernel` stops the worker, interrupts any active run (without pausing the queue), cancels all pending runs, clears any pause, resets `exec_count` to `0`, and optionally switches `--python`. Existing cell outputs remain until cleared or re-run.
+- `cell clear <ID> | --all` / `clear_outputs` strips outputs and execution metadata without resetting Python variables.
+
+### Push `watch` Stream
+
+- `turbobook watch --after N` drains all events with `sequence > N`, then holds a push-based Unix-socket subscription (`Subscribe`) with zero polling.
+- Each line is `{"version":1,"type":"event","data":{"sequence":...,"kind":"...","run":...,"actor":...,"output":...}}`.
+- Persist the last seen `sequence` and pass `--after <seq>` on reconnect to resume without missing events.
+
+### Rich Outputs & Context-Budget Control
+
+- The Python worker captures `stdout`, `stderr`, tracebacks, the last expression, `display(value)`, Matplotlib figures (auto-flushed as `image/png` up to 2560×2560), and Pandas/Polars DataFrames (`application/vnd.turbobook.table+json`, capped at 100 rows × 32 columns / 256 KiB).
+- To avoid pulling megabytes of base64 PNGs or huge stdout into an agent context:
+  - Use `session status --metadata --previews` instead of full `session status`.
+  - Use `cell get ID --metadata` to fetch only `{session, id, revision}`.
+  - Use `cell run ID --revision N --request-id KEY --metadata`, then inspect with `run preview ID`, `run table ID`, or `run export ID plot.png`.
+
+### `.ipynb` Import & Export
+
+- `turbobook import notebook.ipynb [-o out.tb] [--force]` converts nbformat v4 notebooks (code, markdown, and raw cells; `execution_count`; `stream`, `execute_result`, `display_data`, `error` outputs; notebook & cell metadata).
+- `turbobook export notebook.tb [-o out.ipynb] [--force]` writes lossless nbformat v4.5 JSON.
+- Both refuse to overwrite an existing destination unless `--force` is passed.
+
+---
+
+## 6. Agent Recipes
+
+### Recipe 1: Zero-to-running notebook from CLI
+
+```sh
+# Start a headless shared session (visible live if opened in Terminal or Mac app)
+turbobook session start analysis.tb --metadata
+
+# Add a Markdown heading
+printf '# Exploratory Analysis\n' \
+  | turbobook --notebook analysis.tb --actor agent cell add --stdin --type markdown
+
+# Add and execute a Python cell
+printf 'import statistics\nxs = [12, 15, 11, 42, 13, 14, 90]\nstatistics.median(xs)\n' \
+  | turbobook --notebook analysis.tb --actor agent cell add --stdin --run --request-id step-1
+
+# Save the reviewed notebook revision
+REV=$(turbobook --notebook analysis.tb session status --metadata | jq -r '.data.revision')
+turbobook --notebook analysis.tb save --revision "$REV"
+```
+
+### Recipe 2: Safe read-modify-run loop with revisions
+
+```sh
+# Resolve cell #2 (1-based) to its stable ID and current revision
+META=$(turbobook --notebook analysis.tb cell locate 2)
+CELL_ID=$(printf '%s' "$META" | jq -r '.data.id')
+CELL_REV=$(printf '%s' "$META" | jq -r '.data.revision')
+
+# Edit and run atomically; reuse --request-id if retrying the same edit
+printf 'p50 = statistics.median(xs)\n{"p50": p50, "max": max(xs)}\n' \
+  | turbobook --notebook analysis.tb --actor agent cell edit "$CELL_ID" \
+      --revision "$CELL_REV" --stdin --run --request-id edit-2-v1
+```
+
+### Recipe 3: Scratch probe + promote to cell
+
+```sh
+# Probe kernel state without polluting the notebook
+RUN=$(printf 'sorted(xs)[-2:]\n' \
+  | turbobook --notebook analysis.tb --actor agent eval --stdin --request-id probe-1)
+RUN_ID=$(printf '%s' "$RUN" | jq -r '.data.run.id')
+
+# Keep the useful probe (copies source + output into a new cell without rerunning)
+turbobook --notebook analysis.tb run keep "$RUN_ID"
+```
+
+### Recipe 4: Handle a paused queue
+
+```sh
+Q=$(turbobook --notebook analysis.tb queue)
+PAUSE_ID=$(printf '%s' "$Q" | jq -r '.data.pause.id')
+REASON=$(printf '%s' "$Q" | jq -r '.data.pause.reason')
+
+# If reason == "run_failed" or "worker_lost":
+turbobook --notebook analysis.tb queue resume "$PAUSE_ID"
+
+# If reason == "source_changed" and you want the latest cell code:
+CUR_REV=$(printf '%s' "$Q" | jq -r '.data.pause.current_revision')
+turbobook --notebook analysis.tb run resolve "$PAUSE_ID" current --revision "$CUR_REV"
+```
+
+### Recipe 5: Inspect large tables and plots cleanly
+
+```sh
+# Run without transferring large binary outputs
+RUN=$(turbobook --notebook analysis.tb cell run "$CELL_ID" \
+  --revision "$CELL_REV" --request-id plot-1 --metadata)
+RUN_ID=$(printf '%s' "$RUN" | jq -r '.data.run.id')
+
+# Bounded text preview, structured DataFrame JSON, or PNG export
+turbobook --notebook analysis.tb run preview "$RUN_ID"
+turbobook --notebook analysis.tb run table "$RUN_ID" --output 0
+turbobook --notebook analysis.tb run export "$RUN_ID" /tmp/plot.png --output 0
+```
+
+### Recipe 6: Drive a notebook via MCP tools
+
+1. Call `read_notebook` with `{"notebook": "analysis.tb"}` to inspect cell IDs, types, revisions, and output counts.
+2. Call `edit_cell` (or `add_cell`) with a unique `request_id` and reviewed `revision` -> note the returned `revision`.
+3. Call `run_cell` with `{"notebook": "analysis.tb", "cell": "<id>", "revision": <rev>, "request_id": "<unique>"}` -> note the returned `run` ID.
+4. Call `get_run` with `{"notebook": "analysis.tb", "run": "<run_id>"}` until `detail.outcome` is non-null (or `pause` is set) and read `outputs`.
+5. Use `run_all` / `run_above` / `run_below` for multi-cell execution, `move_cell` / `duplicate_cell` / `set_cell_type` for structure, and `restart_kernel` / `clear_outputs` for kernel hygiene.
+
+### Recipe 7: Import `.ipynb`, verify reproducibly, export back
+
+```sh
+turbobook import analysis.ipynb -o analysis.tb
+turbobook verify analysis.tb                  # runs saved .tb top-to-bottom in fresh Python; exit 0 on pass
+turbobook export analysis.tb -o analysis.ipynb --force
+```

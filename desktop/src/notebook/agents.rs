@@ -17,7 +17,7 @@ use gpui_kit::{
     },
     div,
 };
-use turbobook::protocol::{EditKind, EditRef};
+use turbobook::protocol::{EditKind, EditRef, VarInfo};
 
 mod conversation;
 mod edits;
@@ -25,6 +25,42 @@ mod navigator;
 mod threads;
 
 const REPLY_RUNNING: &str = "Wait for the agent reply to finish, then try again.";
+const RUNTIME_SCHEMA_CONTEXT_URI: &str = "turbobook://context/runtime-schema";
+const SCHEMA_CONTEXT_MAX_CHARS: usize = 2000;
+const RUNTIME_VARS_MAX_ITEMS: usize = 40;
+const RUNTIME_VARS_MAX_CHARS: usize = 2000;
+const RUNTIME_VAR_PREVIEW_MAX_CHARS: usize = 80;
+const RUNTIME_VAR_MAX_COLUMNS: usize = 12;
+const FIX_TRACEBACK_MAX_LINES: usize = 12;
+const FIX_TRACEBACK_MAX_CHARS: usize = 1000;
+
+struct RuntimeVarsCache {
+    session: String,
+    generation: u64,
+    vars: Vec<VarInfo>,
+}
+
+struct RuntimeContextState {
+    enabled: bool,
+    vars: Option<RuntimeVarsCache>,
+    fetched: Option<(String, u64)>,
+    loading: Option<(String, u64)>,
+    schema_connections: usize,
+    pending_thread_send: Option<u64>,
+}
+
+impl Default for RuntimeContextState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            vars: None,
+            fetched: None,
+            loading: None,
+            schema_connections: 0,
+            pending_thread_send: None,
+        }
+    }
+}
 
 struct Inline {
     cell: String,
@@ -56,11 +92,19 @@ pub(super) struct AgentPanel {
     edits: edits::Edits,
     review: Option<Review>,
     receipt_focus: Option<ReceiptFocus>,
+    runtime_context: RuntimeContextState,
 }
 
 impl AgentPanel {
     pub(super) fn inline_cell(&self) -> Option<&str> {
         self.inline.as_ref().map(|form| form.cell.as_str())
+    }
+
+    pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.inline
+            .as_ref()
+            .is_some_and(|form| form.focus.contains_focused(window, cx))
+            || self.navigator.has_focus(window, cx)
     }
 }
 
@@ -148,6 +192,156 @@ fn status_text(status: &TurnStatus) -> String {
     }
 }
 
+fn compact_single_line(text: &str, max_chars: usize) -> String {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = single.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn trim_traceback_tail(traceback: &str) -> String {
+    let lines: Vec<&str> = traceback.lines().collect();
+    let first = lines.iter().position(|line| !line.trim().is_empty());
+    let last = lines.iter().rposition(|line| !line.trim().is_empty());
+    let (Some(first), Some(last)) = (first, last) else {
+        return String::new();
+    };
+    let slice = &lines[first..=last];
+    let mut truncated = false;
+    let tail_slice = if slice.len() > FIX_TRACEBACK_MAX_LINES {
+        truncated = true;
+        &slice[slice.len() - FIX_TRACEBACK_MAX_LINES..]
+    } else {
+        slice
+    };
+    let joined = tail_slice.join("\n");
+    let char_count = joined.chars().count();
+    let bounded = if char_count > FIX_TRACEBACK_MAX_CHARS {
+        truncated = true;
+        let skip = char_count - FIX_TRACEBACK_MAX_CHARS;
+        let start = joined
+            .char_indices()
+            .nth(skip)
+            .map_or(0, |(byte_idx, _)| byte_idx);
+        let tail = &joined[start..];
+        tail.find('\n')
+            .filter(|&nl| nl + 1 < tail.len())
+            .map_or(tail, |nl| &tail[nl + 1..])
+            .to_owned()
+    } else {
+        joined
+    };
+    if truncated {
+        format!("…\n{bounded}")
+    } else {
+        bounded
+    }
+}
+
+pub(crate) fn build_fix_error_prompt(summary: &str, traceback: &str) -> String {
+    let clean_summary = crate::output::strip_ansi(summary).trim().to_owned();
+    let clean_traceback = crate::output::strip_ansi(traceback);
+    let tail = trim_traceback_tail(&clean_traceback);
+    let include_tail = !tail.is_empty() && tail != clean_summary;
+
+    match (clean_summary.is_empty(), include_tail) {
+        (false, true) => {
+            format!("Fix the error in this cell: {clean_summary}\n\nTraceback:\n{tail}")
+        }
+        (false, false) => format!("Fix the error in this cell: {clean_summary}"),
+        (true, true) => format!("Fix the error in this cell.\n\nTraceback:\n{tail}"),
+        (true, false) => "Fix the error in this cell.".into(),
+    }
+}
+
+fn format_runtime_var_line(var: &VarInfo) -> String {
+    let mut line = format!("- {}: {}", var.name, var.type_name);
+    if let Some(shape) = var.shape.as_deref().filter(|s| !s.is_empty()) {
+        line.push(' ');
+        line.push_str(shape);
+    }
+    if !var.columns.is_empty() {
+        let shown: Vec<String> = var
+            .columns
+            .iter()
+            .take(RUNTIME_VAR_MAX_COLUMNS)
+            .map(|(col, dtype)| format!("{col}: {dtype}"))
+            .collect();
+        line.push_str(" [");
+        line.push_str(&shown.join(", "));
+        if var.columns.len() > RUNTIME_VAR_MAX_COLUMNS {
+            line.push_str(", ...");
+        }
+        line.push(']');
+    } else {
+        let preview = compact_single_line(&var.preview, RUNTIME_VAR_PREVIEW_MAX_CHARS);
+        if !preview.is_empty() {
+            line.push_str(" = ");
+            line.push_str(&preview);
+        }
+    }
+    line
+}
+
+fn format_runtime_and_schema_attachment(
+    vars: &[VarInfo],
+    schemas: &[(String, String)],
+    session: Option<String>,
+) -> Option<Attachment> {
+    let mut sections = Vec::new();
+    let has_vars = !vars.is_empty();
+    let has_schemas = !schemas.is_empty();
+    if !has_vars && !has_schemas {
+        return None;
+    }
+
+    if has_vars {
+        let mut lines = vec!["Runtime variables:".to_owned()];
+        let mut used_chars = lines[0].chars().count();
+        let mut shown = 0usize;
+        for var in vars.iter().take(RUNTIME_VARS_MAX_ITEMS) {
+            let line = format_runtime_var_line(var);
+            let line_chars = line.chars().count() + 1;
+            if shown > 0 && used_chars + line_chars > RUNTIME_VARS_MAX_CHARS {
+                break;
+            }
+            used_chars += line_chars;
+            lines.push(line);
+            shown += 1;
+        }
+        if vars.len() > shown {
+            lines.push(format!("- ... (+{} more)", vars.len() - shown));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    if has_schemas {
+        let mut lines = vec!["SQL schemas:".to_owned()];
+        for (conn, summary) in schemas {
+            lines.push(format!("- @{conn}: {summary}"));
+        }
+        sections.push(lines.join("\n"));
+    }
+
+    let title = match (has_vars, has_schemas) {
+        (true, true) => "Runtime + Schema",
+        (true, false) => "Runtime variables",
+        (false, true) => "SQL schema",
+        (false, false) => unreachable!(),
+    };
+
+    Some(Attachment {
+        uri: RUNTIME_SCHEMA_CONTEXT_URI.into(),
+        title: title.into(),
+        text: sections.join("\n\n"),
+        session,
+    })
+}
+
 impl Notebook {
     pub(crate) fn render_agent_detail(
         &mut self,
@@ -169,6 +363,19 @@ impl Notebook {
 
     pub(super) fn uses_agent_project(&self) -> bool {
         self.agents.project.is_some() || self.agents.inline.is_some()
+    }
+
+    pub(crate) fn set_initial_project_root(&mut self, root: PathBuf) {
+        self.agents.explicit_root = Some(root);
+        self.agents.binding_attempted = false;
+    }
+
+    pub(crate) fn bound_project_root(&self, cx: &App) -> Option<PathBuf> {
+        self.agents
+            .project
+            .as_ref()
+            .map(|project| project.read(cx).root.clone())
+            .or_else(|| self.agents.explicit_root.clone())
     }
 
     pub(super) fn agent_sources_changed(&mut self, cx: &mut Context<Self>) {
@@ -553,6 +760,262 @@ impl Notebook {
         self.open_inline(&self.active.clone(), window, cx);
     }
 
+    pub(crate) fn fix_cell_error(
+        &mut self,
+        id: &str,
+        summary: &str,
+        traceback: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.agents.runtime_context.enabled = true;
+        self.open_inline(id, window, cx);
+        let fix_prompt = build_fix_error_prompt(summary, traceback);
+        if let Some(inline) = self.agents.inline.as_ref().filter(|i| i.cell == id) {
+            inline.prompt.update(cx, |input, cx| {
+                input.set_value(fix_prompt, window, cx);
+            });
+            inline.prompt.read(cx).focus_handle(cx).focus(window, cx);
+            self.remeasure(id);
+            cx.notify();
+        }
+    }
+
+    fn sql_schema_connection_order(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut push_unique = |name: &str| {
+            let trimmed = name.trim();
+            let resolved = if trimmed.is_empty() { "local" } else { trimmed };
+            if !names.iter().any(|existing: &String| existing == resolved) {
+                names.push(resolved.to_owned());
+            }
+        };
+
+        let target_cell = self
+            .agents
+            .inline
+            .as_ref()
+            .map(|inline| inline.cell.as_str())
+            .unwrap_or(self.active.as_str());
+        if let Some(cell) = self.cell(target_cell)
+            && cell.kind == CellKind::Sql
+        {
+            push_unique(cell.sql_connection.as_deref().unwrap_or("local"));
+        }
+
+        if let Some(state) = &self.state {
+            for cell in &state.cells {
+                if cell.kind == CellKind::Sql {
+                    push_unique(cell.sql_connection.as_deref().unwrap_or("local"));
+                }
+            }
+        }
+
+        if let Ok(connections) = turbobook::connections::load_connections(None) {
+            for conn in connections {
+                push_unique(&conn.name);
+            }
+        }
+        push_unique("local");
+        names
+    }
+
+    fn collect_sql_schema_summaries(&self) -> Vec<(String, String)> {
+        let mut remaining = SCHEMA_CONTEXT_MAX_CHARS;
+        let mut summaries = Vec::new();
+        for name in self.sql_schema_connection_order() {
+            if remaining == 0 {
+                break;
+            }
+            let Ok(Some(cache)) = turbobook::connections::SchemaCache::load(&name) else {
+                continue;
+            };
+            if cache.tables.is_empty() {
+                continue;
+            }
+            let summary = cache.format_for_ai_context(remaining);
+            if summary.is_empty() {
+                continue;
+            }
+            remaining = remaining.saturating_sub(summary.chars().count());
+            summaries.push((name, summary));
+        }
+        summaries
+    }
+
+    pub(crate) fn runtime_and_schema_context(&self, _cx: &App) -> Option<Attachment> {
+        let session = self.state.as_ref().map(|state| state.id.clone());
+        let vars = self
+            .agents
+            .runtime_context
+            .vars
+            .as_ref()
+            .filter(|cache| session.as_deref() == Some(cache.session.as_str()))
+            .map(|cache| cache.vars.as_slice())
+            .unwrap_or(&[]);
+        let schemas = self.collect_sql_schema_summaries();
+        format_runtime_and_schema_attachment(vars, &schemas, session)
+    }
+
+    pub(super) fn needs_runtime_vars_refresh(&self) -> bool {
+        if !self.connected() {
+            return false;
+        }
+        let Some(state) = self.state.as_ref() else {
+            return false;
+        };
+        if self
+            .agents
+            .runtime_context
+            .vars
+            .as_ref()
+            .is_some_and(|cache| {
+                cache.session == state.id && cache.generation == state.vars_generation
+            })
+        {
+            return false;
+        }
+        let key = (state.id.clone(), state.vars_generation);
+        self.agents.runtime_context.fetched.as_ref() != Some(&key)
+            && self.agents.runtime_context.loading.as_ref() != Some(&key)
+    }
+
+    pub(super) fn refresh_runtime_context(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.agents.runtime_context.schema_connections = self.collect_sql_schema_summaries().len();
+        if !self.needs_runtime_vars_refresh() {
+            return;
+        }
+        self.fetch_runtime_vars_then(Box::new(|_, _, _| {}), window, cx);
+    }
+
+    pub(super) fn fetch_runtime_vars_then(
+        &mut self,
+        finish: Action,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        if !self.connected() {
+            return;
+        }
+        let session = state.id.clone();
+        let vars_generation = state.vars_generation;
+        let key = (session.clone(), vars_generation);
+        self.agents.runtime_context.loading = Some(key.clone());
+        self.request_remote(
+            |client| request(&client, Request::Variables),
+            move |this, result, window, cx| {
+                if this.agents.runtime_context.loading.as_ref() == Some(&key) {
+                    this.agents.runtime_context.loading = None;
+                }
+                if this.state.as_ref().map(|s| s.id.as_str()) == Some(session.as_str()) {
+                    this.agents.runtime_context.fetched = Some(key);
+                    if let Ok(Reply::Variables(vars)) = result {
+                        this.agents.runtime_context.vars = Some(RuntimeVarsCache {
+                            session,
+                            generation: vars_generation,
+                            vars,
+                        });
+                    }
+                }
+                finish(this, window, cx);
+                if let Some(detail) = &this.agents.detail {
+                    detail.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn toggle_runtime_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agents.runtime_context.enabled = !self.agents.runtime_context.enabled;
+        if self.agents.runtime_context.enabled {
+            self.refresh_runtime_context(window, cx);
+        }
+        if let Some(detail) = &self.agents.detail {
+            detail.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn runtime_context_counts(&self) -> (usize, usize) {
+        let session = self.state.as_ref().map(|state| state.id.as_str());
+        let var_count = self
+            .agents
+            .runtime_context
+            .vars
+            .as_ref()
+            .filter(|cache| session == Some(cache.session.as_str()))
+            .map_or(0, |cache| cache.vars.len());
+        (var_count, self.agents.runtime_context.schema_connections)
+    }
+
+    pub(super) fn render_runtime_context_chip(
+        &self,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use gpui_kit::TestSupportExt as _;
+        let colors = Colors::from(cx);
+        let enabled = self.agents.runtime_context.enabled;
+        let (var_count, schema_count) = self.runtime_context_counts();
+        let has_data = var_count > 0 || schema_count > 0;
+        let label = match (var_count > 0, schema_count > 0) {
+            (true, true) => "Runtime + Schema".to_owned(),
+            (true, false) => format!("Runtime ({var_count})"),
+            (false, true) => "Schema".to_owned(),
+            (false, false) => "Context".to_owned(),
+        };
+        let aria = if enabled {
+            format!("{label} attached (click to exclude)")
+        } else {
+            format!("{label} excluded (click to attach)")
+        };
+        let dot_color = if enabled && has_data {
+            colors.accent
+        } else if enabled {
+            colors.muted
+        } else {
+            colors.muted.opacity(0.35)
+        };
+        let (bg, border, text_color) = if enabled && has_data {
+            (
+                colors.accent.opacity(0.10),
+                colors.accent.opacity(0.42),
+                colors.accent,
+            )
+        } else if enabled {
+            (colors.ink(0.04), colors.stroke(), colors.foreground)
+        } else {
+            (gpui_kit::transparent_black(), colors.stroke(), colors.muted)
+        };
+        div()
+            .id(id)
+            .role(gpui_kit::Role::Button)
+            .aria_label(aria)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .py(px(2.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .text_size(px(11.))
+            .text_color(text_color)
+            .hover(move |style| style.bg(colors.ink(0.08)))
+            .on_click(cx.listener(|n, _, w, cx| n.toggle_runtime_context(w, cx)))
+            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+            .child(label)
+            .test_support()
+            .into_any_element()
+    }
+
     pub(crate) fn open_inline(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_owned();
         if self.active != id {
@@ -569,6 +1032,7 @@ impl Notebook {
             self.enter_now(&id, false, false, window, cx);
         }
         self.bind_project(window, cx);
+        self.ensure_field(&id, window, cx);
         if let Some(previous) = &self.agents.inline {
             self.remeasure(&previous.cell);
         }
@@ -588,6 +1052,7 @@ impl Notebook {
                 pending: None,
             });
         }
+        self.refresh_runtime_context(window, cx);
         self.agents
             .inline
             .as_ref()
@@ -604,9 +1069,7 @@ impl Notebook {
         if let Some(i) = self.agents.inline.take() {
             self.remeasure(&i.cell);
         }
-        if let Some(f) = self.fields.get(&self.active) {
-            f.input.read(cx).focus_handle(cx).focus(window, cx);
-        }
+        self.focus_active_cell(window, cx);
         cx.notify();
     }
 
@@ -725,12 +1188,13 @@ impl Notebook {
         let input = i.prompt.clone();
         if id.is_empty() {
             let source = i.source.clone();
-            let insert = self.editor.mode() == Mode::Insert;
+            let insert = self.active_mode() == Mode::Insert;
             if save_first && source.trim().is_empty() {
                 self.choose_save(true, false, window, cx);
                 return;
             }
             let submission = CellSubmission::Add {
+                kind: CellKind::Code,
                 source: source.clone(),
                 index: None,
                 run: None,
@@ -802,7 +1266,7 @@ impl Notebook {
         else {
             return;
         };
-        let Some(context) = self.inline_context(&i.cell, i.selection.clone()) else {
+        let Some(mut context) = self.inline_context(&i.cell, i.selection.clone()) else {
             self.message = Some("Select an applied cell in a saved notebook.".into());
             cx.notify();
             return;
@@ -810,6 +1274,11 @@ impl Notebook {
         if context.attachments[0].text != i.source {
             self.refresh_inline_context(cx);
             return;
+        }
+        if self.agents.runtime_context.enabled
+            && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
+        {
+            context.attachments.push(runtime_ctx);
         }
         let (Some(config), Some(project)) = (
             Preferences::current(cx).adapter,
@@ -894,13 +1363,20 @@ impl Notebook {
         } else {
             controls = controls.child("Sending…");
         }
+        controls = controls
+            .child(self.render_runtime_context_chip("inline-runtime-context", cx))
+            .child(action(
+                "inline-close",
+                "Close",
+                |n, w, cx| n.close_inline(w, cx),
+                cx,
+            ));
         Some(
             stack()
                 .track_focus(&inline.focus)
                 .bg(colors.panel)
                 .border_1()
                 .border_color(colors.border)
-                .rounded(px(6.))
                 .p(px(8.))
                 .child(div().text_xs().text_color(colors.muted).child(format!(
                     "{scope}{}",
@@ -913,12 +1389,7 @@ impl Notebook {
                         .map(|s| div().truncate().text_xs().child(format!("Selection · {s}"))),
                 )
                 .child(self.composer(&inline.prompt, true, cx))
-                .child(controls.child(action(
-                    "inline-close",
-                    "Close",
-                    |n, w, cx| n.close_inline(w, cx),
-                    cx,
-                )))
+                .child(controls)
                 .into_any_element(),
         )
     }
@@ -941,33 +1412,19 @@ impl Notebook {
             .as_ref()
             .map(|p| p.read(cx).root.clone());
         cx.defer(move |cx| {
-            crate::open_notebook(link.notebook.clone(), cx);
-            for handle in cx.windows() {
-                let opened = handle
-                    .update(cx, |root, w, cx| {
-                        let Ok(root) = root.downcast::<Root>() else {
-                            return false;
-                        };
-                        let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>() else {
-                            return false;
-                        };
-                        if book.read(cx).path.as_ref() == Some(&link.notebook) {
-                            book.update(cx, |n, cx| {
-                                if let Some(root) = project.clone() {
-                                    n.select_project(root, w, cx);
-                                }
-                                n.agents.navigation = Some((link.clone(), origin.clone()));
-                                n.finish_agent_navigation(w, cx);
-                            });
-                            return true;
+            crate::open_notebook_then(
+                link.notebook.clone(),
+                Some(Box::new(move |book, w, cx| {
+                    book.update(cx, |n, cx| {
+                        if let Some(root) = project {
+                            n.select_project(root, w, cx);
                         }
-                        false
-                    })
-                    .unwrap_or(false);
-                if opened {
-                    break;
-                }
-            }
+                        n.agents.navigation = Some((link, origin));
+                        n.finish_agent_navigation(w, cx);
+                    });
+                })),
+                cx,
+            );
         });
     }
 
@@ -1032,7 +1489,15 @@ impl Notebook {
                     let Ok(root) = view.downcast::<Root>() else {
                         return;
                     };
-                    let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>() else {
+                    let view = root.read(cx).view().clone();
+                    let book = if let Ok(workspace) =
+                        view.clone().downcast::<crate::workspace::Workspace>()
+                    {
+                        Some(workspace.read(cx).active_notebook())
+                    } else {
+                        view.downcast::<Notebook>().ok()
+                    };
+                    let Some(book) = book else {
                         return;
                     };
                     book.update(cx, |n, cx| n.restore_thread(origin, w, cx));
@@ -1335,7 +1800,7 @@ mod tests {
                         .is_focused(w)
                 );
                 assert_eq!(n.fields["cell"].input.read(cx).selected_range(), 9..11);
-                assert_eq!(n.editor.mode(), Mode::Insert);
+                assert_eq!(n.active_mode(), Mode::Insert);
                 n.open_inline("cell", w, cx);
             })
             .unwrap();
@@ -1413,7 +1878,259 @@ mod tests {
                         .focus_handle(cx)
                         .is_focused(w)
                 );
-                assert_eq!(notebook.editor.mode(), Mode::Normal);
+                assert_eq!(notebook.active_mode(), Mode::Normal);
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn build_fix_error_prompt_trims_long_tracebacks_and_strips_ansi() {
+        let short = build_fix_error_prompt(
+            "\x1b[31mZeroDivisionError: division by zero\x1b[0m",
+            "Traceback (most recent call last):\n  File \"cell\", line 1\nZeroDivisionError: division by zero",
+        );
+        assert!(
+            short.starts_with("Fix the error in this cell: ZeroDivisionError: division by zero")
+        );
+        assert!(short.contains("Traceback:\n"));
+        assert!(!short.contains('\x1b'));
+
+        let duplicate = build_fix_error_prompt("NameError: x", "NameError: x");
+        assert_eq!(duplicate, "Fix the error in this cell: NameError: x");
+
+        let long_tb = (1..=30)
+            .map(|n| format!("  frame {n}: do_work({n})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let trimmed = build_fix_error_prompt("ValueError: bad", &long_tb);
+        assert!(trimmed.contains("…\n"));
+        assert!(!trimmed.contains("frame 1:"));
+        assert!(trimmed.contains("frame 30: do_work(30)"));
+        assert!(trimmed.contains("frame 19: do_work(19)"));
+        assert!(!trimmed.contains("frame 18: do_work(18)"));
+
+        assert_eq!(
+            build_fix_error_prompt(" ", ""),
+            "Fix the error in this cell."
+        );
+    }
+
+    #[test]
+    fn runtime_and_schema_attachment_formats_vars_columns_and_sql_schemas() {
+        assert!(format_runtime_and_schema_attachment(&[], &[], None).is_none());
+
+        let vars = vec![
+            VarInfo {
+                name: "df".into(),
+                type_name: "DataFrame".into(),
+                module: Some("pandas".into()),
+                shape: Some("(120, 3)".into()),
+                size_bytes: Some(4096),
+                preview: "ignored when columns present".into(),
+                columns: vec![
+                    ("id".into(), "int64".into()),
+                    ("email".into(), "object".into()),
+                    ("score".into(), "float64".into()),
+                ],
+            },
+            VarInfo {
+                name: "threshold".into(),
+                type_name: "float".into(),
+                module: None,
+                shape: None,
+                size_bytes: None,
+                preview: "0.75".into(),
+                columns: vec![],
+            },
+        ];
+        let schemas = vec![(
+            "analytics".into(),
+            "users(id: int, email: text), orders(id: int, user_id: int)".into(),
+        )];
+
+        let both = format_runtime_and_schema_attachment(&vars, &schemas, Some("sess-1".into()))
+            .expect("combined context attachment");
+        assert_eq!(both.uri, RUNTIME_SCHEMA_CONTEXT_URI);
+        assert_eq!(both.title, "Runtime + Schema");
+        assert_eq!(both.session.as_deref(), Some("sess-1"));
+        assert!(both.text.contains("Runtime variables:"));
+        assert!(
+            both.text
+                .contains("- df: DataFrame (120, 3) [id: int64, email: object, score: float64]")
+        );
+        assert!(both.text.contains("- threshold: float = 0.75"));
+        assert!(both.text.contains("SQL schemas:"));
+        assert!(
+            both.text.contains(
+                "- @analytics: users(id: int, email: text), orders(id: int, user_id: int)"
+            )
+        );
+        assert!(url::Url::parse(&both.uri).is_ok());
+
+        let vars_only = format_runtime_and_schema_attachment(&vars, &[], None).unwrap();
+        assert_eq!(vars_only.title, "Runtime variables");
+        assert!(!vars_only.text.contains("SQL schemas:"));
+
+        let schema_only = format_runtime_and_schema_attachment(&[], &schemas, None).unwrap();
+        assert_eq!(schema_only.title, "SQL schema");
+        assert!(!schema_only.text.contains("Runtime variables:"));
+    }
+
+    #[gpui_kit::test]
+    fn fix_cell_error_opens_inline_prompt_with_trimmed_error_and_enables_context(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.receive(crate::notebook::tests::state(1, "1 / 0"), window, cx);
+            notebook.agents.runtime_context.enabled = false;
+            notebook.fix_cell_error(
+                "cell",
+                "ZeroDivisionError: division by zero",
+                "Traceback (most recent call last):\n  File \"cell\", line 1\nZeroDivisionError: division by zero",
+                window,
+                cx,
+            );
+            notebook
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |notebook, window, cx| {
+                assert!(notebook.agents.runtime_context.enabled);
+                let inline = notebook.agents.inline.as_ref().expect("inline opened");
+                assert_eq!(inline.cell, "cell");
+                let text = inline.prompt.read(cx).value();
+                assert!(text.contains("ZeroDivisionError: division by zero"));
+                assert!(text.contains("File \"cell\", line 1"));
+                assert!(inline.prompt.read(cx).focus_handle(cx).is_focused(window));
+                notebook.toggle_runtime_context(window, cx);
+                assert!(!notebook.agents.runtime_context.enabled);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn runtime_and_schema_context_collects_active_sql_schema_and_cached_vars(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::sync::Mutex;
+        use turbobook::connections::{
+            ColumnSchema, ConnectionConfig, ConnectionKind, SchemaCache, TableSchema,
+            save_connections,
+        };
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        struct EnvGuard {
+            prev_conn: Option<std::ffi::OsString>,
+            prev_state: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.prev_conn {
+                    Some(val) => unsafe { std::env::set_var("TURBOBOOK_CONNECTIONS_FILE", val) },
+                    None => unsafe { std::env::remove_var("TURBOBOOK_CONNECTIONS_FILE") },
+                }
+                match &self.prev_state {
+                    Some(val) => unsafe { std::env::set_var("TURBOBOOK_STATE_DIR", val) },
+                    None => unsafe { std::env::remove_var("TURBOBOOK_STATE_DIR") },
+                }
+            }
+        }
+
+        let _lock = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let conn_file = temp.path().join("connections.toml");
+        save_connections(
+            Some(&conn_file),
+            &[ConnectionConfig {
+                name: "warehouse".into(),
+                kind: ConnectionKind::Duckdb,
+                path: Some(":memory:".into()),
+                host: None,
+                port: None,
+                database: None,
+                user: None,
+                password_env: None,
+                password_cmd: None,
+                ssl_mode: None,
+                account: None,
+                warehouse: None,
+                authenticator: None,
+                extra: Default::default(),
+            }],
+        )
+        .unwrap();
+
+        let _guard = EnvGuard {
+            prev_conn: std::env::var_os("TURBOBOOK_CONNECTIONS_FILE"),
+            prev_state: std::env::var_os("TURBOBOOK_STATE_DIR"),
+        };
+        unsafe {
+            std::env::set_var("TURBOBOOK_CONNECTIONS_FILE", &conn_file);
+            std::env::set_var("TURBOBOOK_STATE_DIR", temp.path());
+        }
+
+        let cache = SchemaCache::new(
+            "warehouse",
+            vec![TableSchema::new(
+                "events",
+                vec![
+                    ColumnSchema::new("id", "bigint"),
+                    ColumnSchema::new("kind", "varchar"),
+                ],
+            )],
+        );
+        cache.save().unwrap();
+
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            let mut state = crate::notebook::tests::state(1, "SELECT * FROM events");
+            state.cells[0].kind = CellKind::Sql;
+            state.cells[0].sql_connection = Some("warehouse".into());
+            state.vars_generation = 4;
+            notebook.receive(state, window, cx);
+            notebook.agents.runtime_context.vars = Some(RuntimeVarsCache {
+                session: "test".into(),
+                generation: 4,
+                vars: vec![VarInfo {
+                    name: "limit_n".into(),
+                    type_name: "int".into(),
+                    preview: "50".into(),
+                    ..Default::default()
+                }],
+            });
+            notebook
+        });
+
+        window
+            .update(cx, |notebook, _, cx| {
+                let attachment = notebook
+                    .runtime_and_schema_context(cx)
+                    .expect("runtime + schema attachment");
+                assert_eq!(attachment.title, "Runtime + Schema");
+                assert!(attachment.text.contains("- limit_n: int = 50"));
+                assert!(
+                    attachment
+                        .text
+                        .contains("- @warehouse: events(id: bigint, kind: varchar)")
+                );
+
+                // Mismatched session hides stale runtime vars while keeping SQL schema.
+                notebook
+                    .agents
+                    .runtime_context
+                    .vars
+                    .as_mut()
+                    .unwrap()
+                    .session = "other".into();
+                let schema_only = notebook
+                    .runtime_and_schema_context(cx)
+                    .expect("schema-only attachment");
+                assert_eq!(schema_only.title, "SQL schema");
+                assert!(!schema_only.text.contains("limit_n"));
+                assert!(schema_only.text.contains("@warehouse: events"));
             })
             .unwrap();
     }

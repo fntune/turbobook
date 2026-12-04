@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     path::PathBuf,
-    time::Duration,
 };
 use turbobook::{
     client::{self, Client},
@@ -84,6 +83,49 @@ enum Command {
         revision: u64,
         #[arg(long)]
         path: Option<PathBuf>,
+        #[arg(long, help = "Overwrite an existing destination file on Save As")]
+        overwrite: bool,
+        #[arg(
+            long,
+            help = "Strip outputs and execution metadata from the saved file without clearing live outputs"
+        )]
+        clean: bool,
+    },
+    /// Import a Jupyter .ipynb notebook into a .tb file.
+    Import {
+        file: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(long, help = "Overwrite an existing output file")]
+        force: bool,
+    },
+    /// Export a notebook into Jupyter (.ipynb), Python (.py), Markdown (.md), or HTML (.html).
+    Export {
+        file: PathBuf,
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+        #[arg(long, value_enum, help = "Output format (py, md, html, or ipynb)")]
+        format: Option<CliExportFormat>,
+        #[arg(long, help = "Overwrite an existing output file")]
+        force: bool,
+    },
+    /// Inspect live user variables in the running Python kernel.
+    Vars,
+    /// List configured SQL connections (redacted metadata only).
+    Connections,
+    /// Inspect cached or live table/column schema for a SQL connection.
+    Schema {
+        /// SQL connection name (e.g. 'local' or a section in connections.toml).
+        connection: String,
+        /// Bypass disk cache and force live schema introspection.
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Fetch live runtime completions for a cell at 0-based line and column.
+    Complete {
+        cell: String,
+        line: usize,
+        col: usize,
     },
     /// Run a saved notebook in a fresh interpreter.
     Verify { file: PathBuf },
@@ -92,6 +134,42 @@ enum Command {
         #[arg(value_enum)]
         choice: RecoveryChoice,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliExportFormat {
+    Py,
+    Md,
+    Html,
+    Ipynb,
+}
+
+impl From<CliExportFormat> for turbobook::export::ExportFormat {
+    fn from(format: CliExportFormat) -> Self {
+        match format {
+            CliExportFormat::Py => Self::Py,
+            CliExportFormat::Md => Self::Md,
+            CliExportFormat::Html => Self::Html,
+            CliExportFormat::Ipynb => Self::Ipynb,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliCellKind {
+    Code,
+    Markdown,
+    Sql,
+}
+
+impl From<CliCellKind> for CellKind {
+    fn from(kind: CliCellKind) -> Self {
+        match kind {
+            CliCellKind::Code => Self::Code,
+            CliCellKind::Markdown => Self::Markdown,
+            CliCellKind::Sql => Self::Sql,
+        }
+    }
 }
 
 #[derive(Clone, ValueEnum)]
@@ -118,6 +196,13 @@ enum SessionCommand {
         )]
         previews: bool,
     },
+    /// Restart the Python kernel (optionally switching interpreter via --python or running all cells).
+    Restart {
+        #[arg(long, help = "Queue all executable cells after restarting")]
+        run_all: bool,
+        #[arg(long, requires = "run_all")]
+        detach: bool,
+    },
     Stop {
         #[arg(long)]
         force: bool,
@@ -139,6 +224,8 @@ enum CellCommand {
     Add {
         #[arg(long, required = true)]
         stdin: bool,
+        #[arg(long = "type", value_enum, default_value_t = CliCellKind::Code)]
+        kind: CliCellKind,
         #[arg(long)]
         index: Option<usize>,
         #[arg(long, requires = "request_id")]
@@ -161,11 +248,79 @@ enum CellCommand {
         #[arg(long, requires = "run")]
         detach: bool,
     },
+    /// Change a cell's type between code and markdown.
+    SetType {
+        id: String,
+        #[arg(long, help = "Cell revision returned by cell get ID")]
+        revision: u64,
+        #[arg(value_enum)]
+        kind: CliCellKind,
+    },
     Delete {
         id: String,
         #[arg(long, help = "Cell revision returned by cell get ID")]
         revision: u64,
     },
+    /// Clear outputs on one cell or all cells.
+    Clear {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Move a cell up, down, or to a 0-based index.
+    #[command(group(clap::ArgGroup::new("move_target").required(true).args(["to", "up", "down"])))]
+    Move {
+        id: String,
+        #[arg(long, help = "Cell revision returned by cell get ID")]
+        revision: u64,
+        #[arg(long)]
+        to: Option<usize>,
+        #[arg(long)]
+        up: bool,
+        #[arg(long)]
+        down: bool,
+    },
+    /// Duplicate a cell below its current position.
+    Duplicate {
+        id: String,
+        #[arg(long, help = "Cell revision returned by cell get ID")]
+        revision: u64,
+    },
+    /// Split a cell at a UTF-8 byte offset, inserting the lower half below.
+    Split {
+        id: String,
+        #[arg(long)]
+        offset: usize,
+        #[arg(long, help = "Expected cell revision")]
+        revision: Option<u64>,
+    },
+    /// Merge a cell with the next cell below.
+    Merge {
+        id: String,
+        #[arg(long, help = "Expected cell revision")]
+        revision: Option<u64>,
+    },
+    /// Collapse or expand a cell's source or output.
+    Collapse {
+        id: String,
+        #[arg(long)]
+        collapsed: Option<bool>,
+        #[arg(long)]
+        output_collapsed: Option<bool>,
+    },
+    /// Set SQL connection and target DataFrame variable metadata on a cell.
+    SqlMeta {
+        id: String,
+        #[arg(long)]
+        connection: Option<String>,
+        #[arg(long)]
+        into: Option<String>,
+    },
+    /// Undo the most recent structural cell change.
+    Undo,
+    /// Redo the most recently undone structural cell change.
+    Redo,
     Run {
         id: String,
         #[arg(long, help = "Cell revision returned by cell get ID")]
@@ -176,6 +331,29 @@ enum CellCommand {
         detach: bool,
         #[arg(long, help = "Return run status and output references")]
         metadata: bool,
+    },
+    /// Queue all code cells in order.
+    RunAll {
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Queue all code cells above the specified cell.
+    RunAbove {
+        id: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Queue the specified cell and all code cells below it.
+    RunBelow {
+        id: String,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        detach: bool,
     },
     Export {
         id: String,
@@ -371,6 +549,21 @@ fn execute(
             command: SessionCommand::Status { metadata, previews },
         } => session_status(&connect()?, metadata, previews),
         Command::Session {
+            command: SessionCommand::Restart { run_all, detach },
+        } => {
+            let client = connect()?;
+            if run_all {
+                if let Some(python) = python.as_deref() {
+                    let python = Some(std::path::absolute(python)?);
+                    client.call(Request::RestartKernel { python })?.checked()?;
+                }
+                request(&client, Request::RestartAndRunAll, !detach)
+            } else {
+                let python = python.as_deref().map(std::path::absolute).transpose()?;
+                request(&client, Request::RestartKernel { python }, false)
+            }
+        }
+        Command::Session {
             command: SessionCommand::Stop { force },
         } => request(&connect()?, Request::Stop { force }, false),
         Command::Cell { command } => {
@@ -403,6 +596,7 @@ fn execute(
                 }
                 CellCommand::Add {
                     stdin,
+                    kind,
                     index,
                     run,
                     request_id,
@@ -410,6 +604,7 @@ fn execute(
                 } => request(
                     &client,
                     Request::Add {
+                        kind: kind.into(),
                         source: read_source(stdin)?,
                         index,
                         run: request_id,
@@ -433,9 +628,105 @@ fn execute(
                     },
                     run && !detach,
                 ),
+                CellCommand::SetType { id, revision, kind } => request(
+                    &client,
+                    Request::SetCellKind {
+                        cell: id,
+                        revision,
+                        kind: kind.into(),
+                    },
+                    false,
+                ),
                 CellCommand::Delete { id, revision } => {
                     request(&client, Request::Delete { cell: id, revision }, false)
                 }
+                CellCommand::Clear { id, all } => request(
+                    &client,
+                    Request::ClearOutputs {
+                        cell: if all { None } else { id },
+                    },
+                    false,
+                ),
+                CellCommand::Move {
+                    id,
+                    revision,
+                    to,
+                    up,
+                    down,
+                } => {
+                    let target = if let Some(index) = to {
+                        MoveTarget::Index { index }
+                    } else if up {
+                        MoveTarget::Up
+                    } else if down {
+                        MoveTarget::Down
+                    } else {
+                        unreachable!("clap requires one of --to, --up, --down")
+                    };
+                    request(
+                        &client,
+                        Request::MoveCell {
+                            cell: id,
+                            revision,
+                            target,
+                        },
+                        false,
+                    )
+                }
+                CellCommand::Duplicate { id, revision } => request(
+                    &client,
+                    Request::DuplicateCell { cell: id, revision },
+                    false,
+                ),
+                CellCommand::Split {
+                    id,
+                    offset,
+                    revision,
+                } => request(
+                    &client,
+                    Request::SplitCell {
+                        id,
+                        offset,
+                        expected_revision: revision,
+                    },
+                    false,
+                ),
+                CellCommand::Merge { id, revision } => request(
+                    &client,
+                    Request::MergeCells {
+                        id,
+                        expected_revision: revision,
+                    },
+                    false,
+                ),
+                CellCommand::Collapse {
+                    id,
+                    collapsed,
+                    output_collapsed,
+                } => request(
+                    &client,
+                    Request::SetCellCollapsed {
+                        id,
+                        collapsed,
+                        output_collapsed,
+                    },
+                    false,
+                ),
+                CellCommand::SqlMeta {
+                    id,
+                    connection,
+                    into,
+                } => request(
+                    &client,
+                    Request::SetSqlMeta {
+                        id,
+                        connection,
+                        into,
+                    },
+                    false,
+                ),
+                CellCommand::Undo => request(&client, Request::UndoStructure, false),
+                CellCommand::Redo => request(&client, Request::RedoStructure, false),
                 CellCommand::Run {
                     id,
                     revision,
@@ -456,6 +747,41 @@ fn execute(
                             revision,
                             request_id,
                         }
+                    },
+                    !detach,
+                ),
+                CellCommand::RunAll { request_id, detach } => request(
+                    &client,
+                    Request::RunRange {
+                        scope: RunScope::All,
+                        cell: None,
+                        request_id,
+                    },
+                    !detach,
+                ),
+                CellCommand::RunAbove {
+                    id,
+                    request_id,
+                    detach,
+                } => request(
+                    &client,
+                    Request::RunRange {
+                        scope: RunScope::Above,
+                        cell: Some(id),
+                        request_id,
+                    },
+                    !detach,
+                ),
+                CellCommand::RunBelow {
+                    id,
+                    request_id,
+                    detach,
+                } => request(
+                    &client,
+                    Request::RunRange {
+                        scope: RunScope::Below,
+                        cell: Some(id),
+                        request_id,
                     },
                     !detach,
                 ),
@@ -516,22 +842,101 @@ fn execute(
         }
         Command::Watch { mut after } => {
             let client = connect()?;
-            loop {
-                let events = client::wait_for_event(&client, after, Duration::from_secs(1))?;
-                for event in events {
-                    after = event.sequence;
-                    print("event", json!(event))?;
+            drain_events(&client, &mut after)?;
+            let mut subscription = client.subscribe(Some(Cursor {
+                session: client.id().into(),
+                sequence: after,
+            }))?;
+            while let Some(frame) = subscription.recv()? {
+                match frame {
+                    StreamFrame::Resumed(_) => continue,
+                    StreamFrame::Projection(projection) if projection.cursor.sequence <= after => {
+                        continue;
+                    }
+                    StreamFrame::Projection(_) | StreamFrame::Change(_) => {
+                        drain_events(&client, &mut after)?;
+                    }
                 }
             }
+            Ok(0)
         }
-        Command::Save { revision, path } => {
-            request(&connect()?, Request::Save { revision, path }, false)
+        Command::Save {
+            revision,
+            path,
+            overwrite,
+            clean,
+        } => request(
+            &connect()?,
+            Request::Save {
+                revision,
+                path,
+                overwrite,
+                strip_outputs: clean,
+            },
+            false,
+        ),
+        Command::Import {
+            file,
+            output,
+            force,
+        } => {
+            let report = turbobook::ipynb::import_ipynb(&file, output.as_deref(), force)?;
+            print("imported", json!(report))
         }
+        Command::Export {
+            file,
+            output,
+            format,
+            force,
+        } => {
+            let report = turbobook::export::export_file(
+                &file,
+                output.as_deref(),
+                format.map(Into::into),
+                force,
+            )?;
+            print("exported", json!(report))
+        }
+        Command::Vars => request(&connect()?, Request::Variables, false),
+        Command::Connections => {
+            if notebook.is_some() || session.is_some() {
+                request(&connect()?, Request::Connections, false)
+            } else if let Ok(client) = connect() {
+                request(&client, Request::Connections, false)
+            } else {
+                let configs = turbobook::connections::list_effective_connections()?;
+                let summaries: Vec<ConnectionSummary> =
+                    configs.iter().map(ConnectionSummary::from).collect();
+                print("connections", json!(summaries))
+            }
+        }
+        Command::Schema {
+            connection,
+            refresh,
+        } => request(
+            &connect()?,
+            Request::IntrospectSchema {
+                connection,
+                refresh,
+            },
+            false,
+        ),
+        Command::Complete { cell, line, col } => request(
+            &connect()?,
+            Request::Complete {
+                cell,
+                line,
+                col,
+                source: None,
+            },
+            false,
+        ),
         Command::Verify { file } => {
             let chosen = if python.is_some() {
                 python
             } else if let Some(client) = Client::for_notebook(&file)? {
-                Some(get_snapshot(&client)?.python)
+                let candidate = get_snapshot(&client)?.python;
+                (!candidate.as_os_str().is_empty()).then_some(candidate)
             } else {
                 None
             };
@@ -547,6 +952,26 @@ fn execute(
             },
             false,
         ),
+    }
+}
+
+fn drain_events(client: &Client, after: &mut u64) -> Result<()> {
+    loop {
+        let Reply::Events(events) = client.call(Request::Events { after: *after })?.checked()?
+        else {
+            bail!("invalid events reply");
+        };
+        if events.is_empty() {
+            return Ok(());
+        }
+        let count = events.len();
+        for event in events {
+            *after = event.sequence;
+            print("event", json!(event))?;
+        }
+        if count < 64 {
+            return Ok(());
+        }
     }
 }
 
@@ -661,6 +1086,12 @@ fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
                 print("run_state", json!({"run": run, "pause": pause}))?;
                 return Ok(run_exit_code(run.outcome));
             }
+            Reply::Runs(runs) => {
+                let ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+                let (runs, pause) = client::wait_for_runs(client, &ids)?;
+                print("runs", json!({"runs": runs, "pause": pause}))?;
+                return Ok(runs_exit_code(&runs));
+            }
             _ => {}
         }
     }
@@ -668,6 +1099,23 @@ fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
     value["version"] = json!(1);
     output(&value)?;
     Ok(0)
+}
+
+fn runs_exit_code(runs: &[Run]) -> i32 {
+    if runs.iter().any(|run| run.outcome == Some(Outcome::Unknown)) {
+        4
+    } else if runs.iter().any(|run| {
+        matches!(
+            run.outcome,
+            Some(Outcome::Failed | Outcome::Interrupted | Outcome::Canceled)
+        )
+    }) {
+        1
+    } else if runs.iter().any(|run| run.outcome.is_none()) {
+        3
+    } else {
+        0
+    }
 }
 
 fn run_exit_code(outcome: Option<Outcome>) -> i32 {

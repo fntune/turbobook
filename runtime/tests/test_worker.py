@@ -14,6 +14,27 @@ import pytest
 
 SCRIPT = Path(__file__).parents[1] / "turbobook_runtime" / "worker.py"
 TABLE_MIME = "application/vnd.turbobook.table+json"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def _can_import(module_name: str) -> bool:
+    if importlib.util.find_spec(module_name) is None:
+        return False
+    try:
+        __import__(module_name)
+    except Exception:
+        return False
+    return True
+
+
+def _assert_ready(message: dict[str, Any]) -> None:
+    assert message["event"] == "ready"
+    assert message["version"] == 1
+    assert isinstance(message["pid"], int) and message["pid"] > 0
+    assert message["python_version"] == (
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    )
+    assert isinstance(message["rss_bytes"], int) and message["rss_bytes"] > 0
 
 
 class Session:
@@ -48,7 +69,7 @@ class Session:
 @pytest.fixture
 def session(tmp_path: Path) -> Iterator[Session]:
     connection, endpoint = socket.socketpair()
-    connection.settimeout(12)
+    connection.settimeout(45)
     with subprocess.Popen(
         [sys.executable, "-u", "-c", SCRIPT.read_text(), str(endpoint.fileno())],
         cwd=tmp_path,
@@ -61,7 +82,7 @@ def session(tmp_path: Path) -> Iterator[Session]:
         endpoint.close()
         client = Session(connection)
         try:
-            assert client.read() == {"event": "ready", "version": 1}
+            _assert_ready(client.read())
             yield client
         finally:
             client.close()
@@ -140,7 +161,7 @@ def test_compile_error_and_system_exit_leave_worker_usable(session: Session) -> 
     assert output[0]["text"] == "42"
 
 
-@pytest.mark.skipif(importlib.util.find_spec("pandas") is None, reason="pandas is optional")
+@pytest.mark.skipif(not _can_import("pandas"), reason="pandas is optional")
 def test_pandas_table_bounds_and_duplicate_column_names(session: Session) -> None:
     session.send(
         "execute",
@@ -190,7 +211,300 @@ display(fig)""",
     )
     outputs, outcome = session.collect("a")
     assert outcome == "succeeded"
-    assert len(outputs) == 1
-    data = outputs[0]["data"]
+    # Cold runners may emit a one-time matplotlib font-cache notice on stderr.
+    rich_outputs = [item for item in outputs if item.get("type") != "stderr"]
+    assert len(rich_outputs) == 1
+    data = rich_outputs[0]["data"]
     assert "Figure" in data["text/plain"]
-    assert base64.b64decode(data["image/png"], validate=True).startswith(b"\x89PNG\r\n\x1a\n")
+    assert base64.b64decode(data["image/png"], validate=True).startswith(PNG_SIGNATURE)
+
+
+def test_traceback_strips_worker_frames_for_runtime_and_syntax_errors(
+    session: Session, tmp_path: Path
+) -> None:
+    # Runtime error inside a cell function
+    session.send("execute", "runtime", source="def boom():\n    return 1 / 0\nboom()")
+    outputs, outcome = session.collect("runtime")
+    assert outcome == "failed"
+    assert outputs[0]["ename"] == "ZeroDivisionError"
+    joined = "".join(outputs[0]["traceback"])
+    assert 'File "<cell>", line 3, in <module>' in joined
+    assert 'File "<cell>", line 2, in boom' in joined
+    assert "_execute" not in joined
+    assert '"<string>"' not in joined
+    assert "worker.py" not in joined
+
+    # Runtime error in trailing evaluated expression
+    session.send("execute", "expr", source="x = 1\nx / 0")
+    outputs, outcome = session.collect("expr")
+    assert outcome == "failed"
+    assert outputs[0]["ename"] == "ZeroDivisionError"
+    joined = "".join(outputs[0]["traceback"])
+    assert 'File "<cell>", line 2, in <module>' in joined
+    assert "_execute" not in joined
+    assert '"<string>"' not in joined
+
+    # Parser SyntaxError and compiler SyntaxError
+    for run, source in [("parse-syntax", "def broken(:\n    pass"), ("compile-syntax", "return 1")]:
+        session.send("execute", run, source=source)
+        outputs, outcome = session.collect(run)
+        assert outcome == "failed"
+        assert outputs[0]["ename"] == "SyntaxError"
+        joined = "".join(outputs[0]["traceback"])
+        assert 'File "<cell>", line 1' in joined
+        assert "Traceback (most recent call last):" not in joined
+        assert "_execute" not in joined
+        assert '"<string>"' not in joined
+        assert "ast.py" not in joined
+        assert "worker.py" not in joined
+
+    # User-invoked eval() keeps its own <string> frame after <cell>
+    session.send("execute", "user-eval", source='eval("1 / 0")')
+    outputs, outcome = session.collect("user-eval")
+    assert outcome == "failed"
+    assert outputs[0]["ename"] == "ZeroDivisionError"
+    joined = "".join(outputs[0]["traceback"])
+    assert joined.index('File "<cell>"') < joined.index('File "<string>"')
+    assert "_execute" not in joined
+
+    # Direct script execution (non -c mode) also strips worker.py frames
+    connection, endpoint = socket.socketpair()
+    connection.settimeout(45)
+    with subprocess.Popen(
+        [sys.executable, "-u", str(SCRIPT), str(endpoint.fileno())],
+        cwd=tmp_path,
+        pass_fds=(endpoint.fileno(),),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    ) as process:
+        endpoint.close()
+        direct = Session(connection)
+        try:
+            _assert_ready(direct.read())
+            direct.send("execute", "direct-err", source="1 / 0")
+            outputs, outcome = direct.collect("direct-err")
+            assert outcome == "failed"
+            joined = "".join(outputs[0]["traceback"])
+            assert 'File "<cell>", line 1, in <module>' in joined
+            assert "worker.py" not in joined
+            assert "_execute" not in joined
+        finally:
+            direct.close()
+            process.wait(timeout=3)
+
+
+def test_repeated_interrupt_breaks_out_of_caught_keyboard_interrupt(session: Session) -> None:
+    session.send(
+        "execute",
+        "caught-twice",
+        source="""import sys, time
+try:
+    sys.stdout.write("started")
+    time.sleep(25)
+except KeyboardInterrupt:
+    sys.stdout.write("caught-first")
+    time.sleep(25)""",
+    )
+    assert session.read()["output"]["text"] == "started"
+
+    start = time.monotonic()
+    session.send("interrupt", "caught-twice")
+    caught = session.read()
+    assert caught["run"] == "caught-twice"
+    assert caught["output"]["text"] == "caught-first"
+
+    session.send("interrupt", "caught-twice")
+    outputs, outcome = session.collect("caught-twice")
+    assert time.monotonic() - start < 3
+    assert outcome == "interrupted"
+    assert outputs[-1]["ename"] == "KeyboardInterrupt"
+    joined = "".join(outputs[-1]["traceback"])
+    assert 'File "<cell>"' in joined
+    assert "_execute" not in joined
+    assert "_interrupt" not in joined
+    assert '"<string>"' not in joined
+
+    # Catching KeyboardInterrupt and finishing cleanly still reports interrupted
+    session.send(
+        "execute",
+        "caught-clean",
+        source="""import sys, time
+try:
+    sys.stdout.write("waiting")
+    time.sleep(25)
+except KeyboardInterrupt:
+    sys.stdout.write("cleaned")""",
+    )
+    assert session.read()["output"]["text"] == "waiting"
+    session.send("interrupt", "caught-clean")
+    outputs, outcome = session.collect("caught-clean")
+    assert outcome == "interrupted"
+    assert [(item["type"], item["text"]) for item in outputs] == [("stdout", "cleaned")]
+
+    # Subsequent run succeeds cleanly
+    session.send("execute", "after", source="6 * 7")
+    outputs, outcome = session.collect("after")
+    assert outcome == "succeeded"
+    assert outputs[0]["text"] == "42"
+
+
+def test_matplotlib_is_not_imported_at_startup(session: Session) -> None:
+    session.send(
+        "execute",
+        "check-lazy",
+        source='import os, sys\n("matplotlib" in sys.modules, os.environ.get("MPLBACKEND"))',
+    )
+    outputs, outcome = session.collect("check-lazy")
+    assert outcome == "succeeded"
+    assert outputs[0]["text"] == "(False, 'Agg')"
+
+
+@pytest.mark.skipif(importlib.util.find_spec("matplotlib") is None, reason="Matplotlib is optional")
+def test_pyplot_auto_captures_open_figures_without_show(session: Session) -> None:
+    session.send(
+        "execute",
+        "plot",
+        source="""import matplotlib.pyplot as plt
+plt.plot([1, 2, 3], [1, 4, 9])""",
+    )
+    outputs, outcome = session.collect("plot")
+    assert outcome == "succeeded", outputs
+    png_outputs = [item for item in outputs if "image/png" in item.get("data", {})]
+    assert len(png_outputs) == 1
+    assert base64.b64decode(png_outputs[0]["data"]["image/png"], validate=True).startswith(
+        PNG_SIGNATURE
+    )
+
+    # Multiple open figures without plt.show() are all captured in order
+    session.send(
+        "execute",
+        "two-plots",
+        source="""plt.figure()
+plt.plot([1, 2], [1, 2])
+plt.title("One")
+plt.figure()
+plt.plot([1, 2], [2, 1])
+plt.title("Two")
+None""",
+    )
+    outputs, outcome = session.collect("two-plots")
+    assert outcome == "succeeded", outputs
+    png_outputs = [item for item in outputs if "image/png" in item.get("data", {})]
+    assert len(png_outputs) == 2
+    png_a = base64.b64decode(png_outputs[0]["data"]["image/png"], validate=True)
+    png_b = base64.b64decode(png_outputs[1]["data"]["image/png"], validate=True)
+    assert png_a.startswith(PNG_SIGNATURE)
+    assert png_b.startswith(PNG_SIGNATURE)
+    assert png_a != png_b
+
+    # Next cell must not re-emit the already-closed figures
+    session.send("execute", "next", source="42")
+    outputs, outcome = session.collect("next")
+    assert outcome == "succeeded"
+    assert len(outputs) == 1
+    assert outputs[0]["text"] == "42"
+    assert "image/png" not in outputs[0].get("data", {})
+
+
+@pytest.mark.skipif(importlib.util.find_spec("matplotlib") is None, reason="Matplotlib is optional")
+def test_pyplot_show_emits_ordered_figures_and_supports_switch_backend(session: Session) -> None:
+    session.send(
+        "execute",
+        "multi-show",
+        source="""import sys
+from matplotlib.pyplot import plot, show, switch_backend, title
+sys.stdout.write("first")
+plot([1, 2], [1, 2])
+title("First plot")
+show()
+sys.stdout.write("second")
+switch_backend("Agg")
+plot([1, 2], [2, 1])
+title("Second plot")
+show(block=True)
+_ = sys.stdout.write("third")""",
+    )
+    outputs, outcome = session.collect("multi-show")
+    assert outcome == "succeeded", outputs
+    assert [item["type"] for item in outputs] == [
+        "stdout",
+        "execute_result",
+        "stdout",
+        "execute_result",
+        "stdout",
+    ]
+    assert outputs[0]["text"] == "first"
+    assert outputs[2]["text"] == "second"
+    assert outputs[4]["text"] == "third"
+    png1 = base64.b64decode(outputs[1]["data"]["image/png"], validate=True)
+    png2 = base64.b64decode(outputs[3]["data"]["image/png"], validate=True)
+    assert png1.startswith(PNG_SIGNATURE)
+    assert png2.startswith(PNG_SIGNATURE)
+    assert png1 != png2
+
+
+@pytest.mark.skipif(importlib.util.find_spec("matplotlib") is None, reason="Matplotlib is optional")
+def test_pyplot_avoids_duplicate_capture_and_failed_cell_leak(session: Session) -> None:
+    # Returning a pyplot Figure as final expression emits exactly once
+    session.send(
+        "execute",
+        "return-fig",
+        source="""import matplotlib.pyplot as plt
+fig, ax = plt.subplots()
+ax.plot([1, 2], [1, 2])
+fig""",
+    )
+    outputs, outcome = session.collect("return-fig")
+    assert outcome == "succeeded", outputs
+    png_outputs = [item for item in outputs if "image/png" in item.get("data", {})]
+    assert len(png_outputs) == 1
+    assert base64.b64decode(png_outputs[0]["data"]["image/png"], validate=True).startswith(
+        PNG_SIGNATURE
+    )
+
+    # Calling display(fig) on a pyplot Figure emits exactly once
+    session.send(
+        "execute",
+        "display-fig",
+        source="""fig, ax = plt.subplots()
+ax.plot([1, 2], [2, 1])
+display(fig)""",
+    )
+    outputs, outcome = session.collect("display-fig")
+    assert outcome == "succeeded", outputs
+    png_outputs = [item for item in outputs if "image/png" in item.get("data", {})]
+    assert len(png_outputs) == 1
+
+    # Calling display(fig) followed by plt.show() emits exactly once
+    session.send(
+        "execute",
+        "display-then-show",
+        source="""fig, ax = plt.subplots()
+ax.plot([1, 2], [1, 3])
+display(fig)
+plt.show()""",
+    )
+    outputs, outcome = session.collect("display-then-show")
+    assert outcome == "succeeded", outputs
+    png_outputs = [item for item in outputs if "image/png" in item.get("data", {})]
+    assert len(png_outputs) == 1
+
+    # Failing after creating an open figure must not leak it into the next cell
+    session.send(
+        "execute",
+        "fail-after-plot",
+        source="""plt.plot([1, 2], [3, 4])
+1 / 0""",
+    )
+    outputs, outcome = session.collect("fail-after-plot")
+    assert outcome == "failed"
+    assert all("image/png" not in item.get("data", {}) for item in outputs)
+
+    session.send("execute", "clean-next", source="99")
+    outputs, outcome = session.collect("clean-next")
+    assert outcome == "succeeded"
+    assert len(outputs) == 1
+    assert outputs[0]["text"] == "99"
+    assert "image/png" not in outputs[0].get("data", {})

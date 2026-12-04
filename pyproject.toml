@@ -1,10 +1,2 @@
-[project]
-name = "turbobook-runtime"
-version = "0.1.0"
-description = "Python runtime for Turbobook"
-requires-python = ">=3.12"
-license = "MIT"
-
 [tool.pytest.ini_options]
-testpaths = ["runtime/tests"]
-pythonpath = ["runtime"]
+testpaths = ["runtime/tests", "tests"]

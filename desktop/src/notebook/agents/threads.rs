@@ -9,9 +9,10 @@ use crate::{
 };
 use gpui_kit::{
     Role,
+    assets::IconName,
     base::SelectableText,
     component::{
-        ActiveTheme as _, Disableable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, WindowExt as _,
         clipboard::Clipboard,
         dialog::{DialogClose, DialogFooter},
         input::Input,
@@ -70,12 +71,35 @@ impl Notebook {
         path: &Path,
         cx: &'a App,
     ) -> Option<&'a Notebook> {
-        if self.path.as_deref() == Some(path) {
+        if crate::workspace::same_notebook_path(self.path.as_deref(), path) {
             return Some(self);
         }
-        let (handle, _) = crate::notebook_windows(cx).find(|(_, other)| *other == Some(path))?;
+        let skip = Some(self.entity_id);
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+            && let Some(book) = workspace
+                .read(cx)
+                .find_notebook_by_path_skip(path, skip, cx)
+        {
+            return Some(book.read(cx));
+        }
+        let (handle, _) = crate::notebook_windows(cx)
+            .find(|(_, other)| crate::workspace::same_notebook_path(*other, path))?;
         let root = handle.downcast::<Root>()?.read(cx).ok()?;
-        Some(root.view().clone().downcast::<Notebook>().ok()?.read(cx))
+        let view = root.view().clone();
+        if let Ok(workspace) = view.clone().downcast::<crate::workspace::Workspace>() {
+            return workspace
+                .read(cx)
+                .find_notebook_by_path_skip(path, skip, cx)
+                .map(|book| book.read(cx));
+        }
+        let book = view.downcast::<Notebook>().ok()?;
+        if Some(book.entity_id()) == skip {
+            return Some(self);
+        }
+        Some(book.read(cx))
     }
 
     fn link_label(&self, link: &NotebookLink, fallback: Option<&TurnContext>, cx: &App) -> String {
@@ -251,6 +275,41 @@ impl Notebook {
     }
 
     pub(super) fn send_thread(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !fresh {
+            if self.agents.runtime_context.pending_thread_send == Some(self.generation) {
+                return;
+            }
+            let Some(ThreadId(id)) = self.agents.selected.as_ref() else {
+                return;
+            };
+            let Some(input) = self
+                .agents
+                .thread_prompt
+                .as_ref()
+                .filter(|_| self.agents.composer_thread.as_deref() == Some(id.as_str()))
+            else {
+                return;
+            };
+            if input.read(cx).value().trim().is_empty() {
+                return;
+            }
+            if self.agents.runtime_context.enabled && self.needs_runtime_vars_refresh() {
+                self.agents.runtime_context.pending_thread_send = Some(self.generation);
+                self.fetch_runtime_vars_then(
+                    Box::new(|this, window, cx| {
+                        this.agents.runtime_context.pending_thread_send = None;
+                        this.dispatch_thread_send(false, window, cx);
+                    }),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.dispatch_thread_send(fresh, window, cx);
+    }
+
+    fn dispatch_thread_send(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.agents.project.clone() else {
             return;
         };
@@ -286,7 +345,13 @@ impl Notebook {
             if text.trim().is_empty() {
                 return;
             }
-            let attachments = p.attachments.get(&id).cloned().unwrap_or_default();
+            let mut attachments = p.attachments.get(&id).cloned().unwrap_or_default();
+            if self.agents.runtime_context.enabled
+                && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
+                && !attachments.iter().any(|item| item.uri == runtime_ctx.uri)
+            {
+                attachments.push(runtime_ctx);
+            }
             (
                 text,
                 TurnContext {
@@ -367,6 +432,86 @@ impl Notebook {
                 p.turn_changed(&ThreadId(id), false, cx);
             }
         });
+    }
+
+    pub(super) fn plan_insert_code_below(
+        &self,
+        code: String,
+        language: Option<&str>,
+    ) -> (usize, CellSubmission) {
+        let kind = conversation::cell_kind_for_language(language);
+        let index = self
+            .positions
+            .get(&self.active)
+            .map(|row| (row + 1).min(self.cell_count()))
+            .unwrap_or_else(|| self.cell_count());
+        (
+            index,
+            CellSubmission::Add {
+                kind,
+                source: code,
+                index: Some(index),
+                run: None,
+            },
+        )
+    }
+
+    pub(super) fn replace_active_cell_with_code(
+        &mut self,
+        code: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if !self.active.is_empty()
+            && (self.cell(&self.active).is_some() || self.fields.contains_key(&self.active))
+        {
+            self.active.clone()
+        } else if self.fields.contains_key(EMPTY_CELL) {
+            EMPTY_CELL.to_owned()
+        } else if let Some(first) = self.rows.first() {
+            first.clone()
+        } else {
+            EMPTY_CELL.to_owned()
+        };
+        self.apply_cell_text_replacement(&target, code, window, cx);
+        if self.cell(&target).is_some() {
+            self.reveal_notebook_cell(&target, window, cx);
+        }
+    }
+
+    pub(super) fn insert_code_below_active_cell(
+        &mut self,
+        code: String,
+        language: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_delete = false;
+        self.pending_yank = false;
+        self.pending_fold = false;
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                if !this.connected() {
+                    this.message = Some("Reconnect before inserting a cell.".into());
+                    cx.notify();
+                    return;
+                }
+                let (_, submission) = this.plan_insert_code_below(code, language.as_deref());
+                this.submit_cell(
+                    submission,
+                    Box::new(move |this, accepted, window, cx| {
+                        this.active = accepted.id.clone();
+                        this.reveal_row(&accepted.id, cx);
+                        this.enter_now(&accepted.id, false, true, window, cx);
+                    }),
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
     }
 
     pub(super) fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -534,7 +679,6 @@ impl Notebook {
                 view = view.child(
                     stack()
                         .p_2()
-                        .rounded(px(6.))
                         .bg(colors.warning.opacity(0.08))
                         .border_1()
                         .border_color(colors.warning)
@@ -575,6 +719,7 @@ impl Notebook {
                     .unwrap_or_else(|| prompt("Message this agent…", window, cx)),
             );
             self.agents.composer_thread = Some(id.to_owned());
+            self.refresh_runtime_context(window, cx);
         }
         self.agents
             .thread_prompt
@@ -726,7 +871,7 @@ impl Notebook {
                     .get_mut(target)
                     .expect("conversation exists");
                 if let Some(body) =
-                    conversation.cached_markdown(index, &id, revision, text, colors.panel, cx)
+                    conversation.cached_markdown(index, &id, revision, text, colors, cx)
                 {
                     body
                 } else {
@@ -756,12 +901,43 @@ impl Notebook {
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_2()
+            .p_3()
             .text_sm()
             .text_color(colors.foreground);
         let Some(project) = self.agents.project.clone() else {
             return pane
-                .child("Save this notebook or open a project folder to start a thread.")
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .bg(colors.ink(0.05))
+                                .border_1()
+                                .border_color(colors.stroke())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colors.muted)
+                                .child(Icon::new(IconName::FolderOpen).xsmall()),
+                        )
+                        .child(div().text_xs().text_color(colors.muted).child("No folder"))
+                        .child(
+                            action(
+                                "threads-open-folder",
+                                "Open folder…",
+                                Self::pick_project,
+                                cx,
+                            )
+                            .secondary(),
+                        ),
+                )
                 .into_any_element();
         };
         if let Some(error) = &project.read(cx).error {
@@ -771,7 +947,6 @@ impl Notebook {
                     .flex_nowrap()
                     .items_start()
                     .p_2()
-                    .rounded(px(6.))
                     .bg(colors.warning.opacity(0.08))
                     .child(
                         div()
@@ -799,29 +974,70 @@ impl Notebook {
         let Some(target) = self.agents.selected.clone() else {
             let p = project.read(cx);
             if p.threads.is_empty() && p.live.is_empty() {
-                pane = pane.child(
-                    div()
-                        .text_color(colors.muted)
-                        .child("Start a thread with a local agent."),
-                );
+                let mut empty = div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .px_4()
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .bg(colors.ink(0.05))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(colors.muted)
+                            .child(Icon::new(IconName::Bot).xsmall()),
+                    )
+                    .child(div().text_xs().text_color(colors.muted).child("No threads"));
                 if !p.creating {
-                    pane = pane.child(
-                        row().child(
-                            action(
-                                "empty-new-thread",
-                                "New thread",
-                                |n, w, cx| n.create_thread(w, cx),
-                                cx,
-                            )
-                            .primary(),
-                        ),
+                    empty = empty.child(
+                        action(
+                            "empty-new-thread",
+                            "New thread",
+                            |n, w, cx| n.create_thread(w, cx),
+                            cx,
+                        )
+                        .primary(),
                     );
                 }
+                pane = pane.child(empty);
             } else {
                 pane = pane.child(
                     div()
-                        .text_color(colors.muted)
-                        .child("Select a thread in the project navigator."),
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_4()
+                        .child(
+                            div()
+                                .size(px(28.))
+                                .bg(colors.ink(0.05))
+                                .border_1()
+                                .border_color(colors.stroke())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(colors.muted)
+                                .child(Icon::new(IconName::Bot).xsmall()),
+                        )
+                        .child(
+                            action(
+                                "threads-open-navigator",
+                                "Projects (⌘B)",
+                                Self::show_project_picker,
+                                cx,
+                            )
+                            .secondary(),
+                        ),
                 );
             }
             return pane.into_any_element();
@@ -921,23 +1137,30 @@ impl Notebook {
         };
         let input = self.ensure_thread_composer(id, window, cx);
         let weak = cx.weak_entity();
-        let mut controls = row().child(
-            Button::new("attach-context")
-                .small()
-                .ghost()
-                .label("Attach…")
-                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
-                    let cell = weak.clone();
-                    let notebook = weak.clone();
-                    menu.item(
-                        PopupMenuItem::new("Current cell").on_click(move |_, _, cx| {
-                            let _ = cell.update(cx, |n, cx| n.attach_context(false, cx));
+        let colors = Colors::from(cx);
+        let mut controls = row().justify_between().child(
+            row()
+                .child(
+                    Button::new("attach-context")
+                        .small()
+                        .ghost()
+                        .label("Attach…")
+                        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
+                            let cell = weak.clone();
+                            let notebook = weak.clone();
+                            menu.item(PopupMenuItem::new("Current cell").on_click(
+                                move |_, _, cx| {
+                                    let _ = cell.update(cx, |n, cx| n.attach_context(false, cx));
+                                },
+                            ))
+                            .item(
+                                PopupMenuItem::new("Notebook").on_click(move |_, _, cx| {
+                                    let _ = notebook.update(cx, |n, cx| n.attach_context(true, cx));
+                                }),
+                            )
                         }),
-                    )
-                    .item(PopupMenuItem::new("Notebook").on_click(move |_, _, cx| {
-                        let _ = notebook.update(cx, |n, cx| n.attach_context(true, cx));
-                    }))
-                }),
+                )
+                .child(self.render_runtime_context_chip("thread-runtime-context", cx)),
         );
         if !busy {
             controls = controls.child(
@@ -960,7 +1183,7 @@ impl Notebook {
             stack()
                 .child(
                     Input::new(input)
-                        .bg(Colors::from(cx).panel)
+                        .bg(colors.ink(0.04))
                         .aria_label("Thread name"),
                 )
                 .capture_action(cx.listener(|n, _: &Enter, w, cx| {
@@ -994,6 +1217,8 @@ impl Notebook {
                         .role(Role::Heading)
                         .flex_1()
                         .min_w_0()
+                        .text_size(px(13.))
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .truncate()
                         .child(title),
                 )
@@ -1025,38 +1250,59 @@ impl Notebook {
                         }),
                 )
         };
-        pane.child(header)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(Colors::from(cx).muted)
-                    .child(agent_name),
-            )
-            .children(source.map(|source| row().child(source)))
-            .child(body)
-            .children(retry.then(|| {
-                stack()
-                    .child(
-                        div()
-                            .text_xs()
-                            .child("The agent will start without earlier messages."),
-                    )
-                    .child(
-                        row().child(
-                            action(
-                                "agent-continue",
-                                "Resend message",
-                                |n, w, cx| n.send_thread(true, w, cx),
-                                cx,
-                            )
-                            .secondary(),
-                        ),
-                    )
-            }))
+        let composer_dock = stack()
+            .gap_1()
+            .p_2()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(true))
             .child(attachments)
             .child(self.composer(&input, false, cx))
-            .child(controls)
-            .into_any_element()
+            .child(controls);
+        pane.child(
+            stack()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(colors.hairline())
+                .child(header)
+                .child(
+                    row()
+                        .gap_1()
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .bg(colors.ink(0.06))
+                                .text_size(px(11.))
+                                .text_color(colors.muted)
+                                .child(agent_name),
+                        )
+                        .children(source),
+                ),
+        )
+        .child(body)
+        .children(retry.then(|| {
+            stack()
+                .child(
+                    div()
+                        .text_xs()
+                        .child("The agent will start without earlier messages."),
+                )
+                .child(
+                    row().child(
+                        action(
+                            "agent-continue",
+                            "Resend message",
+                            |n, w, cx| n.send_thread(true, w, cx),
+                            cx,
+                        )
+                        .secondary(),
+                    ),
+                )
+        }))
+        .child(composer_dock)
+        .into_any_element()
     }
 }
 
@@ -1219,6 +1465,64 @@ mod tests {
                             .ends_with("From a different Python session")
                     );
                 }
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn code_block_replace_and_insert_plan_target_active_cell_and_sql_kind(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut notebook = Notebook::unconnected(None, cx);
+            notebook.receive(crate::notebook::tests::state(1, "x = 1"), window, cx);
+            notebook.enter_now("cell", false, false, window, cx);
+            notebook
+        });
+
+        window
+            .update(cx, |book, window, cx| {
+                book.replace_active_cell_with_code("x = 42\nprint(x)".into(), window, cx);
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).value().as_ref(),
+                    "x = 42\nprint(x)"
+                );
+
+                let (py_idx, py_sub) = book.plan_insert_code_below("y = 2".into(), Some("python"));
+                assert_eq!(py_idx, 1);
+                assert_eq!(
+                    py_sub,
+                    CellSubmission::Add {
+                        kind: CellKind::Code,
+                        source: "y = 2".into(),
+                        index: Some(1),
+                        run: None,
+                    }
+                );
+
+                let (sql_idx, sql_sub) =
+                    book.plan_insert_code_below("SELECT * FROM users".into(), Some("sql"));
+                assert_eq!(sql_idx, 1);
+                assert_eq!(
+                    sql_sub,
+                    CellSubmission::Add {
+                        kind: CellKind::Sql,
+                        source: "SELECT * FROM users".into(),
+                        index: Some(1),
+                        run: None,
+                    }
+                );
+
+                book.insert_code_below_active_cell(
+                    "SELECT 1".into(),
+                    Some("sql".into()),
+                    window,
+                    cx,
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Reconnect"))
+                );
             })
             .unwrap();
     }

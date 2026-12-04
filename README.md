@@ -1,121 +1,152 @@
 # turbobook
 
-turbobook is a Python notebook that runs in your terminal, with vim keybindings and a live Python kernel.
-It is for you if you work in vim and the terminal and want notebook-style exploration without a browser tab or a mouse.
+**Local Python notebooks for your terminal, your Mac, and your coding agents — backed by one shared live Python session.**
 
 [![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-The [native Mac notebook and Rust terminal](docs/native-notebook.md) share a live Python session with the agent CLI, VS Code, and Zed. Build the Mac app with `./scripts/bundle-mac.sh`. The release and build instructions below apply to the Go terminal editor.
+`turbobook` is a native Rust CLI and inline terminal notebook (inspired by [fx](https://github.com/vercel-labs/fx)), paired with a native macOS GPUI app and a local session daemon. Completed cells stream directly into your terminal scrollback while the active prompt grows inline with syntax highlighting, Vim motions, Markdown cells, and a `/` slash command palette. Open the same `.tb` file in the terminal, Mac app, CLI, MCP client, VS Code, or Zed and share one live Python kernel.
 
-![turbobook with three Python cells run, their output shown under each cell, and the last cell open in vim normal mode](docs/hero.svg)
+![turbobook inline terminal notebook with a rendered Markdown cell, executed Python cells with timing badges, and a syntax-highlighted inline prompt](./docs/hero.svg)
 
-*turbobook on [`examples/demo.tb`](examples/demo.tb) in a 100x22 terminal: all three cells have run in one kernel, so later cells use variables from earlier ones, and the last cell is open in vim normal mode after `3w`. Captured from a real session with tmux; re-render it with [`scripts/hero.sh`](scripts/hero.sh).*
+*Live capture of the Rust inline terminal: rendered Markdown (`Md [1]`), syntax-highlighted Python cells (`In [2]:`, `In [3]:`) with stdout, `Out [3]:`, and execution timings in scrollback, and an active `┃ ` prompt below.*
+
+---
 
 ## Install
 
-You need:
+Requires **Python 3.12+** (active virtual environment, notebook-local `.venv`, or `PATH`) on **macOS or Linux**. The Python worker is embedded directly inside the single `turbobook` binary.
 
-- **Python 3.12 or newer**, available as `python` on your `PATH`. An activated virtual environment works, and its packages are what your cells can import.
-- **macOS or Linux.** The kernel talks over a Unix socket, so Windows is not supported.
+### Quick install (macOS & Linux)
 
-### Download a release
-
-Prebuilt archives for Linux and macOS (amd64 and arm64) are published on the [Releases page](https://github.com/fntune/turbobook/releases) once a version is tagged. Until the first release is out, build from source below.
-
-```bash
-VERSION=v0.1.0                     # pick a version from the Releases page
-OS=linux ARCH=amd64                # or OS=darwin, ARCH=arm64
-NAME=turbobook_${VERSION}_${OS}_${ARCH}
-curl -LO https://github.com/fntune/turbobook/releases/download/$VERSION/$NAME.tar.gz
-curl -LO https://github.com/fntune/turbobook/releases/download/$VERSION/$NAME.tar.gz.sha256
-sha256sum -c $NAME.tar.gz.sha256   # on macOS: shasum -a 256 -c $NAME.tar.gz.sha256
-tar -xzf $NAME.tar.gz              # unpacks the binary and its runtime/ folder
-export PATH="$PWD/$NAME:$PATH"     # add this to your shell profile to keep it
+```sh
+curl -fsSL https://raw.githubusercontent.com/fntune/turbobook/main/scripts/install.sh | sh
 ```
 
-### Build from source
+### Build from source (Cargo)
 
-You also need **Go 1.24 or newer**.
+Requires Rust (`rust-toolchain.toml` pins Rust `1.99.0`).
 
-```bash
+```sh
 git clone https://github.com/fntune/turbobook
 cd turbobook
-go build -o turbobook .            # builds ./turbobook
-export PATH="$PWD:$PATH"           # add this to your shell profile to keep it
+cargo build --release --locked
+# binary at ./target/release/turbobook
 ```
 
-Either way, keep the binary next to its `runtime/` folder, because that is where turbobook looks for its Python runtime. Put the folder on your `PATH` rather than copying the binary somewhere else.
+### Native Mac app (GPUI)
+
+Requires Apple Silicon macOS with Xcode installed:
+
+```sh
+./scripts/bundle-mac.sh
+open desktop/target/bundle/Turbobook.app
+```
+
+---
 
 ## Quick start
 
-```bash
-turbobook                          # splash screen: n for a new notebook, or pick a recent one
-turbobook examples/demo.tb         # open a notebook (run this from the clone)
+```sh
+turbobook                          # start a new scratch notebook in your terminal
+turbobook examples/demo.tb         # open an existing .tb notebook
+turbobook analysis.tb              # open or create analysis.tb
 ```
 
-1. In a new notebook, press `a` to add a cell below the focused one. You land in insert mode.
-2. Type `x = 41` and press `Ctrl+Enter` to run it.
-3. Press `Esc` for vim normal mode, then `Ctrl+D` to leave the cell.
-4. Press `a` again, type `x + 1` and run it. The kernel still knows `x`, so you get `42`.
-5. Type `:w analysis.tb` to save, then `:q` to quit.
+Inside the inline terminal:
 
-If your terminal can't send `Ctrl+Enter`, use `Ctrl+J`. All keys and commands are in [docs/keys.md](docs/keys.md).
+- **Write & run:** Type Python in the growing `┃ ` prompt and press `Ctrl+Enter` (or `Ctrl+J`) to run. Completed cells and outputs stay in normal terminal scrollback.
+- **Slash commands:** Type `/` on an empty prompt (or press `Ctrl+P` anywhere) for `/run`, `/all`, `/above`, `/below`, `/restart`, `/clear`, `/md`, `/code`, `/dup`, `/move`, `/delete`, `/save`, `/export`, and more.
+- **Vim & cell navigation:** Press `Esc` for Vim Normal mode, then `Ctrl+D` to navigate cells (`j`/`k` select, `Enter` edit, `a`/`b` insert below/above, `J`/`K` move, `c` duplicate, `m`/`y` Markdown/code, `x` clear output, `dd` delete).
+- **Save & quit:** `:w [path]` (or `:w!` to overwrite), `:wq`, `:q`, `:q!`.
+- **Import & export `.ipynb`:**
 
-## What you get
-
-- **Vim that composes.** Operators take counts and motions, so `d2w`, `c$`, `y}` and `dt)` do what you expect, with vim's inclusive, exclusive and linewise rules.
-- **A kernel that remembers.** One Python process stays up for the whole session, so variables, imports and loaded data carry over from cell to cell.
-- **Run from anywhere.** `Ctrl+Enter` runs the focused cell whether you are moving between cells, typing or selecting.
-- **Files that diff.** Notebooks are `.tb` files: indented JSON with a stable random ID per cell, so reordering or rerunning cells keeps `git diff` readable. See [docs/format.md](docs/format.md).
-- **Small and local.** A single Go binary plus a Python runtime that uses only the standard library. Nothing to sign in to, and nothing left running after you quit.
-
-## How it compares
-
-- **Jupyter in a browser.** Jupyter has the ecosystem: rich output such as plots and HTML, widgets, many kernels and `.ipynb` everywhere. Vim editing comes from an extension. turbobook gives you less: Python only, text output only, its own file format. In return it runs in the terminal you already have open, and nothing needs the mouse.
-- **Notebook plugins for vim and neovim.** These give you your own editor, config and plugins, which turbobook can't match. You assemble the setup yourself, usually on top of Jupyter. turbobook needs no configuration, but its vim is a reimplementation of a subset, not vim itself.
-- **Other terminal notebooks.** Tools such as euporie and nbterm run Jupyter notebooks and kernels in the terminal. turbobook doesn't speak Jupyter. It starts from vim editing and its own small Python runtime instead.
-
-If you need plots, other languages or `.ipynb` files, use one of those. If you want to stay in the terminal and edit cells with vim motions, try turbobook.
-
-## Status
-
-Working alpha. Vim editing, cell management, kernel execution and the `.tb` format work today. Text objects such as `iw` and `ip`, and undo, are not in yet. On the roadmap: code completion through a language server, SQL cells, and commands that write or fix a cell with AI.
-
-<details>
-<summary>How it works</summary>
-
-```
-turbobook (Go binary)
-├── Bubble Tea UI                 event loop and terminal rendering
-├── vim layer (pure functions)    (VimState, Buffer, key) → (VimState, Buffer, Action)
-│   ├── normal mode               operators, motions, counts, registers
-│   ├── insert mode               text input and control keys
-│   └── visual mode               character and line selection
-├── kernel client                 Unix socket connection to the Python runtime
-└── .tb format                    versioned JSON with stable cell IDs
-
-Python runtime (child process)
-└── socket server                 JSON-RPC with Content-Length framing
-    ├── execute                   runs code in one shared namespace, captures stdout and stderr
-    └── ready / shutdown          start-up and exit handshake
+```sh
+turbobook import report.ipynb                 # writes report.tb
+turbobook export report.tb -o report.ipynb    # exports nbformat v4 .ipynb
 ```
 
-The vim layer has no side effects. Every key press is a function from the current state and buffer to a new state, a new buffer and an action, and the UI carries out the action. That keeps the editor easy to test with plain Go unit tests.
+- **Open the same live session in the Mac app:** Open `analysis.tb` in `Turbobook.app` (or via Finder / **File → Open Notebook…**). Both surfaces attach to the same running Python interpreter and variables in real time.
 
-</details>
+See [docs/keys.md](docs/keys.md) for the complete terminal and Mac shortcut reference.
 
-## Development
+---
 
-```bash
-go vet ./...                       # static checks
-go test ./...                      # Go unit tests
-python -m pip install pytest       # once, for the runtime tests
-python -m pytest                   # Python runtime tests (runtime/tests)
+## For coding agents
+
+Point your agent at **[`docs/llms.txt`](docs/llms.txt)** (or fetch `https://raw.githubusercontent.com/fntune/turbobook/main/docs/llms.txt`) for the complete, self-contained CLI, MCP, revision, and queue specification.
+
+### Drive a live notebook from the CLI
+
+Every `turbobook` subcommand prints newline-delimited JSON envelopes (`{"version":1,"type":"...","data":...}`) by default — no `--json` flag needed. Pass `--notebook PATH` or `--session ID` to target a session and `--actor NAME` to tag run history.
+
+```sh
+# 1. Start a headless shared session (or attach to one already open in Terminal / Mac app)
+turbobook session start analysis.tb
+
+# 2. Add and run a code cell, or run scratch code without modifying cells
+printf 'import math\nx = math.sqrt(1764)\nx\n' \
+  | turbobook --notebook analysis.tb --actor agent cell add --stdin --run --request-id setup-1
+printf 'x == 42\n' \
+  | turbobook --notebook analysis.tb --actor agent eval --stdin --request-id check-1
+
+# 3. Inspect cells, stream live events, check runs, and save
+turbobook --notebook analysis.tb cell list
+turbobook --notebook analysis.tb session status --metadata --previews
+turbobook --notebook analysis.tb watch --after 0
+turbobook --notebook analysis.tb save --revision <N>
 ```
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and [SECURITY.md](SECURITY.md) to report a vulnerability.
+### Connect via MCP (`turbobook mcp`)
 
-## License
+`turbobook mcp` exposes **16 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`) over stdio JSON-RPC.
 
-MIT. See [LICENSE](LICENSE).
+Create an owner-only scope file (`chmod 600`) identifying the agent actor, start or open your notebook session, and register the server in Claude Code, Codex, or any MCP client:
+
+```sh
+mkdir -p ~/.turbobook/scopes
+printf '{"actor":"coding-agent"}\n' > ~/.turbobook/scopes/agent.json
+chmod 600 ~/.turbobook/scopes/agent.json
+turbobook session start /abs/path/to/project/analysis.tb
+```
+
+```json
+{
+  "mcpServers": {
+    "turbobook": {
+      "command": "turbobook",
+      "args": [
+        "mcp",
+        "--project", "/abs/path/to/project",
+        "--scope-file", "/Users/you/.turbobook/scopes/agent.json"
+      ]
+    }
+  }
+}
+```
+
+The Mac app also runs local ACP coding agents directly inside notebooks (**Settings → Local Agent**, `⌘K` inline or **Threads** in the right panel) and manages scoped turn leases automatically.
+
+---
+
+## Surfaces & architecture
+
+All surfaces talk over a local Unix socket to one session daemon per notebook, with an embedded Python 3.12+ worker and atomic `.tb` JSON persistence.
+
+| Surface | What it does | Entry point |
+| --- | --- | --- |
+| **Inline Terminal** | Scrollback-native Rust TUI with Python syntax highlighting, Markdown cells, Vim editing, and `/` slash palette | `turbobook [file.tb]` |
+| **Agent CLI** | Structured JSON commands for cells, scratch eval, queue control, push `watch`, `.ipynb` bridge, and `verify` | `turbobook <subcommand>` |
+| **MCP Server** | 16 scoped JSON-RPC stdio tools over live project notebooks | `turbobook mcp --project DIR --scope-file FILE` |
+| **Mac App (GPUI)** | Native macOS notebook with rich DataFrame tables, Matplotlib PNGs, Markdown preview, kernel pill, dark/light themes, and ACP agent threads | `./scripts/bundle-mac.sh` |
+| **VS Code & Zed** | Run existing cells in a live Turbobook session from your editor | [VS Code](integrations/vscode/README.md) · [Zed](integrations/zed/README.md) |
+
+---
+
+## Documentation
+
+- [docs/llms.txt](docs/llms.txt) — Complete agent reference (CLI, 16 MCP tools, revisions, queue pauses, recipes)
+- [docs/keys.md](docs/keys.md) — Terminal and Mac app keyboard shortcuts, `/` slash commands, and `:` commands
+- [docs/format.md](docs/format.md) — `.tb` v1 JSON format (`code` and `markdown` cells, metadata, `.ipynb` import/export)
+- [docs/native-notebook.md](docs/native-notebook.md) — Native Mac app UX, shared session model, rich outputs, and crash recovery
+- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [LICENSE](LICENSE)

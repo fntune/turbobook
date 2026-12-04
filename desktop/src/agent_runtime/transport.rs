@@ -1,4 +1,4 @@
-use super::{TurnEvent, TurnStatus, UserError, Work, disable_scope};
+use super::{TurnEvent, TurnStatus, UserError, Work, acp, disable_scope};
 use crate::preferences::AdapterConfig;
 use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
@@ -283,30 +283,29 @@ impl Transport {
     ) -> Result<TurnStatus> {
         if self.process.is_none() {
             self.launch(agent, &work.store.project)?;
-            let init = self.call("initialize",json!({
+            let init_raw = self.call("initialize",json!({
                 "protocolVersion":1,"clientCapabilities":{},
                 "clientInfo":{"name":"turbobook","title":"Turbobook","version":env!("CARGO_PKG_VERSION")}
             }),work)?;
+            let init: acp::InitializeResponse =
+                serde_json::from_value(init_raw).context("invalid ACP initialize response")?;
             ensure!(
-                init["protocolVersion"] == 1,
+                init.is_supported_protocol(),
                 UserError("This agent is incompatible. Choose a different agent in Settings.")
             );
-            let caps = &init["agentCapabilities"];
-            self.reopen = if caps["sessionCapabilities"]["resume"].is_object() {
+            self.reopen = if init
+                .agent_capabilities
+                .session_capabilities
+                .supports_resume()
+            {
                 Some(Reopen::Resume)
-            } else if caps["loadSession"] == true {
+            } else if init.agent_capabilities.load_session {
                 Some(Reopen::Load)
             } else {
                 None
             };
-            self.embedded = caps["promptCapabilities"]["embeddedContext"] == true;
-            self.auth = init["authMethods"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|a| a["type"].as_str().is_none_or(|kind| kind == "agent"))
-                .filter_map(|a| Some((a["id"].as_str()?.into(), a["name"].as_str()?.into())))
-                .collect();
+            self.embedded = init.agent_capabilities.prompt_capabilities.embedded_context;
+            self.auth = init.supported_auth_methods();
             let existing = work.row.session.clone().filter(|_| !new_session);
             let env = ["TURBOBOOK_STATE_DIR", "TURBOBOOK_RUNTIME_DIR"]
                 .into_iter()
@@ -356,11 +355,14 @@ impl Transport {
             };
             self.session = Some(match existing {
                 Some(session) => session,
-                None => data["sessionId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .context("agent returned no session ID")?
-                    .to_owned(),
+                None => {
+                    let created: acp::NewSessionResponse =
+                        serde_json::from_value(data).context("invalid ACP session/new response")?;
+                    created
+                        .session_id
+                        .filter(|s| !s.is_empty())
+                        .context("agent returned no session ID")?
+                }
             });
         }
         let session = self.session.clone().context("missing active ACP session")?;
@@ -370,22 +372,24 @@ impl Transport {
             json!({"sessionId":session,"prompt":work.prompt(self.embedded)}),
             work,
         )?;
-        let stop = result["stopReason"]
-            .as_str()
+        let response: acp::PromptResponse =
+            serde_json::from_value(result).context("invalid ACP session/prompt response")?;
+        let stop = response
+            .stop_reason
             .context("agent returned no stop reason")?;
         match stop {
-            "end_turn" => Ok(TurnStatus::Complete),
-            "cancelled" => Ok(TurnStatus::Cancelled),
-            "max_tokens" => Ok(TurnStatus::Failed(
+            acp::StopReason::EndTurn => Ok(TurnStatus::Complete),
+            acp::StopReason::Cancelled => Ok(TurnStatus::Cancelled),
+            acp::StopReason::MaxTokens => Ok(TurnStatus::Failed(
                 "The agent reached its reply length limit.".into(),
             )),
-            "max_turn_requests" => Ok(TurnStatus::Failed(
+            acp::StopReason::MaxTurnRequests => Ok(TurnStatus::Failed(
                 "The agent reached its request limit.".into(),
             )),
-            "refusal" => Ok(TurnStatus::Failed(
+            acp::StopReason::Refusal => Ok(TurnStatus::Failed(
                 "The agent declined this request.".into(),
             )),
-            other => {
+            acp::StopReason::Other(other) => {
                 eprintln!("Turbobook agent stop reason: {other}");
                 Ok(TurnStatus::Failed(
                     "The agent stopped before it finished the reply.".into(),
@@ -424,8 +428,15 @@ impl Transport {
                 Input::WriteFailed(error) => return Err(error).context("send the ACP message"),
                 Input::Packet(packet, ack) => {
                     let _ = ack.send(());
-                    let packet = packet?;
-                    self.incoming(&packet, false, work)?;
+                    let packet: acp::IncomingPacket =
+                        serde_json::from_value(packet?).context("invalid ACP message")?;
+                    ensure!(
+                        packet.jsonrpc == acp::JSONRPC_VERSION,
+                        "Invalid JSON-RPC version from the agent."
+                    );
+                    if packet.method.is_some() {
+                        self.incoming(&packet, false, work)?;
+                    }
                 }
                 _ => {}
             }
@@ -502,34 +513,29 @@ impl Transport {
                 Input::WriteFailed(error) => return Err(error).context("send the ACP message"),
                 Input::Packet(packet, ack) => {
                     let _ = ack.send(());
-                    let packet = packet?;
+                    let packet: acp::IncomingPacket =
+                        serde_json::from_value(packet?).context("invalid ACP message")?;
                     ensure!(
-                        packet["jsonrpc"] == "2.0",
+                        packet.jsonrpc == acp::JSONRPC_VERSION,
                         "Invalid JSON-RPC version from the agent."
                     );
-                    if packet.get("method").is_some() {
+                    if packet.method.is_some() {
                         self.incoming(&packet, prompt && !cancelled, work)?;
-                    } else if packet["id"].as_u64() == Some(id) {
+                    } else if packet.id.as_ref().and_then(Value::as_u64) == Some(id) {
                         for (_, permission) in std::mem::take(&mut self.permissions) {
                             self.respond(permission, None)?;
                         }
-                        if let Some(err) = packet.get("error") {
+                        if let Some(err) = packet.error {
                             if cancelled {
                                 return Err(Cancelled.into());
                             }
                             return Err(RpcError {
-                                code: err["code"].as_i64().unwrap_or(-32603),
-                                message: err["message"]
-                                    .as_str()
-                                    .unwrap_or("Agent request failed")
-                                    .to_owned(),
+                                code: err.code(),
+                                message: err.message().to_owned(),
                             }
                             .into());
                         }
-                        return Ok(packet
-                            .get("result")
-                            .context("missing ACP response result")?
-                            .clone());
+                        return packet.result.context("missing ACP response result");
                     }
                 }
                 _ => {}
@@ -539,35 +545,45 @@ impl Transport {
 
     fn respond(&mut self, permission: Permission, option: Option<&str>) -> Result<()> {
         let selected = option.filter(|id| permission.options.iter().any(|(valid, _)| valid == id));
-        let outcome = match selected {
-            Some(id) => json!({"outcome":"selected","optionId":id}),
-            None => json!({"outcome":"cancelled"}),
+        let response = acp::RequestPermissionResponse {
+            outcome: match selected {
+                Some(id) => acp::RequestPermissionOutcome::Selected {
+                    option_id: id.to_owned(),
+                },
+                None => acp::RequestPermissionOutcome::Cancelled,
+            },
         };
-        self.write(&json!({"jsonrpc":"2.0","id":permission.id,"result":{"outcome":outcome}}))
+        self.write(&json!({
+            "jsonrpc": acp::JSONRPC_VERSION,
+            "id": permission.id,
+            "result": response,
+        }))
     }
 
-    fn incoming(&mut self, packet: &Value, active: bool, work: &mut Work) -> Result<()> {
-        let method = packet["method"].as_str().context("invalid ACP method")?;
-        let params = &packet["params"];
-        let active = active
-            && params["sessionId"]
-                .as_str()
-                .is_some_and(|s| Some(s) == self.session.as_deref());
-        if let Some(id) = packet.get("id") {
+    fn incoming(
+        &mut self,
+        packet: &acp::IncomingPacket,
+        active: bool,
+        work: &mut Work,
+    ) -> Result<()> {
+        let method = packet.method.as_deref().context("invalid ACP method")?;
+        let params = packet.params.clone().unwrap_or(Value::Null);
+        if let Some(id) = &packet.id {
             if method != "session/request_permission" {
-                return self.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method not supported"}}));
+                return self.write(&json!({
+                    "jsonrpc": acp::JSONRPC_VERSION,
+                    "id": id,
+                    "error": {"code": -32601, "message": "Client method not supported"},
+                }));
             }
-            let options = params["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|opt| {
-                    Some((
-                        opt["optionId"].as_str()?.into(),
-                        opt["name"].as_str()?.into(),
-                    ))
-                })
-                .collect::<Vec<_>>();
+            let parsed: acp::RequestPermissionParams =
+                serde_json::from_value(params).unwrap_or_default();
+            let active = active
+                && parsed
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| Some(s) == self.session.as_deref());
+            let options = parsed.valid_options();
             let permission = Permission {
                 id: id.clone(),
                 options: options.clone(),
@@ -577,16 +593,22 @@ impl Transport {
             }
             let request = uuid::Uuid::new_v4().to_string();
             self.permissions.insert(request.clone(), permission);
-            let title = params["toolCall"]["title"]
-                .as_str()
-                .unwrap_or("Agent tool permission");
             work.send(TurnEvent::Permission {
                 request_id: request,
-                title: title.into(),
+                title: parsed.title().into(),
                 options,
             })?;
-        } else if method == "session/update" && active {
-            work.update(&params["update"])?;
+        } else if method == "session/update" {
+            let parsed: acp::SessionUpdateParams =
+                serde_json::from_value(params).unwrap_or_default();
+            let active = active
+                && parsed
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|s| Some(s) == self.session.as_deref());
+            if active && let Some(update) = &parsed.update {
+                work.update(update)?;
+            }
         }
         Ok(())
     }

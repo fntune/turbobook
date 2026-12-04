@@ -1,0 +1,824 @@
+use std::ops::Range;
+
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Role,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Disableable as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        tooltip::Tooltip,
+    },
+    div, px,
+};
+use turbobook::protocol::CellKind;
+
+use crate::{appearance::Colors, notebook::Notebook};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FindMatch {
+    pub cell_id: String,
+    pub cell_index: usize,
+    pub byte_range: Range<usize>,
+}
+
+pub(crate) fn find_in_text(source: &str, query: &str, case_sensitive: bool) -> Vec<Range<usize>> {
+    if query.is_empty() || source.is_empty() {
+        return Vec::new();
+    }
+    if case_sensitive {
+        let mut ranges = Vec::new();
+        let mut offset = 0_usize;
+        while offset <= source.len() {
+            let Some(pos) = source[offset..].find(query) else {
+                break;
+            };
+            let start = offset + pos;
+            let end = start + query.len();
+            ranges.push(start..end);
+            offset = end;
+        }
+        return ranges;
+    }
+    if source.is_ascii() && query.is_ascii() {
+        let haystack = source.to_ascii_lowercase();
+        let needle = query.to_ascii_lowercase();
+        let mut ranges = Vec::new();
+        let mut offset = 0_usize;
+        while offset <= haystack.len() {
+            let Some(pos) = haystack[offset..].find(&needle) else {
+                break;
+            };
+            let start = offset + pos;
+            let end = start + needle.len();
+            ranges.push(start..end);
+            offset = end;
+        }
+        return ranges;
+    }
+    // General Unicode case-insensitive search preserving exact UTF-8 byte ranges in `source`.
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut lowered: Vec<(char, usize, usize)> = Vec::with_capacity(source.len());
+    for (byte_idx, ch) in source.char_indices() {
+        let byte_end = byte_idx + ch.len_utf8();
+        for lower_ch in ch.to_lowercase() {
+            lowered.push((lower_ch, byte_idx, byte_end));
+        }
+    }
+    let mut ranges = Vec::new();
+    let mut i = 0_usize;
+    while i + needle.len() <= lowered.len() {
+        if (0..needle.len()).all(|j| lowered[i + j].0 == needle[j]) {
+            let start = lowered[i].1;
+            let end = lowered[i + needle.len() - 1].2;
+            ranges.push(start..end);
+            i += needle.len();
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+pub(crate) fn find_matches(
+    cells: &[(String, String)],
+    query: &str,
+    case_sensitive: bool,
+) -> Vec<FindMatch> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    for (cell_index, (cell_id, source)) in cells.iter().enumerate() {
+        for byte_range in find_in_text(source, query, case_sensitive) {
+            matches.push(FindMatch {
+                cell_id: cell_id.clone(),
+                cell_index,
+                byte_range,
+            });
+        }
+    }
+    matches
+}
+
+pub(crate) fn replace_single(source: &str, range: Range<usize>, replacement: &str) -> String {
+    let start = source.floor_char_boundary(range.start.min(source.len()));
+    let end = source.floor_char_boundary(range.end.min(source.len()).max(start));
+    let mut out = String::with_capacity(source.len() - (end - start) + replacement.len());
+    out.push_str(&source[..start]);
+    out.push_str(replacement);
+    out.push_str(&source[end..]);
+    out
+}
+
+pub(crate) fn replace_all_in_text(
+    source: &str,
+    query: &str,
+    replacement: &str,
+    case_sensitive: bool,
+) -> (String, usize) {
+    let ranges = find_in_text(source, query, case_sensitive);
+    if ranges.is_empty() {
+        return (source.to_owned(), 0);
+    }
+    let count = ranges.len();
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0_usize;
+    for range in ranges {
+        out.push_str(&source[cursor..range.start]);
+        out.push_str(replacement);
+        cursor = range.end;
+    }
+    out.push_str(&source[cursor..]);
+    (out, count)
+}
+
+pub(crate) struct FindBar {
+    pub find_input: Entity<InputState>,
+    pub replace_input: Entity<InputState>,
+    _find_sub: Subscription,
+    pub replace_expanded: bool,
+    pub case_sensitive: bool,
+    pub matches: Vec<FindMatch>,
+    pub current: Option<usize>,
+    return_focus: Option<FocusHandle>,
+}
+
+impl FindBar {
+    pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.find_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .replace_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    pub(crate) fn count_label(&self) -> String {
+        if self.matches.is_empty() {
+            "0/0".into()
+        } else {
+            format!("{}/{}", self.current.unwrap_or(0) + 1, self.matches.len())
+        }
+    }
+}
+
+impl Notebook {
+    pub(crate) fn open_find_bar(
+        &mut self,
+        replace: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_selection = self
+            .fields
+            .get(&self.active)
+            .map(|field| field.input.read(cx).selected_text().to_string())
+            .filter(|s| !s.is_empty() && !s.contains('\n'));
+        if let Some(bar) = &mut self.find_bar {
+            if replace {
+                bar.replace_expanded = true;
+            }
+            if let Some(sel) = initial_selection {
+                bar.find_input
+                    .update(cx, |input, cx| input.set_value(sel, window, cx));
+            }
+            bar.find_input.read(cx).focus_handle(cx).focus(window, cx);
+            self.refresh_find_matches(false, window, cx);
+            cx.notify();
+            return;
+        }
+        let return_focus = window.focused(cx);
+        let find_input = cx.new(|cx| {
+            let input = InputState::new(window, cx).placeholder("Find");
+            if let Some(sel) = initial_selection {
+                input.default_value(sel)
+            } else {
+                input
+            }
+        });
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
+        let subscription = cx.subscribe_in(
+            &find_input,
+            window,
+            |notebook, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    notebook.refresh_find_matches(true, window, cx);
+                }
+            },
+        );
+        find_input.read(cx).focus_handle(cx).focus(window, cx);
+        self.find_bar = Some(FindBar {
+            find_input,
+            replace_input,
+            _find_sub: subscription,
+            replace_expanded: replace,
+            case_sensitive: false,
+            matches: Vec::new(),
+            current: None,
+            return_focus,
+        });
+        self.refresh_find_matches(true, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.find_bar.take() else {
+            return;
+        };
+        if let Some(focus) = bar.return_focus {
+            focus.focus(window, cx);
+        } else {
+            self.focus_active_cell(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn searchable_cells(&self, cx: &App) -> Vec<(String, String)> {
+        let mut cells = Vec::new();
+        if let Some(state) = &self.state {
+            for cell in &state.cells {
+                let source = self
+                    .fields
+                    .get(&cell.id)
+                    .map(|field| field.input.read(cx).value().to_string())
+                    .unwrap_or_else(|| cell.source.clone());
+                cells.push((cell.id.clone(), source));
+            }
+        }
+        if let Some(field) = self.fields.get(crate::notebook::EMPTY_CELL) {
+            let text = field.input.read(cx).value().to_string();
+            if !text.is_empty() {
+                cells.push((crate::notebook::EMPTY_CELL.into(), text));
+            }
+        }
+        cells
+    }
+
+    pub(crate) fn refresh_find_matches(
+        &mut self,
+        jump: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bar) = &self.find_bar else {
+            return;
+        };
+        let query = bar.find_input.read(cx).value().to_string();
+        let case_sensitive = bar.case_sensitive;
+        let previous = bar.current.and_then(|i| bar.matches.get(i)).cloned();
+        let cells = self.searchable_cells(cx);
+        let matches = find_matches(&cells, &query, case_sensitive);
+        let next_current = if matches.is_empty() {
+            None
+        } else if let Some(prev) = previous {
+            matches
+                .iter()
+                .position(|m| {
+                    m.cell_id == prev.cell_id && m.byte_range.start >= prev.byte_range.start
+                })
+                .or_else(|| matches.iter().position(|m| m.cell_id == self.active))
+                .or(Some(0))
+        } else {
+            let active_row = self.row(&self.active);
+            matches
+                .iter()
+                .position(|m| m.cell_index >= active_row)
+                .or(Some(0))
+        };
+        if let Some(bar) = &mut self.find_bar {
+            bar.matches = matches;
+            bar.current = next_current;
+        }
+        if jump && let Some(idx) = next_current {
+            self.focus_find_match(idx, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_find_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(matched) = self
+            .find_bar
+            .as_ref()
+            .and_then(|bar| bar.matches.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.collapsed_cells.remove(&matched.cell_id) {
+            self.remeasure(&matched.cell_id);
+        }
+        self.ensure_field(&matched.cell_id, window, cx);
+        self.active = matched.cell_id.clone();
+        if self
+            .cell(&matched.cell_id)
+            .is_some_and(|c| c.kind == CellKind::Markdown)
+        {
+            self.editing_markdown = Some(matched.cell_id.clone());
+            self.remeasure(&matched.cell_id);
+        }
+        self.reveal_row(&matched.cell_id, cx);
+        if let Some(field) = self.fields.get(&matched.cell_id) {
+            let range = matched.byte_range.clone();
+            field.input.update(cx, |input, cx| {
+                input.set_selected_range_with_direction(range, false, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn find_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &mut self.find_bar else {
+            self.open_find_bar(false, window, cx);
+            return;
+        };
+        if bar.matches.is_empty() {
+            return;
+        }
+        let next = match bar.current {
+            Some(i) => (i + 1) % bar.matches.len(),
+            None => 0,
+        };
+        bar.current = Some(next);
+        self.focus_find_match(next, window, cx);
+    }
+
+    pub(crate) fn find_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &mut self.find_bar else {
+            self.open_find_bar(false, window, cx);
+            return;
+        };
+        if bar.matches.is_empty() {
+            return;
+        }
+        let prev = match bar.current {
+            Some(0) | None => bar.matches.len() - 1,
+            Some(i) => i - 1,
+        };
+        bar.current = Some(prev);
+        self.focus_find_match(prev, window, cx);
+    }
+
+    pub(crate) fn toggle_find_case(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bar) = &mut self.find_bar {
+            bar.case_sensitive = !bar.case_sensitive;
+        }
+        self.refresh_find_matches(true, window, cx);
+    }
+
+    pub(crate) fn toggle_find_replace(&mut self, cx: &mut Context<Self>) {
+        if let Some(bar) = &mut self.find_bar {
+            bar.replace_expanded = !bar.replace_expanded;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (matched, replacement) = {
+            let Some(bar) = &self.find_bar else {
+                return;
+            };
+            let Some(idx) = bar.current else {
+                return;
+            };
+            let Some(matched) = bar.matches.get(idx).cloned() else {
+                return;
+            };
+            let replacement = bar.replace_input.read(cx).value().to_string();
+            (matched, replacement)
+        };
+        self.ensure_field(&matched.cell_id, window, cx);
+        let current_text = self
+            .fields
+            .get(&matched.cell_id)
+            .map(|f| f.input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let updated = replace_single(&current_text, matched.byte_range.clone(), &replacement);
+        self.apply_cell_text_replacement(&matched.cell_id, updated, window, cx);
+        self.refresh_find_matches(true, window, cx);
+    }
+
+    pub(crate) fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (query, replacement, case_sensitive) = {
+            let Some(bar) = &self.find_bar else {
+                return;
+            };
+            (
+                bar.find_input.read(cx).value().to_string(),
+                bar.replace_input.read(cx).value().to_string(),
+                bar.case_sensitive,
+            )
+        };
+        if query.is_empty() {
+            return;
+        }
+        let cells = self.searchable_cells(cx);
+        let mut updates = Vec::new();
+        for (cell_id, source) in cells {
+            let (updated, count) =
+                replace_all_in_text(&source, &query, &replacement, case_sensitive);
+            if count > 0 {
+                updates.push((cell_id, updated));
+            }
+        }
+        for (cell_id, updated) in updates {
+            self.apply_cell_text_replacement(&cell_id, updated, window, cx);
+        }
+        self.refresh_find_matches(false, window, cx);
+    }
+
+    pub(crate) fn render_find_bar(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bar = self.find_bar.as_ref()?;
+        let count_text = bar.count_label();
+        let has_matches = !bar.matches.is_empty();
+        let case_sensitive = bar.case_sensitive;
+        let replace_expanded = bar.replace_expanded;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                Button::new("find-toggle-replace")
+                    .xsmall()
+                    .ghost()
+                    .icon(if replace_expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .accessibility_label("Toggle Replace")
+                    .tooltip("Replace (⌘⌥F)")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_find_replace(cx))),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&bar.find_input)
+                        .small()
+                        .bg(colors.ink(0.05))
+                        .aria_label("Find in notebook"),
+                ),
+            )
+            .child(
+                div()
+                    .id("find-match-count")
+                    .flex_shrink_0()
+                    .px(px(4.))
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(if has_matches {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    })
+                    .child(count_text),
+            )
+            .child(
+                div()
+                    .id("find-case-toggle")
+                    .h(px(22.))
+                    .px(px(5.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if case_sensitive {
+                        colors.accent.opacity(0.65)
+                    } else {
+                        colors.stroke()
+                    })
+                    .bg(if case_sensitive {
+                        colors.accent.opacity(0.14)
+                    } else {
+                        colors.ink(0.03)
+                    })
+                    .hover(|s| s.bg(colors.ink(0.09)))
+                    .font_family(mono)
+                    .text_size(px(11.))
+                    .text_color(if case_sensitive {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    })
+                    .tooltip(|w, cx| Tooltip::new("Match Case").build(w, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_find_case(window, cx)))
+                    .child("Aa"),
+            )
+            .child(
+                Button::new("find-prev")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ChevronUp)
+                    .accessibility_label("Previous match")
+                    .tooltip("Previous (⇧↩)")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_prev(window, cx))),
+            )
+            .child(
+                Button::new("find-next")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ChevronDown)
+                    .accessibility_label("Next match")
+                    .tooltip("Next (↩)")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_next(window, cx))),
+            )
+            .child(
+                Button::new("find-close")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .accessibility_label("Close Find")
+                    .tooltip("Close (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find_bar(window, cx))),
+            );
+
+        let replace_row = replace_expanded.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .pl(px(24.))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(&bar.replace_input)
+                            .small()
+                            .bg(colors.ink(0.05))
+                            .aria_label("Replace text"),
+                    ),
+                )
+                .child(
+                    Button::new("find-replace-one")
+                        .xsmall()
+                        .ghost()
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .label("Replace")
+                        .disabled(!has_matches)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.replace_current_match(window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("find-replace-all")
+                        .xsmall()
+                        .ghost()
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .label("All")
+                        .disabled(!has_matches)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.replace_all_matches(window, cx)),
+                        ),
+                )
+        });
+
+        Some(
+            div()
+                .id("find-replace-bar")
+                .role(Role::Region)
+                .aria_label("Find and Replace")
+                .absolute()
+                .top(px(8.))
+                .right(px(16.))
+                .w(px(368.))
+                .max_w_full()
+                .occlude()
+                .p(px(6.))
+                .bg(colors.overlay)
+                .border_1()
+                .border_color(colors.border)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    let key = &event.keystroke;
+                    if !key.modifiers.modified() && key.key == "escape" {
+                        this.close_find_bar(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if key.key == "enter"
+                        && !key.modifiers.platform
+                        && !key.modifiers.control
+                        && !key.modifiers.alt
+                    {
+                        let in_replace = this.find_bar.as_ref().is_some_and(|bar| {
+                            bar.replace_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
+                        });
+                        if in_replace {
+                            this.replace_current_match(window, cx);
+                        } else if key.modifiers.shift {
+                            this.find_prev(window, cx);
+                        } else {
+                            this.find_next(window, cx);
+                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(find_row)
+                .children(replace_row)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_and_replace_handles_multi_cell_case_sensitivity_and_unicode() {
+        let cells = vec![
+            ("c1".into(), "alpha = Alpha + 1\n# alpha".into()),
+            ("c2".into(), "print('ALPHA', 'café')".into()),
+        ];
+
+        let ci = find_matches(&cells, "alpha", false);
+        assert_eq!(ci.len(), 4);
+        assert_eq!(ci[0].cell_id, "c1");
+        assert_eq!(ci[0].byte_range, 0..5);
+        assert_eq!(ci[1].byte_range, 8..13);
+        assert_eq!(ci[2].byte_range, 20..25);
+        assert_eq!(ci[3].cell_id, "c2");
+        assert_eq!(ci[3].byte_range, 7..12);
+
+        let cs = find_matches(&cells, "alpha", true);
+        assert_eq!(cs.len(), 2);
+        assert_eq!(cs[0].byte_range, 0..5);
+        assert_eq!(cs[1].byte_range, 20..25);
+
+        let unicode = find_matches(&cells, "CAFÉ", false);
+        assert_eq!(unicode.len(), 1);
+        assert_eq!(&cells[1].1[unicode[0].byte_range.clone()], "café");
+
+        let single = replace_single(&cells[0].1, ci[1].byte_range.clone(), "beta");
+        assert_eq!(single, "alpha = beta + 1\n# alpha");
+
+        let (all, count) = replace_all_in_text(&cells[0].1, "alpha", "x", false);
+        assert_eq!(count, 3);
+        assert_eq!(all, "x = x + 1\n# x");
+    }
+
+    #[gpui_kit::test]
+    fn find_bar_gpui_navigates_and_replaces_across_cells(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{
+            Bounds, WindowBounds, WindowOptions, point, size, test::TestWindowExt as _,
+        };
+        use turbobook::protocol::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(prefs_path, cx).unwrap();
+            crate::appearance::init(cx);
+            crate::menu(cx);
+            crate::appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1000.), px(640.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut book = Notebook::unconnected(None, cx);
+                        let mut snapshot = crate::notebook::tests::state(1, "alpha = 1");
+                        snapshot.cells.push(Cell {
+                            id: "second".into(),
+                            kind: CellKind::Code,
+                            source: "Alpha = beta + alpha".into(),
+                            revision: 1,
+                            outputs: Vec::new(),
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                        });
+                        snapshot.cells.push(Cell {
+                            id: "third".into(),
+                            kind: CellKind::Code,
+                            source: "print(beta)".into(),
+                            revision: 1,
+                            outputs: Vec::new(),
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                        });
+                        book.receive(snapshot, window, cx);
+                        book.enter_now("cell", false, false, window, cx);
+                        book
+                    })
+                },
+            )
+            .unwrap()
+        });
+
+        // Cmd+F opens Find Bar; typing "alpha" finds 3 matches across cells 1 & 2.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-f", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_input(handle, "alpha");
+        cx.run_until_parked();
+        cx.update_window(handle, |root, window, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert_eq!(
+                book.read(cx).find_bar.as_ref().unwrap().count_label(),
+                "1/3"
+            );
+            assert_eq!(book.read(cx).active, "cell");
+            // Next match jumps to cell 2 ("Alpha").
+            book.update(cx, |b, cx| b.find_next(window, cx));
+            assert_eq!(
+                book.read(cx).find_bar.as_ref().unwrap().count_label(),
+                "2/3"
+            );
+            assert_eq!(book.read(cx).active, "second");
+            // Toggle case sensitivity -> only 2 exact "alpha" matches remain.
+            book.update(cx, |b, cx| b.toggle_find_case(window, cx));
+            assert_eq!(
+                book.read(cx).find_bar.as_ref().unwrap().count_label(),
+                "2/2"
+            );
+            // Replace current match in second cell ("alpha" -> "omega").
+            let rep = book
+                .read(cx)
+                .find_bar
+                .as_ref()
+                .unwrap()
+                .replace_input
+                .clone();
+            rep.update(cx, |s, cx| s.set_value("omega".to_owned(), window, cx));
+            book.update(cx, |b, cx| b.replace_current_match(window, cx));
+            assert_eq!(
+                book.read(cx).fields["second"].input.read(cx).text(),
+                "Alpha = beta + omega"
+            );
+            assert_eq!(
+                book.read(cx).find_bar.as_ref().unwrap().count_label(),
+                "1/1"
+            );
+            // Replace All "beta" -> "delta" across cells 2 & 3.
+            let find = book.read(cx).find_bar.as_ref().unwrap().find_input.clone();
+            find.update(cx, |s, cx| s.set_value("beta".to_owned(), window, cx));
+            book.update(cx, |b, cx| b.refresh_find_matches(false, window, cx));
+            rep.update(cx, |s, cx| s.set_value("delta".to_owned(), window, cx));
+            book.update(cx, |b, cx| b.replace_all_matches(window, cx));
+            assert_eq!(
+                book.read(cx).fields["second"].input.read(cx).text(),
+                "Alpha = delta + omega"
+            );
+            assert_eq!(
+                book.read(cx).fields["third"].input.read(cx).text(),
+                "print(delta)"
+            );
+            assert_eq!(
+                book.read(cx).find_bar.as_ref().unwrap().count_label(),
+                "0/0"
+            );
+            book.update(cx, |b, cx| b.close_find_bar(window, cx));
+            assert!(book.read(cx).find_bar.is_none());
+        })
+        .unwrap();
+    }
+}

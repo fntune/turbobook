@@ -1,10 +1,15 @@
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FollowMode, InteractiveElement as _, IntoElement,
     ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Render, Role, ScrollEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText, WeakEntity, Window,
     base::{ElementExt as _, Scrollbar, SelectableText, TextSelectionScopeId},
     component::ActiveTheme as _,
     div, list, px,
+};
+
+use crate::{
+    appearance::Colors,
+    output::{StreamChannel, parse_ansi},
 };
 
 const LINE_HEIGHT: f32 = 20.;
@@ -18,20 +23,33 @@ pub(crate) enum Pane {
 }
 
 pub(crate) struct Transcript {
+    channel: StreamChannel,
     lines: Vec<SharedString>,
     partial: String,
+    pending_cr: bool,
     live: bool,
     panes: [Option<Entity<TranscriptPane>>; 2],
 }
 
 impl Transcript {
+    #[cfg(test)]
     pub(crate) fn new(live: bool) -> Self {
+        Self::with_channel(StreamChannel::Stdout, live)
+    }
+
+    pub(crate) fn with_channel(channel: StreamChannel, live: bool) -> Self {
         Self {
+            channel,
             lines: Vec::new(),
             partial: String::new(),
+            pending_cr: false,
             live,
             panes: [None, None],
         }
+    }
+
+    pub(crate) fn channel(&self) -> StreamChannel {
+        self.channel
     }
 
     pub(crate) fn pane(source: &Entity<Self>, pane: Pane, cx: &mut App) -> Entity<TranscriptPane> {
@@ -60,12 +78,37 @@ impl Transcript {
     }
 
     fn append(&mut self, mut text: &str) {
-        while let Some((line, rest)) = text.split_once('\n') {
-            self.partial.push_str(line);
-            self.lines.push(std::mem::take(&mut self.partial).into());
-            text = rest;
+        while !text.is_empty() {
+            if self.pending_cr {
+                if let Some(rest) = text.strip_prefix('\n') {
+                    self.pending_cr = false;
+                    self.lines.push(std::mem::take(&mut self.partial).into());
+                    text = rest;
+                    continue;
+                }
+                if let Some(rest) = text.strip_prefix('\r') {
+                    text = rest;
+                    continue;
+                }
+                self.partial.clear();
+                self.pending_cr = false;
+            }
+            match text.find(['\n', '\r']) {
+                Some(idx) => {
+                    self.partial.push_str(&text[..idx]);
+                    if text.as_bytes()[idx] == b'\n' {
+                        self.lines.push(std::mem::take(&mut self.partial).into());
+                    } else {
+                        self.pending_cr = true;
+                    }
+                    text = &text[idx + 1..];
+                }
+                None => {
+                    self.partial.push_str(text);
+                    break;
+                }
+            }
         }
-        self.partial.push_str(text);
     }
 
     pub(crate) fn extend(&mut self, chunks: impl Iterator<Item = SharedString>, cx: &mut App) {
@@ -78,10 +121,12 @@ impl Transcript {
         for pane in self.panes.iter().flatten() {
             pane.update(cx, |pane, cx| {
                 if stable < before {
-                    pane.scroll.remeasure_items(stable..before);
+                    pane.scroll.remeasure_items(stable..before.min(after));
                 }
                 if before < after {
                     pane.scroll.splice(before..before, after - before);
+                } else if after < before {
+                    pane.scroll.splice(after..before, 0);
                 }
                 cx.notify();
             });
@@ -103,18 +148,45 @@ pub(crate) struct TranscriptPane {
 }
 
 impl TranscriptPane {
-    fn line(&self, index: usize, text: SharedString, cx: &Context<Self>) -> impl IntoElement {
+    fn line(
+        &self,
+        index: usize,
+        channel: StreamChannel,
+        text: SharedString,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = Colors::from(cx);
+        let text_color = match channel {
+            StreamChannel::Stdout => cx.theme().foreground,
+            StreamChannel::Stderr => colors.danger,
+        };
+        let (aria, content) = if text.contains('\x1b') {
+            let (plain, highlights) = parse_ansi(&text, text_color, cx.theme().is_dark());
+            (
+                plain.clone(),
+                StyledText::new(plain)
+                    .with_highlights(highlights)
+                    .into_any_element(),
+            )
+        } else {
+            (
+                text.clone(),
+                SelectableText::new("transcript-line", text)
+                    .document_order(index as u64)
+                    .into_any_element(),
+            )
+        };
         div()
             .id(index)
             .role(Role::Label)
-            .aria_label(text.clone())
+            .aria_label(aria)
             .on_scroll(cx.listener(Self::scroll_line))
             .min_h(px(LINE_HEIGHT))
             .line_height(px(LINE_HEIGHT))
             .font_family(cx.theme().mono_font_family.clone())
             .text_sm()
-            .text_color(cx.theme().foreground)
-            .child(SelectableText::new("transcript-line", text).document_order(index as u64))
+            .text_color(text_color)
+            .child(content)
     }
 
     fn scroll_line(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -137,8 +209,12 @@ impl Render for TranscriptPane {
             let Some(source) = &source else {
                 return div().into_any_element();
             };
-            let text = source.read(cx).line(index);
-            view.update(cx, |pane, cx| pane.line(index, text, cx).into_any_element())
+            let transcript = source.read(cx);
+            let channel = transcript.channel();
+            let text = transcript.line(index);
+            view.update(cx, |pane, cx| {
+                pane.line(index, channel, text, cx).into_any_element()
+            })
         })
         .with_sizing_behavior(ListSizingBehavior::Infer)
         .w_full()
@@ -274,5 +350,92 @@ mod tests {
         );
         assert_eq!(log.partial, "最後");
         assert_eq!(log.count(), 4);
+    }
+
+    #[gpui_kit::test]
+    fn stderr_and_ansi_transcript_preserves_line_height(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{point, size};
+
+        cx.update(gpui_kit::init);
+        let cx = cx.add_empty_window();
+        let (_source, pane) = cx.update(|_, cx| {
+            let source = cx.new(|_| {
+                let mut transcript = Transcript::with_channel(StreamChannel::Stderr, false);
+                transcript.append("\x1b[31mwarning:\x1b[0m failed\nplain line\n");
+                transcript
+            });
+            assert_eq!(source.read(cx).channel(), StreamChannel::Stderr);
+            let pane = Transcript::pane(&source, Pane::Cell, cx);
+            (source, pane)
+        });
+        cx.draw(point(px(0.), px(0.)), size(px(400.), px(300.)), |_, _| {
+            div().size_full().child(pane.clone()).into_any_element()
+        });
+        let height = cx.update(|_, cx| pane.read(cx).scroll.viewport_bounds().size.height);
+        assert_eq!(height, px(2. * LINE_HEIGHT));
+    }
+
+    #[test]
+    fn carriage_return_overwrites_in_place_for_tqdm_and_preserves_crlf() {
+        // Leading-CR tqdm style.
+        let mut tqdm = Transcript::new(true);
+        tqdm.append("Downloading\n");
+        tqdm.append("\r  0%|          | 0/10");
+        assert_eq!(tqdm.count(), 2);
+        assert_eq!(tqdm.partial, "  0%|          | 0/10");
+        tqdm.append("\r 50%|█████     | 5/10");
+        assert_eq!(tqdm.count(), 2);
+        assert_eq!(tqdm.partial, " 50%|█████     | 5/10");
+        tqdm.append("\r100%|██████████| 10/10\n");
+        assert_eq!(tqdm.count(), 2);
+        assert_eq!(
+            tqdm.lines,
+            ["Downloading", "100%|██████████| 10/10"].map(SharedString::from)
+        );
+        assert!(tqdm.partial.is_empty());
+
+        // Trailing-CR tqdm style keeps latest progress visible until overwritten.
+        let mut trailing = Transcript::new(true);
+        trailing.append("10%\r");
+        assert_eq!(trailing.count(), 1);
+        assert_eq!(trailing.partial, "10%");
+        trailing.append("50%\r");
+        assert_eq!(trailing.count(), 1);
+        assert_eq!(trailing.partial, "50%");
+        trailing.append("done\n");
+        assert_eq!(trailing.lines, [SharedString::from("done")]);
+        assert_eq!(trailing.count(), 1);
+
+        // Single chunk with multiple CRs + split CRLF across chunks.
+        let mut crlf = Transcript::new(true);
+        crlf.append("a\rb\rc\r");
+        assert_eq!(crlf.partial, "c");
+        assert_eq!(crlf.count(), 1);
+        crlf.append("\nnext\r\n\r\nlast");
+        assert_eq!(crlf.lines, ["c", "next", ""].map(SharedString::from));
+        assert_eq!(crlf.partial, "last");
+        assert_eq!(crlf.count(), 4);
+    }
+
+    #[gpui_kit::test]
+    fn live_tqdm_extend_keeps_list_item_count_stable(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            let source = cx.new(|_| Transcript::new(true));
+            let pane = Transcript::pane(&source, Pane::Cell, cx);
+            for chunk in [
+                "\r 10%|█         | 1/10",
+                "\r 40%|████      | 4/10",
+                "\r 90%|█████████ | 9/10",
+                "\r100%|██████████| 10/10",
+            ] {
+                source.update(cx, |log, cx| log.extend(std::iter::once(chunk.into()), cx));
+                assert_eq!(pane.read(cx).scroll.item_count(), 1);
+                assert_eq!(source.read(cx).count(), 1);
+            }
+            assert_eq!(
+                source.read(cx).line(0),
+                SharedString::from("100%|██████████| 10/10")
+            );
+        });
     }
 }

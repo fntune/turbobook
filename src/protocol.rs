@@ -36,9 +36,43 @@ pub struct Output {
     pub traceback: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellKind {
+    #[default]
+    Code,
+    Markdown,
+    #[serde(rename = "sql")]
+    Sql,
+}
+
+impl CellKind {
+    pub fn is_executable(self) -> bool {
+        matches!(self, Self::Code | Self::Sql)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunScope {
+    All,
+    Above,
+    Below,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MoveTarget {
+    Index { index: usize },
+    Up,
+    Down,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Cell {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: CellKind,
     pub source: String,
     pub revision: u64,
     pub outputs: Vec<Output>,
@@ -46,6 +80,18 @@ pub struct Cell {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_actor: Option<Actor>,
     pub previous_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_into: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -58,6 +104,8 @@ pub struct Run {
     pub started: bool,
     pub outcome: Option<Outcome>,
     pub outputs: Vec<Output>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -85,6 +133,95 @@ pub enum Resolution {
     Cancel,
 }
 
+fn deserialize_optional_shape<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(de)?;
+    Ok(match value {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => (!s.is_empty()).then_some(s),
+        Some(serde_json::Value::Array(items)) => {
+            let parts: Vec<String> = items
+                .into_iter()
+                .map(|item| match item {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .collect();
+            Some(format!("({})", parts.join(", ")))
+        }
+        Some(other) => Some(other.to_string()),
+    })
+}
+
+fn deserialize_nullable_columns<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+    Ok(Option::<Vec<(String, String)>>::deserialize(de)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct VarInfo {
+    pub name: String,
+    pub type_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_shape"
+    )]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_nullable_columns"
+    )]
+    pub columns: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct CompletionItem {
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insert_text: Option<String>,
+    #[serde(default)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ConnectionSummary {
+    pub name: String,
+    pub kind: crate::connections::ConnectionKind,
+    pub detail: String,
+}
+
+impl From<&crate::connections::ConnectionConfig> for ConnectionSummary {
+    fn from(config: &crate::connections::ConnectionConfig) -> Self {
+        Self {
+            name: config.name.clone(),
+            kind: config.kind,
+            detail: config.redacted_detail(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StdinPrompt {
+    pub run: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub password: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Snapshot {
     pub id: String,
@@ -103,6 +240,16 @@ pub struct Snapshot {
     pub recovered_drafts: Vec<Draft>,
     pub unknown_runs: Vec<String>,
     pub event: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_prompt: Option<StdinPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
+    #[serde(default)]
+    pub vars_generation: u64,
 }
 
 impl Snapshot {
@@ -144,6 +291,8 @@ pub struct Cursor {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CellSubmission {
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
         index: Option<usize>,
         run: Option<String>,
@@ -199,6 +348,8 @@ pub struct OutputChunk {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CellState {
     pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: CellKind,
     pub source: String,
     pub revision: u64,
     pub outputs: OutputRange,
@@ -206,18 +357,37 @@ pub struct CellState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_actor: Option<Actor>,
     pub previous_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_into: Option<String>,
 }
 
 impl CellState {
     pub fn into_cell(self, outputs: Vec<Output>) -> Cell {
         Cell {
             id: self.id,
+            kind: self.kind,
             source: self.source,
             revision: self.revision,
             outputs,
             result_revision: self.result_revision,
             result_actor: self.result_actor,
             previous_session: self.previous_session,
+            exec_count: self.exec_count,
+            exec_ms: self.exec_ms,
+            collapsed: self.collapsed,
+            output_collapsed: self.output_collapsed,
+            sql_connection: self.sql_connection,
+            sql_into: self.sql_into,
         }
     }
 }
@@ -232,6 +402,8 @@ pub struct RunState {
     pub started: bool,
     pub outcome: Option<Outcome>,
     pub outputs: OutputRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -276,6 +448,7 @@ impl RunState {
             started: self.started,
             outcome: self.outcome,
             outputs,
+            duration_ms: self.duration_ms,
         }
     }
 }
@@ -295,6 +468,16 @@ pub struct SessionState {
     pub recovery_available: bool,
     pub recovered_drafts: Vec<Draft>,
     pub unknown_runs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_prompt: Option<StdinPrompt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
+    #[serde(default)]
+    pub vars_generation: u64,
 }
 
 impl SessionState {
@@ -316,6 +499,11 @@ impl SessionState {
             recovered_drafts: self.recovered_drafts,
             unknown_runs: self.unknown_runs,
             event: cursor.sequence,
+            stdin_prompt: self.stdin_prompt,
+            kernel_pid: self.kernel_pid,
+            kernel_rss_bytes: self.kernel_rss_bytes,
+            python_version: self.python_version,
+            vars_generation: self.vars_generation,
         }
     }
 }
@@ -330,9 +518,11 @@ pub struct Projection {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CellChange {
     Upsert { index: usize, cell: CellState },
     Delete { id: String },
+    Move { id: String, index: usize },
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -371,6 +561,8 @@ pub struct EditDetail {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EditOperation {
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
     },
     Edit {
@@ -448,9 +640,6 @@ pub enum Request {
     },
     Ping,
     Snapshot,
-    SnapshotIfChanged {
-        event: u64,
-    },
     GetCell {
         id: String,
     },
@@ -466,12 +655,6 @@ pub enum Request {
     GetRun {
         id: String,
     },
-    WaitState {
-        id: String,
-    },
-    WaitRunState {
-        id: String,
-    },
     RunPreview {
         id: String,
     },
@@ -479,6 +662,8 @@ pub enum Request {
         submission: CellSubmission,
     },
     Add {
+        #[serde(default, rename = "type")]
+        kind: CellKind,
         source: String,
         index: Option<usize>,
         run: Option<String>,
@@ -517,6 +702,82 @@ pub enum Request {
         source: String,
         request_id: String,
     },
+    RestartKernel {
+        #[serde(default)]
+        python: Option<PathBuf>,
+    },
+    ClearOutputs {
+        cell: Option<String>,
+    },
+    RunRange {
+        scope: RunScope,
+        cell: Option<String>,
+        request_id: String,
+    },
+    MoveCell {
+        cell: String,
+        revision: u64,
+        target: MoveTarget,
+    },
+    DuplicateCell {
+        cell: String,
+        revision: u64,
+    },
+    SetCellKind {
+        cell: String,
+        revision: u64,
+        kind: CellKind,
+    },
+    SplitCell {
+        id: String,
+        offset: usize,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    MergeCells {
+        id: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    SetCellCollapsed {
+        id: String,
+        #[serde(default)]
+        collapsed: Option<bool>,
+        #[serde(default)]
+        output_collapsed: Option<bool>,
+    },
+    SetSqlMeta {
+        id: String,
+        #[serde(default)]
+        connection: Option<String>,
+        #[serde(default)]
+        into: Option<String>,
+    },
+    UndoStructure,
+    RedoStructure,
+    RestartAndRunAll,
+    Variables,
+    Connections,
+    IntrospectSchema {
+        connection: String,
+        #[serde(default)]
+        refresh: bool,
+    },
+    Complete {
+        cell: String,
+        line: usize,
+        col: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    StdinReply {
+        run: String,
+        text: String,
+    },
+    WidgetUpdate {
+        widget_id: String,
+        value: serde_json::Value,
+    },
     Keep {
         id: String,
     },
@@ -537,6 +798,10 @@ pub enum Request {
     Save {
         revision: u64,
         path: Option<PathBuf>,
+        #[serde(default)]
+        overwrite: bool,
+        #[serde(default)]
+        strip_outputs: bool,
     },
     Draft {
         draft: Option<Draft>,
@@ -621,10 +886,6 @@ pub enum Reply {
         count: usize,
         outputs: Vec<OutputPreview>,
     },
-    WaitState {
-        run: Run,
-        pause: Option<Pause>,
-    },
     Events(Vec<Event>),
     OutputRange(OutputRange),
     OutputChunk(OutputChunk),
@@ -633,6 +894,10 @@ pub enum Reply {
         path: PathBuf,
         drafts: Vec<String>,
     },
+    Variables(Vec<VarInfo>),
+    Connections(Vec<ConnectionSummary>),
+    Schema(crate::connections::SchemaCache),
+    Completions(Vec<CompletionItem>),
     Ok,
     Error {
         code: String,
@@ -715,4 +980,100 @@ pub(crate) struct Envelope {
     pub version: u32,
     pub actor: String,
     pub request: Request,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_save_request_defaults_strip_outputs_to_false() {
+        let legacy = json!({"command": "save", "revision": 5, "path": null});
+        let parsed: Request = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            Request::Save {
+                revision: 5,
+                path: None,
+                overwrite: false,
+                strip_outputs: false,
+            }
+        );
+    }
+
+    #[test]
+    fn cell_kind_sql_and_var_info_deserialize_flexibly() {
+        let kind: CellKind = serde_json::from_value(json!("sql")).unwrap();
+        assert_eq!(kind, CellKind::Sql);
+        assert_eq!(serde_json::to_value(kind).unwrap(), json!("sql"));
+        assert!(kind.is_executable());
+        assert!(!CellKind::Markdown.is_executable());
+
+        let var_arr: VarInfo = serde_json::from_value(json!({
+            "name": "df",
+            "type_name": "DataFrame",
+            "module": "pandas",
+            "shape": [10, 3],
+            "size_bytes": 1024,
+            "preview": "10x3",
+            "columns": [["a", "int64"], ["b", "str"]]
+        }))
+        .unwrap();
+        assert_eq!(var_arr.shape.as_deref(), Some("(10, 3)"));
+        assert_eq!(var_arr.columns.len(), 2);
+
+        let var_str: VarInfo = serde_json::from_value(json!({
+            "name": "x",
+            "type_name": "int",
+            "shape": null,
+            "preview": "42",
+            "columns": null
+        }))
+        .unwrap();
+        assert_eq!(var_str.shape, None);
+        assert!(var_str.columns.is_empty());
+    }
+
+    #[test]
+    fn connection_summary_redacts_secrets_and_schema_requests_round_trip() {
+        let cfg = crate::connections::ConnectionConfig {
+            name: "prod".into(),
+            kind: crate::connections::ConnectionKind::Postgres,
+            path: Some("postgres://alice:top-secret-pw@db.example.com:5432/analytics".into()),
+            host: Some("db.example.com".into()),
+            port: Some(5432),
+            database: Some("analytics".into()),
+            user: Some("alice".into()),
+            password_env: Some("PROD_SECRET_ENV".into()),
+            password_cmd: Some("echo secret-cmd".into()),
+            ssl_mode: Some("require".into()),
+            account: None,
+            warehouse: None,
+            authenticator: None,
+            extra: BTreeMap::from([("api_token".into(), "tok_secret_123".into())]),
+        };
+        let summary = ConnectionSummary::from(&cfg);
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("top-secret-pw"));
+        assert!(!serialized.contains("PROD_SECRET_ENV"));
+        assert!(!serialized.contains("secret-cmd"));
+        assert!(!serialized.contains("tok_secret_123"));
+        assert_eq!(summary.name, "prod");
+        assert_eq!(summary.kind, crate::connections::ConnectionKind::Postgres);
+        assert!(summary.detail.contains("[REDACTED]"));
+
+        let req: Request = serde_json::from_value(json!({
+            "command": "introspect_schema",
+            "connection": "prod"
+        }))
+        .unwrap();
+        assert_eq!(
+            req,
+            Request::IntrospectSchema {
+                connection: "prod".into(),
+                refresh: false,
+            }
+        );
+    }
 }

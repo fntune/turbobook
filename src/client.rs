@@ -4,6 +4,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{ffi::OsStrExt, net::UnixStream},
@@ -73,6 +74,11 @@ impl SessionSubscription {
     pub fn shutdown_handle(&self) -> Result<UnixStream> {
         Ok(self.reader.get_ref().try_clone()?)
     }
+
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.reader.get_ref().set_read_timeout(timeout)?;
+        Ok(())
+    }
 }
 
 struct ProjectionFragments<'a> {
@@ -133,6 +139,10 @@ impl Drop for Attachment {
 
 pub fn recent() -> Result<Vec<PathBuf>> {
     storage::recent()
+}
+
+pub fn record_recent(path: &Path) -> Result<()> {
+    storage::add_recent(&storage::absolute(path)?)
 }
 
 impl Client {
@@ -406,6 +416,160 @@ impl Client {
         }
     }
 
+    pub fn split_cell(
+        &self,
+        id: String,
+        offset: usize,
+        expected_revision: Option<u64>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SplitCell {
+                id,
+                offset,
+                expected_revision,
+            })?
+            .checked()?
+        else {
+            bail!("invalid split cell reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn merge_cells(&self, id: String, expected_revision: Option<u64>) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::MergeCells {
+                id,
+                expected_revision,
+            })?
+            .checked()?
+        else {
+            bail!("invalid merge cells reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn set_cell_collapsed(
+        &self,
+        id: String,
+        collapsed: Option<bool>,
+        output_collapsed: Option<bool>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SetCellCollapsed {
+                id,
+                collapsed,
+                output_collapsed,
+            })?
+            .checked()?
+        else {
+            bail!("invalid set cell collapsed reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn set_sql_meta(
+        &self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+    ) -> Result<Cell> {
+        let Reply::Cell(cell) = self
+            .call(Request::SetSqlMeta {
+                id,
+                connection,
+                into,
+            })?
+            .checked()?
+        else {
+            bail!("invalid set sql meta reply");
+        };
+        Ok(cell)
+    }
+
+    pub fn undo_structure(&self) -> Result<Snapshot> {
+        let Reply::Snapshot(snapshot) = self.call(Request::UndoStructure)?.checked()? else {
+            bail!("invalid undo structure reply");
+        };
+        Ok(snapshot)
+    }
+
+    pub fn redo_structure(&self) -> Result<Snapshot> {
+        let Reply::Snapshot(snapshot) = self.call(Request::RedoStructure)?.checked()? else {
+            bail!("invalid redo structure reply");
+        };
+        Ok(snapshot)
+    }
+
+    pub fn restart_and_run_all(&self) -> Result<Vec<Run>> {
+        let Reply::Runs(runs) = self.call(Request::RestartAndRunAll)?.checked()? else {
+            bail!("invalid restart and run all reply");
+        };
+        Ok(runs)
+    }
+
+    pub fn variables(&self) -> Result<Vec<VarInfo>> {
+        let Reply::Variables(vars) = self.call(Request::Variables)?.checked()? else {
+            bail!("invalid variables reply");
+        };
+        Ok(vars)
+    }
+
+    pub fn connections(&self) -> Result<Vec<ConnectionSummary>> {
+        let Reply::Connections(conns) = self.call(Request::Connections)?.checked()? else {
+            bail!("invalid connections reply");
+        };
+        Ok(conns)
+    }
+
+    pub fn introspect_schema(
+        &self,
+        connection: String,
+        refresh: bool,
+    ) -> Result<crate::connections::SchemaCache> {
+        let Reply::Schema(schema) = self
+            .call(Request::IntrospectSchema {
+                connection,
+                refresh,
+            })?
+            .checked()?
+        else {
+            bail!("invalid schema reply");
+        };
+        Ok(schema)
+    }
+
+    pub fn complete(&self, cell: String, line: usize, col: usize) -> Result<Vec<CompletionItem>> {
+        let Reply::Completions(items) = self
+            .call(Request::Complete {
+                cell,
+                line,
+                col,
+                source: None,
+            })?
+            .checked()?
+        else {
+            bail!("invalid completions reply");
+        };
+        Ok(items)
+    }
+
+    pub fn stdin_reply(&self, run: String, text: String) -> Result<()> {
+        let Reply::Ok = self.call(Request::StdinReply { run, text })?.checked()? else {
+            bail!("invalid stdin reply");
+        };
+        Ok(())
+    }
+
+    pub fn widget_update(&self, widget_id: String, value: serde_json::Value) -> Result<()> {
+        let Reply::Ok = self
+            .call(Request::WidgetUpdate { widget_id, value })?
+            .checked()?
+        else {
+            bail!("invalid widget update reply");
+        };
+        Ok(())
+    }
+
     fn stream(&self) -> Result<UnixStream> {
         UnixStream::connect(self.socket())
             .with_context(|| format!("connect to session {}", self.id))
@@ -430,6 +594,8 @@ pub(crate) struct Config {
     pub root: PathBuf,
     pub path: Option<PathBuf>,
     pub lifetime: Lifetime,
+    #[serde(default)]
+    pub explicit_python: Option<PathBuf>,
     pub python: PathBuf,
     pub cwd: PathBuf,
 }
@@ -444,44 +610,307 @@ impl Config {
         let cwd = if let Some(parent) = path.as_deref().and_then(Path::parent) {
             parent.to_owned()
         } else {
-            std::env::current_dir()?
+            default_cwd()?
         };
-        let python = resolve_python(python, &cwd)?;
+        let explicit_python = python.map(std::path::absolute).transpose()?;
+        let python = find_python_candidate(explicit_python.as_deref(), &cwd).unwrap_or_default();
         Ok(Self {
             id: client.id.clone(),
             root: client.root.clone(),
             path,
             lifetime,
+            explicit_python,
             python,
             cwd,
         })
     }
 }
 
-pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
-    if let Some(python) = python {
-        return require_python(&std::path::absolute(python)?, cwd);
+fn default_cwd() -> Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    if cwd == Path::new("/")
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && home.is_dir()
+    {
+        return Ok(home);
     }
-    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
-        let python = PathBuf::from(venv).join("bin/python");
-        if python.is_file() {
-            return require_python(&python, cwd);
+    Ok(cwd)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredPython {
+    pub path: PathBuf,
+    pub version: String,
+    pub label: String,
+}
+
+fn resolve_relative(path: &Path, base: &Path) -> Result<PathBuf> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    Ok(std::path::absolute(joined)?)
+}
+
+fn parse_version_tuple(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = raw.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    let patch: u32 = match parts.next() {
+        Some(part) => part.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn parse_embedded_python_version(name: &str) -> Option<(u32, u32, u32)> {
+    if let Some(version) = parse_version_tuple(name) {
+        return Some(version);
+    }
+    for segment in name.split(['-', '_']) {
+        if let Some(version) = parse_version_tuple(segment) {
+            return Some(version);
         }
     }
-    let local = cwd.join(".venv/bin/python");
-    if local.is_file() {
-        return require_python(&local, cwd);
+    None
+}
+
+fn is_system_bin(dir: &Path) -> bool {
+    dir == Path::new("/usr/bin") || dir == Path::new("/bin")
+}
+
+fn push_candidate(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candidate: PathBuf) {
+    if candidate.is_file() && seen.insert(candidate.clone()) {
+        out.push(candidate);
     }
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            for name in ["python3", "python"] {
-                let candidate = directory.join(name);
-                if candidate.is_file()
-                    && let Ok(path) = require_python(&candidate, cwd)
-                {
-                    return Ok(path);
-                }
+}
+
+fn push_versioned_bins(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dir: &Path) {
+    push_candidate(out, seen, dir.join("python3"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut versioned: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("python3.") else {
+            continue;
+        };
+        if !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(minor) = rest.parse::<u32>()
+            && minor >= 12
+        {
+            versioned.push((minor, entry.path()));
+        }
+    }
+    versioned.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, path) in versioned {
+        push_candidate(out, seen, path);
+    }
+}
+
+type VersionedEntry = (Option<(u32, u32, u32)>, String, PathBuf);
+
+fn push_versioned_subdirs(
+    out: &mut Vec<PathBuf>,
+    seen: &mut HashSet<PathBuf>,
+    root: &Path,
+    rel_python: &str,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut found: Vec<VersionedEntry> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "Current" || name.starts_with('.') {
+            continue;
+        }
+        let version = parse_embedded_python_version(&name);
+        if let Some((major, minor, _)) = version
+            && (major < 3 || (major == 3 && minor < 12))
+        {
+            continue;
+        }
+        let candidate = entry.path().join(rel_python);
+        if candidate.is_file() {
+            found.push((version, name, candidate));
+        }
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, _, candidate) in found {
+        push_candidate(out, seen, candidate);
+    }
+}
+
+fn python_candidates_with_env(
+    cwd: &Path,
+    virtual_env: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(venv) = virtual_env {
+        push_candidate(&mut out, &mut seen, venv.join("bin/python"));
+        push_candidate(&mut out, &mut seen, venv.join("bin/python3"));
+    }
+
+    // Check project virtualenvs at cwd first, then walk up parent project folders.
+    for (depth, dir) in cwd.ancestors().enumerate() {
+        if depth > 0
+            && (dir == Path::new("/")
+                || dir == Path::new("/tmp")
+                || dir == Path::new("/private/tmp")
+                || home.is_some_and(|h| dir == h))
+        {
+            break;
+        }
+        for venv_dir in [".venv", "venv"] {
+            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python"));
+            push_candidate(&mut out, &mut seen, dir.join(venv_dir).join("bin/python3"));
+        }
+    }
+
+    let mut deferred_system = Vec::new();
+    if let Some(path) = path_var {
+        for directory in std::env::split_paths(path) {
+            if is_system_bin(&directory) {
+                deferred_system.push(directory);
+                continue;
             }
+            for name in ["python3", "python"] {
+                push_candidate(&mut out, &mut seen, directory.join(name));
+            }
+        }
+    }
+
+    // Well-known macOS & Unix Python locations (essential when launched from Finder/Spotlight
+    // with minimal PATH=/usr/bin:/bin:/usr/sbin:/sbin).
+    if let Some(home) = home {
+        for rel in [
+            ".pyenv/shims/python3",
+            ".local/share/mise/shims/python3",
+            ".mise/shims/python3",
+            ".asdf/shims/python3",
+        ] {
+            push_candidate(&mut out, &mut seen, home.join(rel));
+        }
+    }
+
+    for dir in [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")] {
+        push_versioned_bins(&mut out, &mut seen, dir);
+    }
+    if let Some(home) = home {
+        push_versioned_bins(&mut out, &mut seen, &home.join(".local/bin"));
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join(".pyenv/versions"),
+            "bin/python3",
+        );
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join(".local/share/uv/python"),
+            "bin/python3",
+        );
+        push_versioned_subdirs(
+            &mut out,
+            &mut seen,
+            &home.join("Library/Application Support/uv/python"),
+            "bin/python3",
+        );
+    }
+
+    push_versioned_subdirs(
+        &mut out,
+        &mut seen,
+        Path::new("/Library/Frameworks/Python.framework/Versions"),
+        "bin/python3",
+    );
+
+    if let Some(home) = home {
+        for rel in [
+            "miniforge3/bin/python3",
+            "mambaforge/bin/python3",
+            "miniconda3/bin/python3",
+            "anaconda3/bin/python3",
+            "micromamba/bin/python3",
+        ] {
+            push_candidate(&mut out, &mut seen, home.join(rel));
+        }
+    }
+    for path in [
+        "/opt/homebrew/Caskroom/miniforge/base/bin/python3",
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
+        "/opt/miniconda3/bin/python3",
+        "/opt/anaconda3/bin/python3",
+    ] {
+        push_candidate(&mut out, &mut seen, PathBuf::from(path));
+    }
+
+    // System bins come last: avoids Apple's /usr/bin/python3 (3.9) shadowing Homebrew/pyenv/uv
+    // on macOS while keeping Linux /usr/bin/python3 (3.12+) working seamlessly.
+    if deferred_system.is_empty() {
+        deferred_system.push(PathBuf::from("/usr/bin"));
+    }
+    for directory in deferred_system {
+        for name in ["python3", "python"] {
+            push_candidate(&mut out, &mut seen, directory.join(name));
+        }
+    }
+
+    out
+}
+
+fn python_candidates(cwd: &Path) -> Vec<PathBuf> {
+    let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    python_candidates_with_env(
+        cwd,
+        virtual_env.as_deref(),
+        path_var.as_deref(),
+        home.as_deref(),
+    )
+}
+
+pub fn find_python_candidate(python: Option<&Path>, cwd: &Path) -> Option<PathBuf> {
+    if let Some(python) = python {
+        return resolve_relative(python, cwd).ok();
+    }
+    python_candidates(cwd).into_iter().next()
+}
+
+pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
+    let (_, path) = resolve_python_with_version(python, cwd)?;
+    Ok(path)
+}
+
+pub(crate) fn resolve_python_with_version(
+    python: Option<&Path>,
+    cwd: &Path,
+) -> Result<(String, PathBuf)> {
+    if let Some(python) = python {
+        return probe_python(&resolve_relative(python, cwd)?, cwd);
+    }
+    for candidate in python_candidates(cwd) {
+        if let Ok(found) = probe_python(&candidate, cwd) {
+            return Ok(found);
         }
     }
     bail!(
@@ -489,11 +918,61 @@ pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     )
 }
 
-fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
+fn is_virtualenv_python(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::parent)
+        .is_some_and(|env_root| env_root.join("pyvenv.cfg").is_file())
+}
+
+fn python_source_label(candidate: &Path, executable: &Path) -> String {
+    if is_virtualenv_python(executable) {
+        if let Some(name) = executable
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+        {
+            return name.to_owned();
+        }
+        return "venv".to_owned();
+    }
+    for path in [candidate, executable] {
+        let s = path.to_string_lossy();
+        if s.contains("/.pyenv/") {
+            return "pyenv".to_owned();
+        }
+        if s.contains("/uv/python/") {
+            return "uv".to_owned();
+        }
+        if s.contains("/opt/homebrew/") || s.contains("/usr/local/Cellar/") {
+            return "Homebrew".to_owned();
+        }
+        if s.contains("miniforge")
+            || s.contains("mambaforge")
+            || s.contains("miniconda")
+            || s.contains("anaconda")
+            || s.contains("micromamba")
+        {
+            return "conda".to_owned();
+        }
+        if s.contains("/Library/Frameworks/Python.framework/") {
+            return "Python.org".to_owned();
+        }
+        if s.contains("/mise/") || s.contains("/.mise/") {
+            return "mise".to_owned();
+        }
+        if s.contains("/.asdf/") {
+            return "asdf".to_owned();
+        }
+    }
+    "system".to_owned()
+}
+
+fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
     let output = Command::new(candidate)
         .args([
             "-c",
-            "import sys; print(sys.executable) if sys.version_info >= (3, 12) else sys.exit(1)",
+            "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n{sys.executable}') if sys.version_info >= (3, 12) else sys.exit(1)",
         ])
         .current_dir(cwd)
         .stderr(Stdio::null())
@@ -504,13 +983,47 @@ fn require_python(candidate: &Path, cwd: &Path) -> Result<PathBuf> {
         "{} must be Python 3.12 or later",
         candidate.display()
     );
-    let path = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    let stdout = std::str::from_utf8(&output.stdout)?;
+    let mut lines = stdout.lines();
+    let version = lines.next().unwrap_or("").trim().to_owned();
+    let path = PathBuf::from(lines.next().unwrap_or("").trim());
     ensure!(
-        path.is_absolute() && path.is_file(),
+        !version.is_empty() && path.is_absolute() && path.is_file(),
         "{} did not report a usable interpreter",
         candidate.display()
     );
-    Ok(path)
+    Ok((version, path))
+}
+
+pub fn discover_pythons(cwd: &Path) -> Vec<DiscoveredPython> {
+    const MAX_DISCOVERED: usize = 8;
+    const MAX_PROBES: usize = 24;
+
+    let mut discovered = Vec::new();
+    let mut seen_keys = HashSet::new();
+    for candidate in python_candidates(cwd).into_iter().take(MAX_PROBES) {
+        if discovered.len() >= MAX_DISCOVERED {
+            break;
+        }
+        let Ok((version, executable)) = probe_python(&candidate, cwd) else {
+            continue;
+        };
+        let dedup_key = if is_virtualenv_python(&executable) {
+            executable.clone()
+        } else {
+            fs::canonicalize(&executable).unwrap_or_else(|_| executable.clone())
+        };
+        if !seen_keys.insert(dedup_key) {
+            continue;
+        }
+        let label = python_source_label(&candidate, &executable);
+        discovered.push(DiscoveredPython {
+            path: executable,
+            version,
+            label,
+        });
+    }
+    discovered
 }
 
 pub fn serve_if_requested() -> Result<bool> {
@@ -691,47 +1204,451 @@ fn receive_with_limit<T: DeserializeOwned>(
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
-pub fn wait_for_run(client: &Client, id: &str) -> Result<(Run, Option<Pause>)> {
-    wait_for_run_reply(client, Request::WaitState { id: id.into() }, |reply| {
-        let Reply::WaitState { run, pause } = reply else {
-            bail!("invalid run reply");
-        };
-        Ok((run.outcome, run, pause))
+fn pause_for_run(run: &RunState, pause: Option<&Pause>) -> Option<Pause> {
+    pause
+        .filter(|pause| run.outcome.is_none() || pause.run == run.id)
+        .cloned()
+}
+
+fn is_timeout(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
     })
+}
+
+fn wait_for_run_state(client: &Client, id: &str) -> Result<(RunState, Option<Pause>)> {
+    let mut subscription = client.subscribe(None)?;
+    wait_for_run_state_on(&mut subscription, id)
+}
+
+fn wait_for_run_state_on(
+    subscription: &mut SessionSubscription,
+    id: &str,
+) -> Result<(RunState, Option<Pause>)> {
+    let Some(StreamFrame::Projection(projection)) = subscription.recv()? else {
+        bail!("session ended before returning initial state");
+    };
+    let mut current_run = projection
+        .runs
+        .into_iter()
+        .find(|run| run.id == id)
+        .ok_or_else(|| SessionRefusal {
+            cause: None,
+            code: "not_found".into(),
+            message: "run not found".into(),
+        })?;
+    let mut current_pause = projection.state.pause;
+    if current_run.outcome.is_some()
+        || pause_for_run(&current_run, current_pause.as_ref()).is_some()
+    {
+        let pause = pause_for_run(&current_run, current_pause.as_ref());
+        return Ok((current_run, pause));
+    }
+    while let Some(frame) = subscription.recv()? {
+        match frame {
+            StreamFrame::Projection(projection) => {
+                current_pause = projection.state.pause;
+                if let Some(run) = projection.runs.into_iter().find(|run| run.id == id) {
+                    current_run = run;
+                } else {
+                    return Err(SessionRefusal {
+                        cause: None,
+                        code: "not_found".into(),
+                        message: "run not found".into(),
+                    }
+                    .into());
+                }
+            }
+            StreamFrame::Change(change) => {
+                let SessionChange { state, run, .. } = *change;
+                if let Some(state) = state {
+                    current_pause = state.pause;
+                }
+                match run {
+                    Some(RunChange::Upsert { run }) if run.id == id => {
+                        current_run = run;
+                    }
+                    Some(RunChange::Output {
+                        id: run_id,
+                        outputs,
+                    }) if run_id == id => {
+                        current_run.outputs = outputs;
+                    }
+                    _ => {}
+                }
+            }
+            StreamFrame::Resumed(_) => {}
+        }
+        if current_run.outcome.is_some()
+            || pause_for_run(&current_run, current_pause.as_ref()).is_some()
+        {
+            let pause = pause_for_run(&current_run, current_pause.as_ref());
+            return Ok((current_run, pause));
+        }
+    }
+    bail!("session ended before run finished")
+}
+
+pub fn wait_for_run(client: &Client, id: &str) -> Result<(Run, Option<Pause>)> {
+    let (_, pause) = wait_for_run_state(client, id)?;
+    let Reply::Run(run) = client.call(Request::GetRun { id: id.into() })?.checked()? else {
+        bail!("invalid run reply");
+    };
+    Ok((run, pause))
 }
 
 pub fn wait_for_run_status(client: &Client, id: &str) -> Result<(RunStatus, Option<Pause>)> {
-    wait_for_run_reply(client, Request::WaitRunState { id: id.into() }, |reply| {
-        let Reply::RunState { run, pause } = reply else {
-            bail!("invalid run metadata reply");
-        };
-        Ok((run.outcome, run, pause))
-    })
+    let (run, pause) = wait_for_run_state(client, id)?;
+    Ok((
+        RunStatus {
+            id: run.id,
+            cell: run.cell,
+            revision: run.revision,
+            actor: run.actor.id,
+            started: run.started,
+            outcome: run.outcome,
+            outputs: run.outputs,
+        },
+        pause,
+    ))
 }
 
-fn wait_for_run_reply<T>(
-    client: &Client,
-    request: Request,
-    decode: impl Fn(Reply) -> Result<(Option<Outcome>, T, Option<Pause>)>,
-) -> Result<(T, Option<Pause>)> {
-    loop {
-        let (outcome, run, pause) = decode(client.call(request.clone())?.checked()?)?;
-        if outcome.is_some() || pause.is_some() {
-            return Ok((run, pause));
+fn wait_for_runs_on(
+    subscription: &mut SessionSubscription,
+    ids: &[String],
+) -> Result<Option<Pause>> {
+    let Some(StreamFrame::Projection(projection)) = subscription.recv()? else {
+        bail!("session ended before returning initial state");
+    };
+    let mut tracked = std::collections::HashMap::with_capacity(ids.len());
+    for run in projection.runs {
+        if ids.iter().any(|id| id == &run.id) {
+            tracked.insert(run.id.clone(), run);
         }
-        thread::sleep(Duration::from_millis(35));
     }
+    for id in ids {
+        if !tracked.contains_key(id) {
+            return Err(SessionRefusal {
+                cause: None,
+                code: "not_found".into(),
+                message: "run not found".into(),
+            }
+            .into());
+        }
+    }
+    let mut current_pause = projection.state.pause;
+    let relevant_pause = |tracked: &std::collections::HashMap<String, RunState>,
+                          pause: Option<&Pause>| {
+        pause
+            .filter(|pause| {
+                ids.iter().any(|id| {
+                    tracked
+                        .get(id)
+                        .is_some_and(|run| run.outcome.is_none() || pause.run == run.id)
+                })
+            })
+            .cloned()
+    };
+    let is_settled = |tracked: &std::collections::HashMap<String, RunState>,
+                      pause: Option<&Pause>| {
+        ids.iter()
+            .all(|id| tracked.get(id).is_some_and(|run| run.outcome.is_some()))
+            || relevant_pause(tracked, pause).is_some()
+    };
+    if !is_settled(&tracked, current_pause.as_ref()) {
+        while let Some(frame) = subscription.recv()? {
+            match frame {
+                StreamFrame::Projection(projection) => {
+                    current_pause = projection.state.pause;
+                    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+                    for run in projection.runs {
+                        if tracked.contains_key(&run.id) {
+                            seen.insert(run.id.clone());
+                            tracked.insert(run.id.clone(), run);
+                        }
+                    }
+                    for id in ids {
+                        if !seen.contains(id)
+                            && tracked.get(id).is_some_and(|run| run.outcome.is_none())
+                        {
+                            return Err(SessionRefusal {
+                                cause: None,
+                                code: "not_found".into(),
+                                message: "run not found".into(),
+                            }
+                            .into());
+                        }
+                    }
+                }
+                StreamFrame::Change(change) => {
+                    let SessionChange { state, run, .. } = *change;
+                    if let Some(state) = state {
+                        current_pause = state.pause;
+                    }
+                    match run {
+                        Some(RunChange::Upsert { run }) if tracked.contains_key(&run.id) => {
+                            tracked.insert(run.id.clone(), run);
+                        }
+                        Some(RunChange::Output { id, outputs }) => {
+                            if let Some(run) = tracked.get_mut(&id) {
+                                run.outputs = outputs;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                StreamFrame::Resumed(_) => {}
+            }
+            if is_settled(&tracked, current_pause.as_ref()) {
+                break;
+            }
+        }
+        if !is_settled(&tracked, current_pause.as_ref()) {
+            bail!("session ended before runs finished");
+        }
+    }
+    Ok(relevant_pause(&tracked, current_pause.as_ref()))
+}
+
+pub fn wait_for_runs(client: &Client, ids: &[String]) -> Result<(Vec<Run>, Option<Pause>)> {
+    if ids.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let mut subscription = client.subscribe(None)?;
+    let pause = wait_for_runs_on(&mut subscription, ids)?;
+    drop(subscription);
+    let mut runs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Reply::Run(run) = client.call(Request::GetRun { id: id.clone() })?.checked()? else {
+            bail!("invalid run reply");
+        };
+        runs.push(run);
+    }
+    Ok((runs, pause))
 }
 
 pub fn wait_for_event(client: &Client, after: u64, timeout: Duration) -> Result<Vec<Event>> {
+    let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
+        bail!("invalid events reply");
+    };
+    if !events.is_empty() || timeout.is_zero() {
+        return Ok(events);
+    }
     let deadline = Instant::now() + timeout;
-    loop {
-        let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
-            bail!("invalid events reply");
-        };
-        if !events.is_empty() || Instant::now() >= deadline {
-            return Ok(events);
+    let mut subscription = client.subscribe(Some(Cursor {
+        session: client.id().into(),
+        sequence: after,
+    }))?;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() {
+            break;
         }
-        thread::sleep(Duration::from_millis(50));
+        subscription.set_read_timeout(Some(remaining))?;
+        match subscription.recv() {
+            Ok(Some(StreamFrame::Resumed(_))) => continue,
+            Ok(Some(StreamFrame::Projection(projection)))
+                if projection.cursor.sequence <= after =>
+            {
+                continue;
+            }
+            Ok(Some(StreamFrame::Projection(_))) | Ok(Some(StreamFrame::Change(_))) => break,
+            Ok(None) => break,
+            Err(error) if is_timeout(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        }
+    }
+    drop(subscription);
+    let Reply::Events(events) = client.call(Request::Events { after })?.checked()? else {
+        bail!("invalid events reply");
+    };
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_python_candidate_prefers_explicit_and_local_venv_without_spawning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let explicit = dir.path().join("custom-py");
+        assert_eq!(
+            find_python_candidate(Some(&explicit), dir.path()),
+            Some(std::path::absolute(&explicit)?)
+        );
+        assert_eq!(
+            find_python_candidate(Some(Path::new("rel/python")), dir.path()),
+            Some(std::path::absolute(dir.path().join("rel/python"))?)
+        );
+        let venv_python = dir.path().join(".venv/bin/python");
+        fs::create_dir_all(venv_python.parent().unwrap())?;
+        fs::write(&venv_python, b"not even executable")?;
+        // Only check .venv preference when VIRTUAL_ENV is not overriding it in the test env.
+        if std::env::var_os("VIRTUAL_ENV").is_none() {
+            assert_eq!(find_python_candidate(None, dir.path()), Some(venv_python));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn python_candidates_discovers_ancestor_venv_and_gui_locations_ahead_of_system_bin()
+    -> Result<()> {
+        let fake_home = tempfile::tempdir()?;
+        let project = fake_home.path().join("work/project");
+        let nested = project.join("notebooks");
+        fs::create_dir_all(&nested)?;
+
+        // Ancestor .venv wins for nested notebooks.
+        let ancestor_venv = project.join(".venv/bin/python");
+        fs::create_dir_all(ancestor_venv.parent().unwrap())?;
+        fs::write(&ancestor_venv, b"")?;
+
+        let candidates = python_candidates_with_env(
+            &nested,
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(fake_home.path()),
+        );
+        assert_eq!(candidates.first(), Some(&ancestor_venv));
+
+        // Without a project venv and with minimal macOS LaunchServices PATH,
+        // pyenv/uv/local-bin candidates are discovered ahead of /usr/bin/python3
+        // while <3.12 versions and *-config helpers are ignored.
+        let outside = tempfile::tempdir()?;
+        let pyenv_shim = fake_home.path().join(".pyenv/shims/python3");
+        let pyenv_old = fake_home.path().join(".pyenv/versions/3.11.9/bin/python3");
+        let pyenv_new = fake_home.path().join(".pyenv/versions/3.13.7/bin/python3");
+        let uv_old = fake_home
+            .path()
+            .join(".local/share/uv/python/cpython-3.11.15-macos-aarch64-none/bin/python3");
+        let uv_new = fake_home
+            .path()
+            .join(".local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3");
+        let local_py314 = fake_home.path().join(".local/bin/python3.14");
+        let local_config = fake_home.path().join(".local/bin/python3.14-config");
+        for path in [
+            &pyenv_shim,
+            &pyenv_old,
+            &pyenv_new,
+            &uv_old,
+            &uv_new,
+            &local_py314,
+            &local_config,
+        ] {
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, b"")?;
+        }
+
+        let gui_candidates = python_candidates_with_env(
+            outside.path(),
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(fake_home.path()),
+        );
+        assert_eq!(gui_candidates.first(), Some(&pyenv_shim));
+        assert!(gui_candidates.contains(&local_py314));
+        assert!(gui_candidates.contains(&pyenv_new));
+        assert!(gui_candidates.contains(&uv_new));
+        assert!(!gui_candidates.contains(&pyenv_old));
+        assert!(!gui_candidates.contains(&uv_old));
+        assert!(!gui_candidates.contains(&local_config));
+        if let Some(sys_pos) = gui_candidates
+            .iter()
+            .position(|p| p == Path::new("/usr/bin/python3"))
+        {
+            let pyenv_pos = gui_candidates
+                .iter()
+                .position(|p| p == &pyenv_shim)
+                .unwrap();
+            assert!(pyenv_pos < sys_pos);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_projection_missing_unfinished_run_returns_not_found() -> Result<()> {
+        let state = SessionState {
+            path: None,
+            lifetime: Lifetime::Headless,
+            python: PathBuf::new(),
+            revision: 1,
+            saved_revision: 1,
+            active: Some("r1".into()),
+            pending: vec![],
+            pause: None,
+            drafts: vec![],
+            editor_count: 0,
+            recovery_available: false,
+            recovered_drafts: vec![],
+            unknown_runs: vec![],
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+        };
+        let initial = SubscriptionFrame::Projection(Box::new(Projection {
+            cursor: Cursor {
+                session: "s".into(),
+                sequence: 1,
+            },
+            state: state.clone(),
+            cells: vec![],
+            runs: vec![RunState {
+                id: "r1".into(),
+                cell: None,
+                revision: None,
+                source: "1".into(),
+                actor: Actor {
+                    id: "cli".into(),
+                    kind: ActorKind::Cli,
+                },
+                started: true,
+                outcome: None,
+                outputs: OutputRange {
+                    owner: OutputOwner::Run { id: "r1".into() },
+                    count: 0,
+                },
+                duration_ms: None,
+            }],
+        }));
+        let replacement = SubscriptionFrame::Projection(Box::new(Projection {
+            cursor: Cursor {
+                session: "s".into(),
+                sequence: 2,
+            },
+            state: SessionState {
+                active: None,
+                ..state
+            },
+            cells: vec![],
+            runs: vec![],
+        }));
+
+        // Single-run waiter
+        {
+            let (reader, mut writer) = UnixStream::pair()?;
+            send(&mut writer, &initial)?;
+            send(&mut writer, &replacement)?;
+            let mut sub = SessionSubscription::from_stream(reader);
+            let err = wait_for_run_state_on(&mut sub, "r1").unwrap_err();
+            let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
+            assert_eq!(refusal.code, "not_found");
+        }
+
+        // Batch-run waiter
+        {
+            let (reader, mut writer) = UnixStream::pair()?;
+            send(&mut writer, &initial)?;
+            send(&mut writer, &replacement)?;
+            let mut sub = SessionSubscription::from_stream(reader);
+            let err = wait_for_runs_on(&mut sub, &["r1".into()]).unwrap_err();
+            let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
+            assert_eq!(refusal.code, "not_found");
+        }
+        Ok(())
     }
 }

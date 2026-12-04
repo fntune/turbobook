@@ -1,12 +1,16 @@
 pub mod client;
+pub mod connections;
 pub mod editor;
+pub mod export;
 pub mod feedback;
 mod history;
+pub mod ipynb;
 mod journal;
+pub mod lsp;
 pub mod mcp;
 pub mod protocol;
 mod session;
-mod storage;
+pub mod storage;
 mod worker;
 
 pub fn verify(
@@ -16,4 +20,4 @@ pub fn verify(
     session::verify(path, python)
 }
 
-pub use storage::{absolute, state_dir, write_atomic};
+pub use storage::{Notebook, StoredCell, absolute, state_dir, write_atomic};

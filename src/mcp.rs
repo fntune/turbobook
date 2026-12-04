@@ -84,8 +84,8 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "add_cell",
-        "Append a Python cell to the live notebook.",
-        &["notebook", "source", "request_id"],
+        "Append a code or markdown cell to the live notebook.",
+        &["notebook", "source", "request_id", "type?"],
     ),
     (
         "edit_cell",
@@ -117,6 +117,96 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
         "Read the accepted change, author, cell revisions, and previous and replacement source.",
         &["notebook", "edit"],
     ),
+    (
+        "restart_kernel",
+        "Restart the live Python kernel, optionally switching to another interpreter.",
+        &["notebook", "python?"],
+    ),
+    (
+        "clear_outputs",
+        "Clear outputs on one cell or all cells in the live notebook.",
+        &["notebook", "cell?"],
+    ),
+    (
+        "run_all",
+        "Queue all code cells in order. Use get_run to read results.",
+        &["notebook", "request_id"],
+    ),
+    (
+        "run_above",
+        "Queue all code cells above the specified cell. Use get_run to read results.",
+        &["notebook", "cell", "request_id"],
+    ),
+    (
+        "run_below",
+        "Queue the specified cell and all code cells below it. Use get_run to read results.",
+        &["notebook", "cell", "request_id"],
+    ),
+    (
+        "move_cell",
+        "Move one cell up, down, or to a 0-based index at the specified source revision.",
+        &["notebook", "cell", "revision", "direction?", "index?"],
+    ),
+    (
+        "duplicate_cell",
+        "Duplicate one cell at the specified source revision and insert the copy below it.",
+        &["notebook", "cell", "revision"],
+    ),
+    (
+        "set_cell_type",
+        "Change one cell's type between code, markdown, and sql at the specified source revision.",
+        &["notebook", "cell", "revision", "type"],
+    ),
+    (
+        "split_cell",
+        "Split one cell at a UTF-8 byte offset and insert the lower half right below.",
+        &["notebook", "cell", "offset", "revision?"],
+    ),
+    (
+        "merge_cells",
+        "Merge one cell with the next cell below, joining their sources with a newline.",
+        &["notebook", "cell", "revision?"],
+    ),
+    (
+        "set_cell_collapsed",
+        "Collapse or expand a cell's source and/or output.",
+        &["notebook", "cell", "collapsed?", "output_collapsed?"],
+    ),
+    (
+        "set_sql_meta",
+        "Set optional SQL connection name and target DataFrame variable name on a cell.",
+        &["notebook", "cell", "connection?", "into?"],
+    ),
+    (
+        "undo_structure",
+        "Undo the most recent structural cell change.",
+        &["notebook"],
+    ),
+    (
+        "redo_structure",
+        "Redo the most recently undone structural cell change.",
+        &["notebook"],
+    ),
+    (
+        "restart_and_run_all",
+        "Restart the live kernel and queue all executable cells in order.",
+        &["notebook"],
+    ),
+    (
+        "variables",
+        "List live user variables in the running Python kernel.",
+        &["notebook"],
+    ),
+    (
+        "connections",
+        "List configured SQL connections with redacted metadata (never secrets).",
+        &["notebook"],
+    ),
+    (
+        "schema",
+        "Inspect cached or live table and column schema for a named SQL connection.",
+        &["notebook", "connection", "refresh?"],
+    ),
 ];
 
 fn listed_tools() -> Vec<Value> {
@@ -127,10 +217,16 @@ fn listed_tools() -> Vec<Value> {
             let key = field.trim_end_matches('?');
             let schema = match key {
                 "revision" => json!({"type":"integer","minimum":1}),
+                "index" | "offset" => json!({"type":"integer","minimum":0}),
+                "collapsed" | "output_collapsed" | "refresh" => json!({"type":"boolean"}),
+                "connection" | "into" => json!({"type":"string"}),
+                "type" => json!({"type":"string","enum":["code","markdown","sql"]}),
+                "direction" => json!({"type":"string","enum":["up","down"]}),
+                "python" => json!({"type":"string","minLength":1,"description":"Optional Python 3.12+ interpreter path."}),
                 "source" => json!({"type":"string"}),
                 "request_id" => json!({"type":"string","minLength":1,"maxLength":256,
                     "description":"Unique request ID. Reuse the same ID and input when retrying."}),
-                "notebook" => json!({"type":"string","minLength":1,"description":"Explicit .tb path inside this project, absolute or project-relative. Open it in Turbobook or run turbobook session start PATH before using these tools."}),
+                "notebook" => json!({"type":"string","minLength":1,"description":"Explicit .tb or .ipynb path inside this project, absolute or project-relative. Open it in Turbobook or run turbobook session start PATH before using these tools."}),
                 _ => json!({"type":"string","minLength":1}),
             };
             properties.insert(key.into(), schema);
@@ -139,6 +235,13 @@ fn listed_tools() -> Vec<Value> {
         json!({"name":name,"description":description,"inputSchema":{
             "type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect()
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MoveDirection {
+    Up,
+    Down,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +260,8 @@ enum Tool {
         notebook: PathBuf,
         source: String,
         request_id: String,
+        #[serde(default, rename = "type")]
+        kind: CellKind,
     },
     EditCell {
         notebook: PathBuf,
@@ -190,6 +295,91 @@ enum Tool {
         notebook: PathBuf,
         edit: String,
     },
+    RestartKernel {
+        notebook: PathBuf,
+        python: Option<PathBuf>,
+    },
+    ClearOutputs {
+        notebook: PathBuf,
+        cell: Option<String>,
+    },
+    RunAll {
+        notebook: PathBuf,
+        request_id: String,
+    },
+    RunAbove {
+        notebook: PathBuf,
+        cell: String,
+        request_id: String,
+    },
+    RunBelow {
+        notebook: PathBuf,
+        cell: String,
+        request_id: String,
+    },
+    MoveCell {
+        notebook: PathBuf,
+        cell: String,
+        revision: u64,
+        direction: Option<MoveDirection>,
+        index: Option<usize>,
+    },
+    DuplicateCell {
+        notebook: PathBuf,
+        cell: String,
+        revision: u64,
+    },
+    SetCellType {
+        notebook: PathBuf,
+        cell: String,
+        revision: u64,
+        #[serde(rename = "type")]
+        kind: CellKind,
+    },
+    SplitCell {
+        notebook: PathBuf,
+        cell: String,
+        offset: usize,
+        revision: Option<u64>,
+    },
+    MergeCells {
+        notebook: PathBuf,
+        cell: String,
+        revision: Option<u64>,
+    },
+    SetCellCollapsed {
+        notebook: PathBuf,
+        cell: String,
+        collapsed: Option<bool>,
+        output_collapsed: Option<bool>,
+    },
+    SetSqlMeta {
+        notebook: PathBuf,
+        cell: String,
+        connection: Option<String>,
+        into: Option<String>,
+    },
+    UndoStructure {
+        notebook: PathBuf,
+    },
+    RedoStructure {
+        notebook: PathBuf,
+    },
+    RestartAndRunAll {
+        notebook: PathBuf,
+    },
+    Variables {
+        notebook: PathBuf,
+    },
+    Connections {
+        notebook: PathBuf,
+    },
+    Schema {
+        notebook: PathBuf,
+        connection: String,
+        #[serde(default)]
+        refresh: bool,
+    },
 }
 
 impl Tool {
@@ -202,7 +392,25 @@ impl Tool {
             | Self::RunCell { notebook, .. }
             | Self::RunScratch { notebook, .. }
             | Self::GetRun { notebook, .. }
-            | Self::GetEdit { notebook, .. } => notebook,
+            | Self::GetEdit { notebook, .. }
+            | Self::RestartKernel { notebook, .. }
+            | Self::ClearOutputs { notebook, .. }
+            | Self::RunAll { notebook, .. }
+            | Self::RunAbove { notebook, .. }
+            | Self::RunBelow { notebook, .. }
+            | Self::MoveCell { notebook, .. }
+            | Self::DuplicateCell { notebook, .. }
+            | Self::SetCellType { notebook, .. }
+            | Self::SplitCell { notebook, .. }
+            | Self::MergeCells { notebook, .. }
+            | Self::SetCellCollapsed { notebook, .. }
+            | Self::SetSqlMeta { notebook, .. }
+            | Self::UndoStructure { notebook }
+            | Self::RedoStructure { notebook }
+            | Self::RestartAndRunAll { notebook }
+            | Self::Variables { notebook }
+            | Self::Connections { notebook }
+            | Self::Schema { notebook, .. } => notebook,
         }
     }
 
@@ -217,11 +425,17 @@ impl Tool {
                 "inline scope belongs to another notebook"
             );
             match self {
-                Self::ReadNotebook { .. } | Self::GetRun { .. } | Self::GetEdit { .. } => {}
+                Self::ReadNotebook { .. }
+                | Self::GetRun { .. }
+                | Self::GetEdit { .. }
+                | Self::Variables { .. }
+                | Self::Connections { .. }
+                | Self::Schema { .. } => {}
                 Self::EditCell {
                     cell: id, revision, ..
                 } if id == cell && *revision == base => {}
                 Self::RunCell { cell: id, .. } if id == cell => {}
+                Self::ClearOutputs { cell: Some(id), .. } if id == cell => {}
                 _ => bail!(
                     "inline scope permits edits and runs only on the selected cell at its reviewed revision"
                 ),
@@ -233,11 +447,16 @@ impl Tool {
     fn changes_notebook(&self) -> bool {
         !matches!(
             self,
-            Self::ReadNotebook { .. } | Self::GetRun { .. } | Self::GetEdit { .. }
+            Self::ReadNotebook { .. }
+                | Self::GetRun { .. }
+                | Self::GetEdit { .. }
+                | Self::Variables { .. }
+                | Self::Connections { .. }
+                | Self::Schema { .. }
         )
     }
 
-    fn request(self, scope: &Scope) -> Result<Request> {
+    fn request(self, scope: &Scope, project: &Path) -> Result<Request> {
         let run_key = |key: String| -> Result<String> {
             ensure!(
                 !key.is_empty() && key.len() <= 256,
@@ -252,10 +471,13 @@ impl Tool {
         Ok(match self {
             Self::ReadNotebook { cell, .. } => Request::NotebookCells { cell },
             Self::AddCell {
-                source, request_id, ..
+                source,
+                request_id,
+                kind,
+                ..
             } => Request::ApplyEdit {
                 request_id,
-                operation: EditOperation::Add { source },
+                operation: EditOperation::Add { kind, source },
             },
             Self::EditCell {
                 cell,
@@ -309,6 +531,109 @@ impl Tool {
             },
             Self::GetRun { run, .. } => Request::RunDetails { id: run },
             Self::GetEdit { edit, .. } => Request::GetEdit { id: edit },
+            Self::RestartKernel { python, .. } => {
+                let python = python
+                    .map(|path| std::path::absolute(project.join(path)))
+                    .transpose()?;
+                Request::RestartKernel { python }
+            }
+            Self::ClearOutputs { cell, .. } => Request::ClearOutputs { cell },
+            Self::RunAll { request_id, .. } => Request::RunRange {
+                scope: RunScope::All,
+                cell: None,
+                request_id: run_key(request_id)?,
+            },
+            Self::RunAbove {
+                cell, request_id, ..
+            } => Request::RunRange {
+                scope: RunScope::Above,
+                cell: Some(cell),
+                request_id: run_key(request_id)?,
+            },
+            Self::RunBelow {
+                cell, request_id, ..
+            } => Request::RunRange {
+                scope: RunScope::Below,
+                cell: Some(cell),
+                request_id: run_key(request_id)?,
+            },
+            Self::MoveCell {
+                cell,
+                revision,
+                direction,
+                index,
+                ..
+            } => {
+                let target = match (direction, index) {
+                    (Some(MoveDirection::Up), None) => MoveTarget::Up,
+                    (Some(MoveDirection::Down), None) => MoveTarget::Down,
+                    (None, Some(index)) => MoveTarget::Index { index },
+                    _ => bail!("specify either direction ('up' or 'down') or index"),
+                };
+                Request::MoveCell {
+                    cell,
+                    revision,
+                    target,
+                }
+            }
+            Self::DuplicateCell { cell, revision, .. } => Request::DuplicateCell { cell, revision },
+            Self::SetCellType {
+                cell,
+                revision,
+                kind,
+                ..
+            } => Request::SetCellKind {
+                cell,
+                revision,
+                kind,
+            },
+            Self::SplitCell {
+                cell,
+                offset,
+                revision,
+                ..
+            } => Request::SplitCell {
+                id: cell,
+                offset,
+                expected_revision: revision,
+            },
+            Self::MergeCells { cell, revision, .. } => Request::MergeCells {
+                id: cell,
+                expected_revision: revision,
+            },
+            Self::SetCellCollapsed {
+                cell,
+                collapsed,
+                output_collapsed,
+                ..
+            } => Request::SetCellCollapsed {
+                id: cell,
+                collapsed,
+                output_collapsed,
+            },
+            Self::SetSqlMeta {
+                cell,
+                connection,
+                into,
+                ..
+            } => Request::SetSqlMeta {
+                id: cell,
+                connection,
+                into,
+            },
+            Self::UndoStructure { .. } => Request::UndoStructure,
+            Self::RedoStructure { .. } => Request::RedoStructure,
+            Self::RestartAndRunAll { .. } => Request::RestartAndRunAll,
+            Self::Variables { .. } => Request::Variables,
+            Self::Connections { .. } => Request::Connections,
+            Self::Schema {
+                connection,
+                refresh,
+                ..
+            } => Request::IntrospectSchema {
+                connection,
+                refresh,
+            },
         })
     }
 }
@@ -316,13 +641,41 @@ impl Tool {
 fn result_for(reply: Reply) -> Result<Value> {
     Ok(match reply {
         Reply::NotebookCells { revision, cells } => json!({"revision":revision,"cells":cells}),
+        Reply::Snapshot(snapshot) => {
+            json!({"revision":snapshot.revision,"cells":snapshot.cells})
+        }
+        Reply::Variables(variables) => json!({"variables":variables}),
+        Reply::Connections(connections) => json!({"connections":connections}),
+        Reply::Schema(schema) => json!({
+            "connection": schema.connection,
+            "updated_at": schema.updated_at,
+            "tables": schema.tables,
+        }),
         Reply::EditApplied {
             cell,
             revision,
             edit,
         } => json!({"cell":cell,"revision":revision,"edit":edit}),
+        Reply::Cell(cell) => json!({
+            "cell":cell.id,
+            "revision":cell.revision,
+            "type":cell.kind,
+            "collapsed":cell.collapsed,
+            "output_collapsed":cell.output_collapsed,
+            "sql_connection":cell.sql_connection,
+            "sql_into":cell.sql_into,
+        }),
         Reply::RunState { run, pause } => {
             json!({"run":run.id,"cell":run.cell,"revision":run.revision,"outcome":run.outcome,"pause":pause})
+        }
+        Reply::Runs(runs) => {
+            let items: Vec<_> = runs
+                .into_iter()
+                .map(|run| {
+                    json!({"run":run.id,"cell":run.cell,"revision":run.revision,"outcome":run.outcome})
+                })
+                .collect();
+            json!({"runs":items})
         }
         Reply::RunDetails {
             run,
@@ -334,6 +687,7 @@ fn result_for(reply: Reply) -> Result<Value> {
         Reply::Edit(edit) => {
             json!({"edit":edit.change.id,"cell":edit.change.cell,"revision":edit.change.after_revision,"detail":edit})
         }
+        Reply::Ok => json!({"ok":true}),
         _ => bail!("unexpected notebook reply"),
     })
 }
@@ -364,14 +718,14 @@ fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
     let path = storage::absolute(&project.join(tool.path()))?;
     ensure!(
         path.starts_with(project)
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("tb")),
-        "notebook must be a .tb file inside the project"
+            && path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("tb") || ext.eq_ignore_ascii_case("ipynb")
+            }),
+        "notebook must be a .tb or .ipynb file inside the project"
     );
     tool.authorize(&scope, project, &path)?;
     let action = tool.changes_notebook();
-    let request = tool.request(&scope)?;
+    let request = tool.request(&scope, project)?;
     let client = Client::connect(Some(&path), None)?.named(scope.actor);
     let reply = client
         .call(Request::AtNotebook {
@@ -383,13 +737,21 @@ fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
     let mut value = result_for(reply)?;
     value["notebook"] = json!(path);
     value["session"] = json!(client.id());
-    if action
-        && let Some(turn) = scope.turn_id
-        && (!value["edit"].is_null() || !value["run"].is_null())
-    {
-        append_link(scope_file, &turn, &value).context(
-            "notebook accepted the request but recording its link failed; retry with the same ID",
-        )?;
+    if action && let Some(turn) = scope.turn_id {
+        if !value["edit"].is_null() || !value["run"].is_null() {
+            append_link(scope_file, &turn, &value).context(
+                "notebook accepted the request but recording its link failed; retry with the same ID",
+            )?;
+        } else if let Some(runs) = value["runs"].as_array() {
+            for run in runs {
+                let mut item = run.clone();
+                item["notebook"] = json!(path);
+                item["session"] = json!(client.id());
+                append_link(scope_file, &turn, &item).context(
+                    "notebook accepted the request but recording its link failed; retry with the same ID",
+                )?;
+            }
+        }
     }
     Ok(value)
 }

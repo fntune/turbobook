@@ -1,0 +1,1243 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    Subscription, Window, div,
+};
+
+use crate::{
+    appearance::{ChromeState, NavigatorTab, PaneTab},
+    notebook::Notebook,
+    preferences::{Preferences, project_for_notebook},
+    workspace_state::{SavedTab, WorkspaceState, clamp_left_width, clamp_right_width},
+};
+
+const SCAN_TTL: Duration = Duration::from_secs(4);
+const MAX_PROJECT_NOTEBOOKS: usize = 64;
+
+#[derive(Clone, Debug)]
+pub(crate) struct TabInfo {
+    pub id: u64,
+    pub path: Option<PathBuf>,
+    pub title: String,
+    pub dirty: bool,
+    pub running: bool,
+    pub active: bool,
+}
+
+struct TabEntry {
+    id: u64,
+    notebook: Entity<Notebook>,
+    project: Option<PathBuf>,
+    _observer: Subscription,
+}
+
+struct CachedScan {
+    at: Instant,
+    files: Vec<PathBuf>,
+}
+
+pub(crate) struct Workspace {
+    tabs: Vec<TabEntry>,
+    active: usize,
+    active_project: Option<PathBuf>,
+    last_tab_by_project: HashMap<Option<PathBuf>, u64>,
+    collapsed_projects: HashSet<PathBuf>,
+    scan_cache: HashMap<PathBuf, CachedScan>,
+    next_id: u64,
+    closing_window: bool,
+    #[cfg(test)]
+    offline: bool,
+}
+
+impl Workspace {
+    #[cfg(test)]
+    pub(crate) fn new_offline(
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build(path, true, window, cx);
+        this.offline = true;
+        this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_restored_offline(
+        state: WorkspaceState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build_restored(state, true, window, cx);
+        this.offline = true;
+        this
+    }
+
+    pub(crate) fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(path, false, window, cx)
+    }
+
+    pub(crate) fn new_restored(
+        state: WorkspaceState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build_restored(state, false, window, cx)
+    }
+
+    fn build(
+        path: Option<PathBuf>,
+        offline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.ask_close_window(window, cx))
+                .unwrap_or(true)
+        });
+        let project = path.as_deref().and_then(|p| resolve_project(p, None, cx));
+        let chrome = if !offline && WorkspaceState::has_persistence(cx) {
+            let saved = WorkspaceState::current(cx);
+            ChromeState {
+                navigator_open: saved.left_sidebar_open,
+                navigator_tab: NavigatorTab::default(),
+                pane_open: saved.right_sidebar_open,
+                pane_tab: PaneTab::default(),
+                left_width: clamp_left_width(saved.left_sidebar_width),
+                right_width: clamp_right_width(saved.right_sidebar_width),
+            }
+        } else {
+            ChromeState::default()
+        };
+        let notebook = Self::create_tab_notebook(
+            path,
+            project.clone(),
+            chrome,
+            offline,
+            cx.entity().downgrade(),
+            window,
+            cx,
+        );
+        let observer = cx.observe(&notebook, |this, _, cx| {
+            this.sync_active_metadata(cx);
+            cx.notify();
+        });
+        let mut last_tab_by_project = HashMap::new();
+        last_tab_by_project.insert(project.clone(), 1);
+        let collapsed_projects = if offline {
+            HashSet::new()
+        } else {
+            WorkspaceState::current(cx)
+                .collapsed_projects
+                .into_iter()
+                .collect()
+        };
+        let this = Self {
+            tabs: vec![TabEntry {
+                id: 1,
+                notebook,
+                project: project.clone(),
+                _observer: observer,
+            }],
+            active: 0,
+            active_project: project,
+            last_tab_by_project,
+            collapsed_projects,
+            scan_cache: HashMap::new(),
+            next_id: 2,
+            closing_window: false,
+            #[cfg(test)]
+            offline,
+        };
+        this.update_window_title(window, cx);
+        this
+    }
+
+    fn build_restored(
+        state: WorkspaceState,
+        offline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let state = state.normalized();
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |this, cx| this.ask_close_window(window, cx))
+                .unwrap_or(true)
+        });
+        let chrome = ChromeState {
+            navigator_open: state.left_sidebar_open,
+            navigator_tab: NavigatorTab::default(),
+            pane_open: state.right_sidebar_open,
+            pane_tab: PaneTab::default(),
+            left_width: state.left_sidebar_width,
+            right_width: state.right_sidebar_width,
+        };
+        let workspace_weak = cx.entity().downgrade();
+        let mut tabs = Vec::new();
+        let mut seen_paths: Vec<PathBuf> = Vec::new();
+        let mut next_id = 1_u64;
+        let mut last_tab_by_project = HashMap::new();
+
+        for saved in &state.open_tabs {
+            let Some(path) = saved.path.as_ref() else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            if seen_paths
+                .iter()
+                .any(|existing| same_notebook_path(Some(existing.as_path()), path))
+            {
+                continue;
+            }
+            seen_paths.push(path.clone());
+            let explicit_project = saved.project.as_ref().filter(|dir| dir.is_dir()).cloned();
+            let project =
+                resolve_project(path, explicit_project.as_deref(), cx).or(explicit_project);
+            let id = next_id;
+            next_id += 1;
+            let notebook = Self::create_tab_notebook(
+                Some(path.clone()),
+                project.clone(),
+                chrome,
+                offline,
+                workspace_weak.clone(),
+                window,
+                cx,
+            );
+            let observer = cx.observe(&notebook, |this, _, cx| {
+                this.sync_active_metadata(cx);
+                cx.notify();
+            });
+            last_tab_by_project.insert(project.clone(), id);
+            tabs.push(TabEntry {
+                id,
+                notebook,
+                project,
+                _observer: observer,
+            });
+        }
+
+        if tabs.is_empty() {
+            let fallback_project = state
+                .active_project
+                .as_ref()
+                .filter(|dir| dir.is_dir())
+                .cloned();
+            let id = next_id;
+            next_id += 1;
+            let notebook = Self::create_tab_notebook(
+                None,
+                fallback_project.clone(),
+                chrome,
+                offline,
+                workspace_weak,
+                window,
+                cx,
+            );
+            let observer = cx.observe(&notebook, |this, _, cx| {
+                this.sync_active_metadata(cx);
+                cx.notify();
+            });
+            last_tab_by_project.insert(fallback_project.clone(), id);
+            tabs.push(TabEntry {
+                id,
+                notebook,
+                project: fallback_project,
+                _observer: observer,
+            });
+        }
+
+        let active = state
+            .active_tab_path
+            .as_deref()
+            .and_then(|target| {
+                tabs.iter().position(|tab| {
+                    same_notebook_path(tab.notebook.read(cx).path.as_deref(), target)
+                })
+            })
+            .unwrap_or(0);
+        let active_project = tabs[active]
+            .project
+            .clone()
+            .or_else(|| state.active_project.filter(|dir| dir.is_dir()));
+        last_tab_by_project.insert(active_project.clone(), tabs[active].id);
+
+        let collapsed_projects: HashSet<PathBuf> = state
+            .collapsed_projects
+            .into_iter()
+            .filter(|dir| dir.is_dir())
+            .collect();
+
+        let this = Self {
+            tabs,
+            active,
+            active_project,
+            last_tab_by_project,
+            collapsed_projects,
+            scan_cache: HashMap::new(),
+            next_id,
+            closing_window: false,
+            #[cfg(test)]
+            offline,
+        };
+        this.update_window_title(window, cx);
+        this
+    }
+
+    fn create_tab_notebook(
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        chrome: ChromeState,
+        offline: bool,
+        workspace_weak: gpui_kit::WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Notebook> {
+        cx.new(|cx| {
+            let mut book = if offline {
+                let mut book = Notebook::unconnected(path, cx);
+                book.workspace = Some(workspace_weak);
+                if let Some(root) = project {
+                    book.set_initial_project_root(root);
+                }
+                book
+            } else {
+                Notebook::new_in_workspace(path, project, workspace_weak, window, cx)
+            };
+            book.apply_chrome_state(chrome);
+            book
+        })
+    }
+
+    fn spawn_notebook(
+        &self,
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        chrome: ChromeState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Notebook> {
+        #[cfg(test)]
+        let offline = self.offline;
+        #[cfg(not(test))]
+        let offline = false;
+        Self::create_tab_notebook(
+            path,
+            project,
+            chrome,
+            offline,
+            cx.entity().downgrade(),
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn active_notebook(&self) -> Entity<Notebook> {
+        self.tabs[self.active].notebook.clone()
+    }
+
+    pub(crate) fn active_project(&self) -> Option<&Path> {
+        self.active_project.as_deref()
+    }
+
+    pub(crate) fn find_notebook_by_path(&self, path: &Path, cx: &App) -> Option<Entity<Notebook>> {
+        self.find_notebook_by_path_skip(path, None, cx)
+    }
+
+    pub(crate) fn find_notebook_by_path_skip(
+        &self,
+        path: &Path,
+        skip: Option<gpui_kit::EntityId>,
+        cx: &App,
+    ) -> Option<Entity<Notebook>> {
+        self.tabs
+            .iter()
+            .filter(|tab| Some(tab.notebook.entity_id()) != skip)
+            .find(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), path))
+            .map(|tab| tab.notebook.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub(crate) fn is_project_collapsed(&self, root: &Path) -> bool {
+        self.collapsed_projects.contains(root)
+    }
+
+    pub(crate) fn toggle_project_collapsed(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if !self.collapsed_projects.remove(&root) {
+            self.collapsed_projects.insert(root);
+        }
+        self.persist_state(cx);
+        self.notify_all(cx);
+    }
+
+    pub(crate) fn set_sidebar_widths(&mut self, left: f32, right: f32, cx: &mut Context<Self>) {
+        let left = clamp_left_width(left);
+        let right = clamp_right_width(right);
+        for tab in &self.tabs {
+            tab.notebook.update(cx, |book, _| {
+                book.shell.left_width = left;
+                book.shell.right_width = right;
+            });
+        }
+        self.persist_state(cx);
+        self.notify_all(cx);
+    }
+
+    pub(crate) fn sync_chrome_and_persist(&mut self, cx: &mut Context<Self>) {
+        let chrome = self.current_chrome_state(cx);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if i != self.active {
+                tab.notebook.update(cx, |book, _| {
+                    book.apply_chrome_state(chrome);
+                });
+            }
+        }
+        self.persist_state(cx);
+    }
+
+    pub(crate) fn snapshot_state(&self, cx: &App) -> WorkspaceState {
+        let chrome = self.current_chrome_state(cx);
+        let mut collapsed: Vec<PathBuf> = self.collapsed_projects.iter().cloned().collect();
+        collapsed.sort();
+        let open_tabs = self
+            .tabs
+            .iter()
+            .map(|tab| SavedTab {
+                path: tab.notebook.read(cx).path.clone(),
+                project: tab.project.clone(),
+            })
+            .collect();
+        let active_tab_path = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.notebook.read(cx).path.clone());
+        WorkspaceState {
+            left_sidebar_open: chrome.navigator_open,
+            right_sidebar_open: chrome.pane_open,
+            left_sidebar_width: clamp_left_width(chrome.left_width),
+            right_sidebar_width: clamp_right_width(chrome.right_width),
+            active_project: self.active_project.clone(),
+            collapsed_projects: collapsed,
+            open_tabs,
+            active_tab_path,
+        }
+    }
+
+    pub(crate) fn persist_state(&self, cx: &mut App) {
+        if !WorkspaceState::has_persistence(cx) {
+            return;
+        }
+        let snapshot = self.snapshot_state(cx);
+        if let Err(error) = snapshot.save(cx) {
+            eprintln!("Turbobook workspace state: {error:#}");
+        }
+    }
+
+    pub(crate) fn projects(&self, cx: &App) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for folder in Preferences::current(cx).project_folders {
+            if !roots.iter().any(|existing| existing == &folder) {
+                roots.push(folder);
+            }
+        }
+        for tab in &self.tabs {
+            if let Some(root) = &tab.project
+                && !roots.iter().any(|existing| existing == root)
+            {
+                roots.push(root.clone());
+            }
+        }
+        if let Some(active) = &self.active_project
+            && !roots.iter().any(|existing| existing == active)
+        {
+            roots.push(active.clone());
+        }
+        roots
+    }
+
+    pub(crate) fn has_scratch_tabs(&self) -> bool {
+        self.tabs.iter().any(|tab| tab.project.is_none())
+    }
+
+    pub(crate) fn all_tabs_for(
+        &self,
+        current_id: gpui_kit::EntityId,
+        current: &Notebook,
+        cx: &App,
+    ) -> Vec<TabInfo> {
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        self.tabs
+            .iter()
+            .map(|tab| tab_info(tab, active_id, Some((current_id, current)), cx))
+            .collect()
+    }
+
+    pub(crate) fn all_discovered_files(&mut self, cx: &App) -> Vec<(PathBuf, PathBuf)> {
+        let roots = self.projects(cx);
+        let mut files = Vec::new();
+        for root in roots {
+            for path in self.project_notebooks(&root) {
+                files.push((root.clone(), path));
+            }
+        }
+        files
+    }
+
+    pub(crate) fn visible_tabs(&self, cx: &App) -> Vec<TabInfo> {
+        self.visible_tabs_inner(None, cx)
+    }
+
+    pub(crate) fn visible_tabs_for(
+        &self,
+        current_id: gpui_kit::EntityId,
+        current: &Notebook,
+        cx: &App,
+    ) -> Vec<TabInfo> {
+        self.visible_tabs_inner(Some((current_id, current)), cx)
+    }
+
+    fn visible_tabs_inner(
+        &self,
+        current: Option<(gpui_kit::EntityId, &Notebook)>,
+        cx: &App,
+    ) -> Vec<TabInfo> {
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let matching: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.project == self.active_project)
+            .map(|tab| tab_info(tab, active_id, current, cx))
+            .collect();
+        if matching.is_empty() {
+            self.tabs
+                .iter()
+                .map(|tab| tab_info(tab, active_id, current, cx))
+                .collect()
+        } else {
+            matching
+        }
+    }
+
+    pub(crate) fn tabs_for_project(&self, project: Option<&Path>, cx: &App) -> Vec<TabInfo> {
+        self.tabs_for_project_inner(project, None, cx)
+    }
+
+    pub(crate) fn tabs_for_project_for(
+        &self,
+        project: Option<&Path>,
+        current_id: gpui_kit::EntityId,
+        current: &Notebook,
+        cx: &App,
+    ) -> Vec<TabInfo> {
+        self.tabs_for_project_inner(project, Some((current_id, current)), cx)
+    }
+
+    fn tabs_for_project_inner(
+        &self,
+        project: Option<&Path>,
+        current: Option<(gpui_kit::EntityId, &Notebook)>,
+        cx: &App,
+    ) -> Vec<TabInfo> {
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        self.tabs
+            .iter()
+            .filter(|tab| tab.project.as_deref() == project)
+            .map(|tab| tab_info(tab, active_id, current, cx))
+            .collect()
+    }
+
+    pub(crate) fn project_notebooks(&mut self, root: &Path) -> Vec<PathBuf> {
+        let now = Instant::now();
+        if let Some(cached) = self.scan_cache.get(root)
+            && now.duration_since(cached.at) < SCAN_TTL
+        {
+            return cached.files.clone();
+        }
+        let files = discover_notebooks(root);
+        self.scan_cache.insert(
+            root.to_path_buf(),
+            CachedScan {
+                at: now,
+                files: files.clone(),
+            },
+        );
+        files
+    }
+
+    pub(crate) fn invalidate_scans(&mut self) {
+        self.scan_cache.clear();
+    }
+
+    pub(crate) fn rename_notebook_file(
+        &mut self,
+        old_path: &Path,
+        raw_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf> {
+        let trimmed = raw_name.trim();
+        ensure!(!trimmed.is_empty(), "Name cannot be empty.");
+        ensure!(
+            !trimmed.contains('/') && !trimmed.contains('\\') && !trimmed.contains('\0'),
+            "Name cannot contain path separators."
+        );
+        let parent = old_path
+            .parent()
+            .context("Notebook path has no parent directory.")?;
+        let final_name = if Path::new(trimmed).extension().is_some() {
+            trimmed.to_owned()
+        } else if let Some(ext) = old_path.extension().and_then(|e| e.to_str()) {
+            format!("{trimmed}.{ext}")
+        } else {
+            format!("{trimmed}.tb")
+        };
+        let new_path = parent.join(&final_name);
+        if same_notebook_path(Some(old_path), &new_path) {
+            return Ok(new_path);
+        }
+        ensure!(!new_path.exists(), "{final_name} already exists.");
+
+        let open_index = self
+            .tabs
+            .iter()
+            .position(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), old_path));
+        if let Some(idx) = open_index
+            && self.tabs[idx].notebook.read(cx).is_dirty()
+        {
+            bail!("Save unsaved changes before renaming.");
+        }
+
+        fs::rename(old_path, &new_path)
+            .with_context(|| format!("Rename {} to {}", old_path.display(), new_path.display()))?;
+
+        if let Some(idx) = open_index {
+            let project = self.tabs[idx].project.clone();
+            let chrome = self.current_chrome_state(cx);
+            let notebook =
+                self.spawn_notebook(Some(new_path.clone()), project.clone(), chrome, window, cx);
+            let observer = cx.observe(&notebook, |this, _, cx| {
+                this.sync_active_metadata(cx);
+                cx.notify();
+            });
+            let id = self.tabs[idx].id;
+            self.tabs[idx].notebook.update(cx, |old, cx| {
+                old.shutdown_lsp(cx);
+            });
+            self.tabs[idx] = TabEntry {
+                id,
+                notebook,
+                project,
+                _observer: observer,
+            };
+            if idx == self.active {
+                self.update_window_title(window, cx);
+            }
+        }
+        self.invalidate_scans();
+        self.persist_state(cx);
+        self.notify_all(cx);
+        cx.refresh_windows();
+        Ok(new_path)
+    }
+
+    pub(crate) fn duplicate_notebook_file(
+        &mut self,
+        source: &Path,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf> {
+        let parent = source
+            .parent()
+            .context("Notebook path has no parent directory.")?;
+        let stem = source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled");
+        let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("tb");
+        let mut candidate = parent.join(format!("{stem} copy.{ext}"));
+        let mut suffix = 2_usize;
+        while candidate.exists() {
+            candidate = parent.join(format!("{stem} copy {suffix}.{ext}"));
+            suffix += 1;
+        }
+        fs::copy(source, &candidate).with_context(|| {
+            format!("Duplicate {} to {}", source.display(), candidate.display())
+        })?;
+        self.invalidate_scans();
+        self.open_path_in_tab(candidate.clone(), project, window, cx);
+        Ok(candidate)
+    }
+
+    pub(crate) fn delete_notebook_file(
+        &mut self,
+        target: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if let Some(idx) = self
+            .tabs
+            .iter()
+            .position(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), target))
+        {
+            let closed = self.tabs[idx].notebook.clone();
+            if self.tabs.len() == 1 {
+                // Replace with an empty untitled tab so deleting a file doesn't unexpectedly kill the whole window.
+                let chrome = self.current_chrome_state(cx);
+                let project = self.tabs[0].project.clone();
+                let id = self.next_id;
+                self.next_id += 1;
+                let replacement = self.spawn_notebook(None, project.clone(), chrome, window, cx);
+                let observer = cx.observe(&replacement, |this, _, cx| {
+                    this.sync_active_metadata(cx);
+                    cx.notify();
+                });
+                self.tabs[0] = TabEntry {
+                    id,
+                    notebook: replacement,
+                    project: project.clone(),
+                    _observer: observer,
+                };
+                self.active = 0;
+                self.last_tab_by_project.insert(project, id);
+                self.update_window_title(window, cx);
+            } else {
+                self.finish_tab_closed(&closed, window, cx);
+            }
+        }
+        if target.exists() {
+            fs::remove_file(target).with_context(|| format!("Delete {}", target.display()))?;
+        }
+        self.invalidate_scans();
+        self.persist_state(cx);
+        self.notify_all(cx);
+        cx.refresh_windows();
+        Ok(())
+    }
+
+    pub(crate) fn new_tab(
+        &mut self,
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_project = match (&path, project) {
+            (Some(p), explicit) => resolve_project(p, explicit.as_deref(), cx).or(explicit),
+            (None, Some(root)) => Some(root),
+            (None, None) => self.active_project.clone(),
+        };
+        let chrome = self.current_chrome_state(cx);
+        let id = self.next_id;
+        self.next_id += 1;
+        let notebook = self.spawn_notebook(path, target_project.clone(), chrome, window, cx);
+        let observer = cx.observe(&notebook, |this, _, cx| {
+            this.sync_active_metadata(cx);
+            cx.notify();
+        });
+        self.tabs.push(TabEntry {
+            id,
+            notebook,
+            project: target_project.clone(),
+            _observer: observer,
+        });
+        self.active = self.tabs.len() - 1;
+        self.active_project = target_project.clone();
+        self.last_tab_by_project.insert(target_project, id);
+        if let Some(root) = &self.active_project {
+            self.collapsed_projects.remove(root);
+        }
+        self.invalidate_scans();
+        self.persist_state(cx);
+        self.update_window_title(window, cx);
+        self.focus_active(window, cx);
+        self.notify_all(cx);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn open_path_in_tab(
+        &mut self,
+        path: PathBuf,
+        explicit_project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_id) = self
+            .tabs
+            .iter()
+            .find(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), &path))
+            .map(|tab| tab.id)
+        {
+            self.select_tab(existing_id, window, cx);
+            return;
+        }
+        let target_project = resolve_project(&path, explicit_project.as_deref(), cx)
+            .or(explicit_project)
+            .or_else(|| self.active_project.clone());
+
+        // Replace a single pristine untitled tab so opening a file doesn't leave an empty "Untitled" behind.
+        if self.tabs.len() == 1 && self.tabs[0].notebook.read(cx).is_pristine_untitled(cx) {
+            let chrome = self.current_chrome_state(cx);
+            let id = self.next_id;
+            self.next_id += 1;
+            let notebook =
+                self.spawn_notebook(Some(path), target_project.clone(), chrome, window, cx);
+            let observer = cx.observe(&notebook, |this, _, cx| {
+                this.sync_active_metadata(cx);
+                cx.notify();
+            });
+            self.tabs[0] = TabEntry {
+                id,
+                notebook,
+                project: target_project.clone(),
+                _observer: observer,
+            };
+            self.active = 0;
+            self.active_project = target_project.clone();
+            self.last_tab_by_project.insert(target_project, id);
+            if let Some(root) = &self.active_project {
+                self.collapsed_projects.remove(root);
+            }
+            self.invalidate_scans();
+            self.persist_state(cx);
+            self.update_window_title(window, cx);
+            self.focus_active(window, cx);
+            self.notify_all(cx);
+            cx.refresh_windows();
+            return;
+        }
+
+        self.new_tab(Some(path), target_project, window, cx);
+    }
+
+    pub(crate) fn select_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if index == self.active {
+            self.focus_active(window, cx);
+            return;
+        }
+        let chrome = self.current_chrome_state(cx);
+        self.active = index;
+        self.active_project = self.tabs[index].project.clone();
+        self.last_tab_by_project
+            .insert(self.active_project.clone(), tab_id);
+        let notebook = self.tabs[index].notebook.clone();
+        notebook.update(cx, |book, cx| {
+            book.apply_chrome_state(chrome);
+            cx.notify();
+        });
+        self.persist_state(cx);
+        self.update_window_title(window, cx);
+        self.focus_active(window, cx);
+        self.notify_all(cx);
+    }
+
+    pub(crate) fn select_visible_tab_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.visible_tabs(cx);
+        if let Some(tab) = tabs.get(index) {
+            self.select_tab(tab.id, window, cx);
+        }
+    }
+
+    pub(crate) fn cycle_visible_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs = self.visible_tabs(cx);
+        if tabs.len() <= 1 {
+            return;
+        }
+        let current = tabs.iter().position(|tab| tab.active).unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.select_tab(tabs[next].id, window, cx);
+    }
+
+    pub(crate) fn select_project(
+        &mut self,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = &project {
+            self.collapsed_projects.remove(root);
+        }
+        if let Some(last_id) = self.last_tab_by_project.get(&project).copied()
+            && self
+                .tabs
+                .iter()
+                .any(|tab| tab.id == last_id && tab.project == project)
+        {
+            self.select_tab(last_id, window, cx);
+            return;
+        }
+        if let Some(existing_id) = self
+            .tabs
+            .iter()
+            .find(|tab| tab.project == project)
+            .map(|tab| tab.id)
+        {
+            self.select_tab(existing_id, window, cx);
+            return;
+        }
+        if let Some(root) = project {
+            let first = self.project_notebooks(&root).into_iter().next();
+            if let Some(path) = first {
+                self.open_path_in_tab(path, Some(root), window, cx);
+                return;
+            }
+            // If the folder has no notebooks yet and the current tab is a pristine untitled scratch tab, bind it straight to this project.
+            if self.tabs.len() == 1 && self.tabs[0].notebook.read(cx).is_pristine_untitled(cx) {
+                self.tabs[0].project = Some(root.clone());
+                self.active_project = Some(root.clone());
+                self.last_tab_by_project
+                    .insert(Some(root.clone()), self.tabs[0].id);
+                let book = self.tabs[0].notebook.clone();
+                book.update(cx, |book, cx| {
+                    book.select_project(root, window, cx);
+                });
+                self.persist_state(cx);
+                self.notify_all(cx);
+                return;
+            }
+            self.new_tab(None, Some(root), window, cx);
+        }
+    }
+
+    pub(crate) fn add_project_folder(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = folder.canonicalize().unwrap_or(folder);
+        if let Err(error) = Preferences::current(cx).remember_project(&root, cx) {
+            eprintln!("Turbobook project folder: {error:#}");
+        }
+        self.invalidate_scans();
+        self.select_project(Some(root), window, cx);
+    }
+
+    pub(crate) fn remove_project_folder(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if let Err(error) = Preferences::current(cx).forget_project(&root, cx) {
+            eprintln!("Turbobook remove project: {error:#}");
+        }
+        self.collapsed_projects.remove(&root);
+        self.scan_cache.remove(&root);
+        self.persist_state(cx);
+        self.notify_all(cx);
+    }
+
+    pub(crate) fn close_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) else {
+            return;
+        };
+        if index != self.active {
+            self.select_tab(tab_id, window, cx);
+        }
+        let notebook = self.tabs[self.active].notebook.clone();
+        notebook.update(cx, |book, cx| {
+            let _ = book.ask_close(window, cx);
+        });
+    }
+
+    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let id = tab.id;
+            self.close_tab(id, window, cx);
+        }
+    }
+
+    pub(crate) fn ask_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.persist_state(cx);
+        if self.tabs.is_empty() {
+            return true;
+        }
+        self.closing_window = true;
+        let notebook = self.tabs[self.active].notebook.clone();
+        notebook.update(cx, |book, cx| book.ask_close(window, cx))
+    }
+
+    pub(crate) fn cancel_closing_window(&mut self) {
+        self.closing_window = false;
+    }
+
+    pub(crate) fn finish_tab_closed(
+        &mut self,
+        closed: &Entity<Notebook>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| &tab.notebook == closed) else {
+            return;
+        };
+        let chrome = self.current_chrome_state(cx);
+        let closed_project = self.tabs[index].project.clone();
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.closing_window = false;
+            window.remove_window();
+            return;
+        }
+        // Prefer another tab in the same project; otherwise fall back to neighbor.
+        let next_index = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| tab.project == closed_project)
+            .min_by_key(|(i, _)| i.abs_diff(index))
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| index.min(self.tabs.len() - 1));
+        self.active = next_index;
+        self.active_project = self.tabs[next_index].project.clone();
+        self.last_tab_by_project
+            .insert(self.active_project.clone(), self.tabs[next_index].id);
+        let next_book = self.tabs[next_index].notebook.clone();
+        next_book.update(cx, |book, cx| {
+            book.apply_chrome_state(chrome);
+            cx.notify();
+        });
+        if !self.closing_window {
+            self.persist_state(cx);
+        }
+        self.update_window_title(window, cx);
+        self.notify_all(cx);
+        cx.refresh_windows();
+        if self.closing_window {
+            let book = self.tabs[self.active].notebook.clone();
+            book.update(cx, |book, cx| {
+                let _ = book.ask_close(window, cx);
+            });
+        } else {
+            self.focus_active(window, cx);
+        }
+    }
+
+    pub(crate) fn sync_tab_project(
+        &mut self,
+        notebook: &Entity<Notebook>,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| &tab.notebook == notebook) else {
+            return;
+        };
+        let changed = self.tabs[index].project != project;
+        if changed {
+            self.tabs[index].project = project.clone();
+            if index == self.active {
+                self.active_project = project.clone();
+                self.last_tab_by_project
+                    .insert(project.clone(), self.tabs[index].id);
+            }
+            if let Some(root) = &project {
+                self.collapsed_projects.remove(root);
+            }
+            self.invalidate_scans();
+        }
+        if index == self.active {
+            self.update_window_title(window, cx);
+        }
+        self.persist_state(cx);
+        self.notify_all(cx);
+    }
+
+    fn sync_active_metadata(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let book = tab.notebook.read(cx);
+            if let Some(root) = book.bound_project_root(cx)
+                && tab.project.as_ref() != Some(&root)
+            {
+                tab.project = Some(root.clone());
+                self.active_project = Some(root.clone());
+                self.last_tab_by_project.insert(Some(root), tab.id);
+                self.scan_cache.clear();
+            }
+        }
+    }
+
+    fn current_chrome_state(&self, cx: &App) -> ChromeState {
+        self.tabs
+            .get(self.active)
+            .map_or_else(ChromeState::default, |tab| {
+                let book = tab.notebook.read(cx);
+                ChromeState {
+                    navigator_open: book.project_picker_open(),
+                    navigator_tab: book.shell.navigator_tab,
+                    pane_open: book.shell.pane_open,
+                    pane_tab: book.shell.tab,
+                    left_width: book.shell.left_width,
+                    right_width: book.shell.right_width,
+                }
+            })
+    }
+
+    fn focus_active(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.notebook.update(cx, |book, cx| {
+                book.focus.focus(window, cx);
+            });
+        }
+    }
+
+    fn update_window_title(&self, window: &mut Window, cx: &App) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            let title = tab.notebook.read(cx).tab_title();
+            window.set_window_title(&format!("{title} — Turbobook"));
+        }
+    }
+
+    fn notify_all(&self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.notebook.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.active_notebook())
+    }
+}
+
+fn tab_info(
+    tab: &TabEntry,
+    active_id: Option<u64>,
+    current: Option<(gpui_kit::EntityId, &Notebook)>,
+    cx: &App,
+) -> TabInfo {
+    let book = match current {
+        Some((id, book)) if id == tab.notebook.entity_id() => book,
+        _ => tab.notebook.read(cx),
+    };
+    TabInfo {
+        id: tab.id,
+        path: book.path.clone(),
+        title: book.tab_title(),
+        dirty: book.is_dirty(),
+        running: book.is_running(),
+        active: active_id == Some(tab.id),
+    }
+}
+
+fn resolve_project(path: &Path, explicit: Option<&Path>, cx: &App) -> Option<PathBuf> {
+    if let Ok(root) = Preferences::current(cx).project_root(path, explicit) {
+        return Some(root);
+    }
+    if let Some(root) = explicit {
+        return project_for_notebook(path, Some(root)).ok();
+    }
+    path.parent().map(|parent| {
+        parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+    })
+}
+
+pub(crate) fn same_notebook_path(existing: Option<&Path>, candidate: &Path) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    if existing == candidate {
+        return true;
+    }
+    match (fs::canonicalize(existing), fs::canonicalize(candidate)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_ipynb_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
+}
+
+fn discover_notebooks(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    collect_notebooks(root, 0, &mut found);
+    found.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        let bn = b
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        an.cmp(&bn).then_with(|| a.cmp(b))
+    });
+    found.truncate(MAX_PROJECT_NOTEBOOKS);
+    found
+}
+
+fn collect_notebooks(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 2 || out.len() >= MAX_PROJECT_NOTEBOOKS {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.file_type() else {
+            continue;
+        };
+        if meta.is_file() {
+            if path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("tb") || ext.eq_ignore_ascii_case("ipynb")
+            }) {
+                out.push(path);
+                if out.len() >= MAX_PROJECT_NOTEBOOKS {
+                    return;
+                }
+            }
+        } else if meta.is_dir()
+            && depth < 2
+            && !matches!(
+                name_str.as_ref(),
+                "target" | "node_modules" | "__pycache__" | ".venv" | "venv" | "dist" | "build"
+            )
+        {
+            subdirs.push(path);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        collect_notebooks(&sub, depth + 1, out);
+        if out.len() >= MAX_PROJECT_NOTEBOOKS {
+            return;
+        }
+    }
+}

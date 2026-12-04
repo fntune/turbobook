@@ -1,0 +1,944 @@
+use std::collections::HashMap;
+
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window,
+    assets::IconName,
+    component::{
+        ActiveTheme as _, Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+        slider::{Slider, SliderEvent, SliderState},
+        text::TextView,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px, relative,
+};
+use serde_json::Value;
+use turbobook::protocol::Request;
+
+use crate::{appearance::Colors, notebook::Notebook};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WidgetSpec {
+    Input {
+        widget_id: String,
+        label: String,
+        value: String,
+    },
+    Select {
+        widget_id: String,
+        label: String,
+        value: Value,
+        options: Vec<Value>,
+    },
+    Slider {
+        widget_id: String,
+        label: String,
+        value: f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        is_int: bool,
+    },
+    Checkbox {
+        widget_id: String,
+        label: String,
+        value: bool,
+    },
+    Progress {
+        label: String,
+        current: f64,
+        total: f64,
+        percent: f64,
+    },
+    Markdown {
+        text: String,
+    },
+}
+
+impl WidgetSpec {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let obj = serde_json::from_str::<Value>(raw).ok()?;
+        let kind = obj.get("kind")?.as_str()?;
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        match kind {
+            "input" => {
+                let widget_id = obj.get("widget_id")?.as_str()?.to_owned();
+                if widget_id.is_empty() {
+                    return None;
+                }
+                let value = match obj.get("value") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Null) | None => String::new(),
+                    Some(other) => other.to_string(),
+                };
+                Some(Self::Input {
+                    widget_id,
+                    label,
+                    value,
+                })
+            }
+            "select" => {
+                let widget_id = obj.get("widget_id")?.as_str()?.to_owned();
+                if widget_id.is_empty() {
+                    return None;
+                }
+                let options = obj
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let value = obj
+                    .get("value")
+                    .cloned()
+                    .or_else(|| options.first().cloned())
+                    .unwrap_or(Value::Null);
+                Some(Self::Select {
+                    widget_id,
+                    label,
+                    value,
+                    options,
+                })
+            }
+            "slider" => {
+                let widget_id = obj.get("widget_id")?.as_str()?.to_owned();
+                if widget_id.is_empty() {
+                    return None;
+                }
+                let min_v = obj.get("min");
+                let max_v = obj.get("max");
+                let step_v = obj.get("step");
+                let val_v = obj.get("value");
+                let min = min_v.and_then(Value::as_f64).unwrap_or(0.0);
+                let max = max_v.and_then(Value::as_f64).unwrap_or(100.0);
+                let step = step_v
+                    .and_then(Value::as_f64)
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .unwrap_or(1.0);
+                let value = val_v.and_then(Value::as_f64).unwrap_or(min);
+                let is_int = [min_v, max_v, step_v, val_v]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| v.is_i64() || v.is_u64());
+                Some(Self::Slider {
+                    widget_id,
+                    label,
+                    value,
+                    min,
+                    max: if max >= min { max } else { min },
+                    step,
+                    is_int,
+                })
+            }
+            "checkbox" => {
+                let widget_id = obj.get("widget_id")?.as_str()?.to_owned();
+                if widget_id.is_empty() {
+                    return None;
+                }
+                let value = obj.get("value").and_then(Value::as_bool).unwrap_or(false);
+                Some(Self::Checkbox {
+                    widget_id,
+                    label,
+                    value,
+                })
+            }
+            "progress" => {
+                let current = obj.get("current").and_then(Value::as_f64).unwrap_or(0.0);
+                let total = obj.get("total").and_then(Value::as_f64).unwrap_or(0.0);
+                let percent = obj
+                    .get("percent")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| {
+                        if total > 0.0 {
+                            (current / total).clamp(0.0, 1.0) * 100.0
+                        } else {
+                            0.0
+                        }
+                    });
+                Some(Self::Progress {
+                    label,
+                    current,
+                    total,
+                    percent: percent.clamp(0.0, 100.0),
+                })
+            }
+            "markdown" => {
+                let text = obj
+                    .get("text")
+                    .or_else(|| obj.get("value"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Some(Self::Markdown { text })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn plain_summary(&self) -> String {
+        match self {
+            Self::Input { label, value, .. } => format!("{label}: {value}"),
+            Self::Select { label, value, .. } => {
+                format!("{label}: {}", display_json_option(value))
+            }
+            Self::Slider {
+                label,
+                value,
+                is_int,
+                ..
+            } => format!("{label}: {}", format_slider_number(*value, *is_int)),
+            Self::Checkbox { label, value, .. } => format!("{label}: {value}"),
+            Self::Progress {
+                label,
+                current,
+                total,
+                percent,
+            } => {
+                if label.is_empty() {
+                    format!("{current}/{total} ({percent:.0}%)")
+                } else {
+                    format!("{label}: {current}/{total} ({percent:.0}%)")
+                }
+            }
+            Self::Markdown { text } => text.clone(),
+        }
+    }
+}
+
+pub(crate) fn display_json_option(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+pub(crate) fn format_slider_number(value: f64, is_int: bool) -> String {
+    if is_int {
+        format!("{}", value.round() as i64)
+    } else if (value - value.round()).abs() < 1e-6 {
+        format!("{:.1}", value)
+    } else {
+        format!("{:.3}", value)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+}
+
+pub(crate) fn slider_json_value(value: f64, is_int: bool) -> Value {
+    if is_int {
+        Value::from(value.round() as i64)
+    } else {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::from(0))
+    }
+}
+
+pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) -> Request {
+    Request::WidgetUpdate {
+        widget_id: widget_id.into(),
+        value,
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct WidgetHost {
+    pub values: HashMap<String, Value>,
+    inputs: HashMap<String, gpui_kit::Entity<InputState>>,
+    sliders: HashMap<String, gpui_kit::Entity<SliderState>>,
+    subscriptions: HashMap<String, Subscription>,
+}
+
+impl WidgetHost {
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+        self.inputs.clear();
+        self.sliders.clear();
+        self.subscriptions.clear();
+    }
+}
+
+impl Notebook {
+    pub(crate) fn send_widget_update(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.widgets.values.insert(widget_id.clone(), value.clone());
+        if self.connected() {
+            let request = widget_update_request(widget_id, value);
+            self.command(request, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_widget_output(
+        &mut self,
+        spec: &WidgetSpec,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match spec {
+            WidgetSpec::Input {
+                widget_id,
+                label,
+                value,
+            } => {
+                let current_val = self
+                    .widgets
+                    .values
+                    .get(widget_id)
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| value.clone());
+                let input_entity = if let Some(existing) = self.widgets.inputs.get(widget_id) {
+                    existing.clone()
+                } else {
+                    let entity =
+                        cx.new(|cx| InputState::new(window, cx).default_value(current_val));
+                    let id_for_sub = widget_id.clone();
+                    let sub = cx.subscribe_in(
+                        &entity,
+                        window,
+                        move |this, state, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
+                                let next = state.read(cx).value().to_string();
+                                if this.widgets.values.get(&id_for_sub).and_then(Value::as_str)
+                                    != Some(next.as_str())
+                                {
+                                    this.send_widget_update(
+                                        id_for_sub.clone(),
+                                        Value::String(next),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                        },
+                    );
+                    self.widgets
+                        .inputs
+                        .insert(widget_id.clone(), entity.clone());
+                    self.widgets.subscriptions.insert(widget_id.clone(), sub);
+                    entity
+                };
+                div()
+                    .id((
+                        ElementId::from("widget-input"),
+                        SharedString::from(widget_id.clone()),
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
+                    .when(!label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.foreground)
+                                .flex_shrink_0()
+                                .child(label.clone()),
+                        )
+                    })
+                    .child(
+                        div().flex_1().min_w(px(120.)).max_w(px(320.)).child(
+                            Input::new(&input_entity)
+                                .small()
+                                .bg(colors.surface)
+                                .aria_label(label.clone()),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            WidgetSpec::Select {
+                widget_id,
+                label,
+                value,
+                options,
+            } => {
+                let current_val = self
+                    .widgets
+                    .values
+                    .get(widget_id)
+                    .cloned()
+                    .unwrap_or_else(|| value.clone());
+                let current_label = display_json_option(&current_val);
+                let weak = cx.weak_entity();
+                let opts = options.clone();
+                let id_for_menu = widget_id.clone();
+                div()
+                    .id((
+                        ElementId::from("widget-select"),
+                        SharedString::from(widget_id.clone()),
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
+                    .when(!label.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.foreground)
+                                .flex_shrink_0()
+                                .child(label.clone()),
+                        )
+                    })
+                    .child(
+                        Button::new((
+                            ElementId::from("widget-select-btn"),
+                            SharedString::from(widget_id.clone()),
+                        ))
+                        .small()
+                        .ghost()
+                        .h(px(24.))
+                        .px_2()
+                        .bg(colors.plate_fill(false))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .dropdown_caret(true)
+                        .label(current_label)
+                        .dropdown_menu_with_anchor(
+                            gpui_kit::Anchor::TopLeft,
+                            move |menu, _, _| {
+                                opts.iter().fold(menu, |menu, opt| {
+                                    let text = display_json_option(opt);
+                                    let checked = *opt == current_val;
+                                    let opt_val = opt.clone();
+                                    let id_click = id_for_menu.clone();
+                                    let wk = weak.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(if checked {
+                                            format!("✓ {text}")
+                                        } else {
+                                            text
+                                        })
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = wk.update(cx, |this, cx| {
+                                                    this.send_widget_update(
+                                                        id_click.clone(),
+                                                        opt_val.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    )
+                                })
+                            },
+                        ),
+                    )
+                    .into_any_element()
+            }
+            WidgetSpec::Slider {
+                widget_id,
+                label,
+                value,
+                min,
+                max,
+                step,
+                is_int,
+            } => {
+                let current = self
+                    .widgets
+                    .values
+                    .get(widget_id)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(*value)
+                    .clamp(*min, *max);
+                let slider_entity = if let Some(existing) = self.widgets.sliders.get(widget_id) {
+                    existing.clone()
+                } else {
+                    let min_f = *min as f32;
+                    let max_f = *max as f32;
+                    let step_f = *step as f32;
+                    let val_f = current as f32;
+                    let entity = cx.new(|_| {
+                        SliderState::new()
+                            .min(min_f)
+                            .max(max_f)
+                            .step(step_f)
+                            .default_value(val_f)
+                    });
+                    let id_for_sub = widget_id.clone();
+                    let slider_is_int = *is_int;
+                    let sub = cx.subscribe_in(
+                        &entity,
+                        window,
+                        move |this, _, event: &SliderEvent, window, cx| {
+                            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+                            let next = f64::from(val.end());
+                            let json_val = slider_json_value(next, slider_is_int);
+                            let unchanged = this
+                                .widgets
+                                .values
+                                .get(&id_for_sub)
+                                .and_then(Value::as_f64)
+                                .is_some_and(|prev| (prev - next).abs() < 1e-4);
+                            if !unchanged && this.widgets.values.get(&id_for_sub) != Some(&json_val)
+                            {
+                                this.send_widget_update(id_for_sub.clone(), json_val, window, cx);
+                            }
+                        },
+                    );
+                    self.widgets
+                        .sliders
+                        .insert(widget_id.clone(), entity.clone());
+                    self.widgets
+                        .subscriptions
+                        .insert(format!("slider:{widget_id}"), sub);
+                    entity
+                };
+                let dec_id = widget_id.clone();
+                let inc_id = widget_id.clone();
+                let dec_slider = slider_entity.clone();
+                let inc_slider = slider_entity.clone();
+                let step_val = *step;
+                let min_val = *min;
+                let max_val = *max;
+                let is_int_flag = *is_int;
+                div()
+                    .id((
+                        ElementId::from("widget-slider"),
+                        SharedString::from(widget_id.clone()),
+                    ))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child(label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .id((
+                                                ElementId::from("widget-slider-dec"),
+                                                SharedString::from(widget_id.clone()),
+                                            ))
+                                            .size(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .border_1()
+                                            .border_color(colors.stroke())
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .hover(|s| {
+                                                s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let next =
+                                                    (current - step_val).clamp(min_val, max_val);
+                                                this.send_widget_update(
+                                                    dec_id.clone(),
+                                                    slider_json_value(next, is_int_flag),
+                                                    window,
+                                                    cx,
+                                                );
+                                                dec_slider.update(cx, |s, cx| {
+                                                    s.set_value(next as f32, window, cx)
+                                                });
+                                            }))
+                                            .child("−"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(colors.foreground)
+                                            .child(format_slider_number(current, *is_int)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id((
+                                                ElementId::from("widget-slider-inc"),
+                                                SharedString::from(widget_id.clone()),
+                                            ))
+                                            .size(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .border_1()
+                                            .border_color(colors.stroke())
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(colors.muted)
+                                            .hover(|s| {
+                                                s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let next =
+                                                    (current + step_val).clamp(min_val, max_val);
+                                                this.send_widget_update(
+                                                    inc_id.clone(),
+                                                    slider_json_value(next, is_int_flag),
+                                                    window,
+                                                    cx,
+                                                );
+                                                inc_slider.update(cx, |s, cx| {
+                                                    s.set_value(next as f32, window, cx)
+                                                });
+                                            }))
+                                            .child("+"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.))
+                            .child(Slider::new(&slider_entity).accessibility_label(label.clone())),
+                    )
+                    .into_any_element()
+            }
+            WidgetSpec::Checkbox {
+                widget_id,
+                label,
+                value,
+            } => {
+                let checked = self
+                    .widgets
+                    .values
+                    .get(widget_id)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(*value);
+                let toggle_id = widget_id.clone();
+                div()
+                    .id((
+                        ElementId::from("widget-checkbox"),
+                        SharedString::from(widget_id.clone()),
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(colors.ink(0.04)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send_widget_update(
+                            toggle_id.clone(),
+                            Value::Bool(!checked),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if checked {
+                                colors.accent
+                            } else {
+                                colors.ink(0.30)
+                            })
+                            .bg(if checked {
+                                colors.accent
+                            } else {
+                                colors.surface
+                            })
+                            .when(checked, |box_el| {
+                                box_el
+                                    .text_color(gpui_kit::rgb(0xffffff))
+                                    .child(Icon::new(IconName::Check).size(px(10.)))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.foreground)
+                            .child(label.clone()),
+                    )
+                    .into_any_element()
+            }
+            WidgetSpec::Progress {
+                label,
+                current,
+                total,
+                percent,
+            } => {
+                let ratio = (*percent as f32 / 100.0).clamp(0.0, 1.0);
+                let readout = format!(
+                    "{}/{} ({:.0}%)",
+                    format_slider_number(*current, (*current - current.round()).abs() < 1e-6),
+                    format_slider_number(*total, (*total - total.round()).abs() < 1e-6),
+                    percent
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px_3()
+                    .py_2()
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.card_fill(false))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child(if label.is_empty() {
+                                        "Progress".to_owned()
+                                    } else {
+                                        label.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_xs()
+                                    .text_color(colors.muted)
+                                    .child(readout),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .bg(colors.ink(0.08))
+                            .child(div().h_full().w(relative(ratio)).bg(colors.accent)),
+                    )
+                    .into_any_element()
+            }
+            WidgetSpec::Markdown { text } => div()
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(colors.hairline())
+                .child(TextView::markdown("widget-markdown", text.clone()))
+                .into_any_element(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_all_tb_widget_kinds_and_builds_update_payloads() {
+        let input = WidgetSpec::parse(
+            r#"{"widget_id":"w_1","kind":"input","label":"Name","value":"Alice"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            input,
+            WidgetSpec::Input {
+                widget_id: "w_1".into(),
+                label: "Name".into(),
+                value: "Alice".into(),
+            }
+        );
+        assert_eq!(
+            widget_update_request("w_1", json!("Bob")),
+            Request::WidgetUpdate {
+                widget_id: "w_1".into(),
+                value: json!("Bob"),
+            }
+        );
+
+        let select = WidgetSpec::parse(
+            r#"{"widget_id":"w_2","kind":"select","label":"Mode","value":"fast","options":["fast","accurate"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            select,
+            WidgetSpec::Select {
+                widget_id: "w_2".into(),
+                label: "Mode".into(),
+                value: json!("fast"),
+                options: vec![json!("fast"), json!("accurate")],
+            }
+        );
+
+        let slider_int = WidgetSpec::parse(
+            r#"{"widget_id":"w_3","kind":"slider","label":"Epochs","value":10,"min":1,"max":100,"step":5}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            slider_int,
+            WidgetSpec::Slider {
+                widget_id: "w_3".into(),
+                label: "Epochs".into(),
+                value: 10.0,
+                min: 1.0,
+                max: 100.0,
+                step: 5.0,
+                is_int: true,
+            }
+        );
+        assert_eq!(slider_json_value(25.0, true), json!(25));
+        assert_eq!(slider_json_value(0.25, false), json!(0.25));
+
+        let checkbox = WidgetSpec::parse(
+            r#"{"widget_id":"w_4","kind":"checkbox","label":"Verbose","value":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            checkbox,
+            WidgetSpec::Checkbox {
+                widget_id: "w_4".into(),
+                label: "Verbose".into(),
+                value: true,
+            }
+        );
+
+        let progress = WidgetSpec::parse(
+            r#"{"kind":"progress","current":4,"total":10,"percent":40.0,"label":"Training"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            progress,
+            WidgetSpec::Progress {
+                label: "Training".into(),
+                current: 4.0,
+                total: 10.0,
+                percent: 40.0,
+            }
+        );
+        assert_eq!(progress.plain_summary(), "Training: 4/10 (40%)");
+
+        let md = WidgetSpec::parse(r#"{"kind":"markdown","text":"**Done**"}"#).unwrap();
+        assert_eq!(
+            md,
+            WidgetSpec::Markdown {
+                text: "**Done**".into()
+            }
+        );
+
+        assert!(WidgetSpec::parse(r#"{"kind":"unknown"}"#).is_none());
+        assert!(WidgetSpec::parse(r#"{"kind":"input","widget_id":""}"#).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn widgets_render_and_dispatch_local_updates(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{base::Root, size};
+
+        cx.update(gpui_kit::init);
+        let specs = vec![
+            WidgetSpec::Input {
+                widget_id: "w_in".into(),
+                label: "Query".into(),
+                value: "hello".into(),
+            },
+            WidgetSpec::Select {
+                widget_id: "w_sel".into(),
+                label: "Model".into(),
+                value: json!("fast"),
+                options: vec![json!("fast"), json!("accurate")],
+            },
+            WidgetSpec::Slider {
+                widget_id: "w_sl".into(),
+                label: "Temp".into(),
+                value: 5.0,
+                min: 0.0,
+                max: 10.0,
+                step: 1.0,
+                is_int: true,
+            },
+            WidgetSpec::Checkbox {
+                widget_id: "w_cb".into(),
+                label: "Enable".into(),
+                value: false,
+            },
+            WidgetSpec::Progress {
+                label: "Eval".into(),
+                current: 3.0,
+                total: 10.0,
+                percent: 30.0,
+            },
+            WidgetSpec::Markdown {
+                text: "**Ready**".into(),
+            },
+        ];
+
+        let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, "_tb.checkbox('Enable')");
+                snap.cells[0].result_revision = Some(1);
+                book.receive(snap, window, cx);
+                book.send_widget_update("w_cb".into(), json!(true), window, cx);
+                book.send_widget_update("w_sl".into(), json!(7), window, cx);
+                book
+            });
+            Root::new(book, window, cx)
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            book.update(cx, |book, cx| {
+                assert_eq!(book.widgets.values.get("w_cb"), Some(&json!(true)));
+                assert_eq!(book.widgets.values.get("w_sl"), Some(&json!(7)));
+                let colors = Colors::from(cx);
+                for spec in &specs {
+                    let _ = book.render_widget_output(spec, colors, window, cx);
+                }
+            });
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+}

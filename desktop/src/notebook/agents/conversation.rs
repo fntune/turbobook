@@ -1,14 +1,138 @@
 use super::*;
 use crate::{agent_runtime::TurnRecord, agent_ui::LiveTurn};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::{
-    FollowMode, Hsla, ListSizingBehavior, Pixels, Role, ScrollHandle, StyleRefinement,
-    base::Scrollbar, list, point,
+    FollowMode, ListSizingBehavior, Pixels, Role, ScrollHandle, StyleRefinement,
+    TestSupportExt as _, base::Scrollbar, list, point,
 };
 
 // A build-only reference for measuring eager and virtualized rows in the same panel.
 const EAGER_REFERENCE: bool = option_env!("TURBOBOOK_BENCH_EAGER").is_some();
 const MARKDOWN_CACHE_ROWS: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct CodeBlock {
+    pub(super) language: Option<String>,
+    pub(super) code: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ReplySegment {
+    Markdown(String),
+    Code { block: CodeBlock, fenced: String },
+}
+
+pub(super) fn cell_kind_for_language(language: Option<&str>) -> CellKind {
+    match language
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(
+            "sql" | "sqlite" | "sqlite3" | "postgres" | "postgresql" | "duckdb" | "mysql"
+            | "snowflake" | "bigquery" | "clickhouse" | "tsql" | "plpgsql",
+        ) => CellKind::Sql,
+        _ => CellKind::Code,
+    }
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize, Option<String>)> {
+    let stripped = line.strip_suffix('\r').unwrap_or(line);
+    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return None;
+    }
+    let rest = &stripped[leading..];
+    let fence_char = rest.chars().next()?;
+    if fence_char != '`' && fence_char != '~' {
+        return None;
+    }
+    let fence_len = rest.bytes().take_while(|&b| b == fence_char as u8).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = rest[fence_len..].trim();
+    if fence_char == '`' && info.contains('`') {
+        return None;
+    }
+    let language = info
+        .split_whitespace()
+        .next()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned);
+    Some((fence_char, fence_len, language))
+}
+
+fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let stripped = line.strip_suffix('\r').unwrap_or(line);
+    let leading = stripped.bytes().take_while(|&b| b == b' ').count();
+    if leading > 3 {
+        return false;
+    }
+    let rest = &stripped[leading..];
+    let count = rest.bytes().take_while(|&b| b == fence_char as u8).count();
+    count >= fence_len && rest[count..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+pub(super) fn split_reply_segments(markdown: &str) -> Vec<ReplySegment> {
+    let mut segments = Vec::new();
+    let mut prose = Vec::new();
+    let mut lines = markdown.lines().peekable();
+
+    let flush_prose = |prose: &mut Vec<&str>, segments: &mut Vec<ReplySegment>| {
+        let text = prose.join("\n");
+        prose.clear();
+        if !text.trim().is_empty() {
+            segments.push(ReplySegment::Markdown(text));
+        }
+    };
+
+    while let Some(line) = lines.next() {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if let Some((fence_char, fence_len, language)) = parse_fence_open(clean) {
+            flush_prose(&mut prose, &mut segments);
+            let mut code_lines = Vec::new();
+            let mut raw_lines = vec![clean.to_owned()];
+            let mut closed = false;
+            for inner in lines.by_ref() {
+                let inner_clean = inner.strip_suffix('\r').unwrap_or(inner);
+                if is_fence_close(inner_clean, fence_char, fence_len) {
+                    raw_lines.push(inner_clean.to_owned());
+                    closed = true;
+                    break;
+                }
+                code_lines.push(inner_clean);
+                raw_lines.push(inner_clean.to_owned());
+            }
+            if !closed {
+                raw_lines.push(std::iter::repeat_n(fence_char, fence_len).collect());
+            }
+            segments.push(ReplySegment::Code {
+                block: CodeBlock {
+                    language,
+                    code: code_lines.join("\n"),
+                },
+                fenced: raw_lines.join("\n"),
+            });
+        } else {
+            prose.push(clean);
+        }
+    }
+    flush_prose(&mut prose, &mut segments);
+    segments
+}
+
+#[cfg(test)]
+pub(super) fn extract_code_blocks(markdown: &str) -> Vec<CodeBlock> {
+    split_reply_segments(markdown)
+        .into_iter()
+        .filter_map(|segment| match segment {
+            ReplySegment::Code { block, .. } => Some(block),
+            ReplySegment::Markdown(_) => None,
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Turn<'a> {
@@ -82,13 +206,60 @@ struct TurnStamp {
     live_revision: Option<u64>,
 }
 
+enum CachedSegment {
+    Markdown {
+        view: Entity<TextViewState>,
+        source_len: usize,
+    },
+    Code {
+        block: CodeBlock,
+        view: Entity<TextViewState>,
+        source_len: usize,
+    },
+}
+
+impl CachedSegment {
+    fn view(&self) -> &Entity<TextViewState> {
+        match self {
+            Self::Markdown { view, .. } | Self::Code { view, .. } => view,
+        }
+    }
+
+    fn is_ready(&self, cx: &App) -> bool {
+        let expected = match self {
+            Self::Markdown { source_len, .. } | Self::Code { source_len, .. } => *source_len,
+        };
+        self.view().read(cx).rendered_text().source().len() == expected
+    }
+}
+
 struct Markdown {
     text: Entity<TextViewState>,
+    segments: Vec<CachedSegment>,
     source: SharedString,
     revision: Option<u64>,
+    generation: u64,
     row: usize,
     last_used: u64,
-    _ready: Subscription,
+    _ready: Vec<Subscription>,
+}
+
+impl Markdown {
+    fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        self.text.read(cx).focus_handle().is_focused(window)
+            || self
+                .segments
+                .iter()
+                .any(|segment| segment.view().read(cx).focus_handle().is_focused(window))
+    }
+
+    fn is_ready(&self, cx: &App) -> bool {
+        if self.segments.is_empty() {
+            self.text.read(cx).rendered_text().source().len() == self.source.len()
+        } else {
+            self.segments.iter().all(|segment| segment.is_ready(cx))
+        }
+    }
 }
 
 pub(super) struct Conversation {
@@ -97,6 +268,7 @@ pub(super) struct Conversation {
     last: Option<TurnStamp>,
     markdown: HashMap<String, Markdown>,
     markdown_use: u64,
+    markdown_gen: u64,
     eager: ScrollHandle,
     expanded_activity: HashSet<String>,
 }
@@ -132,6 +304,7 @@ impl Conversation {
             last: None,
             markdown: HashMap::new(),
             markdown_use: 0,
+            markdown_gen: 0,
             eager: ScrollHandle::new(),
             expanded_activity: HashSet::new(),
         }
@@ -207,37 +380,89 @@ impl Conversation {
                 && let Some((id, _)) = self
                     .markdown
                     .iter()
-                    .filter(|(_, cached)| !cached.text.read(cx).focus_handle().is_focused(window))
+                    .filter(|(_, cached)| !cached.is_focused(window, cx))
                     .min_by_key(|(_, cached)| cached.last_used)
             {
                 let id = id.clone();
                 self.markdown.remove(&id);
             }
-            let text = cx.new(|cx| {
-                // GPUI Kit parses an append off the UI thread, including an append to an empty document.
-                let mut text = TextViewState::markdown("", cx);
-                text.push_str(&source, cx);
-                text
-            });
-            let source_len = source.len();
-            let id = turn.to_owned();
-            let mut finished = false;
-            let ready = cx.observe(&text, move |notebook, text, cx| {
-                if finished || text.read(cx).rendered_text().source().len() != source_len {
-                    return;
+            self.markdown_gen += 1;
+            let generation = self.markdown_gen;
+            let parsed_segments = split_reply_segments(source.as_ref());
+            let has_code_blocks = parsed_segments
+                .iter()
+                .any(|segment| matches!(segment, ReplySegment::Code { .. }));
+
+            let make_view = |content: &str, cx: &mut Context<Notebook>| {
+                let text = content.to_owned();
+                cx.new(|cx| {
+                    // GPUI Kit parses an append off the UI thread, including an append to an empty document.
+                    let mut view = TextViewState::markdown("", cx);
+                    view.push_str(&text, cx);
+                    view
+                })
+            };
+
+            let observe_view = |view: &Entity<TextViewState>,
+                                expected_len: usize,
+                                turn_id: &str,
+                                cx: &mut Context<Notebook>| {
+                let id = turn_id.to_owned();
+                let mut finished = false;
+                cx.observe(view, move |notebook, text, cx| {
+                    if finished || text.read(cx).rendered_text().source().len() != expected_len {
+                        return;
+                    }
+                    finished = true;
+                    notebook.finish_conversation_markdown(&id, generation, cx);
+                })
+            };
+
+            let (text, segments, subscriptions) = if has_code_blocks {
+                let mut cached_segments = Vec::with_capacity(parsed_segments.len());
+                let mut subscriptions = Vec::with_capacity(parsed_segments.len());
+                for segment in parsed_segments {
+                    match segment {
+                        ReplySegment::Markdown(md) => {
+                            let expected_len = md.len();
+                            let view = make_view(&md, cx);
+                            subscriptions.push(observe_view(&view, expected_len, turn, cx));
+                            cached_segments.push(CachedSegment::Markdown {
+                                view,
+                                source_len: expected_len,
+                            });
+                        }
+                        ReplySegment::Code { block, fenced } => {
+                            let expected_len = fenced.len();
+                            let view = make_view(&fenced, cx);
+                            subscriptions.push(observe_view(&view, expected_len, turn, cx));
+                            cached_segments.push(CachedSegment::Code {
+                                block,
+                                view,
+                                source_len: expected_len,
+                            });
+                        }
+                    }
                 }
-                finished = true;
-                notebook.finish_conversation_markdown(&id, &text, cx);
-            });
+                let primary = cached_segments[0].view().clone();
+                (primary, cached_segments, subscriptions)
+            } else {
+                let view = make_view(source.as_ref(), cx);
+                let sub = observe_view(&view, source.len(), turn, cx);
+                (view, Vec::new(), vec![sub])
+            };
+
             self.markdown.insert(
                 turn.into(),
                 Markdown {
                     text,
+                    segments,
                     source: source.clone(),
                     revision,
+                    generation,
                     row,
                     last_used: self.markdown_use,
-                    _ready: ready,
+                    _ready: subscriptions,
                 },
             );
         }
@@ -250,8 +475,8 @@ impl Conversation {
         turn: &str,
         revision: Option<u64>,
         source: &str,
-        code_tint: Hsla,
-        cx: &App,
+        colors: Colors,
+        cx: &Context<Notebook>,
     ) -> Option<AnyElement> {
         self.markdown_use += 1;
         let cached = self.markdown.get_mut(turn)?;
@@ -263,15 +488,53 @@ impl Conversation {
         }
         cached.last_used = self.markdown_use;
         cached.row = row;
-        if cached.text.read(cx).rendered_text().source().len() != source.len() {
+        if !cached.is_ready(cx) {
             return Some(div().child(cached.source.clone()).into_any_element());
         }
-        let mut reply = TextView::new(&cached.text).selectable(true);
-        if code_tint.a < 1. {
-            let code_block = StyleRefinement::default().bg(code_tint);
-            reply = reply.style(TextViewStyle::default().code_block(code_block));
+        let code_tint = colors.panel;
+        let render_view = |view: &Entity<TextViewState>| {
+            let mut reply = TextView::new(view).selectable(true);
+            if code_tint.a < 1. {
+                let code_block = StyleRefinement::default().bg(code_tint);
+                reply = reply.style(TextViewStyle::default().code_block(code_block));
+            }
+            reply.into_any_element()
+        };
+        if cached.segments.is_empty() {
+            return Some(render_view(&cached.text));
         }
-        Some(reply.into_any_element())
+
+        let mono = cx.theme().mono_font_family.clone();
+        let mut container = div().flex().flex_col().gap(px(4.)).min_w_0();
+        let mut code_index = 0usize;
+        for segment in &cached.segments {
+            match segment {
+                CachedSegment::Markdown { view, .. } => {
+                    container = container.child(render_view(view));
+                }
+                CachedSegment::Code { block, view, .. } => {
+                    let strip = render_code_block_action_strip(
+                        turn,
+                        code_index,
+                        block,
+                        colors,
+                        mono.clone(),
+                        cx,
+                    );
+                    code_index += 1;
+                    container = container.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0()
+                            .min_w_0()
+                            .child(strip)
+                            .child(render_view(view)),
+                    );
+                }
+            }
+        }
+        Some(container.into_any_element())
     }
 
     fn key(&self, key: &str) -> bool {
@@ -307,6 +570,106 @@ impl Conversation {
         }
         true
     }
+}
+
+fn code_block_action_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    colors: Colors,
+    on_click: impl Fn(&mut Notebook, &mut Window, &mut Context<Notebook>) + 'static,
+    cx: &Context<Notebook>,
+) -> AnyElement {
+    div()
+        .id(id.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .cursor_pointer()
+        .px(px(5.))
+        .py(px(1.))
+        .text_size(px(11.))
+        .text_color(colors.muted)
+        .hover(move |style| style.bg(colors.ink(0.08)).text_color(colors.foreground))
+        .on_click(cx.listener(move |n, _, w, cx| on_click(n, w, cx)))
+        .child(label)
+        .test_support()
+        .into_any_element()
+}
+
+fn render_code_block_action_strip(
+    turn: &str,
+    index: usize,
+    block: &CodeBlock,
+    colors: Colors,
+    mono: SharedString,
+    cx: &Context<Notebook>,
+) -> Div {
+    let badge = block
+        .language
+        .as_deref()
+        .filter(|lang| !lang.is_empty())
+        .unwrap_or("code")
+        .to_owned();
+    let copy_code = block.code.clone();
+    let replace_code = block.code.clone();
+    let insert_code = block.code.clone();
+    let insert_lang = block.language.clone();
+    let key = SharedString::from(format!("{turn}:{index}"));
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(2.))
+        .bg(colors.ink(0.04))
+        .border_t_1()
+        .border_color(colors.hairline())
+        .child(
+            div()
+                .font_family(mono)
+                .text_size(px(10.))
+                .text_color(colors.muted)
+                .child(badge),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(code_block_action_button(
+                    (ElementId::from("reply-code-copy"), key.clone()),
+                    "Copy",
+                    colors,
+                    move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                    },
+                    cx,
+                ))
+                .child(code_block_action_button(
+                    (ElementId::from("reply-code-replace"), key.clone()),
+                    "Replace Cell",
+                    colors,
+                    move |n, w, cx| {
+                        n.replace_active_cell_with_code(replace_code.clone(), w, cx);
+                    },
+                    cx,
+                ))
+                .child(code_block_action_button(
+                    (ElementId::from("reply-code-insert"), key),
+                    "Insert Below",
+                    colors,
+                    move |n, w, cx| {
+                        n.insert_code_below_active_cell(
+                            insert_code.clone(),
+                            insert_lang.clone(),
+                            w,
+                            cx,
+                        );
+                    },
+                    cx,
+                )),
+        )
 }
 
 impl Notebook {
@@ -405,7 +768,7 @@ impl Notebook {
     fn finish_conversation_markdown(
         &mut self,
         turn: &str,
-        text: &Entity<TextViewState>,
+        generation: u64,
         cx: &mut Context<Self>,
     ) {
         let Some(target) = self.agents.selected.as_ref() else {
@@ -415,7 +778,8 @@ impl Notebook {
             return;
         };
         if let Some(cached) = conversation.markdown.get(turn)
-            && &cached.text == text
+            && cached.generation == generation
+            && cached.is_ready(cx)
         {
             let Some(project) = &self.agents.project else {
                 return;
@@ -934,5 +1298,123 @@ mod tests {
         let rows = Turns::new(std::slice::from_ref(&turn), Some(&live));
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows.get(0), Some(Turn::Saved(_))));
+    }
+
+    #[test]
+    fn extract_code_blocks_handles_python_sql_tilde_nested_and_unclosed_fences() {
+        let reply = concat!(
+            "Here is a fix using ```inline``` ticks:\n\n",
+            "```python\n",
+            "x = 1\n",
+            "print(x)\n",
+            "```\n\n",
+            "And a SQL check:\n",
+            "~~~postgres\n",
+            "SELECT id FROM users;\n",
+            "~~~\n\n",
+            "````markdown\n",
+            "```python\n",
+            "nested = True\n",
+            "```\n",
+            "````\n\n",
+            "```sql\n",
+            "SELECT 42"
+        );
+        let blocks = extract_code_blocks(reply);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[0].language.as_deref(), Some("python"));
+        assert_eq!(blocks[0].code, "x = 1\nprint(x)");
+        assert_eq!(blocks[1].language.as_deref(), Some("postgres"));
+        assert_eq!(blocks[1].code, "SELECT id FROM users;");
+        assert_eq!(blocks[2].language.as_deref(), Some("markdown"));
+        assert_eq!(blocks[2].code, "```python\nnested = True\n```");
+        assert_eq!(blocks[3].language.as_deref(), Some("sql"));
+        assert_eq!(blocks[3].code, "SELECT 42");
+
+        assert_eq!(cell_kind_for_language(Some("python")), CellKind::Code);
+        assert_eq!(cell_kind_for_language(None), CellKind::Code);
+        assert_eq!(cell_kind_for_language(Some("sql")), CellKind::Sql);
+        assert_eq!(cell_kind_for_language(Some("PostgreSQL")), CellKind::Sql);
+        assert_eq!(cell_kind_for_language(Some("duckdb")), CellKind::Sql);
+    }
+
+    #[gpui_kit::test]
+    fn saved_reply_code_blocks_render_action_strip_with_copy_replace_and_insert(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{MouseButton, VisualTestContext, base::test_support::snapshots};
+
+        cx.update(gpui_kit::init);
+        let mut turn = saved_turn(0);
+        turn.response =
+            "Try this:\n```python\nanswer = 42\n```\nAnd query:\n```sql\nSELECT 1\n```".into();
+        let (window, _target) = window_with_turns(px(950.), vec![turn], cx);
+        window
+            .update(cx, |notebook, window, cx| {
+                notebook.receive(crate::notebook::tests::state(1, "x = 0"), window, cx);
+                notebook.enter_now("cell", false, false, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (copy_centers, replace_centers) = window
+            .update(cx, |_, window, _| {
+                let snaps = snapshots(window);
+                let mut copy: Vec<_> = snaps
+                    .iter()
+                    .filter(|e| e.label() == Some("Copy"))
+                    .map(|e| e.bounds())
+                    .collect();
+                let mut replace: Vec<_> = snaps
+                    .iter()
+                    .filter(|e| e.label() == Some("Replace Cell"))
+                    .map(|e| e.bounds())
+                    .collect();
+                let insert_count = snaps
+                    .iter()
+                    .filter(|e| e.label() == Some("Insert Below"))
+                    .count();
+                assert_eq!(copy.len(), 2);
+                assert_eq!(replace.len(), 2);
+                assert_eq!(insert_count, 2);
+                copy.sort_by(|a, b| f32::from(a.origin.y).total_cmp(&f32::from(b.origin.y)));
+                replace.sort_by(|a, b| f32::from(a.origin.y).total_cmp(&f32::from(b.origin.y)));
+                (
+                    [copy[0].center(), copy[1].center()],
+                    [replace[0].center(), replace[1].center()],
+                )
+            })
+            .unwrap();
+
+        for (index, expected) in [(0, "answer = 42"), (1, "SELECT 1")] {
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(copy_centers[index], MouseButton::Left, Default::default());
+            visual.simulate_mouse_up(copy_centers[index], MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+                Some(expected.into())
+            );
+
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            visual.simulate_mouse_down(
+                replace_centers[index],
+                MouseButton::Left,
+                Default::default(),
+            );
+            visual.simulate_mouse_up(
+                replace_centers[index],
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.run_until_parked();
+            window
+                .update(cx, |notebook, _, cx| {
+                    assert_eq!(
+                        notebook.fields["cell"].input.read(cx).value().as_ref(),
+                        expected
+                    );
+                })
+                .unwrap();
+        }
     }
 }

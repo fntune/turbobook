@@ -81,7 +81,7 @@ def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
     cli.call("session", "start", second, "--python", sys.executable, attach=False)
     scope = cli.root / "scope.json"
     with hold_turn(scope), mcp(cli, scope) as client:
-        assert len(client.request("tools/list")["tools"]) == 8
+        assert len(client.request("tools/list")["tools"]) == 26
         client.tool("read_notebook", notebook=first, rejects="no active notebook tool scope")
         activate(scope, notebook=first)
         args = {"notebook": first, "source": "n = 8", "request_id": "add"}
@@ -244,3 +244,134 @@ def test_managed_scope_requires_a_live_turn_lease(cli: App) -> None:
             assert client.tool("read_notebook", notebook=str(cli.notebook))["cells"] == []
         assert scope.is_file()
         client.tool("read_notebook", notebook=str(cli.notebook), rejects="turn is no longer active")
+
+
+def test_mcp_notebook_operations_markdown_and_inline_scope_rules(cli: App) -> None:
+    notebook = str(cli.notebook)
+    session = cli.start()["id"]
+    scope = cli.root / "scope.json"
+    activate(scope, notebook=notebook)
+    with hold_turn(scope), mcp(cli, scope) as client:
+        c1 = client.tool("add_cell", notebook=notebook, source="v = 10\nv", request_id="c1")["cell"]
+        md = client.tool("add_cell", notebook=notebook, source="# Doc", request_id="md", type="markdown")["cell"]
+        c2 = client.tool("add_cell", notebook=notebook, source="v + 5", request_id="c2")["cell"]
+        cells = client.tool("read_notebook", notebook=notebook)["cells"]
+        assert [c["type"] for c in cells] == ["code", "markdown", "code"]
+
+        # run_all skips markdown and queues code cells.
+        all_runs = client.tool("run_all", notebook=notebook, request_id="r-all")["runs"]
+        assert [r["cell"] for r in all_runs] == [c1, c2]
+        for item in all_runs:
+            cli.call("run", "wait", item["run"])
+        assert client.tool("get_run", notebook=notebook, run=all_runs[1]["run"])["outputs"][0]["output"]["text"] == "15"
+
+        # run_above / run_below
+        above = client.tool("run_above", notebook=notebook, cell=c2, request_id="r-above")["runs"]
+        assert [r["cell"] for r in above] == [c1]
+        cli.call("run", "wait", above[0]["run"])
+        below = client.tool("run_below", notebook=notebook, cell=c2, request_id="r-below")["runs"]
+        assert [r["cell"] for r in below] == [c2]
+        cli.call("run", "wait", below[0]["run"])
+
+        # move_cell (direction and index)
+        client.tool("move_cell", notebook=notebook, cell=c2, revision=1, direction="up")
+        assert [c["id"] for c in client.tool("read_notebook", notebook=notebook)["cells"]] == [c1, c2, md]
+        client.tool("move_cell", notebook=notebook, cell=c2, revision=1, index=2)
+        assert [c["id"] for c in client.tool("read_notebook", notebook=notebook)["cells"]] == [c1, md, c2]
+
+        # duplicate_cell
+        dup = client.tool("duplicate_cell", notebook=notebook, cell=md, revision=1)
+        assert dup["cell"] != md
+        assert dup["type"] == "markdown"
+
+        # set_cell_type
+        changed = client.tool("set_cell_type", notebook=notebook, cell=dup["cell"], revision=1, type="code")
+        assert changed["type"] == "code"
+        assert changed["revision"] == 2
+
+        # clear_outputs (single cell and all)
+        client.tool("clear_outputs", notebook=notebook, cell=c1)
+        assert client.tool("read_notebook", notebook=notebook, cell=c1)["cells"][0]["outputs"]["count"] == 0
+        assert client.tool("read_notebook", notebook=notebook, cell=c2)["cells"][0]["outputs"]["count"] == 1
+        client.tool("clear_outputs", notebook=notebook)
+        assert client.tool("read_notebook", notebook=notebook, cell=c2)["cells"][0]["outputs"]["count"] == 0
+
+        # restart_kernel resets globals (and resolves relative python path against project root, even for subdir notebooks)
+        rel_py = cli.root / "project-python"
+        rel_py.symlink_to(sys.executable)
+        subdir = cli.root / "nested"
+        subdir.mkdir()
+        sub_nb = str(subdir / "sub.tb")
+        cli.call("session", "start", sub_nb, "--python", sys.executable, attach=False)
+        client.tool("restart_kernel", notebook=sub_nb, python="project-python")
+        cli.call("--notebook", sub_nb, "session", "stop", "--force", attach=False)
+
+        client.tool("restart_kernel", notebook=notebook, python="project-python")
+        probe = client.tool("run_scratch", notebook=notebook, source="v", request_id="after-restart")
+        cli.call("run", "wait", probe["run"], code=1)
+        assert client.tool("get_run", notebook=notebook, run=probe["run"])["detail"]["outcome"] == "failed"
+
+        # Inline scope: allows clear_outputs ONLY on scoped cell, rejects all other notebook-wide tools.
+        activate(scope, notebook=notebook, session=session, cell=c1, revision=1)
+        client.tool("clear_outputs", notebook=notebook, cell=c1)
+        client.tool("clear_outputs", notebook=notebook, rejects="inline scope")
+        client.tool("clear_outputs", notebook=notebook, cell=c2, rejects="inline scope")
+        client.tool("restart_kernel", notebook=notebook, rejects="inline scope")
+        client.tool("run_all", notebook=notebook, request_id="bad-all", rejects="inline scope")
+        client.tool("run_above", notebook=notebook, cell=c1, request_id="bad-above", rejects="inline scope")
+        client.tool("run_below", notebook=notebook, cell=c1, request_id="bad-below", rejects="inline scope")
+        client.tool("move_cell", notebook=notebook, cell=c1, revision=1, direction="down", rejects="inline scope")
+        client.tool("duplicate_cell", notebook=notebook, cell=c1, revision=1, rejects="inline scope")
+        client.tool("set_cell_type", notebook=notebook, cell=c1, revision=1, type="markdown", rejects="inline scope")
+
+
+def test_mcp_connections_and_schema_tools(cli: App) -> None:
+    import sqlite3
+
+    db_path = cli.root / "mcp_demo.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE customers (id INTEGER PRIMARY KEY, email TEXT)")
+        conn.commit()
+    conns_path = cli.root / "connections.toml"
+    conns_path.write_text(
+        f"""
+[mcp_db]
+type = "sqlite"
+path = "{db_path}"
+
+[pg_redacted]
+type = "postgres"
+path = "postgres://bob:mcp-secret-999@pg.internal/app"
+password_env = "MCP_SECRET_ENV"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+    cli.env["TURBOBOOK_CONNECTIONS_FILE"] = str(conns_path)
+
+    notebook = str(cli.notebook)
+    session = cli.start()["id"]
+    c1 = cli.call("cell", "add", "--stdin", source="1 + 1")["id"]
+    scope = cli.root / "scope.json"
+    activate(scope, notebook=notebook)
+    with hold_turn(scope), mcp(cli, scope) as client:
+        conns_resp = client.tool("connections", notebook=notebook)
+        raw = json.dumps(conns_resp)
+        assert "mcp-secret-999" not in raw
+        assert "MCP_SECRET_ENV" not in raw
+        names = {c["name"] for c in conns_resp["connections"]}
+        assert {"local", "mcp_db", "pg_redacted"}.issubset(names)
+
+        schema_resp = client.tool("schema", notebook=notebook, connection="mcp_db")
+        assert schema_resp["connection"] == "mcp_db"
+        assert [t["name"] for t in schema_resp["tables"]] == ["customers"]
+        assert [c["name"] for c in schema_resp["tables"][0]["columns"]] == ["id", "email"]
+
+        # Read-only connections and schema tools are also permitted under inline scope.
+        activate(scope, notebook=notebook, session=session, cell=c1, revision=1)
+        assert client.tool("connections", notebook=notebook)["connections"]
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE invoices (inv_id INTEGER PRIMARY KEY)")
+            conn.commit()
+        refreshed = client.tool("schema", notebook=notebook, connection="mcp_db", refresh=True)
+        assert [t["name"] for t in refreshed["tables"]] == ["customers", "invoices"]

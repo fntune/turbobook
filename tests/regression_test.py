@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from session_test import App, cli, result_text
@@ -31,14 +32,36 @@ def request(connection: socket.socket, command: str, **fields: Any) -> dict[str,
         return json.loads(response.readline())
 
 
-def kill_session(app: App, session: str) -> None:
-    """Stop the session without letting it run normal cleanup."""
-    processes = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True)
-    owners = [
+def find_session_pids(session: str) -> list[int]:
+    """Return PIDs for the daemon process serving `session` without ps width truncation."""
+    suffix = f" __serve {session}"
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        owners: list[int] = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+            if len(args) >= 2 and args[-2] == "__serve" and args[-1] == session:
+                owners.append(int(entry.name))
+        return owners
+    processes = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True
+    )
+    return [
         int(line.split(None, 1)[0])
         for line in processes.stdout.splitlines()
-        if line.endswith(f" __serve {session}")
+        if line.rstrip().endswith(suffix)
     ]
+
+
+def kill_session(app: App, session: str) -> None:
+    """Stop the session without letting it run normal cleanup."""
+    owners = find_session_pids(session)
     assert len(owners) == 1, owners
     os.kill(owners[0], signal.SIGKILL)
     app.wait_for(lambda: not app.call("session", "list", attach=False))
@@ -296,3 +319,71 @@ def test_worker_loss_stays_unknown_if_the_idle_session_also_crashes(cli: App) ->
     assert reopened["recovery_available"]
     assert run["id"] in reopened["unknown_runs"]
     assert cli.call("recover", "restore")["active"] is None
+
+
+def test_save_as_overwrite_replaces_existing_file_but_still_protects_open_and_recovery(cli: App) -> None:
+    # Prepare a destination with pending recovery before starting other sessions.
+    rec = App(cli.root)
+    rec.notebook = cli.root / "has-recovery.tb"
+    rec_session = rec.start()["id"]
+    rec.call("cell", "add", "--stdin", source="unsaved")
+    kill_session(rec, rec_session)
+
+    cli.start()
+    cli.call("cell", "add", "--stdin", source="new_value = 1")
+    existing = cli.root / "existing.tb"
+    existing.write_text(json.dumps({"version": 1, "metadata": {}, "cells": []}))
+
+    # Without --overwrite, Save As refuses with destination_exists.
+    refused = cli.call("save", "--revision", str(cli.status()["revision"]), "--path", str(existing), code=2)
+    assert refused["code"] == "conflict"
+    assert refused["cause"] == "destination_exists"
+
+    # With --overwrite, Save As atomically replaces the existing file.
+    saved = cli.call("save", "--revision", str(cli.status()["revision"]), "--path", str(existing), "--overwrite")
+    assert saved["path"] == str(existing)
+    on_disk = json.loads(existing.read_text())
+    assert [cell["source"] for cell in on_disk["cells"]] == ["new_value = 1"]
+
+    # Even with --overwrite, destination open in another session is refused.
+    other = App(cli.root)
+    other.notebook = cli.root / "open-elsewhere.tb"
+    other.start()
+    existing_rev = cli.call("--notebook", str(existing), "session", "status", attach=False)["revision"]
+    refused_open = cli.call(
+        "--notebook", str(existing), "save", "--revision", str(existing_rev),
+        "--path", str(other.notebook), "--overwrite", code=2, attach=False,
+    )
+    assert refused_open["code"] == "conflict"
+    assert refused_open["cause"] == "destination_open"
+
+    # Even with --overwrite, destination with pending recovery is refused.
+    refused_rec = cli.call(
+        "--notebook", str(existing), "save", "--revision", str(existing_rev),
+        "--path", str(rec.notebook), "--overwrite", code=2, attach=False,
+    )
+    assert refused_rec["code"] == "conflict"
+    assert refused_rec["cause"] == "destination_recovery"
+
+
+def test_recovery_replays_clear_outputs_move_and_set_type(cli: App) -> None:
+    session = cli.start()["id"]
+    c1 = cli.call("cell", "add", "--stdin", source="10")
+    c2 = cli.call("cell", "add", "--stdin", source="20")
+    cli.call("cell", "run", c1["id"], "--revision", "1", "--request-id", "r1")
+    cli.call("cell", "run", c2["id"], "--revision", "1", "--request-id", "r2")
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+
+    cli.call("cell", "clear", c1["id"])
+    cli.call("cell", "move", c2["id"], "--revision", "1", "--up")
+    cli.call("cell", "set-type", c1["id"], "--revision", "1", "markdown")
+    kill_session(cli, session)
+
+    reopened = cli.start()
+    assert reopened["recovery_available"]
+    restored = cli.call("recover", "restore")
+    assert [c["id"] for c in restored["cells"]] == [c2["id"], c1["id"]]
+    assert restored["cells"][0]["outputs"][0]["text"] == "20"
+    assert restored["cells"][1]["type"] == "markdown"
+    assert restored["cells"][1]["outputs"] == []
+    assert restored["cells"][1]["revision"] == 2

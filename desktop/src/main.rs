@@ -1,46 +1,107 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod command_palette;
+mod completion;
 mod connection;
+mod find_bar;
 mod notebook;
 mod output;
 mod preferences;
 #[cfg(target_os = "macos")]
 mod presentation;
+mod schema_panel;
 mod transcript;
+mod variables_panel;
 mod view;
+mod widgets;
+mod workspace;
+mod workspace_state;
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Global, KeyBinding, Menu, MenuItem, OsAction,
-    QuitMode, WindowBounds, WindowOptions, actions, px, size,
+    QuitMode, WindowBounds, WindowOptions, actions, point, px, size,
 };
-use notebook::Notebook;
+use notebook::{ExportFormat, Notebook};
 use url::Url;
+use workspace::Workspace;
 
 actions!(
     turbobook,
     [
+        About,
         OpenNotebook,
         SaveNotebook,
         SaveNotebookAs,
+        SaveNotebookClean,
+        ExportAsIpynb,
+        ExportAsPy,
+        ExportAsMd,
+        ExportAsHtml,
         NewNotebook,
+        NewTab,
+        NewCell,
         CloseNotebook,
+        CloseWindow,
+        NextTab,
+        PreviousTab,
         OpenSettings,
         OpenProject,
+        OpenCommandPalette,
+        OpenQuickOpen,
+        OpenFind,
+        OpenFindReplace,
+        FindNext,
+        FindPrevious,
+        SplitCellAtCursor,
+        MergeCellBelow,
+        ToggleOutline,
         AskActiveAgent,
         ShowProjectAgents,
         ToggleRightPane,
         ShowSessionDetails,
+        RunAllCells,
+        RestartKernel,
+        RestartAndRunAll,
+        ClearAllOutputs,
+        SwitchInterpreter,
+        ZoomIn,
+        ZoomOut,
+        ResetZoom,
+        Hide,
+        HideOthers,
+        ShowAll,
+        MinimizeWindow,
+        ZoomWindow,
+        ToggleFullScreen,
         Quit
     ]
 );
 
 #[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
 #[action(namespace = turbobook, no_json)]
+struct SelectTab(usize);
+
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = turbobook, no_json)]
 struct OpenRecent(PathBuf);
+
+#[derive(Clone, Debug, PartialEq, gpui_kit::Action)]
+#[action(namespace = turbobook, no_json)]
+struct OpenUrl(&'static str);
+
+#[derive(Default)]
+struct Quitting(bool);
+impl Global for Quitting {}
+
+pub(crate) fn cancel_quit(cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        cx.global_mut::<Quitting>().0 = false;
+    }
+}
 
 #[derive(Default)]
 struct Documents {
@@ -62,6 +123,22 @@ pub(crate) fn notebook_windows(cx: &App) -> impl Iterator<Item = (AnyWindowHandl
 }
 
 pub(crate) fn focus_notebook(handle: AnyWindowHandle, cx: &mut App) {
+    if let Some(path) = cx
+        .try_global::<Documents>()
+        .and_then(|documents| {
+            documents
+                .windows
+                .iter()
+                .find(|(window, _)| *window == handle)
+                .and_then(|(_, path)| path.clone())
+        })
+        .filter(|path| path.is_file())
+    {
+        if let Err(error) = turbobook::client::record_recent(&path) {
+            eprintln!("Turbobook recent notebooks: {error:#}");
+        }
+        refresh_recent(cx);
+    }
     cx.defer(move |cx| {
         if handle
             .update(cx, |_, window, _| window.activate_window())
@@ -90,18 +167,26 @@ pub(crate) fn notebook_path_changed(handle: AnyWindowHandle, path: Option<&Path>
     refresh_recent(cx);
 }
 
-fn open(path: Option<PathBuf>, cx: &mut App) {
-    let options = WindowOptions {
+fn workspace_window_options(cx: &mut App) -> WindowOptions {
+    let mut base = gpui_kit::component::TitleBar::window_options();
+    if let Some(titlebar) = base.titlebar.as_mut() {
+        titlebar.traffic_light_position = Some(point(px(14.), px(14.)));
+    }
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1100.), px(760.)),
+            size(px(1220.), px(780.)),
             cx,
         ))),
-        window_min_size: Some(size(px(570.), px(360.))),
-        ..gpui_kit::component::TitleBar::window_options()
-    };
+        window_min_size: Some(size(px(620.), px(380.))),
+        ..base
+    }
+}
+
+fn open(path: Option<PathBuf>, cx: &mut App) {
+    let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Notebook::new(path.clone(), window, cx))
+        cx.new(|cx| Workspace::new(path.clone(), window, cx))
     }) {
         Ok(handle) => {
             cx.global_mut::<Documents>().windows.push((handle, path));
@@ -112,7 +197,32 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
     }
 }
 
+fn open_restored(cx: &mut App) {
+    let state = workspace_state::WorkspaceState::current(cx);
+    let active_path = state.active_tab_path.clone();
+    let options = workspace_window_options(cx);
+    match appearance::open_window(options, cx, |window, cx| {
+        cx.new(|cx| Workspace::new_restored(state, window, cx))
+    }) {
+        Ok(handle) => {
+            cx.global_mut::<Documents>()
+                .windows
+                .push((handle, active_path));
+            cx.refresh_windows();
+            cx.activate(true);
+        }
+        Err(error) => eprintln!("Turbobook: {error:#}"),
+    }
+}
+
 fn open_notebook(path: PathBuf, cx: &mut App) {
+    open_notebook_then(path, None, cx);
+}
+
+type OpenNotebookCallback =
+    Box<dyn FnOnce(gpui_kit::Entity<Notebook>, &mut gpui_kit::Window, &mut App)>;
+
+pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
@@ -123,6 +233,54 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
             return;
         }
     };
+    // First check if any open Workspace already has this notebook in a tab.
+    for handle in cx.windows() {
+        let matched =
+            handle
+                .downcast::<gpui_kit::base::Root>()
+                .and_then(|root| root.read(cx).ok())
+                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
+                .and_then(|workspace| {
+                    workspace
+                        .read(cx)
+                        .visible_tabs(cx)
+                        .into_iter()
+                        .chain(workspace.read(cx).projects(cx).into_iter().flat_map(|p| {
+                            workspace.read(cx).tabs_for_project(Some(p.as_path()), cx)
+                        }))
+                        .chain(workspace.read(cx).tabs_for_project(None, cx))
+                        .find(|tab| workspace::same_notebook_path(tab.path.as_deref(), &path))
+                        .map(|tab| tab.id)
+                });
+        if let Some(tab_id) = matched {
+            if path.is_file() {
+                if let Err(error) = turbobook::client::record_recent(&path) {
+                    eprintln!("Turbobook recent notebooks: {error:#}");
+                }
+                refresh_recent(cx);
+            }
+            let mut then = then;
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                        && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                    {
+                        workspace.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
+                        if let Some(callback) = then.take() {
+                            let book = workspace
+                                .read(cx)
+                                .find_notebook_by_path(&path, cx)
+                                .unwrap_or_else(|| workspace.read(cx).active_notebook());
+                            callback(book, window, cx);
+                        }
+                    }
+                    window.activate_window();
+                });
+                cx.activate(true);
+            });
+            return;
+        }
+    }
     let existing = cx
         .global::<Documents>()
         .windows
@@ -131,8 +289,105 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
         .map(|(handle, _)| *handle);
     if let Some(handle) = existing {
         focus_notebook(handle, cx);
-    } else {
-        open(Some(path), cx);
+        if let Some(callback) = then {
+            let mut then = Some(callback);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>() {
+                        let view = root.read(cx).view().clone();
+                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                            workspace
+                                .read(cx)
+                                .find_notebook_by_path(&path, cx)
+                                .unwrap_or_else(|| workspace.read(cx).active_notebook())
+                        } else if let Ok(book) = view.downcast::<Notebook>() {
+                            book
+                        } else {
+                            return;
+                        };
+                        if let Some(callback) = then.take() {
+                            callback(book, window, cx);
+                        }
+                    }
+                });
+            });
+        }
+        return;
+    }
+    // Otherwise open as a new tab in the active Workspace window if one exists.
+    let target_workspace = cx
+        .active_window()
+        .into_iter()
+        .chain(cx.windows().into_iter().rev())
+        .find(|handle| {
+            handle
+                .downcast::<gpui_kit::base::Root>()
+                .and_then(|root| root.read(cx).ok())
+                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
+                .is_some()
+        });
+    if let Some(handle) = target_workspace {
+        if path.is_file() {
+            if let Err(error) = turbobook::client::record_recent(&path) {
+                eprintln!("Turbobook recent notebooks: {error:#}");
+            }
+            refresh_recent(cx);
+        }
+        let mut then = then;
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
+                if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                    && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_path_in_tab(path.clone(), None, window, cx)
+                    });
+                    if let Some(callback) = then.take() {
+                        let book = workspace
+                            .read(cx)
+                            .find_notebook_by_path(&path, cx)
+                            .unwrap_or_else(|| workspace.read(cx).active_notebook());
+                        callback(book, window, cx);
+                    }
+                }
+                window.activate_window();
+            });
+            cx.activate(true);
+        });
+        return;
+    }
+    open(Some(path.clone()), cx);
+    if let Some(callback) = then {
+        let mut then = Some(callback);
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                let done = handle
+                    .update(cx, |root, window, cx| {
+                        let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
+                            return false;
+                        };
+                        let view = root.read(cx).view().clone();
+                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                            workspace.read(cx).find_notebook_by_path(&path, cx)
+                        } else {
+                            view.downcast::<Notebook>().ok().filter(|b| {
+                                workspace::same_notebook_path(b.read(cx).path.as_deref(), &path)
+                            })
+                        };
+                        let Some(book) = book else {
+                            return false;
+                        };
+                        if let Some(callback) = then.take() {
+                            callback(book, window, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -142,7 +397,16 @@ fn notebook_url(value: &str) -> Option<PathBuf> {
         return None;
     }
     let path = url.to_file_path().ok()?;
-    path.extension()?.eq_ignore_ascii_case("tb").then_some(path)
+    let ext = path.extension()?;
+    (ext.eq_ignore_ascii_case("tb") || ext.eq_ignore_ascii_case("ipynb")).then_some(path)
+}
+
+pub(crate) fn open_new_window(cx: &mut App) {
+    cx.defer(|cx| open(None, cx));
+}
+
+pub(crate) fn pick_notebook_dialog(cx: &mut App) {
+    pick_notebook(cx);
 }
 
 fn show_file_error(detail: String, cx: &mut App) {
@@ -189,37 +453,394 @@ fn pick_notebook(cx: &mut App) {
     .detach();
 }
 
+fn close_window_handle(handle: AnyWindowHandle, cx: &mut App) {
+    // Defer so actions triggered inside an active window's keystroke dispatch
+    // (such as Cmd+Q / Cmd+W) never hit a re-entrant window borrow failure.
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            match root.downcast::<gpui_kit::base::Root>() {
+                Ok(root) => {
+                    let view = root.read(cx).view().clone();
+                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                        if workspace.update(cx, |ws, cx| ws.ask_close_window(window, cx)) {
+                            window.remove_window();
+                        }
+                    } else if let Ok(notebook) = view.downcast::<Notebook>() {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    } else {
+                        window.remove_window();
+                    }
+                }
+                Err(root) => match root.downcast::<Notebook>() {
+                    Ok(notebook) => {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    }
+                    Err(_) => window.remove_window(),
+                },
+            }
+        });
+    });
+}
+
+fn close_active_tab_or_window(handle: AnyWindowHandle, cx: &mut App) {
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            match root.downcast::<gpui_kit::base::Root>() {
+                Ok(root) => {
+                    let view = root.read(cx).view().clone();
+                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                        workspace.update(cx, |ws, cx| ws.close_active_tab(window, cx));
+                    } else if let Ok(notebook) = view.downcast::<Notebook>() {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    } else {
+                        window.remove_window();
+                    }
+                }
+                Err(root) => match root.downcast::<Notebook>() {
+                    Ok(notebook) => {
+                        if notebook.update(cx, |book, cx| book.ask_close(window, cx)) {
+                            window.remove_window();
+                        }
+                    }
+                    Err(_) => window.remove_window(),
+                },
+            }
+        });
+    });
+}
+
 fn close_all_windows(cx: &mut App) {
     for handle in cx.windows() {
-        let _ = handle.update(cx, |_, window, cx| {
-            window.dispatch_action(Box::new(CloseNotebook), cx)
-        });
+        close_window_handle(handle, cx);
     }
 }
 
+fn with_active_workspace(
+    cx: &mut App,
+    action: impl FnOnce(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>)
+    + 'static,
+) {
+    let handle = cx
+        .active_window()
+        .or_else(|| {
+            cx.try_global::<Documents>()
+                .and_then(|docs| docs.windows.last().map(|(handle, _)| *handle))
+        })
+        .or_else(|| cx.windows().last().copied());
+    let Some(handle) = handle else {
+        return;
+    };
+    let mut action = Some(action);
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                && let Some(f) = action.take()
+            {
+                workspace.update(cx, |ws, cx| f(ws, window, cx));
+            }
+        });
+    });
+}
+
+fn with_active_notebook(
+    cx: &mut App,
+    action: impl FnOnce(&mut Notebook, &mut gpui_kit::Window, &mut gpui_kit::Context<Notebook>)
+    + 'static,
+) {
+    let handle = cx
+        .active_window()
+        .or_else(|| {
+            cx.try_global::<Documents>()
+                .and_then(|docs| docs.windows.last().map(|(handle, _)| *handle))
+        })
+        .or_else(|| cx.windows().last().copied());
+    let Some(handle) = handle else {
+        return;
+    };
+    let mut action = Some(action);
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |root, window, cx| {
+            let notebook = match root.downcast::<gpui_kit::base::Root>() {
+                Ok(root) => {
+                    let view = root.read(cx).view().clone();
+                    if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                        Some(workspace.read(cx).active_notebook())
+                    } else {
+                        view.downcast::<Notebook>().ok()
+                    }
+                }
+                Err(root) => root.downcast::<Notebook>().ok(),
+            };
+            if let Some(notebook) = notebook {
+                let f = action.take().unwrap();
+                notebook.update(cx, |book, cx| f(book, window, cx));
+            }
+        });
+    });
+}
+
+fn with_active_window(
+    cx: &mut App,
+    action: impl FnOnce(&mut gpui_kit::Window, &mut App) + 'static,
+) {
+    let Some(handle) = cx.active_window().or_else(|| cx.windows().last().copied()) else {
+        return;
+    };
+    let mut action = Some(action);
+    cx.defer(move |cx| {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Some(f) = action.take() {
+                f(window, cx);
+            }
+        });
+    });
+}
+
+pub(crate) fn adjust_font_size(delta: Option<i8>, cx: &mut App) {
+    let next = match delta {
+        Some(step) => preferences::FontSize::current(cx).stepped(step),
+        None => preferences::FontSize::default(),
+    };
+    let mut prefs = preferences::Preferences::current(cx);
+    let stored = (next.points() != preferences::DEFAULT_FONT_SIZE).then_some(next);
+    if prefs.font_size == stored {
+        return;
+    }
+    prefs.font_size = stored;
+    if let Err(error) = prefs.save(cx) {
+        eprintln!("Turbobook font size: {error:#}");
+    }
+}
+
+fn show_about(cx: &mut App) {
+    let detail = format!(
+        "Version {}\nNative Python notebook for terminal, Mac, and coding agents.",
+        env!("CARGO_PKG_VERSION")
+    );
+    with_active_window(cx, move |window, cx| {
+        drop(window.prompt(
+            gpui_kit::PromptLevel::Info,
+            "Turbobook",
+            Some(&detail),
+            &["OK"],
+            cx,
+        ));
+    });
+}
+
+fn request_quit(cx: &mut App) {
+    if cx.windows().is_empty() {
+        cx.quit();
+        return;
+    }
+    cx.set_global(Quitting(true));
+    close_all_windows(cx);
+}
+
 fn menu(cx: &mut App) {
+    cx.set_global(Quitting(false));
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-p", OpenCommandPalette, None),
+        KeyBinding::new("cmd-p", OpenQuickOpen, None),
+        KeyBinding::new("cmd-f", OpenFind, None),
+        KeyBinding::new("cmd-alt-f", OpenFindReplace, None),
+        KeyBinding::new("cmd-g", FindNext, None),
+        KeyBinding::new("cmd-shift-g", FindPrevious, None),
+        KeyBinding::new("cmd-shift--", SplitCellAtCursor, None),
+        KeyBinding::new("cmd-shift-_", SplitCellAtCursor, None),
+        KeyBinding::new("cmd-shift-m", MergeCellBelow, None),
         KeyBinding::new("cmd-k", AskActiveAgent, None),
+        KeyBinding::new("cmd-b", ShowProjectAgents, None),
         KeyBinding::new("cmd-shift-j", ShowProjectAgents, None),
         KeyBinding::new("cmd-alt-b", ToggleRightPane, None),
+        KeyBinding::new("cmd-t", NewTab, None),
         KeyBinding::new("cmd-n", NewNotebook, None),
         KeyBinding::new("cmd-o", OpenNotebook, None),
+        KeyBinding::new("cmd-shift-o", OpenProject, None),
         KeyBinding::new("cmd-s", SaveNotebook, None),
         KeyBinding::new("cmd-shift-s", SaveNotebookAs, None),
         KeyBinding::new("cmd-w", CloseNotebook, None),
+        KeyBinding::new("cmd-shift-w", CloseWindow, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new("cmd-shift-[", PreviousTab, None),
+        KeyBinding::new("cmd-1", SelectTab(0), None),
+        KeyBinding::new("cmd-2", SelectTab(1), None),
+        KeyBinding::new("cmd-3", SelectTab(2), None),
+        KeyBinding::new("cmd-4", SelectTab(3), None),
+        KeyBinding::new("cmd-5", SelectTab(4), None),
+        KeyBinding::new("cmd-6", SelectTab(5), None),
+        KeyBinding::new("cmd-7", SelectTab(6), None),
+        KeyBinding::new("cmd-8", SelectTab(7), None),
+        KeyBinding::new("cmd-9", SelectTab(8), None),
+        KeyBinding::new("cmd-alt-r", RunAllCells, None),
+        KeyBinding::new("cmd-shift-alt-r", RestartAndRunAll, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ResetZoom, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("cmd-alt-h", HideOthers, None),
+        KeyBinding::new("cmd-m", MinimizeWindow, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
-    cx.on_action(|_: &OpenSettings, cx| appearance::open_settings(cx));
-    cx.on_action(|_: &NewNotebook, cx| open(None, cx));
-    cx.on_action(|_: &OpenNotebook, cx| pick_notebook(cx));
-    cx.on_action(|_: &Quit, cx| {
+    cx.on_action(|_: &About, cx| show_about(cx));
+    cx.on_action(|_: &OpenSettings, cx| cx.defer(appearance::open_settings));
+    cx.on_action(|_: &NewNotebook, cx| cx.defer(|cx| open(None, cx)));
+    cx.on_action(|_: &NewTab, cx| {
         if cx.windows().is_empty() {
-            cx.quit();
+            cx.defer(|cx| open(None, cx));
         } else {
-            close_all_windows(cx);
+            with_active_workspace(cx, |ws, window, cx| ws.new_tab(None, None, window, cx));
         }
     });
+    cx.on_action(|_: &NextTab, cx| {
+        with_active_workspace(cx, |ws, window, cx| ws.cycle_visible_tab(1, window, cx));
+    });
+    cx.on_action(|_: &PreviousTab, cx| {
+        with_active_workspace(cx, |ws, window, cx| ws.cycle_visible_tab(-1, window, cx));
+    });
+    cx.on_action(|action: &SelectTab, cx| {
+        let index = action.0;
+        with_active_workspace(cx, move |ws, window, cx| {
+            ws.select_visible_tab_index(index, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenNotebook, cx| pick_notebook(cx));
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &MinimizeWindow, cx| {
+        with_active_window(cx, |window, _| window.minimize_window());
+    });
+    cx.on_action(|_: &ZoomWindow, cx| {
+        with_active_window(cx, |window, _| window.zoom_window());
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        with_active_window(cx, |window, _| window.toggle_fullscreen());
+    });
+    cx.on_action(|_: &ZoomIn, cx| adjust_font_size(Some(1), cx));
+    cx.on_action(|_: &ZoomOut, cx| adjust_font_size(Some(-1), cx));
+    cx.on_action(|_: &ResetZoom, cx| adjust_font_size(None, cx));
+    cx.on_action(|action: &OpenUrl, cx| cx.open_url(action.0));
+    cx.on_action(|_: &CloseNotebook, cx| {
+        if let Some(handle) = cx.active_window().or_else(|| cx.windows().last().copied()) {
+            close_active_tab_or_window(handle, cx);
+        }
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        if let Some(handle) = cx.active_window().or_else(|| cx.windows().last().copied()) {
+            close_window_handle(handle, cx);
+        }
+    });
+    cx.on_action(|_: &NewCell, cx| {
+        with_active_notebook(cx, |book, window, cx| book.add_cell(None, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebook, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save(false, false, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebookAs, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save(true, false, window, cx));
+    });
+    cx.on_action(|_: &SaveNotebookClean, cx| {
+        with_active_notebook(cx, |book, window, cx| book.save_clean(window, cx));
+    });
+    cx.on_action(|_: &ExportAsIpynb, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Ipynb, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsPy, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Py, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsMd, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Md, window, cx)
+        });
+    });
+    cx.on_action(|_: &ExportAsHtml, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.export_as(ExportFormat::Html, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenCommandPalette, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_palette(command_palette::PaletteMode::Commands, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenQuickOpen, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_palette(command_palette::PaletteMode::QuickOpen, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenFind, cx| {
+        with_active_notebook(cx, |book, window, cx| book.open_find_bar(false, window, cx));
+    });
+    cx.on_action(|_: &OpenFindReplace, cx| {
+        with_active_notebook(cx, |book, window, cx| book.open_find_bar(true, window, cx));
+    });
+    cx.on_action(|_: &FindNext, cx| {
+        with_active_notebook(cx, |book, window, cx| book.find_next(window, cx));
+    });
+    cx.on_action(|_: &FindPrevious, cx| {
+        with_active_notebook(cx, |book, window, cx| book.find_prev(window, cx));
+    });
+    cx.on_action(|_: &SplitCellAtCursor, cx| {
+        with_active_notebook(cx, |book, window, cx| book.split_active_cell(window, cx));
+    });
+    cx.on_action(|_: &MergeCellBelow, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.merge_active_cell_below(window, cx)
+        });
+    });
+    cx.on_action(|_: &ToggleOutline, cx| {
+        with_active_notebook(cx, |book, window, cx| book.show_outline(window, cx));
+    });
+    cx.on_action(|_: &OpenProject, cx| {
+        with_active_notebook(cx, |book, window, cx| book.pick_project(window, cx));
+    });
+    cx.on_action(|_: &ShowProjectAgents, cx| {
+        with_active_notebook(cx, |book, window, cx| book.show_project_picker(window, cx));
+    });
+    cx.on_action(|_: &ToggleRightPane, cx| {
+        with_active_notebook(cx, |book, window, cx| book.toggle_pane(window, cx));
+    });
+    cx.on_action(|_: &ShowSessionDetails, cx| {
+        with_active_notebook(cx, |book, window, cx| book.session_details(window, cx));
+    });
+    cx.on_action(|_: &RunAllCells, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.run_range(turbobook::protocol::RunScope::All, None, window, cx)
+        });
+    });
+    cx.on_action(|_: &RestartKernel, cx| {
+        with_active_notebook(cx, |book, window, cx| book.restart_kernel(None, window, cx));
+    });
+    cx.on_action(|_: &RestartAndRunAll, cx| {
+        with_active_notebook(cx, |book, window, cx| book.restart_and_run_all(window, cx));
+    });
+    cx.on_action(|_: &ClearAllOutputs, cx| {
+        with_active_notebook(cx, |book, window, cx| book.clear_outputs(None, window, cx));
+    });
+    cx.on_action(|_: &SwitchInterpreter, cx| {
+        with_active_notebook(cx, |book, window, cx| book.switch_interpreter(window, cx));
+    });
+    cx.on_action(|_: &AskActiveAgent, cx| {
+        with_active_notebook(cx, |book, window, cx| book.ask_active_agent(window, cx));
+    });
+    cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.on_action(|action: &OpenRecent, cx| {
         let path = &action.0;
         if cx
@@ -247,6 +868,9 @@ fn menu(cx: &mut App) {
         {
             cx.global_mut::<Documents>().windows.remove(index);
             cx.refresh_windows();
+        }
+        if cx.try_global::<Quitting>().is_some_and(|q| q.0) && cx.windows().is_empty() {
+            cx.quit();
         }
     })
     .detach();
@@ -299,22 +923,40 @@ fn install_menus(cx: &mut App) {
                 );
             MenuItem::action(label, OpenRecent(path.clone()))
         }));
+    let export = Menu::new("Export As").items([
+        MenuItem::action("Jupyter (.ipynb)…", ExportAsIpynb),
+        MenuItem::action("Python (.py)…", ExportAsPy),
+        MenuItem::action("Markdown (.md)…", ExportAsMd),
+        MenuItem::action("HTML (.html)…", ExportAsHtml),
+    ]);
     cx.set_menus([
         Menu::new("Turbobook").items([
+            MenuItem::action("About Turbobook", About),
+            MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Hide Turbobook", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit Turbobook", Quit),
         ]),
         Menu::new("File").items([
-            MenuItem::action("New Notebook", NewNotebook),
+            MenuItem::action("New Tab", NewTab),
+            MenuItem::action("New Window", NewNotebook),
+            MenuItem::action("New Cell", NewCell),
+            MenuItem::separator(),
             MenuItem::action("Open Notebook…", OpenNotebook),
             MenuItem::submenu(recent),
             MenuItem::action("Open Project Folder…", OpenProject),
             MenuItem::separator(),
             MenuItem::action("Save", SaveNotebook),
             MenuItem::action("Save As…", SaveNotebookAs),
+            MenuItem::action("Save Clean", SaveNotebookClean),
+            MenuItem::submenu(export),
             MenuItem::separator(),
-            MenuItem::action("Close Notebook", CloseNotebook),
+            MenuItem::action("Close Tab", CloseNotebook),
+            MenuItem::action("Close Window", CloseWindow),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", Undo, OsAction::Undo),
@@ -324,14 +966,53 @@ fn install_menus(cx: &mut App) {
             MenuItem::os_action("Copy", Copy, OsAction::Copy),
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action("Find…", OpenFind),
+            MenuItem::action("Find and Replace…", OpenFindReplace),
+            MenuItem::action("Find Next", FindNext),
+            MenuItem::action("Find Previous", FindPrevious),
+        ]),
+        Menu::new("Kernel").items([
+            MenuItem::action("Run All Cells", RunAllCells),
+            MenuItem::action("Restart Kernel", RestartKernel),
+            MenuItem::action("Restart & Run All", RestartAndRunAll),
+            MenuItem::action("Clear All Outputs", ClearAllOutputs),
+            MenuItem::separator(),
+            MenuItem::action("Switch Interpreter…", SwitchInterpreter),
         ]),
         Menu::new("View").items([
-            MenuItem::action("Project Navigator", ShowProjectAgents),
-            MenuItem::action("Activity & Threads", ToggleRightPane),
-            MenuItem::action("Python technical details…", ShowSessionDetails),
+            MenuItem::action("Command Palette…", OpenCommandPalette),
+            MenuItem::action("Quick Open…", OpenQuickOpen),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Project Navigator", ShowProjectAgents),
+            MenuItem::action("Toggle Outline", ToggleOutline),
+            MenuItem::action("Toggle Activity & Threads", ToggleRightPane),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ResetZoom),
+            MenuItem::separator(),
+            MenuItem::action("Python Session Details…", ShowSessionDetails),
+            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
         ]),
         // AppKit maintains its window list in the menu registered with this name.
-        Menu::new("Window"),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", MinimizeWindow),
+            MenuItem::action("Zoom", ZoomWindow),
+            MenuItem::separator(),
+            MenuItem::action("Show Previous Tab", PreviousTab),
+            MenuItem::action("Show Next Tab", NextTab),
+        ]),
+        Menu::new("Help").items([
+            MenuItem::action(
+                "Turbobook on GitHub",
+                OpenUrl("https://github.com/fntune/turbobook"),
+            ),
+            MenuItem::action(
+                "Report an Issue…",
+                OpenUrl("https://github.com/fntune/turbobook/issues/new"),
+            ),
+        ]),
     ]);
 }
 
@@ -350,6 +1031,8 @@ fn run() -> anyhow::Result<()> {
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
             open(None, cx);
+        } else {
+            cx.activate(true);
         }
     });
     app.run(move |cx| {
@@ -357,8 +1040,11 @@ fn run() -> anyhow::Result<()> {
         if let Err(error) = preferences::init(cx) {
             eprintln!("Turbobook settings: {error:#}");
         }
+        if let Err(error) = workspace_state::init(cx) {
+            eprintln!("Turbobook workspace state: {error:#}");
+        }
         appearance::init(cx);
-        cx.set_quit_mode(QuitMode::LastWindowClosed);
+        cx.set_quit_mode(QuitMode::Default);
         menu(cx);
         #[cfg(target_os = "macos")]
         {
@@ -368,6 +1054,7 @@ fn run() -> anyhow::Result<()> {
                     if cx.windows().is_empty() {
                         return true;
                     }
+                    cx.set_global(Quitting(true));
                     close_all_windows(cx);
                     false
                 })
@@ -383,7 +1070,7 @@ fn run() -> anyhow::Result<()> {
                     open_notebook(path, cx);
                 }
                 if cx.windows().is_empty() {
-                    open(None, cx);
+                    open_restored(cx);
                 }
             });
             while let Ok(path) = requests.recv().await {
@@ -408,10 +1095,44 @@ fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static STATE_DIR_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StateDirGuard {
+        _lock: MutexGuard<'static, ()>,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl StateDirGuard {
+        fn new(dir: &Path) -> Self {
+            let lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = std::env::var_os("TURBOBOOK_STATE_DIR");
+            // SAFETY: serialized by STATE_DIR_LOCK across unit tests in this module.
+            unsafe { std::env::set_var("TURBOBOOK_STATE_DIR", dir) };
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for StateDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized by STATE_DIR_LOCK across unit tests in this module.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("TURBOBOOK_STATE_DIR", value),
+                    None => std::env::remove_var("TURBOBOOK_STATE_DIR"),
+                }
+            }
+        }
+    }
 
     #[gpui_kit::test]
     fn opening_a_path_alias_raises_the_existing_document(cx: &mut gpui_kit::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&directory.path().join("state"));
         let path = directory.path().join("First.tb");
         std::fs::write(&path, b"").unwrap();
         let alias = directory.path().join("Alias.tb");
@@ -428,6 +1149,57 @@ mod tests {
         assert_eq!(cx.windows(), vec![window.into()]);
     }
 
+    #[gpui_kit::test]
+    fn reusing_an_open_notebook_window_moves_it_to_top_of_open_recent(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&directory.path().join("state"));
+        let first = directory.path().join("First.tb");
+        let second = directory.path().join("Second.tb");
+        std::fs::write(&first, b"").unwrap();
+        std::fs::write(&second, b"").unwrap();
+        let first = turbobook::absolute(&first).unwrap();
+        let second = turbobook::absolute(&second).unwrap();
+        turbobook::client::record_recent(&first).unwrap();
+        turbobook::client::record_recent(&second).unwrap();
+        assert_eq!(
+            turbobook::client::recent().unwrap(),
+            vec![second.clone(), first.clone()]
+        );
+
+        cx.update(gpui_kit::init);
+        let first_window = cx.add_window(|_, _| gpui_kit::Empty);
+        let second_window = cx.add_window(|_, _| gpui_kit::Empty);
+        cx.update(|cx| {
+            cx.set_global(Documents {
+                windows: vec![
+                    (first_window.into(), Some(first.clone())),
+                    (second_window.into(), Some(second.clone())),
+                ],
+                recent: vec![second.clone(), first.clone()],
+            });
+            open_notebook(first.clone(), cx);
+            assert_eq!(
+                cx.global::<Documents>().recent,
+                vec![first.clone(), second.clone()]
+            );
+        });
+        assert_eq!(
+            turbobook::client::recent().unwrap(),
+            vec![first.clone(), second.clone()]
+        );
+        assert_eq!(cx.windows().len(), 2);
+
+        cx.update(|cx| {
+            focus_notebook(second_window.into(), cx);
+            assert_eq!(
+                cx.global::<Documents>().recent,
+                vec![second.clone(), first.clone()]
+            );
+        });
+    }
+
     #[test]
     fn document_urls_decode_file_names_and_accept_only_notebooks() {
         assert_eq!(
@@ -438,8 +1210,372 @@ mod tests {
             notebook_url("file://localhost/tmp/ANALYSIS.TB"),
             Some(PathBuf::from("/tmp/ANALYSIS.TB")),
         );
+        assert_eq!(
+            notebook_url("file:///tmp/demo.ipynb"),
+            Some(PathBuf::from("/tmp/demo.ipynb")),
+        );
+        assert_eq!(
+            notebook_url("file://localhost/tmp/EXPERIMENT.IPYNB"),
+            Some(PathBuf::from("/tmp/EXPERIMENT.IPYNB")),
+        );
         assert_eq!(notebook_url("file://remote/tmp/example.tb"), None);
         assert_eq!(notebook_url("https://example.org/example.tb"), None);
         assert_eq!(notebook_url("file:///tmp/example.txt"), None);
+    }
+
+    #[gpui_kit::test]
+    fn close_all_windows_closes_unfocused_root_notebook_and_settings_windows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Notebook::unconnected(None, cx))
+            })
+            .unwrap();
+            appearance::open_settings(cx);
+            assert_eq!(cx.windows().len(), 2);
+            // Neither window has a focused child element; Quit/Cmd+Q must still close both.
+            close_all_windows(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn cmd_q_and_cmd_b_work_from_window_keyboard_dispatch(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(WindowOptions::default(), cx, |_, cx| {
+                cx.new(|cx| Notebook::unconnected(None, cx))
+            })
+            .unwrap()
+        });
+        // Toggle left navigator with Cmd+B even when no child inside Notebook was clicked.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-b", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            assert!(book.read(cx).project_picker_open());
+        })
+        .unwrap();
+
+        // Cmd+, opens Settings; pressing Cmd+, again inside Settings reuses it instead of duplicating.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-,", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let settings_handle = cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 2);
+            cx.windows()
+                .into_iter()
+                .find(|window| *window != handle)
+                .unwrap()
+        });
+        cx.update_window(settings_handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-,", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+
+        // Cmd+W closes Settings without closing the notebook window.
+        cx.update_window(settings_handle, |_, window, cx| {
+            window.press("cmd-w", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+        // Cmd+Q closes the window and triggers quit cleanly.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-q", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn zoom_actions_adjust_and_reset_font_size(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_path = dir.path().join("settings.json");
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE
+            );
+            adjust_font_size(Some(1), cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE + 1
+            );
+            adjust_font_size(Some(-2), cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE - 1
+            );
+            adjust_font_size(None, cx);
+            assert_eq!(
+                preferences::FontSize::current(cx).points(),
+                preferences::DEFAULT_FONT_SIZE
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn workspace_tabs_projects_and_sidebar_toggle_positions(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let proj_a = dir.path().join("project_a");
+        let proj_b = dir.path().join("project_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let alpha = proj_a.join("alpha.tb");
+        let beta = proj_a.join("beta.tb");
+        let gamma = proj_b.join("gamma.tb");
+        std::fs::write(&alpha, b"").unwrap();
+        std::fs::write(&beta, b"").unwrap();
+        std::fs::write(&gamma, b"").unwrap();
+
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new_offline(None, window, cx)),
+            )
+            .unwrap()
+        });
+
+        // Verify left sidebar toggle is on the LEFT, right sidebar toggle is on the RIGHT,
+        // and the tab sits cleanly between them.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let left = window.find("project-picker-toggle").bounds();
+            let right = window.find("toggle-sidebar").bounds();
+            let new_tab = window.find("new-tab").bounds();
+            assert!(
+                left.origin.x < px(140.),
+                "expected left sidebar toggle on left, got {:?}",
+                left.origin.x
+            );
+            assert!(
+                right.origin.x > px(1100.),
+                "expected right sidebar toggle on right, got {:?}",
+                right.origin.x
+            );
+            assert!(
+                new_tab.origin.x > left.right() && new_tab.right() < right.origin.x,
+                "expected tab strip between sidebar toggles: left={left:?}, new_tab={new_tab:?}, right={right:?}"
+            );
+        })
+        .unwrap();
+
+        // Add Project A & open a second tab with Cmd+T; add Project B and verify per-project tab scoping.
+        cx.update_window(handle, |root, window, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.add_project_folder(proj_a.clone(), window, cx);
+                ws.open_path_in_tab(
+                    beta.clone(),
+                    Some(proj_a.canonicalize().unwrap()),
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(ws.read(cx).visible_tabs(cx).len(), 2);
+            ws.update(cx, |ws, cx| {
+                ws.add_project_folder(proj_b.clone(), window, cx);
+            });
+            // Project B has its own tab (gamma.tb).
+            let b_tabs = ws.read(cx).visible_tabs(cx);
+            assert_eq!(b_tabs.len(), 1);
+            assert_eq!(b_tabs[0].title, "gamma.tb");
+
+            // Switch back to Project A and see its 2 tabs restored.
+            ws.update(cx, |ws, cx| {
+                ws.select_project(Some(proj_a.canonicalize().unwrap()), window, cx);
+            });
+            assert_eq!(ws.read(cx).visible_tabs(cx).len(), 2);
+        })
+        .unwrap();
+
+        // Cmd+T adds a 3rd tab in Project A; Cmd+W closes one tab without closing the window.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("cmd-t", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            assert_eq!(ws.read(cx).visible_tabs(cx).len(), 3);
+            assert_eq!(ws.read(cx).tab_count(), 4);
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-w", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            assert_eq!(ws.read(cx).tab_count(), 3);
+        })
+        .unwrap();
+
+        // Cmd+Q closes all tabs and the window cleanly.
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-q", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows().is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn projects_discover_ipynb_and_support_rename_duplicate_delete(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let proj = dir.path().join("ml_proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let tb = proj.join("train.tb");
+        let ipynb = proj.join("eval.ipynb");
+        std::fs::write(&tb, b"{}").unwrap();
+        std::fs::write(&ipynb, b"{\"nbformat\":4,\"cells\":[]}").unwrap();
+
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new_offline(None, window, cx)),
+            )
+            .unwrap()
+        });
+
+        cx.update_window(handle, |root, window, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let proj_canon = proj.canonicalize().unwrap();
+            let discovered = ws.update(cx, |ws, cx| {
+                ws.add_project_folder(proj.clone(), window, cx);
+                ws.project_notebooks(&proj_canon)
+            });
+            assert_eq!(discovered.len(), 2);
+            assert!(
+                discovered
+                    .iter()
+                    .any(|p| p.file_name().unwrap() == "train.tb")
+            );
+            assert!(
+                discovered
+                    .iter()
+                    .any(|p| p.file_name().unwrap() == "eval.ipynb")
+            );
+
+            // Duplicate eval.ipynb -> eval copy.ipynb.
+            let dup = ws.update(cx, |ws, cx| {
+                ws.duplicate_notebook_file(
+                    &proj_canon.join("eval.ipynb"),
+                    Some(proj_canon.clone()),
+                    window,
+                    cx,
+                )
+                .unwrap()
+            });
+            assert!(dup.is_file());
+            assert_eq!(dup.file_name().unwrap(), "eval copy.ipynb");
+
+            // Rename eval copy.ipynb -> baseline (preserves .ipynb extension).
+            let renamed = ws.update(cx, |ws, cx| {
+                ws.rename_notebook_file(&dup, "baseline", window, cx)
+                    .unwrap()
+            });
+            assert!(!dup.exists());
+            assert!(renamed.is_file());
+            assert_eq!(renamed.file_name().unwrap(), "baseline.ipynb");
+
+            // Delete baseline.ipynb removes it from disk and updates workspace cleanly.
+            ws.update(cx, |ws, cx| {
+                ws.delete_notebook_file(&renamed, window, cx).unwrap()
+            });
+            assert!(!renamed.exists());
+        })
+        .unwrap();
     }
 }

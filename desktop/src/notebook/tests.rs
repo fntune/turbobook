@@ -3,7 +3,7 @@ use turbobook::protocol::{Cursor, SessionState};
 
 use super::*;
 
-pub(super) fn state(revision: u64, source: &str) -> Snapshot {
+pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
     Snapshot {
         id: "test".into(),
         path: None,
@@ -13,12 +13,19 @@ pub(super) fn state(revision: u64, source: &str) -> Snapshot {
         saved_revision: 0,
         cells: vec![Cell {
             id: "cell".into(),
+            kind: CellKind::Code,
             source: source.into(),
             revision,
             outputs: Vec::new(),
             result_revision: None,
             result_actor: None,
             previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
         }],
         active: None,
         pending: Vec::new(),
@@ -29,6 +36,11 @@ pub(super) fn state(revision: u64, source: &str) -> Snapshot {
         recovered_drafts: Vec::new(),
         unknown_runs: Vec::new(),
         event: revision,
+        stdin_prompt: None,
+        kernel_pid: None,
+        kernel_rss_bytes: None,
+        python_version: None,
+        vars_generation: 0,
     }
 }
 
@@ -286,8 +298,7 @@ fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
         .update(cx, |notebook, _, _| {
             assert_eq!(
                 notebook
-                    .editor
-                    .prompt()
+                    .active_prompt()
                     .as_ref()
                     .map(|(_, search)| search.as_str()),
                 Some("sec")
@@ -302,8 +313,8 @@ fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
     window
         .update(cx, |notebook, window, cx| {
             let input = notebook.fields["cell"].input.read(cx);
-            assert_eq!(notebook.editor.mode(), Mode::Normal);
-            assert!(notebook.editor.prompt().is_none());
+            assert_eq!(notebook.active_mode(), Mode::Normal);
+            assert!(notebook.active_prompt().is_none());
             assert_eq!(input.cursor(), 10);
             assert!(input.focus_handle(cx).is_focused(window));
             assert!(
@@ -316,7 +327,7 @@ fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
     window
         .update(cx, |notebook, window, cx| {
             let input = notebook.fields["cell"].input.read(cx);
-            assert_eq!(notebook.editor.mode(), Mode::Normal);
+            assert_eq!(notebook.active_mode(), Mode::Normal);
             assert_eq!(input.cursor(), 10);
             assert!(input.focus_handle(cx).is_focused(window));
         })
@@ -431,12 +442,19 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
         fixture.cells = (0..160)
             .map(|index| Cell {
                 id: format!("cell-{index}"),
+                kind: CellKind::Code,
                 source: "value = 10".into(),
                 revision: 1,
                 outputs: Vec::new(),
                 result_revision: None,
                 result_actor: None,
                 previous_session: false,
+                exec_count: None,
+                exec_ms: None,
+                collapsed: false,
+                output_collapsed: false,
+                sql_connection: None,
+                sql_into: None,
             })
             .collect();
         notebook.receive(fixture, window, cx);
@@ -505,12 +523,19 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                         index: 12,
                         cell: CellState {
                             id: "cell-12".into(),
+                            kind: CellKind::Code,
                             source: "value = 10".into(),
                             revision: 1,
                             outputs: range,
                             result_revision: Some(1),
                             result_actor: None,
                             previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
                         },
                     }),
                     run: None,
@@ -710,6 +735,11 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             recovery_available: false,
                             recovered_drafts: Vec::new(),
                             unknown_runs: Vec::new(),
+                            stdin_prompt: None,
+                            kernel_pid: None,
+                            kernel_rss_bytes: None,
+                            python_version: None,
+                            vars_generation: 0,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -790,6 +820,7 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                     index: 0,
                     cell: CellState {
                         id: "cell".into(),
+                        kind: CellKind::Code,
                         source: "value = 10".into(),
                         revision: 1,
                         outputs: OutputRange {
@@ -802,6 +833,12 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                         result_revision: Some(1),
                         result_actor: None,
                         previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
+                        collapsed: false,
+                        output_collapsed: false,
+                        sql_connection: None,
+                        sql_into: None,
                     },
                 }),
                 run: None,
@@ -843,6 +880,7 @@ pub(super) fn scratch(id: &str) -> RunState {
             owner: OutputOwner::Run { id: id.into() },
             count: 0,
         },
+        duration_ms: None,
     }
 }
 
@@ -1179,6 +1217,11 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 recovery_available: false,
                 recovered_drafts: vec![],
                 unknown_runs: vec![],
+                stdin_prompt: None,
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -1209,4 +1252,841 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
             assert!(n.apply(change(&meta, 6), w, cx));
         })
         .unwrap();
+}
+
+#[test]
+fn save_as_sets_overwrite_while_in_place_save_does_not() {
+    let save_as = Notebook::save_request(4, Some(PathBuf::from("/tmp/existing.tb")), true);
+    assert_eq!(
+        save_as,
+        Request::Save {
+            revision: 4,
+            path: Some(PathBuf::from("/tmp/existing.tb")),
+            overwrite: true,
+            strip_outputs: false,
+        }
+    );
+    let save = Notebook::save_request(4, None, false);
+    assert_eq!(
+        save,
+        Request::Save {
+            revision: 4,
+            path: None,
+            overwrite: false,
+            strip_outputs: false,
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn markdown_cells_preview_edit_toggle_and_advance_on_shift_enter(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support::snapshots;
+    use turbobook::protocol::CellState;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "# Heading\n\nSome **bold** text");
+        snapshot.cells[0].id = "md".into();
+        snapshot.cells[0].kind = CellKind::Markdown;
+        snapshot.cells[0].exec_count = Some(9);
+        snapshot.cells.push(Cell {
+            id: "code".into(),
+            kind: CellKind::Code,
+            source: "x = 1".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: Some(2),
+            exec_ms: Some(42),
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.active = "md".into();
+        notebook.ensure_field("md", window, cx);
+        notebook.focus.focus(window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // Preview mode initially: not editing, highlighter is plaintext, Run button hidden for MD cell.
+    window
+        .update(cx, |notebook, window, cx| {
+            assert!(!notebook.is_markdown_editing("md"));
+            assert_eq!(notebook.fields["md"].kind, CellKind::Markdown);
+            assert_eq!(
+                notebook.fields["md"].input.read(cx).language_name(),
+                "plaintext"
+            );
+            let labels: Vec<_> = snapshots(window)
+                .into_iter()
+                .filter_map(|e| e.label().map(str::to_owned))
+                .collect();
+            assert!(!labels.iter().any(|l| l == "Markdown source for cell 1"));
+            // Only the Code cell and trailing new-cell slot should expose Run buttons (NOT the Markdown cell).
+            assert_eq!(
+                labels.iter().filter(|l| l.starts_with("Run cell")).count(),
+                2
+            );
+        })
+        .unwrap();
+
+    // Pressing Enter in command mode enters Markdown edit mode.
+    cx.simulate_keystrokes(*window, "enter");
+    window
+        .update(cx, |notebook, window, cx| {
+            assert!(notebook.is_markdown_editing("md"));
+            assert!(
+                notebook.fields["md"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+
+    // Pressing Escape in Vim Normal mode returns to preview mode.
+    cx.simulate_keystrokes(*window, "escape");
+    window
+        .update(cx, |notebook, window, _| {
+            assert!(!notebook.is_markdown_editing("md"));
+            assert!(notebook.focus.is_focused(window));
+        })
+        .unwrap();
+
+    // Entering edit mode and pressing Shift+Enter renders preview and advances to next cell.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.edit_markdown("md", true, window, cx);
+            assert!(notebook.is_markdown_editing("md"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "shift-enter");
+    window
+        .update(cx, |notebook, window, _| {
+            assert!(!notebook.is_markdown_editing("md"));
+            assert_eq!(notebook.active, "code");
+            assert!(notebook.focus.is_focused(window));
+            assert!(notebook.message.is_none());
+        })
+        .unwrap();
+
+    // Remote CellChange::Upsert changing cell kind updates highlighter and placeholder.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_kind_changed".into(),
+                    actor: None,
+                    edit: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: CellState {
+                            id: "md".into(),
+                            kind: CellKind::Code,
+                            source: "# Heading\n\nSome **bold** text".into(),
+                            revision: 2,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "md".into(),
+                                    generation: 1,
+                                },
+                                count: 0,
+                            },
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                        },
+                    }),
+                    run: None,
+                },
+                window,
+                cx,
+            );
+            assert_eq!(notebook.fields["md"].kind, CellKind::Code);
+            assert_eq!(
+                notebook.fields["md"].input.read(cx).language_name(),
+                "python"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn soft_wrap_and_long_cells_grow_beyond_thirteen_lines(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let long_source = (1..=20)
+        .map(|i| format!("x_{i} = {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wrapped_source = format!("long_text = '{}'", "abcdefghij".repeat(35));
+    let window = cx.open_window(gpui_kit::size(px(620.), px(700.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, &long_source);
+        snapshot.cells[0].id = "multi".into();
+        snapshot.cells.push(Cell {
+            id: "wrapped".into(),
+            kind: CellKind::Code,
+            source: wrapped_source.clone(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.ensure_field("multi", window, cx);
+        notebook.ensure_field("wrapped", window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |notebook, _, cx| {
+            assert_eq!(
+                notebook.fields["multi"].lines, 20,
+                "multi-line cells must grow naturally past the old 13-line cap"
+            );
+            let wrapped_rows = notebook.fields["wrapped"]
+                .input
+                .read(cx)
+                .display_map()
+                .display_row_count();
+            assert!(
+                wrapped_rows > 1,
+                "expected soft wrap to produce multiple display rows, got {wrapped_rows}"
+            );
+            assert_eq!(notebook.fields["wrapped"].lines, wrapped_rows);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn cell_nav_shortcuts_handle_a_b_dd_move_duplicate_and_kind_toggle(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "x = 1");
+        snapshot.cells.push(Cell {
+            id: "second".into(),
+            kind: CellKind::Code,
+            source: "y = 2".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // Ctrl+D leaves cell into command mode.
+    cx.simulate_keystrokes(*window, "ctrl-d");
+    window
+        .update(cx, |notebook, window, _| {
+            assert!(notebook.focus.is_focused(window));
+            assert!(!notebook.pending_delete);
+        })
+        .unwrap();
+
+    // First 'd' arms pending_delete; a different key cancels it.
+    cx.simulate_keystrokes(*window, "d");
+    window
+        .update(cx, |notebook, _, _| assert!(notebook.pending_delete))
+        .unwrap();
+    cx.simulate_keystrokes(*window, "j");
+    window
+        .update(cx, |notebook, _, _| {
+            assert!(!notebook.pending_delete);
+            assert_eq!(notebook.active, "second");
+        })
+        .unwrap();
+
+    // 'dd' dispatches delete (on unconnected notebook, triggers reconnect error rather than hanging).
+    cx.simulate_keystrokes(*window, "d d");
+    window
+        .update(cx, |notebook, _, _| {
+            assert!(!notebook.pending_delete);
+            assert!(notebook.message.is_some());
+            notebook.message = None;
+        })
+        .unwrap();
+
+    // 'a' (below), 'b' (above), 'shift-k' (move up), 'alt-down' (move down), 'cmd-shift-d' (dup), 'm' (markdown).
+    for keys in ["a", "b", "shift-k", "alt-down", "cmd-shift-d", "m"] {
+        window
+            .update(cx, |notebook, _, _| notebook.message = None)
+            .unwrap();
+        cx.simulate_keystrokes(*window, keys);
+        window
+            .update(cx, |notebook, _, _| {
+                assert!(
+                    notebook.message.is_some(),
+                    "expected shortcut {keys} to dispatch cell operation"
+                );
+            })
+            .unwrap();
+    }
+
+    // CellChange::Move reorders cells cleanly while keeping active cell selected.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.message = None;
+            assert!(notebook.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_moved".into(),
+                    actor: None,
+                    edit: None,
+                    state: None,
+                    cell: Some(CellChange::Move {
+                        id: "second".into(),
+                        index: 0,
+                    }),
+                    run: None,
+                },
+                window,
+                cx,
+            ));
+            assert_eq!(notebook.rows[0], "second");
+            assert_eq!(notebook.rows[1], "cell");
+            assert_eq!(notebook.active, "second");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn non_focus_stealing_sync_and_inactive_enter_preserve_focus(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "x = 1");
+        snapshot.cells.push(Cell {
+            id: "second".into(),
+            kind: CellKind::Code,
+            source: "y = 2".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("cell", true, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |notebook, window, cx| {
+            // Open the right pane (focus moves to pane), then receive a remote update to cell.
+            notebook.open_pane(window, cx);
+            let pane_focus = notebook.shell.pane_focus.clone().unwrap();
+            assert!(pane_focus.contains_focused(window, cx));
+
+            let mut updated = state(2, "x = 99");
+            updated.cells.push(Cell {
+                id: "second".into(),
+                kind: CellKind::Code,
+                source: "y = 200".into(),
+                revision: 2,
+                outputs: Vec::new(),
+                result_revision: None,
+                result_actor: None,
+                previous_session: false,
+                exec_count: None,
+                exec_ms: None,
+                collapsed: false,
+                output_collapsed: false,
+                sql_connection: None,
+                sql_into: None,
+            });
+            notebook.receive(updated, window, cx);
+            assert!(
+                pane_focus.contains_focused(window, cx),
+                "external sync must not steal focus from the side pane"
+            );
+
+            // Switching active cell with focus: false keeps focus in the side pane.
+            notebook.enter_with_focus("second", false, false, false, window, cx);
+            assert_eq!(notebook.active, "second");
+            assert!(pane_focus.contains_focused(window, cx));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn vim_and_standard_undo_survive_mode_switch_cell_switch_and_sync(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::preferences::Preferences {
+            editing_mode: EditingMode::Vim,
+            ..Default::default()
+        });
+    });
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "alpha beta");
+        snapshot.cells.push(Cell {
+            id: "second".into(),
+            kind: CellKind::Code,
+            source: "gamma".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // Perform a Vim edit ("d w" deletes "alpha "), leaving "beta".
+    cx.simulate_keystrokes(*window, "d w");
+    window
+        .update(cx, |notebook, _, cx| {
+            assert_eq!(notebook.fields["cell"].input.read(cx).text(), "beta");
+        })
+        .unwrap();
+
+    // Toggle Vim -> Standard -> Vim and verify per-cell Vim editor undo ('u') still works!
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences {
+            editing_mode: EditingMode::Standard,
+            ..Default::default()
+        });
+    });
+    window
+        .update(cx, |notebook, _, cx| {
+            notebook.refresh_editing_mode(cx);
+            assert_eq!(notebook.editing_mode, EditingMode::Standard);
+        })
+        .unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::preferences::Preferences {
+            editing_mode: EditingMode::Vim,
+            ..Default::default()
+        });
+    });
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.refresh_editing_mode(cx);
+            assert_eq!(notebook.editing_mode, EditingMode::Vim);
+            // Switch to second cell and back (unchanged sync): cell's own Editor stays intact.
+            notebook.enter_now("second", false, false, window, cx);
+            notebook.enter_now("cell", false, false, window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "u");
+    window
+        .update(cx, |notebook, _, cx| {
+            assert_eq!(
+                notebook.fields["cell"].input.read(cx).text(),
+                "alpha beta",
+                "Vim undo must survive mode switches and cell switches"
+            );
+        })
+        .unwrap();
+
+    // Verify replace_source preserves GPUI undo stack on remote updates.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.enter_now("second", true, false, window, cx);
+            let input = notebook.fields["second"].input.clone();
+            replace_source(&input, "gamma updated", window, cx);
+            assert_eq!(input.read(cx).text(), "gamma updated");
+            window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |notebook, _, cx| {
+            assert_eq!(
+                notebook.fields["second"].input.read(cx).text(),
+                "gamma",
+                "replace_source must preserve GPUI undo history"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn execution_count_duration_stderr_error_and_kernel_pill_render(cx: &mut TestAppContext) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::Output;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(1100.), px(640.)), |window, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snapshot = state(1, "1 / 0");
+            snapshot.python = "/Users/dev/project/.venv/bin/python".into();
+            snapshot.cells[0].exec_count = Some(7);
+            snapshot.cells[0].exec_ms = Some(1450);
+            snapshot.cells[0].result_revision = Some(1);
+            let owner = OutputOwner::Cell {
+                id: "cell".into(),
+                generation: 1,
+            };
+            let range = OutputRange {
+                owner: owner.clone(),
+                count: 2,
+            };
+            book.receive(snapshot, window, cx);
+            book.cell_outputs.insert("cell".into(), range);
+            book.outputs.insert(
+                owner,
+                LoadedOutput {
+                    pending: None,
+                    values: vec![
+                        OutputItem::Result(Arc::new(PresentedOutput::Stream(
+                            StreamChannel::Stderr,
+                            "\x1b[33mwarn\x1b[0m: slow path".into(),
+                        ))),
+                        OutputItem::Result(Arc::new(PresentedOutput::prepare(Output {
+                            kind: "error".into(),
+                            ename: Some("ZeroDivisionError".into()),
+                            evalue: Some("division by zero".into()),
+                            traceback: vec![
+                                "Traceback (most recent call last):\n".into(),
+                                "  File \"<cell>\", line 1, in <module>\n".into(),
+                                "ZeroDivisionError: division by zero\n".into(),
+                            ],
+                            ..Output::default()
+                        }))),
+                    ],
+                    received: 2,
+                    requested: 2,
+                    error: None,
+                },
+            );
+            book.enter_now("cell", false, false, window, cx);
+            book
+        });
+        Root::new(book, window, cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.draw(cx).clear(cx);
+        let pill = window.find("kernel-pill");
+        assert!(pill.label().is_some_and(|l| l.contains("Kernel status")));
+        let error = window.find("error-summary");
+        assert_eq!(error.label(), Some("ZeroDivisionError: division by zero"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_focus_and_edit_state_stay_consistent_across_switches_recovery_and_inline(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "x = 1");
+        snapshot.cells[0].id = "code".into();
+        snapshot.cells.push(Cell {
+            id: "md".into(),
+            kind: CellKind::Markdown,
+            source: "# Title".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        snapshot.recovered_drafts.push(Draft {
+            cell: Some("md".into()),
+            base_revision: Some(1),
+            base: "# Title".into(),
+            source: "# Recovered".into(),
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("code", true, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // 1. Clicking/editing a Markdown cell while the active Code cell has an unpublishable draft
+    //    must NOT leave `editing_markdown` pointing at the inactive Markdown cell.
+    window
+        .update(cx, |notebook, window, cx| {
+            let input = notebook.fields["code"].input.clone();
+            input.update(cx, |state, cx| state.replace_all("x = 2", window, cx));
+            notebook.note_draft(window, cx);
+            notebook.edit_markdown("md", true, window, cx);
+            assert_eq!(notebook.active, "code");
+            assert!(
+                !notebook.is_markdown_editing("md"),
+                "edit_markdown must not open before previous cell publishes"
+            );
+            // Clean up draft so subsequent switches succeed.
+            input.update(cx, |state, cx| state.replace_all("x = 1", window, cx));
+            notebook.note_draft(window, cx);
+        })
+        .unwrap();
+
+    // 2. Switching away from an edited Markdown cell clears `editing_markdown` (both focus true/false).
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.edit_markdown("md", true, window, cx);
+            assert_eq!(notebook.active, "md");
+            assert!(notebook.is_markdown_editing("md"));
+
+            notebook.enter_with_focus("code", false, false, false, window, cx);
+            assert_eq!(notebook.active, "code");
+            assert!(
+                !notebook.is_markdown_editing("md"),
+                "switching away with focus=false must clear editing_markdown"
+            );
+
+            notebook.edit_markdown("md", true, window, cx);
+            assert!(notebook.is_markdown_editing("md"));
+            notebook.enter_now("code", false, false, window, cx);
+            assert!(!notebook.is_markdown_editing("md"));
+        })
+        .unwrap();
+
+    // 3. Entering a previewed Markdown cell via enter_now (e.g. after adjacent delete or inline ask)
+    //    focuses `notebook.focus` rather than the unmounted EditorState, keeping keyboard nav alive.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.enter_now("md", false, false, window, cx);
+            assert_eq!(notebook.active, "md");
+            assert!(!notebook.is_markdown_editing("md"));
+            assert!(
+                notebook.focus.is_focused(window),
+                "previewed Markdown cell must focus command-mode root handle"
+            );
+            assert!(
+                !notebook.fields["md"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "k");
+    window
+        .update(cx, |notebook, _, _| {
+            assert_eq!(
+                notebook.active, "code",
+                "keyboard navigation must stay alive after entering a previewed Markdown cell"
+            );
+        })
+        .unwrap();
+
+    // 4. Opening and closing inline ask on a previewed Markdown cell also restores command focus.
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.open_inline("md", window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "escape");
+    window
+        .update(cx, |notebook, window, _| {
+            assert_eq!(notebook.active, "md");
+            assert!(!notebook.is_markdown_editing("md"));
+            assert!(notebook.focus.is_focused(window));
+        })
+        .unwrap();
+
+    // 5. Opening a recovered Markdown draft enters Markdown edit mode and focuses its editor.
+    window
+        .update(cx, |notebook, window, cx| {
+            let draft = notebook.state.as_ref().unwrap().recovered_drafts[0].clone();
+            notebook.open_recovered_draft(draft, window, cx);
+            assert_eq!(notebook.active, "md");
+            assert!(notebook.is_markdown_editing("md"));
+            assert!(
+                notebook.fields["md"]
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "x = 1\ny = 2");
+        snapshot.cells.push(Cell {
+            id: "second".into(),
+            kind: CellKind::Markdown,
+            source: "# Notes\nDetails".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+        });
+        notebook.receive(snapshot, window, cx);
+        notebook.enter_now("cell", false, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    // Enter cell command mode with Ctrl+D.
+    cx.simulate_keystrokes(*window, "ctrl-d");
+
+    // zc collapses, zo expands, za toggles; output collapse toggles independently.
+    cx.simulate_keystrokes(*window, "z c");
+    window
+        .update(cx, |n, _, _| {
+            assert!(n.is_cell_collapsed("cell"));
+            assert!(!n.pending_fold);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "z o");
+    window
+        .update(cx, |n, _, _| {
+            assert!(!n.is_cell_collapsed("cell"));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "z a");
+    window
+        .update(cx, |n, _, cx| {
+            assert!(n.is_cell_collapsed("cell"));
+            n.toggle_output_collapsed("cell", cx);
+            assert!(n.is_output_collapsed("cell"));
+            n.toggle_output_collapsed("cell", cx);
+            assert!(!n.is_output_collapsed("cell"));
+            n.set_cell_collapsed("cell", false, cx);
+        })
+        .unwrap();
+
+    // yy yanks active cell into internal clipboard; p & P dispatch paste below/above.
+    cx.simulate_keystrokes(*window, "y");
+    window
+        .update(cx, |n, _, _| assert!(n.pending_yank))
+        .unwrap();
+    cx.simulate_keystrokes(*window, "y");
+    window
+        .update(cx, |n, _, cx| {
+            assert!(!n.pending_yank);
+            assert_eq!(
+                n.yanked_cell(cx),
+                Some(YankedCell {
+                    kind: CellKind::Code,
+                    source: "x = 1\ny = 2".into(),
+                })
+            );
+        })
+        .unwrap();
+    for keys in ["p", "shift-p", "cmd-shift--", "cmd-shift-m"] {
+        window.update(cx, |n, _, _| n.message = None).unwrap();
+        cx.simulate_keystrokes(*window, keys);
+        window
+            .update(cx, |n, _, _| {
+                assert!(
+                    n.message.is_some(),
+                    "expected {keys} to dispatch cell operation"
+                );
+            })
+            .unwrap();
+    }
+
+    // Pure split/merge helpers handle line boundaries & UTF-8 cleanly.
+    assert_eq!(
+        split_source_at("a = 1\nb = 2", 6),
+        ("a = 1".into(), "b = 2".into())
+    );
+    assert_eq!(
+        split_source_at("a = 1\nb = 2", 5),
+        ("a = 1".into(), "b = 2".into())
+    );
+    assert_eq!(
+        split_source_at("héllo world", 6),
+        ("héllo".into(), " world".into())
+    );
+    assert_eq!(merge_sources_pair("a = 1", "b = 2"), "a = 1\nb = 2");
+    assert_eq!(merge_sources_pair("", "b = 2"), "b = 2");
+
+    // Export formatters produce valid .ipynb, .py, .md, and zero-radius .html.
+    let cells = vec![
+        (CellKind::Markdown, "# Demo\nHello <world>".into()),
+        (CellKind::Code, "x = 42\nprint(x)".into()),
+    ];
+    let py = export_cells_py(&cells);
+    assert!(py.contains("# %% [markdown]\n# # Demo\n"));
+    assert!(py.contains("# %%\nx = 42\nprint(x)\n"));
+
+    let md = export_cells_md(&cells);
+    assert!(md.contains("# Demo\nHello <world>\n\n```python\nx = 42\nprint(x)\n```"));
+
+    let html = export_cells_html("Demo", &cells);
+    assert!(html.contains("border-radius:0"));
+    assert!(html.contains("&lt;world&gt;"));
+
+    let ipynb_bytes = export_cells_ipynb(&cells).unwrap();
+    let ipynb_val: serde_json::Value = serde_json::from_slice(&ipynb_bytes).unwrap();
+    assert_eq!(ipynb_val["nbformat"], 4);
+    assert_eq!(ipynb_val["cells"][0]["cell_type"], "markdown");
+    assert_eq!(ipynb_val["cells"][1]["cell_type"], "code");
 }
