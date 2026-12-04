@@ -36,6 +36,7 @@ struct StructureSnapshot {
     cells: Vec<StoredCell>,
     revisions: HashMap<String, u64>,
     results: HashMap<String, u64>,
+    kept: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -690,16 +691,21 @@ impl Session {
                     timeout: WORKER_RPC_TIMEOUT,
                 }))
             }
-            Request::Complete { cell, line, col } => {
+            Request::Complete {
+                cell,
+                line,
+                col,
+                source,
+            } => {
                 let Some(found) = self.notebook.cells.iter().find(|entry| &entry.id == cell) else {
                     return Some(Err(Fault::missing("cell not found")));
                 };
-                let source = found.source.clone();
+                let code = source.as_deref().unwrap_or(&found.source).to_owned();
                 let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
                     return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 };
                 let req_id = new_id();
-                if worker.complete(&req_id, &source, *line, *col).is_err() {
+                if worker.complete(&req_id, &code, *line, *col).is_err() {
                     return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 }
                 Some(Ok(DeferredWorkerRpc::Pending {
@@ -1381,14 +1387,12 @@ impl Session {
                 self.widget_update(widget_id, value, actor)?
             }
             Request::Keep { id } => {
-                if let Some(cell) = self.kept.get(&id) {
-                    let cell = self
-                        .notebook
-                        .cells
-                        .iter()
-                        .find(|entry| &entry.id == cell)
-                        .expect("kept cell");
-                    return Ok(Reply::Cell(self.cell_view(cell)));
+                if let Some(cell_id) = self.kept.get(&id).cloned() {
+                    if let Some(cell) = self.notebook.cells.iter().find(|entry| entry.id == cell_id)
+                    {
+                        return Ok(Reply::Cell(self.cell_view(cell)));
+                    }
+                    self.kept.remove(&id);
                 }
                 let run = self.get_run(&id)?.clone();
                 if run.cell.is_some() || !run.started || run.outcome.is_none() {
@@ -1835,6 +1839,7 @@ impl Session {
             cells: self.notebook.cells.clone(),
             revisions: self.revisions.clone(),
             results: self.results.clone(),
+            kept: self.kept.clone(),
         }
     }
 
@@ -2188,12 +2193,14 @@ impl Session {
         self.notebook.cells = previous.cells;
         self.revisions = previous.revisions;
         self.results = previous.results;
+        self.kept = previous.kept;
         self.revision += 1;
         if let Err(error) = self.checkpoint() {
             let reverted = self.capture_structure();
             self.notebook.cells = current.cells;
             self.revisions = current.revisions;
             self.results = current.results;
+            self.kept = current.kept;
             self.revision -= 1;
             self.undo_stack.push_back(reverted);
             return Err(error.into());
@@ -2217,12 +2224,14 @@ impl Session {
         self.notebook.cells = next.cells;
         self.revisions = next.revisions;
         self.results = next.results;
+        self.kept = next.kept;
         self.revision += 1;
         if let Err(error) = self.checkpoint() {
             let reverted = self.capture_structure();
             self.notebook.cells = current.cells;
             self.revisions = current.revisions;
             self.results = current.results;
+            self.kept = current.kept;
             self.revision -= 1;
             self.redo_stack.push_back(reverted);
             return Err(error.into());
@@ -3363,6 +3372,9 @@ pub(crate) fn verify(path: &Path, python: Option<&Path>) -> Result<Value> {
         let outcome = loop {
             match receiver.recv().context("verification worker ended")? {
                 WorkerEvent::Output { run, output } if run == id => outputs.push(output),
+                WorkerEvent::StdinRequest { run, .. } if run == id => {
+                    let _ = worker.stdin_eof(&id);
+                }
                 WorkerEvent::Finished { run, outcome, .. } if run == id => break outcome,
                 WorkerEvent::Disconnected(message) => {
                     outputs.push(error_output(&message));
@@ -4179,6 +4191,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     cell: cell.id,
                     line: 0,
                     col: 3,
+                    source: None,
                 },
             },
             resp_tx,
@@ -4383,5 +4396,77 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         assert_eq!(cached, schema);
         assert!(rx.try_recv().is_err(), "cache hit should not call worker");
+    }
+
+    #[test]
+    fn keep_undo_and_retry_keep_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let run_id = "scratch-run-1".to_owned();
+        session.runs.insert(
+            run_id.clone(),
+            Run {
+                id: run_id.clone(),
+                cell: None,
+                revision: None,
+                source: "40 + 2".into(),
+                actor: "cli".into(),
+                started: true,
+                outcome: Some(Outcome::Succeeded),
+                outputs: vec![Output {
+                    kind: "execute_result".into(),
+                    text: Some("42".into()),
+                    ..Default::default()
+                }],
+                duration_ms: Some(1),
+            },
+        );
+        session
+            .run_actor_kinds
+            .insert(run_id.clone(), ActorKind::Cli);
+
+        let Reply::Cell(first) = session
+            .apply(Request::Keep { id: run_id.clone() }, "cli", None)
+            .unwrap()
+        else {
+            panic!("expected Cell reply from Keep");
+        };
+        assert_eq!(session.notebook.cells.len(), 1);
+
+        let Reply::Snapshot(after_undo) =
+            session.apply(Request::UndoStructure, "cli", None).unwrap()
+        else {
+            panic!("expected Snapshot after UndoStructure");
+        };
+        assert!(after_undo.cells.is_empty());
+
+        // Calling Keep again after undoing the kept cell must not panic and must re-add it.
+        let Reply::Cell(rekept) = session
+            .apply(Request::Keep { id: run_id.clone() }, "cli", None)
+            .unwrap()
+        else {
+            panic!("expected Cell reply on retry Keep");
+        };
+        assert_eq!(rekept.source, "40 + 2");
+        assert_ne!(rekept.id, first.id);
+        assert_eq!(session.notebook.cells.len(), 1);
+    }
+
+    #[test]
+    fn verify_fails_fast_on_input_instead_of_hanging() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("input-test.tb");
+        let mut nb = Notebook {
+            version: 1,
+            metadata: Default::default(),
+            cells: vec![StoredCell::new("input('name: ')".into())],
+            extra: Default::default(),
+        };
+        storage::write_notebook(&nb_path, &mut nb).unwrap();
+        let python = crate::client::resolve_python(None, dir.path()).unwrap();
+        let report = verify(&nb_path, Some(&python)).unwrap();
+        assert_eq!(report["passed"], serde_json::json!(false));
+        let outputs = report["cells"][0]["outputs"].as_array().unwrap();
+        assert_eq!(outputs[0]["ename"], "EOFError");
     }
 }

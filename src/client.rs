@@ -540,7 +540,12 @@ impl Client {
 
     pub fn complete(&self, cell: String, line: usize, col: usize) -> Result<Vec<CompletionItem>> {
         let Reply::Completions(items) = self
-            .call(Request::Complete { cell, line, col })?
+            .call(Request::Complete {
+                cell,
+                line,
+                col,
+                source: None,
+            })?
             .checked()?
         else {
             bail!("invalid completions reply");

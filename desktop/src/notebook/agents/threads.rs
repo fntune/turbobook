@@ -71,27 +71,35 @@ impl Notebook {
         path: &Path,
         cx: &'a App,
     ) -> Option<&'a Notebook> {
-        if self.path.as_deref() == Some(path) {
+        if crate::workspace::same_notebook_path(self.path.as_deref(), path) {
             return Some(self);
         }
+        let skip = Some(self.entity_id);
         if let Some(workspace) = self
             .workspace
             .as_ref()
             .and_then(gpui_kit::WeakEntity::upgrade)
-            && let Some(book) = workspace.read(cx).find_notebook_by_path(path, cx)
+            && let Some(book) = workspace
+                .read(cx)
+                .find_notebook_by_path_skip(path, skip, cx)
         {
             return Some(book.read(cx));
         }
-        let (handle, _) = crate::notebook_windows(cx).find(|(_, other)| *other == Some(path))?;
+        let (handle, _) = crate::notebook_windows(cx)
+            .find(|(_, other)| crate::workspace::same_notebook_path(*other, path))?;
         let root = handle.downcast::<Root>()?.read(cx).ok()?;
         let view = root.view().clone();
         if let Ok(workspace) = view.clone().downcast::<crate::workspace::Workspace>() {
             return workspace
                 .read(cx)
-                .find_notebook_by_path(path, cx)
+                .find_notebook_by_path_skip(path, skip, cx)
                 .map(|book| book.read(cx));
         }
-        Some(view.downcast::<Notebook>().ok()?.read(cx))
+        let book = view.downcast::<Notebook>().ok()?;
+        if Some(book.entity_id()) == skip {
+            return Some(self);
+        }
+        Some(book.read(cx))
     }
 
     fn link_label(&self, link: &NotebookLink, fallback: Option<&TurnContext>, cx: &App) -> String {

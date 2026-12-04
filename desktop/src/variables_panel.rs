@@ -172,7 +172,6 @@ impl Notebook {
         if self.variables_panel.selected.as_deref() == Some(target.as_str()) {
             self.variables_panel.selected = None;
         }
-        self.variables_panel.invalidate();
         let request_id = uuid::Uuid::new_v4().to_string();
         self.command(
             Request::Eval {

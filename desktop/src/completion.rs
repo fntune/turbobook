@@ -58,7 +58,6 @@ pub(crate) struct MergedCompletion {
 pub(crate) struct CompletionPopoverState {
     pub cell_id: String,
     pub anchor_offset: usize,
-    pub cursor_offset: usize,
     pub prefix: String,
     pub items: Vec<MergedCompletion>,
     pub selected: usize,
@@ -112,12 +111,15 @@ impl LspManager {
         self.pending_go = false;
     }
 
-    pub(crate) fn shutdown(&mut self) {
+    pub(crate) fn shutdown(&mut self, cx: &App) {
         self.sync_task.take();
-        if let Some(client) = self.client.take()
-            && let Ok(mut guard) = client.lock()
-        {
-            let _ = guard.shutdown();
+        if let Some(client) = self.client.take() {
+            cx.background_spawn(async move {
+                if let Ok(mut guard) = client.lock() {
+                    let _ = guard.shutdown();
+                }
+            })
+            .detach();
         }
         self.start_attempted = false;
         self.starting = false;
@@ -383,13 +385,13 @@ impl Notebook {
         let python = self.state.as_ref().map(|s| s.python.clone());
         if desired == LspBackend::Off {
             if self.lsp.client.is_some() || !self.lsp.diagnostics.is_empty() {
-                self.lsp.shutdown();
+                self.lsp.shutdown(cx);
             }
             self.lsp.backend = LspBackend::Off;
             return;
         }
         if self.lsp.backend != desired || (python.is_some() && self.lsp.python != python) {
-            self.lsp.shutdown();
+            self.lsp.shutdown(cx);
             self.lsp.backend = desired;
             self.lsp.python = python;
         }
@@ -409,12 +411,15 @@ impl Notebook {
         if self.lsp.client.is_some() && self.lsp.synced_fingerprint == fp {
             return;
         }
-        if self.lsp.start_attempted && self.lsp.client.is_none() {
+        if (self.lsp.start_attempted || self.lsp.starting) && self.lsp.client.is_none() {
             return;
         }
         let root_dir = self.lsp_root_dir(cx);
         let python = self.lsp.python.clone();
         let existing_client = self.lsp.client.clone();
+        if existing_client.is_none() {
+            self.lsp.starting = true;
+        }
         let prev_diag_ver = self.lsp.diagnostics_version;
         let timer = cx.background_executor().timer(Duration::from_millis(350));
         let bg = cx.background_executor().clone();
@@ -446,9 +451,19 @@ impl Notebook {
                 })
                 .await;
             let _ = weak.update_in(cx, |this, _, cx| {
+                this.lsp.starting = false;
                 this.lsp.start_attempted = true;
                 if let Some((client, diags, next_ver)) = result {
-                    this.lsp.client = Some(client);
+                    if let Some(old) = this.lsp.client.replace(client)
+                        && !Arc::ptr_eq(&old, this.lsp.client.as_ref().unwrap())
+                    {
+                        cx.background_spawn(async move {
+                            if let Ok(mut guard) = old.lock() {
+                                let _ = guard.shutdown();
+                            }
+                        })
+                        .detach();
+                    }
                     this.lsp.synced_fingerprint = fp;
                     if let Some(diags) = diags {
                         this.lsp.diagnostics_version = next_ver;
@@ -499,7 +514,6 @@ impl Notebook {
         self.lsp.popover = Some(CompletionPopoverState {
             cell_id: cell_id.clone(),
             anchor_offset,
-            cursor_offset,
             prefix: prefix.clone(),
             items: Vec::new(),
             selected: 0,
@@ -512,13 +526,22 @@ impl Notebook {
         let has_published_cell = self.cell(&cell_id).is_some();
         let backend = self.lsp.backend;
         let lsp_client = self.lsp.client.clone();
-        let start_attempted = self.lsp.start_attempted;
+        let shadow_cells = self.collect_python_shadow_cells(cx);
+        let will_start_lsp = backend != LspBackend::Off
+            && !shadow_cells.is_empty()
+            && lsp_client.is_none()
+            && !self.lsp.start_attempted
+            && !self.lsp.starting;
+        if will_start_lsp {
+            self.lsp.starting = true;
+        }
+        let start_attempted = !will_start_lsp;
         let python = self.lsp.python.clone();
         let root_dir = self.lsp_root_dir(cx);
-        let shadow_cells = self.collect_python_shadow_cells(cx);
         let shadow_fp = fingerprint_cells(&shadow_cells);
         let prev_fp = self.lsp.synced_fingerprint;
         let cell_id_bg = cell_id.clone();
+        let source_bg = source.clone();
         let prefix_bg = prefix.clone();
 
         let task = cx.background_spawn(async move {
@@ -531,6 +554,7 @@ impl Notebook {
                         cell: cell_id_bg.clone(),
                         line,
                         col,
+                        source: Some(source_bg),
                     },
                 ) {
                     Ok(Reply::Completions(items)) => items,
@@ -576,6 +600,10 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let (merged, started_client, fp) = task.await;
             let _ = weak.update_in(cx, |this, _, cx| {
+                if will_start_lsp {
+                    this.lsp.starting = false;
+                    this.lsp.start_attempted = true;
+                }
                 if let Some(client) = started_client {
                     this.lsp.client = Some(client);
                     this.lsp.start_attempted = true;
@@ -624,12 +652,9 @@ impl Notebook {
         };
         let current_source = field.input.read(cx).value().to_string();
         let current_cursor = field.input.read(cx).cursor();
-        let (updated, new_cursor) = apply_completion(
-            &current_source,
-            popover.anchor_offset,
-            current_cursor.max(popover.cursor_offset),
-            item,
-        );
+        let replace_start = popover.anchor_offset.min(current_cursor);
+        let (updated, new_cursor) =
+            apply_completion(&current_source, replace_start, current_cursor, item);
         field.input.update(cx, |input, cx| {
             input.replace_all(updated.clone(), window, cx);
             input.set_selected_range(new_cursor..new_cursor, cx);
@@ -664,6 +689,10 @@ impl Notebook {
         let shadow_fp = fingerprint_cells(&shadow_cells);
         let prev_fp = self.lsp.synced_fingerprint;
         let lsp_client = self.lsp.client.clone();
+        let allow_start = lsp_client.is_none() && !self.lsp.starting && !self.lsp.start_attempted;
+        if allow_start {
+            self.lsp.starting = true;
+        }
         let python = self.lsp.python.clone();
         let root_dir = self.lsp_root_dir(cx);
         let cell_id_bg = cell_id.clone();
@@ -672,13 +701,14 @@ impl Notebook {
             let mut started_client = None;
             let client = match lsp_client {
                 Some(c) => c,
-                None => {
+                None if allow_start => {
                     let launch = discover_lsp(backend, python.as_deref())?;
                     let started = LspClient::start(&launch, &root_dir).ok()?;
                     let arc = Arc::new(Mutex::new(started));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
+                None => return None,
             };
             let hover = {
                 let mut guard = client.lock().ok()?;
@@ -693,7 +723,10 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                this.lsp.start_attempted = true;
+                if allow_start {
+                    this.lsp.starting = false;
+                    this.lsp.start_attempted = true;
+                }
                 if let Some((hover, started_client, fp)) = result {
                     if let Some(client) = started_client {
                         this.lsp.client = Some(client);
@@ -728,6 +761,10 @@ impl Notebook {
         let shadow_fp = fingerprint_cells(&shadow_cells);
         let prev_fp = self.lsp.synced_fingerprint;
         let lsp_client = self.lsp.client.clone();
+        let allow_start = lsp_client.is_none() && !self.lsp.starting && !self.lsp.start_attempted;
+        if allow_start {
+            self.lsp.starting = true;
+        }
         let python = self.lsp.python.clone();
         let root_dir = self.lsp_root_dir(cx);
         let cell_id_bg = cell_id.clone();
@@ -736,13 +773,14 @@ impl Notebook {
             let mut started_client = None;
             let client = match lsp_client {
                 Some(c) => c,
-                None => {
+                None if allow_start => {
                     let launch = discover_lsp(backend, python.as_deref())?;
                     let started = LspClient::start(&launch, &root_dir).ok()?;
                     let arc = Arc::new(Mutex::new(started));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
+                None => return None,
             };
             let location = {
                 let mut guard = client.lock().ok()?;
@@ -757,7 +795,10 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.lsp.start_attempted = true;
+                if allow_start {
+                    this.lsp.starting = false;
+                    this.lsp.start_attempted = true;
+                }
                 let Some((location, started_client, fp)) = result else {
                     return;
                 };
@@ -1125,7 +1166,6 @@ mod tests {
         let mut popover = CompletionPopoverState {
             cell_id: "c1".into(),
             anchor_offset: 3,
-            cursor_offset: 6,
             prefix: "rev".into(),
             items: vec![
                 MergedCompletion {
@@ -1209,7 +1249,6 @@ mod tests {
                 book.lsp.popover = Some(CompletionPopoverState {
                     cell_id: "cell".into(),
                     anchor_offset: 3,
-                    cursor_offset: 5,
                     prefix: "re".into(),
                     items: vec![
                         MergedCompletion {

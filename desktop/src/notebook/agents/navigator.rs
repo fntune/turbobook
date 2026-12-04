@@ -473,12 +473,18 @@ impl Notebook {
         };
         let new_name = input.read(cx).value().to_string();
         if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
-            let result = workspace.update(cx, |ws, cx| {
-                ws.rename_notebook_file(&old_path, &new_name, window, cx)
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let result = workspace.update(cx, |ws, cx| {
+                    ws.rename_notebook_file(&old_path, &new_name, window, cx)
+                });
+                if let Err(error) = result {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.message = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
             });
-            if let Err(error) = result {
-                self.message = Some(error.to_string());
-            }
         }
         cx.notify();
     }
@@ -491,13 +497,18 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
-            let result = workspace.update(cx, |ws, cx| {
-                ws.duplicate_notebook_file(&path, project, window, cx)
+            let weak = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let result = workspace.update(cx, |ws, cx| {
+                    ws.duplicate_notebook_file(&path, project, window, cx)
+                });
+                if let Err(error) = result {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.message = Some(error.to_string());
+                        cx.notify();
+                    });
+                }
             });
-            if let Err(error) = result {
-                self.message = Some(error.to_string());
-                cx.notify();
-            }
         }
     }
 
@@ -537,12 +548,17 @@ impl Notebook {
             }
             let _ = weak.update_in(cx, |this, window, cx| {
                 if let Some(workspace) = this.workspace.as_ref().and_then(WeakEntity::upgrade) {
-                    let result =
-                        workspace.update(cx, |ws, cx| ws.delete_notebook_file(&path, window, cx));
-                    if let Err(error) = result {
-                        this.message = Some(error.to_string());
-                        cx.notify();
-                    }
+                    let weak_nb = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        let result = workspace
+                            .update(cx, |ws, cx| ws.delete_notebook_file(&path, window, cx));
+                        if let Err(error) = result {
+                            let _ = weak_nb.update(cx, |this, cx| {
+                                this.message = Some(error.to_string());
+                                cx.notify();
+                            });
+                        }
+                    });
                 }
             });
         })

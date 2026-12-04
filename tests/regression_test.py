@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import subprocess
+from pathlib import Path
 from typing import Any
 
 from session_test import App, cli, result_text
@@ -31,14 +32,36 @@ def request(connection: socket.socket, command: str, **fields: Any) -> dict[str,
         return json.loads(response.readline())
 
 
-def kill_session(app: App, session: str) -> None:
-    """Stop the session without letting it run normal cleanup."""
-    processes = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True)
-    owners = [
+def find_session_pids(session: str) -> list[int]:
+    """Return PIDs for the daemon process serving `session` without ps width truncation."""
+    suffix = f" __serve {session}"
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        owners: list[int] = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+            if len(args) >= 2 and args[-2] == "__serve" and args[-1] == session:
+                owners.append(int(entry.name))
+        return owners
+    processes = subprocess.run(
+        ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True
+    )
+    return [
         int(line.split(None, 1)[0])
         for line in processes.stdout.splitlines()
-        if line.endswith(f" __serve {session}")
+        if line.rstrip().endswith(suffix)
     ]
+
+
+def kill_session(app: App, session: str) -> None:
+    """Stop the session without letting it run normal cleanup."""
+    owners = find_session_pids(session)
     assert len(owners) == 1, owners
     os.kill(owners[0], signal.SIGKILL)
     app.wait_for(lambda: not app.call("session", "list", attach=False))

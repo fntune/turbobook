@@ -131,6 +131,14 @@ impl Workspace {
         });
         let mut last_tab_by_project = HashMap::new();
         last_tab_by_project.insert(project.clone(), 1);
+        let collapsed_projects = if offline {
+            HashSet::new()
+        } else {
+            WorkspaceState::current(cx)
+                .collapsed_projects
+                .into_iter()
+                .collect()
+        };
         let this = Self {
             tabs: vec![TabEntry {
                 id: 1,
@@ -141,7 +149,7 @@ impl Workspace {
             active: 0,
             active_project: project,
             last_tab_by_project,
-            collapsed_projects: HashSet::new(),
+            collapsed_projects,
             scan_cache: HashMap::new(),
             next_id: 2,
             closing_window: false,
@@ -343,8 +351,18 @@ impl Workspace {
     }
 
     pub(crate) fn find_notebook_by_path(&self, path: &Path, cx: &App) -> Option<Entity<Notebook>> {
+        self.find_notebook_by_path_skip(path, None, cx)
+    }
+
+    pub(crate) fn find_notebook_by_path_skip(
+        &self,
+        path: &Path,
+        skip: Option<gpui_kit::EntityId>,
+        cx: &App,
+    ) -> Option<Entity<Notebook>> {
         self.tabs
             .iter()
+            .filter(|tab| Some(tab.notebook.entity_id()) != skip)
             .find(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), path))
             .map(|tab| tab.notebook.clone())
     }
@@ -616,6 +634,9 @@ impl Workspace {
                 cx.notify();
             });
             let id = self.tabs[idx].id;
+            self.tabs[idx].notebook.update(cx, |old, cx| {
+                old.shutdown_lsp(cx);
+            });
             self.tabs[idx] = TabEntry {
                 id,
                 notebook,

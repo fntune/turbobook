@@ -30,7 +30,7 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked
-      - run: python -m pytest runtime/tests/test_worker.py tests
+      - run: python -m pytest runtime/tests tests
   desktop:
     runs-on: macos-latest
     steps:

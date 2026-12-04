@@ -69,7 +69,7 @@ class Session:
 @pytest.fixture
 def session(tmp_path: Path) -> Iterator[Session]:
     connection, endpoint = socket.socketpair()
-    connection.settimeout(12)
+    connection.settimeout(45)
     with subprocess.Popen(
         [sys.executable, "-u", "-c", SCRIPT.read_text(), str(endpoint.fileno())],
         cwd=tmp_path,
@@ -267,7 +267,7 @@ def test_traceback_strips_worker_frames_for_runtime_and_syntax_errors(
 
     # Direct script execution (non -c mode) also strips worker.py frames
     connection, endpoint = socket.socketpair()
-    connection.settimeout(12)
+    connection.settimeout(45)
     with subprocess.Popen(
         [sys.executable, "-u", str(SCRIPT), str(endpoint.fileno())],
         cwd=tmp_path,

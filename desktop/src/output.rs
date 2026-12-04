@@ -37,7 +37,10 @@ pub(crate) enum PresentedOutput {
     },
     Table(Arc<Preview>),
     Plot(Plot),
-    Svg(SharedString),
+    Svg {
+        source: SharedString,
+        image: Option<Arc<gpui_kit::Image>>,
+    },
     Markdown(SharedString),
     Latex(SharedString),
     Json(Arc<serde_json::Value>),
@@ -95,7 +98,16 @@ impl PresentedOutput {
         if let Some(svg) = output.data.remove(SVG_MIME)
             && !svg.trim().is_empty()
         {
-            return Self::Svg(svg.into());
+            let image = svg.contains("<svg").then(|| {
+                Arc::new(gpui_kit::Image::from_bytes(
+                    gpui_kit::ImageFormat::Svg,
+                    svg.as_bytes().to_vec(),
+                ))
+            });
+            return Self::Svg {
+                source: svg.into(),
+                image,
+            };
         }
         if let Some(json_str) = output.data.remove(JSON_MIME)
             && let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str)
@@ -156,7 +168,7 @@ impl PresentedOutput {
         match self {
             Self::Stream(_, text)
             | Self::Text(text)
-            | Self::Svg(text)
+            | Self::Svg { source: text, .. }
             | Self::Markdown(text)
             | Self::Latex(text) => Some(strip_ansi(text)),
             Self::Error { summary, traceback } => {
@@ -727,7 +739,7 @@ mod tests {
             ..Output::default()
         };
         assert!(
-            matches!(PresentedOutput::prepare(svg_out), PresentedOutput::Svg(s) if s.contains("<svg"))
+            matches!(PresentedOutput::prepare(svg_out), PresentedOutput::Svg { source, image } if source.contains("<svg") && image.is_some())
         );
 
         let md_out = Output {

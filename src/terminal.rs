@@ -40,8 +40,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use turbobook::{
     client::{self, Attachment, Client, SessionSubscription},
     editor::{Editor, Mode, merge_sources},
+    export,
     feedback::Action,
-    ipynb,
     protocol::{
         Actor, ActorKind, Cell, CellChange, CellKind, CellState, Cursor, Draft, ErrorCause,
         Lifetime, MoveTarget, Outcome, Output, OutputRange, Pause, PauseReason, Projection, Reply,
@@ -1101,16 +1101,17 @@ impl Notebook {
         {
             let cell = &self.cells[index];
             if cell.kind == CellKind::Sql {
-                let conn = cell
-                    .sql_connection
-                    .as_deref()
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or("local");
+                let conn = visible_text(
+                    cell.sql_connection
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or("local"),
+                );
                 let suffix = cell
                     .sql_into
                     .as_deref()
                     .filter(|v| !v.is_empty())
-                    .map(|v| format!(" → {v}"))
+                    .map(|v| format!(" → {}", visible_text(v)))
                     .unwrap_or_default();
                 (
                     format!("SQL [{}] @{conn}{suffix}:", index + 1),
@@ -1567,7 +1568,7 @@ impl Notebook {
             self.save(None, false, false, screen)?;
         }
         let destination = (!argument.is_empty()).then(|| PathBuf::from(argument));
-        let report = ipynb::export_ipynb(&notebook_path, destination.as_deref(), force)?;
+        let report = export::export_file(&notebook_path, destination.as_deref(), None, force)?;
         self.notice = format!(
             "Exported {} ({} cells)",
             report
@@ -3350,7 +3351,7 @@ fn build_overview_lines(params: &OverviewParams<'_>) -> OverviewLayout {
         let kind_label = match active_kind {
             CellKind::Code => "New Code cell".to_owned(),
             CellKind::Markdown => "New Markdown cell".to_owned(),
-            CellKind::Sql => format!("New SQL cell (@{default_sql_connection})"),
+            CellKind::Sql => format!("New SQL cell (@{})", visible_text(default_sql_connection)),
         };
         lines.push(Line::from(vec![
             Span::styled("› ", style_action().add_modifier(Modifier::BOLD)),
@@ -3424,16 +3425,17 @@ fn build_overview_lines(params: &OverviewParams<'_>) -> OverviewLayout {
             CellKind::Code => (format!("In [{}]", idx + 1), style_code_header()),
             CellKind::Markdown => (format!("Md [{}]", idx + 1), style_markdown_header()),
             CellKind::Sql => {
-                let conn = cell
-                    .sql_connection
-                    .as_deref()
-                    .filter(|c| !c.is_empty())
-                    .unwrap_or("local");
+                let conn = visible_text(
+                    cell.sql_connection
+                        .as_deref()
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or("local"),
+                );
                 let into_part = cell
                     .sql_into
                     .as_deref()
                     .filter(|v| !v.is_empty())
-                    .map(|v| format!(" → {v}"))
+                    .map(|v| format!(" → {}", visible_text(v)))
                     .unwrap_or_default();
                 (
                     format!("SQL [{}] @{conn}{into_part}", idx + 1),

@@ -302,9 +302,29 @@ with Path("counter").open("a") as file:
 time.sleep(20)""",
     )
     cli.wait_for(lambda: (cli.root / "counter").is_file() and (cli.root / "counter").read_text() == "once")
-    processes = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, check=True)
-    suffix = f" __serve {first['id']}"
-    owners = [int(line.split(None, 1)[0]) for line in processes.stdout.splitlines() if line.endswith(suffix)]
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        owners = []
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+            if len(args) >= 2 and args[-2] == "__serve" and args[-1] == first["id"]:
+                owners.append(int(entry.name))
+    else:
+        processes = subprocess.run(
+            ["ps", "-axww", "-o", "pid=,command="], capture_output=True, text=True, check=True
+        )
+        suffix = f" __serve {first['id']}"
+        owners = [
+            int(line.split(None, 1)[0])
+            for line in processes.stdout.splitlines()
+            if line.rstrip().endswith(suffix)
+        ]
     assert len(owners) == 1, owners
     os.kill(owners[0], signal.SIGKILL)
     cli.wait_for(lambda: not cli.call("session", "list", attach=False))

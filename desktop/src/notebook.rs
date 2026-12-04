@@ -207,6 +207,7 @@ pub(crate) struct Notebook {
     pub discovered_pythons: Vec<turbobook::client::DiscoveredPython>,
     pub activity: bool,
     pub shell: crate::appearance::Shell,
+    pub(crate) entity_id: gpui_kit::EntityId,
     pub workspace: Option<gpui_kit::WeakEntity<crate::workspace::Workspace>>,
     pub content_view: Option<Entity<crate::view::NotebookContent>>,
     pub palette: Option<crate::command_palette::CommandPalette>,
@@ -349,6 +350,7 @@ impl Notebook {
             discovered_pythons: Vec::new(),
             activity: false,
             shell: Default::default(),
+            entity_id: cx.entity_id(),
             workspace: None,
             content_view: None,
             palette: None,
@@ -1222,6 +1224,18 @@ impl Notebook {
         if self.sql_into_edit.take().is_some() {
             cx.notify();
         }
+    }
+
+    pub(crate) fn output_has_error(&self, range: &OutputRange) -> bool {
+        self.outputs.get(&range.owner).is_some_and(|entry| {
+            entry.values.iter().any(|item| {
+                matches!(
+                    item,
+                    OutputItem::Result(presented)
+                        if matches!(presented.as_ref(), crate::output::PresentedOutput::Error { .. })
+                )
+            })
+        })
     }
 
     pub(crate) fn copy_cell_output_text(&self, range: &OutputRange) -> Option<String> {
@@ -2515,55 +2529,62 @@ impl Notebook {
     }
 
     pub fn split_active_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.active.clone();
+        self.split_cell(&id, window, cx);
+    }
+
+    pub fn split_cell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = false;
         self.pending_yank = false;
         self.pending_fold = false;
-        let id = self.active.clone();
-        let Some(cell) = self.cell(&id) else {
+        let Some(cell) = self.cell(id) else {
             return;
         };
         let kind = cell.kind;
-        let revision = cell.revision;
-        let row = self.row(&id);
-        let (source, cursor) = if let Some(field) = self.fields.get(&id) {
-            let input = field.input.read(cx);
-            (input.value().to_string(), input.cursor())
-        } else {
-            (cell.source.clone(), 0)
-        };
+        let cursor = self
+            .fields
+            .get(id)
+            .map(|field| field.input.read(cx).cursor())
+            .unwrap_or(0);
         if !self.connected() {
             self.message = Some("Reconnect to Python before splitting a cell.".into());
             cx.notify();
             return;
         }
-        let (top, bottom) = split_source_at(&source, cursor);
-        // Structured cleanly around existing Edit+Add ops so it swaps directly to
-        // `Request::SplitCell` once core M4 protocol lands.
-        let edit_id = id.clone();
-        let edit_top = top.clone();
-        self.submit_cell(
-            CellSubmission::Edit {
-                cell: edit_id.clone(),
-                revision,
-                source: top,
-                run: None,
-            },
-            Box::new(move |this, accepted, window, cx| {
-                this.reconcile_publish_reply(&edit_id, edit_top, accepted, window, cx);
-                let insert_at = (row + 1).min(this.cell_count());
-                this.submit_cell(
-                    CellSubmission::Add {
-                        kind,
-                        source: bottom,
-                        index: Some(insert_at),
-                        run: None,
+        let target_id = id.to_owned();
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                let Some(cell) = this.cell(&target_id) else {
+                    return;
+                };
+                let revision = cell.revision;
+                let offset = cursor.min(cell.source.len());
+                let split_id = target_id.clone();
+                this.remote(
+                    move |client| {
+                        request(
+                            &client,
+                            Request::SplitCell {
+                                id: split_id,
+                                offset,
+                                expected_revision: Some(revision),
+                            },
+                        )
                     },
-                    Box::new(move |this, added, window, cx| {
-                        if kind == CellKind::Markdown {
-                            this.editing_markdown = Some(added.id.clone());
+                    move |this, result, window, cx| match result {
+                        Ok(Reply::Cell(added)) => {
+                            if kind == CellKind::Markdown {
+                                this.editing_markdown = Some(added.id.clone());
+                            }
+                            this.enter_now(&added.id, true, true, window, cx);
                         }
-                        this.enter_now(&added.id, true, true, window, cx);
-                    }),
+                        Ok(_) => {}
+                        Err(error) => {
+                            this.message = Some(explain(NotebookAction::Edit, &error));
+                            cx.notify();
+                        }
+                    },
                     window,
                     cx,
                 );
@@ -2574,58 +2595,55 @@ impl Notebook {
     }
 
     pub fn merge_active_cell_below(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let top_id = self.active.clone();
+        self.merge_cell_below(&top_id, window, cx);
+    }
+
+    pub fn merge_cell_below(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = false;
         self.pending_yank = false;
         self.pending_fold = false;
-        let top_id = self.active.clone();
+        let top_id = id.to_owned();
         let row = self.row(&top_id);
-        let Some((top_rev, below_id, below_rev, top_src, below_src)) =
-            self.state.as_ref().and_then(|state| {
-                let top = state.cells.get(row)?;
-                if top.id != top_id {
-                    return None;
-                }
-                let below = state.cells.get(row + 1)?;
-                let top_src = self
-                    .fields
-                    .get(&top.id)
-                    .map(|f| f.input.read(cx).value().to_string())
-                    .unwrap_or_else(|| top.source.clone());
-                let below_src = self
-                    .fields
-                    .get(&below.id)
-                    .map(|f| f.input.read(cx).value().to_string())
-                    .unwrap_or_else(|| below.source.clone());
-                Some((
-                    top.revision,
-                    below.id.clone(),
-                    below.revision,
-                    top_src,
-                    below_src,
-                ))
-            })
-        else {
+        let has_below = self.state.as_ref().is_some_and(|state| {
+            state.cells.get(row).is_some_and(|c| c.id == top_id)
+                && state.cells.get(row + 1).is_some()
+        });
+        if !has_below {
             return;
-        };
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before merging cells.".into());
             cx.notify();
             return;
         }
-        let merged = merge_sources_pair(&top_src, &below_src);
-        let merged_check = merged.clone();
-        // Structured cleanly around existing Edit+Delete ops so it swaps directly to
-        // `Request::MergeCells` once core M4 protocol lands.
-        self.submit_cell(
-            CellSubmission::Edit {
-                cell: top_id.clone(),
-                revision: top_rev,
-                source: merged,
-                run: None,
-            },
-            Box::new(move |this, accepted, window, cx| {
-                this.reconcile_publish_reply(&top_id, merged_check, accepted, window, cx);
-                this.delete_cell_immediate(below_id, below_rev, false, window, cx);
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                let Some(cell) = this.cell(&top_id) else {
+                    return;
+                };
+                let revision = cell.revision;
+                let merge_id = top_id.clone();
+                this.remote(
+                    move |client| {
+                        request(
+                            &client,
+                            Request::MergeCells {
+                                id: merge_id,
+                                expected_revision: Some(revision),
+                            },
+                        )
+                    },
+                    move |this, result, _, cx| {
+                        if let Err(error) = result {
+                            this.message = Some(explain(NotebookAction::Edit, &error));
+                            cx.notify();
+                        }
+                    },
+                    window,
+                    cx,
+                );
             }),
             window,
             cx,
@@ -2658,25 +2676,17 @@ impl Notebook {
             let revision = cell.revision;
             let cell_id = id.to_owned();
             let submitted = new_source.clone();
-            self.remote(
-                move |client| {
-                    request(
-                        &client,
-                        Request::SubmitCell {
-                            submission: CellSubmission::Edit {
-                                cell: cell_id,
-                                revision,
-                                source: submitted,
-                                run: None,
-                            },
-                        },
-                    )
+            let edit_id = cell_id.clone();
+            self.submit_cell(
+                CellSubmission::Edit {
+                    cell: cell_id,
+                    revision,
+                    source: new_source,
+                    run: None,
                 },
-                |this, result, _, _| {
-                    if let Err(error) = result {
-                        this.message = Some(explain(NotebookAction::Edit, &error));
-                    }
-                },
+                Box::new(move |this, accepted, window, cx| {
+                    this.reconcile_publish_reply(&edit_id, submitted, accepted, window, cx);
+                }),
                 window,
                 cx,
             );
@@ -2685,6 +2695,7 @@ impl Notebook {
     }
 
     pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.widgets.clear();
         self.publish(
             false,
             Box::new(|this, window, cx| {
@@ -3391,6 +3402,7 @@ impl Notebook {
             }
             return;
         }
+        self.widgets.clear();
         self.command(Request::RestartKernel { python }, window, cx);
     }
 
@@ -4123,10 +4135,17 @@ impl Notebook {
                         cx,
                     ),
                     Err(error) => {
+                        if close {
+                            this.cancel_pending_close(window, cx);
+                        }
                         this.message = Some(explain(NotebookAction::ChooseFile, &error));
                         cx.notify();
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if close {
+                            this.cancel_pending_close(window, cx);
+                        }
+                    }
                 });
             })
             .detach();
@@ -4195,9 +4214,36 @@ impl Notebook {
                     }
                 }
             }
-            Ok(_) => self.message = Some("The session did not confirm the save.".into()),
-            Err(error) => self.message = Some(explain(NotebookAction::Save, &error)),
+            Ok(_) => {
+                if close {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message = Some("The session did not confirm the save.".into());
+            }
+            Err(error) => {
+                if close {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message = Some(explain(NotebookAction::Save, &error));
+            }
         }
+    }
+
+    fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::cancel_quit(cx);
+        if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(gpui_kit::WeakEntity::upgrade)
+        {
+            window.defer(cx, move |_, cx| {
+                workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
+            });
+        }
+    }
+
+    pub(crate) fn shutdown_lsp(&mut self, cx: &App) {
+        self.lsp.shutdown(cx);
     }
 
     fn finish_close_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -4233,7 +4279,7 @@ impl Notebook {
     }
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.lsp.shutdown();
+        self.lsp.shutdown(cx);
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
             .workspace
@@ -4528,6 +4574,7 @@ fn editor_key(event: &KeyDownEvent) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, modifiers))
 }
 
+#[cfg(test)]
 pub(crate) fn split_source_at(source: &str, byte_offset: usize) -> (String, String) {
     let idx = source.floor_char_boundary(byte_offset.min(source.len()));
     let mut top = &source[..idx];
@@ -4540,6 +4587,7 @@ pub(crate) fn split_source_at(source: &str, byte_offset: usize) -> (String, Stri
     (top.to_owned(), bottom.to_owned())
 }
 
+#[cfg(test)]
 pub(crate) fn merge_sources_pair(top: &str, bottom: &str) -> String {
     if top.is_empty() {
         bottom.to_owned()

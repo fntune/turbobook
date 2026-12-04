@@ -921,9 +921,16 @@ fn execute(
             },
             false,
         ),
-        Command::Complete { cell, line, col } => {
-            request(&connect()?, Request::Complete { cell, line, col }, false)
-        }
+        Command::Complete { cell, line, col } => request(
+            &connect()?,
+            Request::Complete {
+                cell,
+                line,
+                col,
+                source: None,
+            },
+            false,
+        ),
         Command::Verify { file } => {
             let chosen = if python.is_some() {
                 python

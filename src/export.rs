@@ -139,10 +139,18 @@ fn export_py(notebook: &Notebook) -> String {
             CellKind::Sql => {
                 block.push_str("# %% [sql]");
                 if let Some(conn) = cell.sql_connection() {
-                    let _ = write!(block, " connection={conn}");
+                    let clean: String =
+                        conn.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    if !clean.is_empty() {
+                        let _ = write!(block, " connection={clean}");
+                    }
                 }
                 if let Some(into) = cell.sql_into() {
-                    let _ = write!(block, " into={into}");
+                    let clean: String =
+                        into.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+                    if !clean.is_empty() {
+                        let _ = write!(block, " into={clean}");
+                    }
                 }
                 if !cell.source.is_empty() {
                     for line in cell.source.trim_end_matches('\n').split('\n') {

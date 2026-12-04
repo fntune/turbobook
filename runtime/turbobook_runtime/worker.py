@@ -1011,8 +1011,10 @@ class _MagicRunner:
             start_new_session=True,
         )
         captured_chunks: list[str] = []
+        captured_bytes = 0
 
         def _pump(pipe: Any, stream_name: str, collect: bool) -> None:
+            nonlocal captured_bytes
             fd = pipe.fileno()
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
             try:
@@ -1023,13 +1025,33 @@ class _MagicRunner:
                     text = decoder.decode(chunk)
                     if text:
                         if collect:
-                            captured_chunks.append(text)
+                            remaining = MAX_STREAM_BYTES - captured_bytes
+                            if remaining > 0:
+                                encoded = text.encode("utf-8")
+                                if len(encoded) <= remaining:
+                                    captured_chunks.append(text)
+                                    captured_bytes += len(encoded)
+                                else:
+                                    captured_chunks.append(
+                                        encoded[:remaining].decode("utf-8", errors="ignore")
+                                    )
+                                    captured_bytes = MAX_STREAM_BYTES
                         elif capture is not None:
                             capture.stream(stream_name, text)
                 tail = decoder.decode(b"", final=True)
                 if tail:
                     if collect:
-                        captured_chunks.append(tail)
+                        remaining = MAX_STREAM_BYTES - captured_bytes
+                        if remaining > 0:
+                            encoded = tail.encode("utf-8")
+                            if len(encoded) <= remaining:
+                                captured_chunks.append(tail)
+                                captured_bytes += len(encoded)
+                            else:
+                                captured_chunks.append(
+                                    encoded[:remaining].decode("utf-8", errors="ignore")
+                                )
+                                captured_bytes = MAX_STREAM_BYTES
                     elif capture is not None:
                         capture.stream(stream_name, tail)
             except OSError:
@@ -1933,13 +1955,35 @@ class _SqlEngine:
     def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
         kind = spec["type"]
         extra = dict(spec.get("extra") or {})
-        url = spec.get("url") or spec.get("dsn") or extra.get("url") or extra.get("dsn")
+        path_val = spec.get("path")
+        path_url = path_val if isinstance(path_val, str) and "://" in path_val else None
+        url = (
+            spec.get("url")
+            or spec.get("dsn")
+            or extra.get("url")
+            or extra.get("dsn")
+            or path_url
+        )
         host = spec.get("host") or "localhost"
         port = spec.get("port")
         database = spec.get("database") or ""
         user = spec.get("user") or spec.get("username")
         password = spec.get("password")
         ssl_mode = spec.get("ssl_mode") or spec.get("sslmode")
+        if url and kind in {"mysql", "clickhouse"}:
+            import urllib.parse
+
+            parsed = urllib.parse.urlsplit(url)
+            if parsed.hostname and not spec.get("host"):
+                host = parsed.hostname
+            if parsed.port and not port:
+                port = parsed.port
+            if parsed.username and not user:
+                user = urllib.parse.unquote(parsed.username)
+            if parsed.password is not None and password is None:
+                password = urllib.parse.unquote(parsed.password)
+            if parsed.path.lstrip("/") and not database:
+                database = parsed.path.lstrip("/")
 
         if kind == "postgres":
             pg_kwargs: dict[str, Any] = {"host": host, "dbname": database}
@@ -2036,7 +2080,15 @@ class _SqlEngine:
             ) from err
 
         extra = dict(spec.get("extra") or {})
-        url = spec.get("url") or spec.get("dsn") or extra.get("url")
+        path_val = spec.get("path")
+        path_url = path_val if isinstance(path_val, str) and "://" in path_val else None
+        url = (
+            spec.get("url")
+            or spec.get("dsn")
+            or extra.get("url")
+            or extra.get("dsn")
+            or path_url
+        )
         if url:
             engine = sqlalchemy.create_engine(url)
         else:
@@ -2582,7 +2634,7 @@ class _Worker:
                     "event": "schema",
                     "request_id": request_id,
                     "tables": [],
-                    "error": _clip(str(error), 1024)[0],
+                    "error": _clip(_scrub_sql_secrets(str(error), connection), 1024)[0],
                 }
             )
             return
@@ -2678,7 +2730,7 @@ class _Worker:
         except BaseException as error:
             self.active_run = None
             outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
-            capture.output(_error(error))
+            capture.output(_scrub_error_output(_error(error), connection))
         else:
             if self.interrupted_run == run:
                 outcome = "interrupted"
@@ -2687,6 +2739,61 @@ class _Worker:
             stderr.buffer.finish()
             capture.finish(outcome)
             self.capture = None
+
+
+_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@?#]+:)[^/\s@?#]+(@)")
+
+
+def _collect_sql_secrets(spec: dict[str, Any] | None) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    secrets: list[str] = []
+
+    def _walk(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                low = str(k).lower()
+                if isinstance(v, str) and v:
+                    if low != "authenticator" and any(
+                        tok in low
+                        for tok in ("pass", "pwd", "secret", "token", "key", "cred", "auth")
+                    ):
+                        secrets.append(v)
+                    elif "://" in v and "@" in v:
+                        m = _URL_CRED_RE.search(v)
+                        if m:
+                            part = v[m.end(1) : m.start(2)]
+                            if part:
+                                secrets.append(part)
+                else:
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+
+    _walk(spec)
+    secrets.sort(key=len, reverse=True)
+    return secrets
+
+
+def _scrub_sql_secrets(text: str, spec: dict[str, Any] | None) -> str:
+    redacted = _URL_CRED_RE.sub(r"\1[REDACTED]\2", text)
+    for secret in _collect_sql_secrets(spec):
+        redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
+
+
+def _scrub_error_output(err: dict[str, Any], spec: dict[str, Any] | None) -> dict[str, Any]:
+    cleaned = dict(err)
+    for field in ("text", "evalue"):
+        if isinstance(cleaned.get(field), str):
+            cleaned[field] = _scrub_sql_secrets(cleaned[field], spec)
+    if isinstance(cleaned.get("traceback"), list):
+        cleaned["traceback"] = [
+            _scrub_sql_secrets(line, spec) if isinstance(line, str) else line
+            for line in cleaned["traceback"]
+        ]
+    return cleaned
 
 
 def _host_disconnected() -> NoReturn:

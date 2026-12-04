@@ -495,7 +495,14 @@ impl Notebook {
                             let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
                             let next = f64::from(val.end());
                             let json_val = slider_json_value(next, slider_is_int);
-                            if this.widgets.values.get(&id_for_sub) != Some(&json_val) {
+                            let unchanged = this
+                                .widgets
+                                .values
+                                .get(&id_for_sub)
+                                .and_then(Value::as_f64)
+                                .is_some_and(|prev| (prev - next).abs() < 1e-4);
+                            if !unchanged && this.widgets.values.get(&id_for_sub) != Some(&json_val)
+                            {
                                 this.send_widget_update(id_for_sub.clone(), json_val, window, cx);
                             }
                         },
@@ -568,15 +575,15 @@ impl Notebook {
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let next =
                                                     (current - step_val).clamp(min_val, max_val);
-                                                dec_slider.update(cx, |s, cx| {
-                                                    s.set_value(next as f32, window, cx)
-                                                });
                                                 this.send_widget_update(
                                                     dec_id.clone(),
                                                     slider_json_value(next, is_int_flag),
                                                     window,
                                                     cx,
                                                 );
+                                                dec_slider.update(cx, |s, cx| {
+                                                    s.set_value(next as f32, window, cx)
+                                                });
                                             }))
                                             .child("−"),
                                     )
@@ -609,15 +616,15 @@ impl Notebook {
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let next =
                                                     (current + step_val).clamp(min_val, max_val);
-                                                inc_slider.update(cx, |s, cx| {
-                                                    s.set_value(next as f32, window, cx)
-                                                });
                                                 this.send_widget_update(
                                                     inc_id.clone(),
                                                     slider_json_value(next, is_int_flag),
                                                     window,
                                                     cx,
                                                 );
+                                                inc_slider.update(cx, |s, cx| {
+                                                    s.set_value(next as f32, window, cx)
+                                                });
                                             }))
                                             .child("+"),
                                     ),

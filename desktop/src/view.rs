@@ -1140,10 +1140,13 @@ fn render_output_item(
                 )
                 .into_any_element()
         }
-        PresentedOutput::Svg(svg_text) => {
+        PresentedOutput::Svg {
+            source: svg_text,
+            image: svg_image,
+        } => {
             let copy_svg = svg_text.to_string();
             let save_svg = svg_text.to_string();
-            let is_svg_markup = svg_text.contains("<svg");
+            let svg_image = svg_image.clone();
             column()
                 .gap_0()
                 .border_1()
@@ -1211,11 +1214,7 @@ fn render_output_item(
                                 ),
                         ),
                 )
-                .child(if is_svg_markup {
-                    let svg_image = Arc::new(Image::from_bytes(
-                        ImageFormat::Svg,
-                        svg_text.as_bytes().to_vec(),
-                    ));
+                .child(if let Some(svg_image) = svg_image {
                     div()
                         .p_2()
                         .bg(gpui_kit::rgb(0xffffff))
@@ -1255,14 +1254,22 @@ fn render_output_item(
                 .to_owned();
             let copy_tex = latex.to_string();
             column()
+                .relative()
                 .gap(px(4.))
                 .px_3()
                 .py_2()
                 .border_1()
                 .border_color(colors.stroke())
-                .border_l_2()
-                .border_color(colors.accent.opacity(0.65))
                 .bg(colors.card_fill(false))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(colors.accent.opacity(0.65)),
+                )
                 .child(
                     row()
                         .justify_between()
@@ -2021,6 +2028,8 @@ impl Notebook {
                         let move_up = target.clone();
                         let move_down = target.clone();
                         let duplicate = target.clone();
+                        let split_id = target.clone();
+                        let merge_id = target.clone();
                         let collapse_id = target.clone();
                         let convert_code = target.clone();
                         let convert_md = target.clone();
@@ -2104,8 +2113,9 @@ impl Notebook {
                             ))
                             .item(PopupMenuItem::new("Split Cell at Cursor").on_click(
                                 move |_, window, cx| {
-                                    let _ = w12
-                                        .update(cx, |this, cx| this.split_active_cell(window, cx));
+                                    let _ = w12.update(cx, |this, cx| {
+                                        this.split_cell(&split_id, window, cx)
+                                    });
                                 },
                             ))
                             .item(
@@ -2113,7 +2123,7 @@ impl Notebook {
                                     .disabled(!can_merge_below)
                                     .on_click(move |_, window, cx| {
                                         let _ = w13.update(cx, |this, cx| {
-                                            this.merge_active_cell_below(window, cx)
+                                            this.merge_cell_below(&merge_id, window, cx)
                                         });
                                     }),
                             )
@@ -3016,6 +3026,7 @@ impl Notebook {
             }
         });
         let card = column()
+            .relative()
             .gap_0()
             .min_w_0()
             .border_1()
@@ -3040,7 +3051,15 @@ impl Notebook {
                     .when(active && !colors.dark, |card| card.shadow_xs())
             })
             .when_some(diag_rail_color, |card, rail| {
-                card.border_l_2().border_color(rail.opacity(0.75))
+                card.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(rail.opacity(0.75)),
+                )
             })
             .children(header)
             .child(
@@ -3142,6 +3161,9 @@ impl Notebook {
                             }),
                     )
                 } else {
+                    let has_error_output = output_copy_range
+                        .as_ref()
+                        .is_some_and(|range| self.output_has_error(range));
                     card.child(
                         column()
                             .relative()
@@ -3152,11 +3174,16 @@ impl Notebook {
                             .border_t_1()
                             .border_color(colors.hairline())
                             .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                            .children(run_summary)
+                            .children(output)
+                            .children(stdin_bar)
+                            .when(has_activity, |well| well.child(activity))
                             .child(
                                 row()
                                     .gap(px(2.))
                                     .absolute()
-                                    .top(px(4.))
+                                    .when(has_error_output, |bar| bar.bottom(px(4.)))
+                                    .when(!has_error_output, |bar| bar.top(px(4.)))
                                     .right(px(6.))
                                     .p(px(1.))
                                     .border_1()
@@ -3251,11 +3278,7 @@ impl Notebook {
                                                 .child(Icon::new(IconName::Close).size(px(11.))),
                                         )
                                     }),
-                            )
-                            .children(run_summary)
-                            .children(output)
-                            .children(stdin_bar)
-                            .when(has_activity, |well| well.child(activity)),
+                            ),
                     )
                 }
             })
@@ -3720,8 +3743,10 @@ impl Notebook {
                         if let Some(workspace) =
                             this.workspace.as_ref().and_then(WeakEntity::upgrade)
                         {
-                            workspace.update(cx, |ws, cx| {
-                                ws.add_project_folder(path, window, cx);
+                            window.defer(cx, move |window, cx| {
+                                workspace.update(cx, |ws, cx| {
+                                    ws.add_project_folder(path, window, cx);
+                                });
                             });
                         } else {
                             this.select_project(path, window, cx);
@@ -4641,11 +4666,7 @@ impl Render for Notebook {
                     })),
             );
         }
-        let cell_count = self
-            .state
-            .as_ref()
-            .map_or(0, |state| state.cells.len())
-            .max(self.rows.len());
+        let cell_count = self.state.as_ref().map_or(0, |state| state.cells.len());
         let cell_label = if cell_count == 1 {
             "1 cell".to_owned()
         } else {

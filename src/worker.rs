@@ -146,7 +146,7 @@ enum Outgoing<'a> {
     },
     StdinReply {
         run: &'a str,
-        text: &'a str,
+        text: Option<&'a str>,
     },
     WidgetUpdate {
         widget_id: &'a str,
@@ -363,7 +363,14 @@ impl Worker {
     }
 
     pub fn stdin_reply(&self, run: &str, text: &str) -> Result<()> {
-        self.send(&Outgoing::StdinReply { run, text })
+        self.send(&Outgoing::StdinReply {
+            run,
+            text: Some(text),
+        })
+    }
+
+    pub fn stdin_eof(&self, run: &str) -> Result<()> {
+        self.send(&Outgoing::StdinReply { run, text: None })
     }
 
     pub fn widget_update(&self, widget_id: &str, value: &Value) -> Result<()> {
@@ -411,6 +418,16 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::mpsc;
+
+    #[test]
+    fn embedded_worker_script_fits_within_linux_argv_limit() {
+        // Linux enforces MAX_ARG_STRLEN (128 KiB) on each argv element passed to `python -c`.
+        assert!(
+            SCRIPT.len() < 120 * 1024,
+            "embedded worker.py is {} bytes; must stay below 120 KiB safety budget",
+            SCRIPT.len()
+        );
+    }
 
     #[test]
     fn embedded_worker_runs_outside_checkout_and_preserves_globals() -> Result<()> {

@@ -216,6 +216,13 @@ fn open_restored(cx: &mut App) {
 }
 
 fn open_notebook(path: PathBuf, cx: &mut App) {
+    open_notebook_then(path, None, cx);
+}
+
+type OpenNotebookCallback =
+    Box<dyn FnOnce(gpui_kit::Entity<Notebook>, &mut gpui_kit::Window, &mut App)>;
+
+pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
@@ -252,12 +259,20 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
                 }
                 refresh_recent(cx);
             }
+            let mut then = then;
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |root, window, cx| {
                     if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                         && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
                     {
                         workspace.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
+                        if let Some(callback) = then.take() {
+                            let book = workspace
+                                .read(cx)
+                                .find_notebook_by_path(&path, cx)
+                                .unwrap_or_else(|| workspace.read(cx).active_notebook());
+                            callback(book, window, cx);
+                        }
                     }
                     window.activate_window();
                 });
@@ -274,6 +289,29 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
         .map(|(handle, _)| *handle);
     if let Some(handle) = existing {
         focus_notebook(handle, cx);
+        if let Some(callback) = then {
+            let mut then = Some(callback);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |root, window, cx| {
+                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>() {
+                        let view = root.read(cx).view().clone();
+                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                            workspace
+                                .read(cx)
+                                .find_notebook_by_path(&path, cx)
+                                .unwrap_or_else(|| workspace.read(cx).active_notebook())
+                        } else if let Ok(book) = view.downcast::<Notebook>() {
+                            book
+                        } else {
+                            return;
+                        };
+                        if let Some(callback) = then.take() {
+                            callback(book, window, cx);
+                        }
+                    }
+                });
+            });
+        }
         return;
     }
     // Otherwise open as a new tab in the active Workspace window if one exists.
@@ -295,6 +333,7 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
             }
             refresh_recent(cx);
         }
+        let mut then = then;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |root, window, cx| {
                 if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
@@ -303,6 +342,13 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
                     workspace.update(cx, |ws, cx| {
                         ws.open_path_in_tab(path.clone(), None, window, cx)
                     });
+                    if let Some(callback) = then.take() {
+                        let book = workspace
+                            .read(cx)
+                            .find_notebook_by_path(&path, cx)
+                            .unwrap_or_else(|| workspace.read(cx).active_notebook());
+                        callback(book, window, cx);
+                    }
                 }
                 window.activate_window();
             });
@@ -310,7 +356,39 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
         });
         return;
     }
-    open(Some(path), cx);
+    open(Some(path.clone()), cx);
+    if let Some(callback) = then {
+        let mut then = Some(callback);
+        cx.defer(move |cx| {
+            for handle in cx.windows() {
+                let done = handle
+                    .update(cx, |root, window, cx| {
+                        let Ok(root) = root.downcast::<gpui_kit::base::Root>() else {
+                            return false;
+                        };
+                        let view = root.read(cx).view().clone();
+                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
+                            workspace.read(cx).find_notebook_by_path(&path, cx)
+                        } else {
+                            view.downcast::<Notebook>().ok().filter(|b| {
+                                workspace::same_notebook_path(b.read(cx).path.as_deref(), &path)
+                            })
+                        };
+                        let Some(book) = book else {
+                            return false;
+                        };
+                        if let Some(callback) = then.take() {
+                            callback(book, window, cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if done {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 fn notebook_url(value: &str) -> Option<PathBuf> {

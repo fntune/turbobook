@@ -767,6 +767,8 @@ pub enum Request {
         cell: String,
         line: usize,
         col: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
     },
     StdinReply {
         run: String,

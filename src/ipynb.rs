@@ -215,17 +215,21 @@ fn import_output(value: &Value) -> Result<Option<Output>> {
             let mut data = BTreeMap::new();
             if let Some(bundle) = obj.get("data").and_then(Value::as_object) {
                 for (mime, payload) in bundle {
-                    let encoded = match payload {
-                        Value::String(_) | Value::Array(_) => {
-                            let joined = join_multiline(payload)?;
-                            if mime == "image/png" {
-                                joined.replace(['\r', '\n'], "")
-                            } else {
-                                joined
+                    let encoded = if mime == "application/json" || mime.ends_with("+json") {
+                        serde_json::to_string(payload)?
+                    } else {
+                        match payload {
+                            Value::String(_) | Value::Array(_) => {
+                                let joined = join_multiline(payload)?;
+                                if mime == "image/png" {
+                                    joined.replace(['\r', '\n'], "")
+                                } else {
+                                    joined
+                                }
                             }
+                            Value::Null => String::new(),
+                            other => serde_json::to_string(other)?,
                         }
-                        Value::Null => String::new(),
-                        other => serde_json::to_string(other)?,
                     };
                     data.insert(mime.clone(), encoded);
                 }
@@ -590,6 +594,53 @@ mod tests {
         assert_eq!(out["cells"][1]["outputs"][2]["output_type"], "display_data");
         assert_eq!(out["cells"][1]["outputs"][3]["ename"], "ValueError");
         assert_eq!(out["cells"][2]["cell_type"], "raw");
+        Ok(())
+    }
+
+    #[test]
+    fn ipynb_round_trips_json_mime_arrays_strings_objects_and_null() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("json-outputs.ipynb");
+        let doc = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "id": "j1",
+                    "cell_type": "code",
+                    "execution_count": 1,
+                    "metadata": {},
+                    "source": ["[1, 2, 3]"],
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {
+                                "application/json": [1, 2, 3],
+                                "application/vnd.custom+json": ["a", "b"],
+                                "application/x-null+json": null,
+                                "application/x-str+json": "hello"
+                            },
+                            "metadata": {}
+                        }
+                    ]
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&doc)?)?;
+        let (nb, _) = storage::read_notebook(&path)?;
+        let data = &nb.cells[0].outputs[0].data;
+        assert_eq!(data["application/json"], "[1,2,3]");
+        assert_eq!(data["application/vnd.custom+json"], "[\"a\",\"b\"]");
+        assert_eq!(data["application/x-null+json"], "null");
+        assert_eq!(data["application/x-str+json"], "\"hello\"");
+
+        let reexported: Value = serde_json::from_str(&build_ipynb_string(&nb)?)?;
+        let out_data = &reexported["cells"][0]["outputs"][0]["data"];
+        assert_eq!(out_data["application/json"], json!([1, 2, 3]));
+        assert_eq!(out_data["application/vnd.custom+json"], json!(["a", "b"]));
+        assert_eq!(out_data["application/x-null+json"], Value::Null);
+        assert_eq!(out_data["application/x-str+json"], json!("hello"));
         Ok(())
     }
 }

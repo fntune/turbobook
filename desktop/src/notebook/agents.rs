@@ -31,9 +31,7 @@ const RUNTIME_VARS_MAX_ITEMS: usize = 40;
 const RUNTIME_VARS_MAX_CHARS: usize = 2000;
 const RUNTIME_VAR_PREVIEW_MAX_CHARS: usize = 80;
 const RUNTIME_VAR_MAX_COLUMNS: usize = 12;
-#[allow(dead_code)] // Used by `fix_cell_error`, called from view.rs error cards after Wave 2 merge.
 const FIX_TRACEBACK_MAX_LINES: usize = 12;
-#[allow(dead_code)] // Used by `fix_cell_error`, called from view.rs error cards after Wave 2 merge.
 const FIX_TRACEBACK_MAX_CHARS: usize = 1000;
 
 struct RuntimeVarsCache {
@@ -205,7 +203,6 @@ fn compact_single_line(text: &str, max_chars: usize) -> String {
     out
 }
 
-#[allow(dead_code)] // Used by `fix_cell_error`, called from view.rs error cards after Wave 2 merge.
 fn trim_traceback_tail(traceback: &str) -> String {
     let lines: Vec<&str> = traceback.lines().collect();
     let first = lines.iter().position(|line| !line.trim().is_empty());
@@ -245,7 +242,6 @@ fn trim_traceback_tail(traceback: &str) -> String {
     }
 }
 
-#[allow(dead_code)] // Used by `fix_cell_error`, called from view.rs error cards after Wave 2 merge.
 pub(crate) fn build_fix_error_prompt(summary: &str, traceback: &str) -> String {
     let clean_summary = crate::output::strip_ansi(summary).trim().to_owned();
     let clean_traceback = crate::output::strip_ansi(traceback);
@@ -764,7 +760,6 @@ impl Notebook {
         self.open_inline(&self.active.clone(), window, cx);
     }
 
-    #[allow(dead_code)] // Called from view.rs error cards after Wave 2 merge.
     pub(crate) fn fix_cell_error(
         &mut self,
         id: &str,
@@ -1417,40 +1412,19 @@ impl Notebook {
             .as_ref()
             .map(|p| p.read(cx).root.clone());
         cx.defer(move |cx| {
-            crate::open_notebook(link.notebook.clone(), cx);
-            for handle in cx.windows() {
-                let opened = handle
-                    .update(cx, |root, w, cx| {
-                        let Ok(root) = root.downcast::<Root>() else {
-                            return false;
-                        };
-                        let view = root.read(cx).view().clone();
-                        let book = if let Ok(workspace) =
-                            view.clone().downcast::<crate::workspace::Workspace>()
-                        {
-                            workspace.read(cx).find_notebook_by_path(&link.notebook, cx)
-                        } else {
-                            view.downcast::<Notebook>()
-                                .ok()
-                                .filter(|b| b.read(cx).path.as_ref() == Some(&link.notebook))
-                        };
-                        let Some(book) = book else {
-                            return false;
-                        };
-                        book.update(cx, |n, cx| {
-                            if let Some(root) = project.clone() {
-                                n.select_project(root, w, cx);
-                            }
-                            n.agents.navigation = Some((link.clone(), origin.clone()));
-                            n.finish_agent_navigation(w, cx);
-                        });
-                        true
-                    })
-                    .unwrap_or(false);
-                if opened {
-                    break;
-                }
-            }
+            crate::open_notebook_then(
+                link.notebook.clone(),
+                Some(Box::new(move |book, w, cx| {
+                    book.update(cx, |n, cx| {
+                        if let Some(root) = project {
+                            n.select_project(root, w, cx);
+                        }
+                        n.agents.navigation = Some((link, origin));
+                        n.finish_agent_navigation(w, cx);
+                    });
+                })),
+                cx,
+            );
         });
     }
 

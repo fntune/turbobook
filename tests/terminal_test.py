@@ -451,10 +451,19 @@ class TerminalTest(unittest.TestCase):
             f'[term_db]\ntype = "sqlite"\npath = "{db_path}"\n',
             encoding="utf-8",
         )
-        # Restart tmux pane with TURBOBOOK_CONNECTIONS_FILE set in the environment.
-        self.environment["TURBOBOOK_CONNECTIONS_FILE"] = str(conns_path)
+        # Launch a fresh notebook with TURBOBOOK_CONNECTIONS_FILE set so setUp's
+        # initial daemon cannot race or reuse a stale environment.
+        self.assert_visible("Insert")
         self.tmux("kill-server", check=False)
         self.cli("session", "stop", "--force", check=False)
+        self.notebook = self.root / "sql terminal test.tb"
+        self.environment["TURBOBOOK_CONNECTIONS_FILE"] = str(conns_path)
+        self.command = (
+            f"cd {shlex.quote(str(self.root))} && before=$(stty -g) && "
+            f"{shlex.join([str(self.binary), str(self.notebook)])}; rc=$?; "
+            "if [ \"$before\" = \"$(stty -g)\" ]; then printf '\\nTERM_RESTORED:%s\\n' \"$rc\"; fi; "
+            "while IFS= read -r _; do :; done"
+        )
         self.tmux("new-session", "-d", "-x", "84", "-y", "18", "-s", "notebook", self.command)
 
         self.assert_visible("Insert")

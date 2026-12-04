@@ -624,7 +624,9 @@ impl Notebook {
         match action {
             PaletteAction::NewTab => {
                 if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
-                    workspace.update(cx, |ws, cx| ws.new_tab(None, None, window, cx));
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |ws, cx| ws.new_tab(None, None, window, cx));
+                    });
                 }
             }
             PaletteAction::NewWindow => crate::open_new_window(cx),
@@ -687,13 +689,17 @@ impl Notebook {
             PaletteAction::ResetZoom => crate::adjust_font_size(None, cx),
             PaletteAction::SwitchTab(tab_id) => {
                 if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
-                    workspace.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
+                    });
                 }
             }
             PaletteAction::OpenFile { path, project } => {
                 if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
-                    workspace.update(cx, |ws, cx| {
-                        ws.open_path_in_tab(path, project, window, cx);
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            ws.open_path_in_tab(path, project, window, cx);
+                        });
                     });
                 }
             }

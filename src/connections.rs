@@ -159,7 +159,13 @@ impl fmt::Display for ConnectionConfig {
             );
         }
         if let Some(host) = &self.host {
-            write!(f, "{} ({} @ {}", self.name, self.kind, host)?;
+            write!(
+                f,
+                "{} ({} @ {}",
+                self.name,
+                self.kind,
+                redact_url_credentials(host)
+            )?;
             if let Some(port) = self.port {
                 write!(f, ":{port}")?;
             }
@@ -216,6 +222,17 @@ impl ConnectionConfig {
 
     /// Resolve runtime credentials with an explicit timeout for `password_cmd`.
     pub fn resolve_runtime_spec_with_timeout(&self, cmd_timeout: Duration) -> Result<Value> {
+        self.resolve_runtime_spec_with_env(cmd_timeout, |var| env::var(var))
+    }
+
+    fn resolve_runtime_spec_with_env<F>(
+        &self,
+        cmd_timeout: Duration,
+        lookup_env: F,
+    ) -> Result<Value>
+    where
+        F: FnOnce(&str) -> std::result::Result<String, env::VarError>,
+    {
         ensure!(
             !(self.password_env.is_some() && self.password_cmd.is_some()),
             "connection '{}' cannot specify both password_env and password_cmd",
@@ -255,7 +272,7 @@ impl ConnectionConfig {
         }
 
         if let Some(env_var) = &self.password_env {
-            let secret = env::var(env_var).map_err(|err| {
+            let secret = lookup_env(env_var).map_err(|err| {
                 anyhow!(
                     "failed to resolve password_env '{}' for connection '{}': {err}",
                     env_var,
@@ -289,12 +306,6 @@ pub fn redact_runtime_spec(spec: &Value) -> Value {
             for (k, v) in map {
                 if is_sensitive_key(k) {
                     out.insert(k.clone(), Value::String("[REDACTED]".into()));
-                } else if k == "path" {
-                    let next = match v {
-                        Value::String(s) => Value::String(redact_url_credentials(s)),
-                        other => other.clone(),
-                    };
-                    out.insert(k.clone(), next);
                 } else {
                     out.insert(k.clone(), redact_runtime_spec(v));
                 }
@@ -302,6 +313,7 @@ pub fn redact_runtime_spec(spec: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_runtime_spec).collect()),
+        Value::String(s) => Value::String(redact_url_credentials(s)),
         other => other.clone(),
     }
 }
@@ -458,7 +470,11 @@ pub fn default_local_connection() -> ConnectionConfig {
 /// Resolve the default path to `connections.toml` (`TURBOBOOK_CONNECTIONS_FILE`
 /// if set, otherwise `~/.config/turbobook/connections.toml`).
 pub fn default_connections_path() -> Result<PathBuf> {
-    if let Some(override_path) = env::var_os("TURBOBOOK_CONNECTIONS_FILE")
+    default_connections_path_from(env::var_os("TURBOBOOK_CONNECTIONS_FILE"))
+}
+
+fn default_connections_path_from(override_path: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    if let Some(override_path) = override_path
         && !override_path.is_empty()
     {
         return Ok(PathBuf::from(override_path));
@@ -997,7 +1013,11 @@ impl SchemaCache {
     /// `$TURBOBOOK_STATE_DIR/schemas` when `TURBOBOOK_STATE_DIR` is set,
     /// otherwise `~/.cache/turbobook/schemas`.
     pub fn cache_dir() -> Result<PathBuf> {
-        if let Some(state_dir) = env::var_os("TURBOBOOK_STATE_DIR")
+        Self::cache_dir_from(env::var_os("TURBOBOOK_STATE_DIR"))
+    }
+
+    fn cache_dir_from(state_dir: Option<std::ffi::OsString>) -> Result<PathBuf> {
+        if let Some(state_dir) = state_dir
             && !state_dir.is_empty()
         {
             return Ok(PathBuf::from(state_dir).join("schemas"));
@@ -1191,10 +1211,6 @@ fn safe_connection_stem(connection: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // Serialize tests that touch process environment variables.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn toml_parses_postgres_duckdb_sqlite_snowflake_comments_and_quotes() -> Result<()> {
@@ -1324,15 +1340,9 @@ role = "ANALYST_ROLE"
         let saved_path = tmp.path().join("connections.toml");
         save_connections(Some(&saved_path), std::slice::from_ref(&local))?;
 
-        let _guard = ENV_LOCK.lock().unwrap();
-        let prev = env::var_os("TURBOBOOK_CONNECTIONS_FILE");
-        // SAFETY: serialized under ENV_LOCK in single test process.
-        unsafe { env::set_var("TURBOBOOK_CONNECTIONS_FILE", &saved_path) };
-        let loaded = load_connections(None)?;
-        match prev {
-            Some(v) => unsafe { env::set_var("TURBOBOOK_CONNECTIONS_FILE", v) },
-            None => unsafe { env::remove_var("TURBOBOOK_CONNECTIONS_FILE") },
-        }
+        let resolved = default_connections_path_from(Some(saved_path.clone().into_os_string()))?;
+        assert_eq!(resolved, saved_path);
+        let loaded = load_connections(Some(&resolved))?;
 
         assert_eq!(loaded, vec![local]);
         Ok(())
@@ -1340,10 +1350,7 @@ role = "ANALYST_ROLE"
 
     #[test]
     fn resolve_runtime_spec_resolves_password_env_and_password_cmd() -> Result<()> {
-        let _guard = ENV_LOCK.lock().unwrap();
         let var_name = "TURBOBOOK_TEST_DB_SECRET_9481";
-        // SAFETY: serialized under ENV_LOCK.
-        unsafe { env::set_var(var_name, "env-secret-value") };
 
         let mut pg = ConnectionConfig {
             name: "prod_pg".into(),
@@ -1362,9 +1369,10 @@ role = "ANALYST_ROLE"
             extra: BTreeMap::from([("schema".into(), "public".into())]),
         };
 
-        let spec = pg.resolve_runtime_spec()?;
-        // SAFETY: restore env right after resolution.
-        unsafe { env::remove_var(var_name) };
+        let spec = pg.resolve_runtime_spec_with_env(DEFAULT_PASSWORD_CMD_TIMEOUT, |key| {
+            assert_eq!(key, var_name);
+            Ok("env-secret-value".into())
+        })?;
 
         assert_eq!(spec["name"], "prod_pg");
         assert_eq!(spec["type"], "postgres");
@@ -1538,20 +1546,16 @@ role = "ANALYST_ROLE"
             );
         }
 
-        // Verify TURBOBOOK_STATE_DIR override routes cache_dir() under state_dir/schemas.
-        let _guard = ENV_LOCK.lock().unwrap();
-        let prev = env::var_os("TURBOBOOK_STATE_DIR");
-        // SAFETY: serialized under ENV_LOCK.
-        unsafe { env::set_var("TURBOBOOK_STATE_DIR", tmp.path()) };
-        let resolved_dir = SchemaCache::cache_dir()?;
-        let saved = cache.save()?;
-        let reloaded = SchemaCache::load("analytics")?;
-        match prev {
-            Some(v) => unsafe { env::set_var("TURBOBOOK_STATE_DIR", v) },
-            None => unsafe { env::remove_var("TURBOBOOK_STATE_DIR") },
-        }
+        // Verify TURBOBOOK_STATE_DIR override routes cache_dir_from() under state_dir/schemas.
+        let resolved_dir = SchemaCache::cache_dir_from(Some(tmp.path().as_os_str().to_owned()))?;
         assert_eq!(resolved_dir, tmp.path().join("schemas"));
-        assert_eq!(saved, tmp.path().join("schemas").join("analytics.json"));
+        let saved_path = SchemaCache::cache_path_in(&resolved_dir, "analytics");
+        cache.save_to(&saved_path)?;
+        let reloaded = SchemaCache::load_from(&saved_path)?;
+        assert_eq!(
+            saved_path,
+            tmp.path().join("schemas").join("analytics.json")
+        );
         assert_eq!(reloaded, Some(cache));
 
         Ok(())

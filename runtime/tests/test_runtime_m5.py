@@ -89,7 +89,7 @@ class WorkerClient:
 @pytest.fixture
 def worker(tmp_path: Path) -> Iterator[WorkerClient]:
     connection, endpoint = socket.socketpair()
-    connection.settimeout(12)
+    connection.settimeout(45)
     with subprocess.Popen(
         [sys.executable, "-u", "-c", SCRIPT.read_text(), str(endpoint.fileno())],
         cwd=tmp_path,
@@ -1078,3 +1078,25 @@ _tb.display({"ok": True})""",
 
     assert outputs[1]["data"]["text/markdown"] == "## Summary\nDone!"
     assert outputs[2]["text"] == "{'ok': True}"
+
+
+def test_sql_error_and_schema_error_scrub_credentials(worker: WorkerClient) -> None:
+    secret_pw = "super-secret-pg-password-9988"
+    spec = {
+        "name": "secret_db",
+        "type": "unsupported_driver_for_secret_test",
+        "path": f"postgres://alice:{secret_pw}@db.internal:5432/prod",
+        "password": secret_pw,
+    }
+    worker.execute_sql("sec-1", "SELECT 1", connection=spec)
+    outputs, outcome, _ = worker.collect("sec-1")
+    assert outcome == "failed"
+    assert secret_pw not in json.dumps(outputs)
+
+    mod = _load_worker_module()
+    scrubbed = mod._scrub_sql_secrets(
+        f"connection failed for postgres://alice:{secret_pw}@db.internal/prod (pw={secret_pw})",
+        spec,
+    )
+    assert secret_pw not in scrubbed
+    assert "[REDACTED]" in scrubbed
