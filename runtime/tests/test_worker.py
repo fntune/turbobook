@@ -211,8 +211,10 @@ display(fig)""",
     )
     outputs, outcome = session.collect("a")
     assert outcome == "succeeded"
-    assert len(outputs) == 1
-    data = outputs[0]["data"]
+    # Cold runners may emit a one-time matplotlib font-cache notice on stderr.
+    rich_outputs = [item for item in outputs if item.get("type") != "stderr"]
+    assert len(rich_outputs) == 1
+    data = rich_outputs[0]["data"]
     assert "Figure" in data["text/plain"]
     assert base64.b64decode(data["image/png"], validate=True).startswith(PNG_SIGNATURE)
 
