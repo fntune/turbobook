@@ -198,6 +198,16 @@ impl StoredCell {
         }
     }
 
+    pub fn cell_view(&self) -> Option<String> {
+        self.meta
+            .get("ipynb")
+            .and_then(Value::as_object)
+            .and_then(|ipynb| ipynb.get("cellView"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn clear_result(&mut self) {
         self.outputs.clear();
         self.meta.remove("exec_count");
@@ -222,6 +232,7 @@ impl StoredCell {
             output_collapsed: self.output_collapsed(),
             sql_connection: self.sql_connection(),
             sql_into: self.sql_into(),
+            cell_view: self.cell_view(),
         }
     }
 }

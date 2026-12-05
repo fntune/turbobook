@@ -3018,6 +3018,18 @@ impl Notebook {
         let hover_popup = (!cell_collapsed && active)
             .then(|| self.render_hover_popup(&id, colors, cx))
             .flatten();
+        let colab_form = (!cell_collapsed)
+            .then(|| self.colab_form_for_cell(&id, cx))
+            .flatten();
+        let colab_form_mode = colab_form
+            .as_ref()
+            .map(|form| self.colab_forms.effective_mode(&id, form));
+        let show_code_editor =
+            colab_form_mode != Some(turbobook::colab_forms::FormDisplayMode::Form);
+        let colab_form_card = colab_form
+            .as_ref()
+            .zip(colab_form_mode)
+            .map(|(form, mode)| self.render_colab_form_card(&id, form, mode, colors, window, cx));
         let diag_rail_color = diag_info.as_ref().map(|(has_err, _, _, _)| {
             if *has_err {
                 colors.danger
@@ -3062,22 +3074,25 @@ impl Notebook {
                 )
             })
             .children(header)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .when(cell_collapsed, |body| body.py_0())
-                    .when(
-                        !cell_collapsed && is_markdown && !markdown_editing,
-                        |body| body.px_2().py_1(),
-                    )
-                    .when(
-                        !cell_collapsed && (!is_markdown || markdown_editing),
-                        |body| body.py(px(4.)),
-                    )
-                    .child(code)
-                    .children(preview_tools.map(|t| div().pt_1().child(t))),
-            )
+            .children(colab_form_card)
+            .when(show_code_editor, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .when(cell_collapsed, |body| body.py_0())
+                        .when(
+                            !cell_collapsed && is_markdown && !markdown_editing,
+                            |body| body.px_2().py_1(),
+                        )
+                        .when(
+                            !cell_collapsed && (!is_markdown || markdown_editing),
+                            |body| body.py(px(4.)),
+                        )
+                        .child(code)
+                        .children(preview_tools.map(|t| div().pt_1().child(t))),
+                )
+            })
             .when(
                 completion_popover.is_some() || hover_popup.is_some(),
                 |card| {
@@ -3767,6 +3782,12 @@ impl Notebook {
         let Some(state) = &self.state else {
             return "Disconnected".to_owned();
         };
+        if let Some(mut colab_label) = state.backend.display_label() {
+            if state.active.is_some() {
+                colab_label.push_str(" · Running");
+            }
+            return colab_label;
+        }
         let active_canon = if state.python.as_os_str().is_empty() {
             None
         } else {
@@ -3800,14 +3821,22 @@ impl Notebook {
     fn kernel_pill(&self, colors: Colors, cx: &mut Context<Self>) -> AnyElement {
         let connected = self.state.is_some() && self.connected();
         let active_cell = self.cell(&self.active).map(|cell| cell.id.clone());
-        let (dot_color, text) = if self.connecting {
+        let active_colab_runtime = self
+            .state
+            .as_ref()
+            .and_then(|s| s.backend.runtime_name())
+            .map(str::to_owned);
+        let is_colab = active_colab_runtime.is_some();
+        let (dot_color, text) = if self.colab_loading {
+            (colors.warning, "Colab…".to_owned())
+        } else if self.connecting {
             (colors.warning, "Connecting…".to_owned())
         } else if !connected {
             (colors.danger, "Disconnected".to_owned())
         } else if let Some(state) = &self.state {
             let dot = if state.pause.is_some() {
                 colors.warning
-            } else if state.active.is_some() {
+            } else if state.active.is_some() || is_colab {
                 colors.accent
             } else {
                 colors.success
@@ -3822,6 +3851,8 @@ impl Notebook {
             .map(|state| state.python.clone())
             .unwrap_or_default();
         let discovered = self.discovered_pythons.clone();
+        let colab_runtimes = self.colab_runtimes.clone();
+        let colab_high_mem = crate::preferences::Preferences::current(cx).colab_high_mem;
         let weak = cx.weak_entity();
         Button::new("kernel-pill")
             .accessibility_id("kernel-pill")
@@ -3831,10 +3862,14 @@ impl Notebook {
             .px_2()
             .bg(colors.plate_fill(false))
             .border_1()
-            .border_color(colors.stroke())
+            .border_color(if is_colab {
+                colors.accent.opacity(0.55)
+            } else {
+                colors.stroke()
+            })
             .dropdown_caret(true)
             .accessibility_label(format!("Kernel status: {text}"))
-            .tooltip("Kernel & interpreter actions")
+            .tooltip("Kernel, Python & Google Colab")
             .child(
                 row()
                     .gap(px(6.))
@@ -3844,7 +3879,7 @@ impl Notebook {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(colors.ink(0.9))
-                            .max_w(px(164.))
+                            .max_w(px(176.))
                             .truncate()
                             .child(text),
                     ),
@@ -3913,6 +3948,118 @@ impl Notebook {
                             }),
                     )
                     .separator();
+
+                // Google Colab section
+                if let Some(current_rt) = active_colab_runtime.clone() {
+                    let w_local = weak.clone();
+                    let w_mount = weak.clone();
+                    let w_up = weak.clone();
+                    let w_down = weak.clone();
+                    let w_term = weak.clone();
+                    menu = menu
+                        .item(PopupMenuItem::new("Switch to Local Python").on_click(
+                            move |_, window, cx| {
+                                let _ = w_local.update(cx, |this, cx| {
+                                    this.switch_backend(
+                                        turbobook::colab::KernelTarget::Local { python: None },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Mount Google Drive Cell").on_click(
+                            move |_, window, cx| {
+                                let _ = w_mount.update(cx, |this, cx| {
+                                    this.insert_mount_drive_cell(window, cx)
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Upload File to Colab…").on_click(
+                            move |_, window, cx| {
+                                let _ = w_up
+                                    .update(cx, |this, cx| this.upload_file_to_colab(window, cx));
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Download from Colab…").on_click(
+                            move |_, window, cx| {
+                                let _ = w_down.update(cx, |this, cx| {
+                                    this.open_colab_download_modal(window, cx)
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new("Terminate Colab Runtime").on_click(
+                            move |_, window, cx| {
+                                let rt = current_rt.clone();
+                                let _ = w_term.update(cx, |this, cx| {
+                                    this.terminate_colab_runtime(rt, window, cx)
+                                });
+                            },
+                        ))
+                        .separator();
+                }
+
+                for rt in colab_runtimes.iter().take(4) {
+                    let is_active = active_colab_runtime.as_deref() == Some(rt.name.as_str());
+                    let prefix = if is_active { "✓ " } else { "" };
+                    let title = format!("{prefix}{} ({})", rt.label(), rt.short_id());
+                    let rt_name = rt.name.clone();
+                    let wk = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(title)
+                            .disabled(!connected || is_active)
+                            .on_click(move |_, window, cx| {
+                                let target = turbobook::colab::KernelTarget::ColabExisting {
+                                    runtime_name: rt_name.clone(),
+                                };
+                                let _ = wk
+                                    .update(cx, |this, cx| this.switch_backend(target, window, cx));
+                            }),
+                    );
+                }
+
+                let shape = if colab_high_mem {
+                    "SHAPE_HIGHMEM"
+                } else {
+                    "SHAPE_STANDARD"
+                };
+                for (label, variant, accel) in [
+                    ("Colab · New CPU", "VARIANT_CPU", "NONE"),
+                    ("Colab · New T4 GPU", "VARIANT_GPU", "T4"),
+                    ("Colab · New L4 GPU", "VARIANT_GPU", "L4"),
+                    ("Colab · New A100 GPU", "VARIANT_GPU", "A100"),
+                    ("Colab · New H100 GPU", "VARIANT_GPU", "H100"),
+                    ("Colab · New TPU v5e1", "VARIANT_TPU", "v5e1"),
+                ] {
+                    let wk = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label).disabled(!connected).on_click(
+                        move |_, window, cx| {
+                            let target = turbobook::colab::KernelTarget::ColabNew {
+                                variant: variant.to_owned(),
+                                accelerator: accel.to_owned(),
+                                shape: shape.to_owned(),
+                            };
+                            let _ =
+                                wk.update(cx, |this, cx| this.switch_backend(target, window, cx));
+                        },
+                    ));
+                }
+
+                let w_refresh_rt = weak.clone();
+                menu = menu
+                    .item(PopupMenuItem::new("Refresh Colab Runtimes").on_click(
+                        move |_, window, cx| {
+                            let _ = w_refresh_rt
+                                .update(cx, |this, cx| this.refresh_colab_runtimes(window, cx));
+                        },
+                    ))
+                    .item(
+                        PopupMenuItem::new("Colab Settings…").on_click(move |_, _, cx| {
+                            cx.defer(crate::appearance::open_colab_settings)
+                        }),
+                    )
+                    .separator();
+
                 if !discovered.is_empty() {
                     let active_canon = if active_python.as_os_str().is_empty() {
                         None
@@ -3920,7 +4067,8 @@ impl Notebook {
                         std::fs::canonicalize(&active_python).ok()
                     };
                     for item in discovered.iter().take(6) {
-                        let is_active = !active_python.as_os_str().is_empty()
+                        let is_active = !is_colab
+                            && !active_python.as_os_str().is_empty()
                             && (active_python == item.path
                                 || active_canon.as_ref().is_some_and(|canon| {
                                     std::fs::canonicalize(&item.path)
@@ -4258,6 +4406,9 @@ impl Render for Notebook {
             .flex_shrink_0()
             .gap(px(6.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if let Some(drive_badge) = self.render_drive_badge(colors, cx) {
+            right_controls = right_controls.child(drive_badge);
+        }
         right_controls = right_controls.child(self.kernel_pill(colors, cx));
         if let Some(attention) = self.attention_control(cx) {
             right_controls = right_controls.child(attention);
@@ -4779,6 +4930,8 @@ impl Render for Notebook {
             .plot_lightbox
             .clone()
             .map(|plot| render_plot_lightbox(plot, colors, cx));
+        let drive_modal = self.render_drive_modal(colors, cx);
+        let colab_download_modal = self.render_colab_download_modal(colors, cx);
         root = root
             .child(status_bar)
             .when(self.shell.resizing.is_some(), |root| {
@@ -4801,6 +4954,8 @@ impl Render for Notebook {
                 )
             })
             .children(lightbox)
+            .children(drive_modal)
+            .children(colab_download_modal)
             .children(palette);
         root
     }
@@ -5158,6 +5313,100 @@ mod tests {
             let root = root.downcast::<Root>().unwrap();
             let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
             assert!(book.read(cx).plot_lightbox.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn colab_kernel_pill_drive_badge_modal_and_form_cell_render_and_rewrite(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::appearance::init(cx);
+        });
+        let form_source = "#@title Training Config { display-mode: \"form\" }\n\
+            model = \"ResNet\"  #@param [\"ResNet\", \"ViT\"]\n\
+            epochs = 10  #@param {type:\"integer\"}\n\
+            lr = 0.01  #@param {type:\"slider\", min:0.001, max:0.1, step:0.005}\n\
+            use_amp = True  #@param {type:\"boolean\"}\n";
+        let window = cx.open_window(size(px(1100.), px(760.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, form_source);
+                snap.cells[0].cell_view = Some("form".into());
+                snap.backend = turbobook::colab::KernelBackend::Colab {
+                    runtime_name: "runtimes/mock-1".into(),
+                    variant: "VARIANT_GPU".into(),
+                    accelerator: "T4".into(),
+                    shape: "SHAPE_STANDARD".into(),
+                    label: "Colab · T4".into(),
+                    kernel_id: Some("k-1".into()),
+                };
+                snap.drive = Some(turbobook::drive::DriveSyncMeta {
+                    file_id: "1AbCdEfGhIjK".into(),
+                    name: "train.ipynb".into(),
+                    web_view_link: Some(
+                        "https://colab.research.google.com/drive/1AbCdEfGhIjK".into(),
+                    ),
+                    last_synced_at: Some("2026-12-05T10:00:00Z".into()),
+                    remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
+                    head_revision_id: Some("rev-1".into()),
+                    state: turbobook::drive::DriveSyncState::Conflict,
+                    message: Some("Conflict".into()),
+                });
+                book.receive(snap, window, cx);
+                book.enter_now("cell", false, false, window, cx);
+                book
+            });
+            Root::new(book, window, cx)
+        });
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            book.update(cx, |book, cx| {
+                assert_eq!(book.compact_kernel_label(), "Colab · T4");
+                assert!(book.is_colab_attached());
+                let form = book.colab_form_for_cell("cell", cx).expect("parsed form");
+                assert_eq!(form.title.as_deref(), Some("Training Config"));
+                assert_eq!(form.params.len(), 4);
+                assert_eq!(
+                    book.colab_forms.effective_mode("cell", &form),
+                    turbobook::colab_forms::FormDisplayMode::Form
+                );
+                // Rewrite boolean param & verify editor text updates losslessly
+                book.apply_colab_param_change(
+                    "cell",
+                    "use_amp",
+                    "False",
+                    &turbobook::colab_forms::ColabParamKind::Boolean,
+                    false,
+                    window,
+                    cx,
+                );
+                let updated = book.fields["cell"].input.read(cx).value().to_string();
+                assert!(updated.contains("use_amp = False  #@param {type:\"boolean\"}"));
+
+                // Toggle mode to Both and verify redraw
+                book.colab_forms
+                    .set_mode("cell".into(), turbobook::colab_forms::FormDisplayMode::Both);
+                assert_eq!(
+                    book.colab_forms.effective_mode("cell", &form),
+                    turbobook::colab_forms::FormDisplayMode::Both
+                );
+
+                // Open & close Colab download modal without panic
+                book.open_colab_download_modal(window, cx);
+                assert!(book.colab_download_modal.is_some());
+            });
+            window.draw(cx).clear(cx);
+            book.update(cx, |book, cx| {
+                book.colab_download_modal = None;
+                cx.notify();
+            });
         })
         .unwrap();
     }

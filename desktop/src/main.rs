@@ -1,9 +1,11 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod colab_forms;
 mod command_palette;
 mod completion;
 mod connection;
+mod drive_ui;
 mod find_bar;
 mod notebook;
 mod output;
@@ -68,6 +70,16 @@ actions!(
         RestartAndRunAll,
         ClearAllOutputs,
         SwitchInterpreter,
+        OpenFromDrive,
+        OpenColabUrl,
+        PushToDrive,
+        SyncWithDrive,
+        ConnectColabDefault,
+        SwitchLocalPython,
+        OpenColabSettings,
+        MountColabDrive,
+        UploadToColab,
+        DownloadFromColab,
         ZoomIn,
         ZoomOut,
         ResetZoom,
@@ -837,6 +849,54 @@ fn menu(cx: &mut App) {
     cx.on_action(|_: &SwitchInterpreter, cx| {
         with_active_notebook(cx, |book, window, cx| book.switch_interpreter(window, cx));
     });
+    cx.on_action(|_: &OpenFromDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_drive_modal(false, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenColabUrl, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_drive_modal(true, window, cx)
+        });
+    });
+    cx.on_action(|_: &PushToDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.push_notebook_to_drive(window, cx)
+        });
+    });
+    cx.on_action(|_: &SyncWithDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.sync_notebook_with_drive(false, false, window, cx)
+        });
+    });
+    cx.on_action(|_: &ConnectColabDefault, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.connect_colab_default(window, cx)
+        });
+    });
+    cx.on_action(|_: &SwitchLocalPython, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.switch_backend(
+                turbobook::colab::KernelTarget::Local { python: None },
+                window,
+                cx,
+            )
+        });
+    });
+    cx.on_action(|_: &OpenColabSettings, cx| cx.defer(appearance::open_colab_settings));
+    cx.on_action(|_: &MountColabDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.insert_mount_drive_cell(window, cx)
+        });
+    });
+    cx.on_action(|_: &UploadToColab, cx| {
+        with_active_notebook(cx, |book, window, cx| book.upload_file_to_colab(window, cx));
+    });
+    cx.on_action(|_: &DownloadFromColab, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_colab_download_modal(window, cx)
+        });
+    });
     cx.on_action(|_: &AskActiveAgent, cx| {
         with_active_notebook(cx, |book, window, cx| book.ask_active_agent(window, cx));
     });
@@ -947,12 +1007,16 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("New Cell", NewCell),
             MenuItem::separator(),
             MenuItem::action("Open Notebook…", OpenNotebook),
+            MenuItem::action("Open from Google Drive…", OpenFromDrive),
+            MenuItem::action("Open Colab URL…", OpenColabUrl),
             MenuItem::submenu(recent),
             MenuItem::action("Open Project Folder…", OpenProject),
             MenuItem::separator(),
             MenuItem::action("Save", SaveNotebook),
             MenuItem::action("Save As…", SaveNotebookAs),
             MenuItem::action("Save Clean", SaveNotebookClean),
+            MenuItem::action("Push to Google Drive…", PushToDrive),
+            MenuItem::action("Sync with Google Drive", SyncWithDrive),
             MenuItem::submenu(export),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseNotebook),
@@ -977,6 +1041,13 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Restart Kernel", RestartKernel),
             MenuItem::action("Restart & Run All", RestartAndRunAll),
             MenuItem::action("Clear All Outputs", ClearAllOutputs),
+            MenuItem::separator(),
+            MenuItem::action("Connect Google Colab", ConnectColabDefault),
+            MenuItem::action("Switch to Local Python", SwitchLocalPython),
+            MenuItem::action("Mount Google Drive Cell", MountColabDrive),
+            MenuItem::action("Upload File to Colab…", UploadToColab),
+            MenuItem::action("Download from Colab…", DownloadFromColab),
+            MenuItem::action("Colab Settings…", OpenColabSettings),
             MenuItem::separator(),
             MenuItem::action("Switch Interpreter…", SwitchInterpreter),
         ]),

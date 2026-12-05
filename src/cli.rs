@@ -134,6 +134,109 @@ enum Command {
         #[arg(value_enum)]
         choice: RecoveryChoice,
     },
+    /// Authenticate, provision, attach, and transfer files with Google Colab runtimes.
+    Colab {
+        #[command(subcommand)]
+        command: ColabCommand,
+    },
+    /// Browse, open, push, and sync Google Drive .ipynb notebooks.
+    Drive {
+        #[command(subcommand)]
+        command: DriveCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ColabCommand {
+    /// Inspect Google Colab credentials, sign in via custom OAuth PKCE, or log out.
+    Auth {
+        #[arg(
+            long,
+            help = "Sign in using ~/.config/turbobook/google-oauth.json (PKCE browser flow)"
+        )]
+        login: bool,
+        #[arg(long, help = "Clear stored Turbobook OAuth credentials")]
+        logout: bool,
+        #[arg(
+            long,
+            help = "Import a Google Desktop OAuth client JSON into ~/.config/turbobook/google-oauth.json"
+        )]
+        import_oauth: Option<PathBuf>,
+    },
+    /// List available Google Colab CPU/GPU/TPU runtime specifications.
+    Specs,
+    /// List active Google Colab runtimes on your account.
+    Runtimes,
+    /// Provision a new Google Colab runtime (CPU, GPU, or TPU).
+    Start {
+        #[arg(
+            long,
+            conflicts_with = "tpu",
+            help = "GPU accelerator (T4, L4, V100, A100, H100)"
+        )]
+        gpu: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "gpu",
+            help = "TPU accelerator (v5e1, v6e1, v28)"
+        )]
+        tpu: Option<String>,
+        #[arg(long, help = "Request a High-RAM runtime shape")]
+        high_mem: bool,
+    },
+    /// Terminate a Google Colab runtime to stop quota usage.
+    Stop {
+        /// Runtime resource name or short ID (e.g. runtimes/abc123 or abc123).
+        runtime: String,
+    },
+    /// Switch the live notebook session to an existing Colab runtime (or 'local' for local Python).
+    Attach {
+        /// Runtime name/ID, or 'local' to switch back to the local Python kernel.
+        runtime: String,
+    },
+    /// Upload a local file to the attached Google Colab runtime filesystem.
+    Upload { local: PathBuf, remote: String },
+    /// Download a file from the attached Google Colab runtime filesystem.
+    Download { remote: String, local: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum DriveCommand {
+    /// List Google Drive / Colab .ipynb notebooks.
+    List {
+        #[arg(long, help = "Filter notebooks whose name contains TEXT")]
+        query: Option<String>,
+        #[arg(long, default_value_t = 30, help = "Maximum files to return (1-100)")]
+        limit: usize,
+    },
+    /// Download a Google Drive / Colab notebook to local shadow cache with sync metadata.
+    Open {
+        /// Google Colab URL, Drive URL, gdrive://<id>, or raw Drive file ID.
+        target: String,
+        #[arg(
+            long,
+            help = "Optional destination directory instead of ~/.cache/turbobook/drive/<id>"
+        )]
+        dir: Option<PathBuf>,
+    },
+    /// Upload a local .tb or .ipynb notebook to Google Drive and bind sync metadata.
+    Push {
+        file: PathBuf,
+        #[arg(long, help = "Remote filename in Google Drive")]
+        name: Option<String>,
+        #[arg(long, help = "Optional Google Drive parent folder ID")]
+        folder: Option<String>,
+    },
+    /// Sync the live session's notebook with its linked Google Drive file.
+    Sync {
+        #[arg(long, help = "Overwrite remote Google Drive changes on conflict")]
+        force: bool,
+        #[arg(
+            long,
+            help = "Pull remote Google Drive changes into the local notebook"
+        )]
+        pull: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -184,6 +287,27 @@ enum SessionCommand {
         file: Option<PathBuf>,
         #[arg(long, help = "Return session metadata and output references")]
         metadata: bool,
+        #[arg(
+            long,
+            help = "Start the session attached to a new Google Colab runtime"
+        )]
+        colab: bool,
+        #[arg(
+            long,
+            conflicts_with = "tpu",
+            help = "Attach to a new Colab GPU runtime (T4, L4, A100, H100)"
+        )]
+        gpu: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "gpu",
+            help = "Attach to a new Colab TPU runtime (v5e1, v6e1, v28)"
+        )]
+        tpu: Option<String>,
+        #[arg(long, help = "Request a High-RAM Google Colab runtime")]
+        high_mem: bool,
+        #[arg(long, conflicts_with_all = ["gpu", "tpu"], help = "Attach to an existing Colab runtime ID")]
+        runtime: Option<String>,
     },
     List,
     Status {
@@ -521,7 +645,16 @@ fn execute(
     match command {
         Command::Mcp { .. } => unreachable!("MCP owns stdout"),
         Command::Session {
-            command: SessionCommand::Start { file, metadata },
+            command:
+                SessionCommand::Start {
+                    file,
+                    metadata,
+                    colab,
+                    gpu,
+                    tpu,
+                    high_mem,
+                    runtime,
+                },
         } => {
             ensure!(
                 file.is_none() || notebook.is_none(),
@@ -532,6 +665,35 @@ fn execute(
                 Lifetime::Headless,
                 python.as_deref(),
             )?;
+            let colab_target = if let Some(runtime_name) = runtime {
+                Some(turbobook::colab::KernelTarget::ColabExisting { runtime_name })
+            } else if let Some(accel) = gpu {
+                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+                Some(turbobook::colab::KernelTarget::ColabNew {
+                    variant: spec.variant,
+                    accelerator: spec.accelerator,
+                    shape: spec.shape,
+                })
+            } else if let Some(accel) = tpu {
+                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+                Some(turbobook::colab::KernelTarget::ColabNew {
+                    variant: spec.variant,
+                    accelerator: spec.accelerator,
+                    shape: spec.shape,
+                })
+            } else if colab {
+                let spec = turbobook::colab::ColabRuntimeSpec::cpu(high_mem);
+                Some(turbobook::colab::KernelTarget::ColabNew {
+                    variant: spec.variant,
+                    accelerator: spec.accelerator,
+                    shape: spec.shape,
+                })
+            } else {
+                None
+            };
+            if let Some(target) = colab_target {
+                client.switch_backend(target)?;
+            }
             session_status(&client, metadata, false)
         }
         Command::Session {
@@ -952,6 +1114,106 @@ fn execute(
             },
             false,
         ),
+        Command::Colab { command } => match command {
+            ColabCommand::Auth {
+                login,
+                logout,
+                import_oauth,
+            } => {
+                if let Some(src) = import_oauth {
+                    let dest = turbobook::colab::import_oauth_client_json(&src)?;
+                    print("colab_oauth_imported", json!({"path": dest}))
+                } else if logout {
+                    let res = turbobook::colab::auth_logout(python.as_deref())?;
+                    print("colab_auth", res)
+                } else if login {
+                    let res = turbobook::colab::auth_oauth_login(python.as_deref())?;
+                    print("colab_auth", res)
+                } else {
+                    let status = turbobook::colab::auth_status(python.as_deref())?;
+                    print("colab_auth", json!(status))
+                }
+            }
+            ColabCommand::Specs => {
+                let specs = turbobook::colab::list_specs(python.as_deref())?;
+                print("colab_specs", json!(specs))
+            }
+            ColabCommand::Runtimes => {
+                let runtimes = turbobook::colab::list_runtimes(python.as_deref())?;
+                print("colab_runtimes", json!(runtimes))
+            }
+            ColabCommand::Start { gpu, tpu, high_mem } => {
+                let spec = if let Some(accel) = gpu {
+                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                } else if let Some(accel) = tpu {
+                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                } else {
+                    turbobook::colab::ColabRuntimeSpec::cpu(high_mem)
+                };
+                let rt = turbobook::colab::create_runtime(python.as_deref(), &spec)?;
+                print("colab_runtime", json!(rt))
+            }
+            ColabCommand::Stop { runtime } => {
+                let deleted = turbobook::colab::delete_runtime(python.as_deref(), &runtime)?;
+                print("colab_stopped", json!({"deleted": deleted}))
+            }
+            ColabCommand::Attach { runtime } => {
+                let target = if runtime.eq_ignore_ascii_case("local") {
+                    turbobook::colab::KernelTarget::Local { python }
+                } else {
+                    turbobook::colab::KernelTarget::ColabExisting {
+                        runtime_name: runtime,
+                    }
+                };
+                request(&connect()?, Request::SwitchBackend { target }, false)
+            }
+            ColabCommand::Upload { local, remote } => request(
+                &connect()?,
+                Request::ColabUpload {
+                    local_path: local,
+                    remote_path: remote,
+                },
+                false,
+            ),
+            ColabCommand::Download { remote, local } => request(
+                &connect()?,
+                Request::ColabDownload {
+                    remote_path: remote,
+                    local_path: local,
+                },
+                false,
+            ),
+        },
+        Command::Drive { command } => match command {
+            DriveCommand::List { query, limit } => {
+                let files = turbobook::drive::list_drive_notebooks(
+                    python.as_deref(),
+                    query.as_deref(),
+                    limit,
+                )?;
+                print("drive_files", json!(files))
+            }
+            DriveCommand::Open { target, dir } => {
+                let report = turbobook::drive::open_drive_notebook(
+                    python.as_deref(),
+                    &target,
+                    dir.as_deref(),
+                )?;
+                print("drive_opened", json!(report))
+            }
+            DriveCommand::Push { file, name, folder } => {
+                let report = turbobook::drive::push_local_notebook(
+                    python.as_deref(),
+                    &file,
+                    name.as_deref(),
+                    folder.as_deref(),
+                )?;
+                print("drive_pushed", json!(report))
+            }
+            DriveCommand::Sync { force, pull } => {
+                request(&connect()?, Request::DriveSync { force, pull }, false)
+            }
+        },
     }
 }
 

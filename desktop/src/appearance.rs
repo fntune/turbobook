@@ -13,14 +13,15 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode,
         TitleBar,
-        button::Button,
+        button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         slider::{Slider, SliderEvent, SliderState},
     },
     div, px, rgb, size, transparent_black,
 };
 use gpui_kit::{
-    InteractiveElement as _, StatefulInteractiveElement as _, prelude::FluentBuilder as _,
+    InteractiveElement as _, StatefulInteractiveElement as _, TestSupportExt as _,
+    prelude::FluentBuilder as _,
 };
 use turbobook::lsp::LspBackend;
 
@@ -424,6 +425,10 @@ pub(crate) fn open_agent_settings(cx: &mut App) {
     show_settings(Some(SettingsPage::LocalAgent), cx);
 }
 
+pub(crate) fn open_colab_settings(cx: &mut App) {
+    show_settings(Some(SettingsPage::Colab), cx);
+}
+
 fn show_settings(page: Option<SettingsPage>, cx: &mut App) {
     for handle in cx.windows() {
         if handle
@@ -467,6 +472,7 @@ enum SettingsPage {
     Appearance,
     Editor,
     LocalAgent,
+    Colab,
 }
 
 struct Settings {
@@ -478,6 +484,9 @@ struct Settings {
     executable: Entity<InputState>,
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
     advanced: bool,
+    colab_auth: Option<turbobook::colab::ColabAuthStatus>,
+    colab_runtimes: Vec<turbobook::colab::ColabRuntime>,
+    colab_busy: bool,
     notice: Option<String>,
 }
 
@@ -511,6 +520,9 @@ impl Settings {
                 .map(|arg| Self::argument(arg, window, cx))
                 .collect(),
             advanced: false,
+            colab_auth: None,
+            colab_runtimes: Vec::new(),
+            colab_busy: false,
             notice: None,
         }
     }
@@ -654,6 +666,415 @@ impl Settings {
             self.notice = None;
             cx.notify();
         }
+    }
+
+    fn refresh_colab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.colab_busy = true;
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            let auth = turbobook::colab::auth_status(None);
+            let runtimes = turbobook::colab::list_runtimes(None).unwrap_or_default();
+            (auth, runtimes)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let (auth, runtimes) = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.colab_busy = false;
+                match auth {
+                    Ok(status) => {
+                        this.colab_auth = Some(status);
+                        this.colab_runtimes = runtimes;
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Colab check failed: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Google Desktop OAuth JSON".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = pick.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match turbobook::colab::import_oauth_client_json(&path) {
+                    Ok(dest) => {
+                        this.notice = Some(format!("Imported OAuth client to {}", dest.display()));
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Invalid OAuth JSON: {err:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sign_in_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.colab_busy = true;
+        self.notice = Some("Opening Google sign-in in browser…".into());
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::auth_oauth_login(None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.colab_busy = false;
+                match result {
+                    Ok(_) => {
+                        this.notice = Some("Signed in to Google Colab.".into());
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("OAuth sign-in failed: {err:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sign_out_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::auth_logout(None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let _ = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.notice = Some("Cleared stored Turbobook OAuth token.".into());
+                this.refresh_colab(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn terminate_settings_runtime(
+        &mut self,
+        runtime_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::delete_runtime(None, &runtime_name) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| match result {
+                Ok(deleted) => {
+                    this.notice = Some(format!("Terminated {deleted}"));
+                    this.refresh_colab(window, cx);
+                }
+                Err(err) => {
+                    this.notice = Some(format!("Terminate failed: {err:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn colab_settings(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let prefs = Preferences::current(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let authenticated = self.colab_auth.as_ref().is_some_and(|a| a.authenticated);
+        let source_label = self
+            .colab_auth
+            .as_ref()
+            .and_then(|a| a.source.clone())
+            .unwrap_or_else(|| {
+                if self.colab_auth.is_none() {
+                    "Click Refresh to check credentials".into()
+                } else {
+                    "Not signed in".into()
+                }
+            });
+        let custom_oauth_ready = self
+            .colab_auth
+            .as_ref()
+            .is_some_and(|a| a.custom_oauth_configured);
+        let is_tb_oauth =
+            self.colab_auth.as_ref().and_then(|a| a.source.as_deref()) == Some("turbobook-oauth");
+
+        let cred_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded_full().bg(if authenticated {
+                                colors.success
+                            } else {
+                                colors.warning
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child(source_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("colab-refresh")
+                            .small()
+                            .ghost()
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .disabled(self.colab_busy)
+                            .label(if self.colab_busy { "…" } else { "Refresh" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_colab(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("colab-copy-gcloud")
+                            .small()
+                            .ghost()
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .label("Copy gcloud auth cmd")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    turbobook::colab::GCLOUD_AUTH_COMMAND.to_owned(),
+                                ));
+                                this.notice = Some("Copied gcloud login command.".into());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("colab-import-oauth")
+                            .small()
+                            .ghost()
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .label("Import OAuth JSON…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_colab_oauth(window, cx);
+                            })),
+                    )
+                    .when(custom_oauth_ready, |row| {
+                        row.child(
+                            Button::new("colab-oauth-login")
+                                .small()
+                                .disabled(self.colab_busy)
+                                .label("Sign in (OAuth)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sign_in_colab_oauth(window, cx);
+                                })),
+                        )
+                    })
+                    .when(is_tb_oauth, |row| {
+                        row.child(
+                            Button::new("colab-oauth-logout")
+                                .small()
+                                .ghost()
+                                .border_1()
+                                .border_color(colors.stroke())
+                                .label("Sign out")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sign_out_colab_oauth(window, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let mut accel_bar = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .p(px(2.))
+            .bg(colors.ink(0.04))
+            .border_1()
+            .border_color(colors.stroke());
+        for accel in ["CPU", "T4", "L4", "A100", "H100", "TPU"] {
+            let selected = prefs.default_colab_accelerator.eq_ignore_ascii_case(accel);
+            accel_bar = accel_bar.child(
+                div()
+                    .id(gpui_kit::ElementId::from(format!("colab-accel-{accel}")))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(if selected {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    })
+                    .when(selected, |d| d.bg(colors.plate_fill(true)))
+                    .when(!selected, |d| d.hover(|s| s.bg(colors.ink(0.06))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut next = Preferences::current(cx);
+                        next.default_colab_accelerator = accel.to_owned();
+                        if let Err(err) = next.save(cx) {
+                            this.notice = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
+                    .child(accel)
+                    .test_support(),
+            );
+        }
+
+        let high_mem = prefs.colab_high_mem;
+        let runtime_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child("Default accelerator"),
+            )
+            .child(accel_bar)
+            .child(
+                div()
+                    .id("colab-high-mem-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut next = Preferences::current(cx);
+                        next.colab_high_mem = !next.colab_high_mem;
+                        if let Err(err) = next.save(cx) {
+                            this.notice = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(14.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if high_mem {
+                                colors.accent
+                            } else {
+                                colors.stroke()
+                            })
+                            .bg(if high_mem {
+                                colors.accent
+                            } else {
+                                colors.surface
+                            })
+                            .text_size(px(10.))
+                            .text_color(gpui_kit::rgb(0xffffff))
+                            .child(if high_mem { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.foreground)
+                            .child("High-RAM runtime shape"),
+                    )
+                    .test_support(),
+            );
+
+        let mut active_card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child(format!("Active runtimes ({})", self.colab_runtimes.len())),
+            );
+        if self.colab_runtimes.is_empty() {
+            active_card = active_card.child(div().text_xs().text_color(colors.muted).child("None"));
+        } else {
+            for (idx, rt) in self.colab_runtimes.iter().enumerate() {
+                let rt_name = rt.name.clone();
+                active_card = active_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .py(px(3.))
+                        .border_t_1()
+                        .border_color(colors.hairline())
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(colors.foreground)
+                                .child(format!("{} · {}", rt.label(), rt.short_id())),
+                        )
+                        .child(
+                            Button::new(("colab-term", idx))
+                                .small()
+                                .ghost()
+                                .border_1()
+                                .border_color(colors.danger.opacity(0.5))
+                                .label("Terminate")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminate_settings_runtime(rt_name.clone(), window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(cred_card)
+            .child(runtime_card)
+            .child(active_card)
     }
 
     fn tab(&self, page: SettingsPage, title: &'static str, cx: &mut Context<Self>) -> Button {
@@ -1262,7 +1683,8 @@ impl Render for Settings {
                             .bg(colors.ink(0.05))
                             .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
                             .child(self.tab(SettingsPage::Editor, "Editor", cx))
-                            .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx)),
+                            .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx))
+                            .child(self.tab(SettingsPage::Colab, "Colab", cx)),
                     )
                     .child(match self.page {
                         SettingsPage::Appearance => div()
@@ -1317,6 +1739,7 @@ impl Render for Settings {
                             .child(self.theme_control(colors, cx)),
                         SettingsPage::Editor => self.editing(colors, cx),
                         SettingsPage::LocalAgent => self.local_agent(colors, cx),
+                        SettingsPage::Colab => self.colab_settings(colors, cx),
                     })
                     .children(
                         self.notice
@@ -1604,6 +2027,7 @@ mod tests {
                 "Appearance",
                 "Editor",
                 "Local Agent",
+                "Colab",
                 "Sidebar & toolbar only",
                 "Entire window",
             ] {
@@ -1812,5 +2236,40 @@ mod tests {
 
         let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.lsp_backend, LspBackend::Off);
+    }
+
+    #[gpui_kit::test]
+    fn colab_settings_tab_persists_default_accelerator_and_high_mem(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_colab_settings(cx);
+            cx.windows()[0]
+        });
+        assert_eq!(
+            cx.update(|cx| Preferences::current(cx).default_colab_accelerator),
+            "T4"
+        );
+        assert!(!cx.update(|cx| Preferences::current(cx).colab_high_mem));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("colab-accel-A100", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("colab-high-mem-toggle", cx);
+        })
+        .unwrap();
+
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.default_colab_accelerator, "A100");
+        assert!(saved.colab_high_mem);
     }
 }

@@ -501,6 +501,12 @@ impl Session {
     }
 
     pub(super) fn state(&self) -> SessionState {
+        let drive = self.drive.clone().map(|mut meta| {
+            if meta.state == crate::drive::DriveSyncState::Synced && self.revision != self.saved {
+                meta.state = crate::drive::DriveSyncState::Dirty;
+            }
+            meta
+        });
         SessionState {
             path: self.config.path.clone(),
             lifetime: self.config.lifetime,
@@ -520,6 +526,8 @@ impl Session {
             kernel_rss_bytes: self.kernel_rss_bytes,
             python_version: self.python_version.clone(),
             vars_generation: self.vars_generation,
+            backend: self.backend.clone(),
+            drive,
         }
     }
 
@@ -547,6 +555,7 @@ impl Session {
             output_collapsed: cell.output_collapsed(),
             sql_connection: cell.sql_connection(),
             sql_into: cell.sql_into(),
+            cell_view: cell.cell_view(),
         }
     }
 
@@ -762,6 +771,8 @@ mod tests {
                 kernel_rss_bytes: None,
                 python_version: None,
                 vars_generation: 0,
+                backend: crate::colab::KernelBackend::Local,
+                drive: None,
             },
             cells: vec![CellState {
                 id: "cell".into(),
@@ -784,6 +795,7 @@ mod tests {
                 output_collapsed: false,
                 sql_connection: None,
                 sql_into: None,
+                cell_view: None,
             }],
             runs: vec![],
         };

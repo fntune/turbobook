@@ -207,6 +207,43 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
         "Inspect cached or live table and column schema for a named SQL connection.",
         &["notebook", "connection", "refresh?"],
     ),
+    (
+        "colab_status",
+        "Check Google Colab authentication status, active session kernel backend, and Google Drive sync state.",
+        &["notebook"],
+    ),
+    (
+        "colab_runtimes",
+        "List active Google Colab runtimes and available accelerator specs (sanitized, never secrets).",
+        &["notebook"],
+    ),
+    (
+        "switch_backend",
+        "Switch the live notebook kernel between local Python and a Google Colab CPU/GPU/TPU runtime.",
+        &[
+            "notebook",
+            "target",
+            "runtime?",
+            "accelerator?",
+            "high_mem?",
+            "python?",
+        ],
+    ),
+    (
+        "colab_upload",
+        "Upload a file inside the project workspace to the attached Google Colab runtime.",
+        &["notebook", "local_path", "remote_path"],
+    ),
+    (
+        "colab_download",
+        "Download a file from the attached Google Colab runtime into the project workspace.",
+        &["notebook", "remote_path", "local_path"],
+    ),
+    (
+        "drive_sync",
+        "Push or pull a Google Drive-linked notebook with remote revision conflict detection.",
+        &["notebook", "force?", "pull?"],
+    ),
 ];
 
 fn listed_tools() -> Vec<Value> {
@@ -218,8 +255,15 @@ fn listed_tools() -> Vec<Value> {
             let schema = match key {
                 "revision" => json!({"type":"integer","minimum":1}),
                 "index" | "offset" => json!({"type":"integer","minimum":0}),
-                "collapsed" | "output_collapsed" | "refresh" => json!({"type":"boolean"}),
-                "connection" | "into" => json!({"type":"string"}),
+                "collapsed" | "output_collapsed" | "refresh" | "high_mem" | "force" | "pull" => {
+                    json!({"type":"boolean"})
+                }
+                "connection" | "into" | "runtime" | "accelerator" | "local_path" | "remote_path" => {
+                    json!({"type":"string"})
+                }
+                "target" => {
+                    json!({"type":"string","enum":["local","colab_existing","colab_new"]})
+                }
                 "type" => json!({"type":"string","enum":["code","markdown","sql"]}),
                 "direction" => json!({"type":"string","enum":["up","down"]}),
                 "python" => json!({"type":"string","minLength":1,"description":"Optional Python 3.12+ interpreter path."}),
@@ -380,6 +424,38 @@ enum Tool {
         #[serde(default)]
         refresh: bool,
     },
+    ColabStatus {
+        notebook: PathBuf,
+    },
+    ColabRuntimes {
+        notebook: PathBuf,
+    },
+    SwitchBackend {
+        notebook: PathBuf,
+        target: String,
+        runtime: Option<String>,
+        accelerator: Option<String>,
+        #[serde(default)]
+        high_mem: bool,
+        python: Option<PathBuf>,
+    },
+    ColabUpload {
+        notebook: PathBuf,
+        local_path: PathBuf,
+        remote_path: String,
+    },
+    ColabDownload {
+        notebook: PathBuf,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    DriveSync {
+        notebook: PathBuf,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        pull: bool,
+    },
 }
 
 impl Tool {
@@ -410,7 +486,13 @@ impl Tool {
             | Self::RestartAndRunAll { notebook }
             | Self::Variables { notebook }
             | Self::Connections { notebook }
-            | Self::Schema { notebook, .. } => notebook,
+            | Self::Schema { notebook, .. }
+            | Self::ColabStatus { notebook }
+            | Self::ColabRuntimes { notebook }
+            | Self::SwitchBackend { notebook, .. }
+            | Self::ColabUpload { notebook, .. }
+            | Self::ColabDownload { notebook, .. }
+            | Self::DriveSync { notebook, .. } => notebook,
         }
     }
 
@@ -430,7 +512,9 @@ impl Tool {
                 | Self::GetEdit { .. }
                 | Self::Variables { .. }
                 | Self::Connections { .. }
-                | Self::Schema { .. } => {}
+                | Self::Schema { .. }
+                | Self::ColabStatus { .. }
+                | Self::ColabRuntimes { .. } => {}
                 Self::EditCell {
                     cell: id, revision, ..
                 } if id == cell && *revision == base => {}
@@ -453,6 +537,8 @@ impl Tool {
                 | Self::Variables { .. }
                 | Self::Connections { .. }
                 | Self::Schema { .. }
+                | Self::ColabStatus { .. }
+                | Self::ColabRuntimes { .. }
         )
     }
 
@@ -634,6 +720,72 @@ impl Tool {
                 connection,
                 refresh,
             },
+            Self::ColabStatus { .. } | Self::ColabRuntimes { .. } => Request::Snapshot,
+            Self::SwitchBackend {
+                target,
+                runtime,
+                accelerator,
+                high_mem,
+                python,
+                ..
+            } => {
+                let target = match target.as_str() {
+                    "local" => crate::colab::KernelTarget::Local {
+                        python: python
+                            .map(|p| std::path::absolute(project.join(p)))
+                            .transpose()?,
+                    },
+                    "colab_existing" => crate::colab::KernelTarget::ColabExisting {
+                        runtime_name: runtime
+                            .filter(|s| !s.trim().is_empty())
+                            .context("runtime is required when target is 'colab_existing'")?,
+                    },
+                    "colab_new" => {
+                        let spec = crate::colab::parse_accelerator_spec(
+                            accelerator.as_deref().unwrap_or("cpu"),
+                            high_mem,
+                        )?;
+                        crate::colab::KernelTarget::ColabNew {
+                            variant: spec.variant,
+                            accelerator: spec.accelerator,
+                            shape: spec.shape,
+                        }
+                    }
+                    other => bail!("unsupported backend target '{other}'"),
+                };
+                Request::SwitchBackend { target }
+            }
+            Self::ColabUpload {
+                local_path,
+                remote_path,
+                ..
+            } => {
+                let abs = storage::absolute(&project.join(local_path))?;
+                ensure!(
+                    abs.starts_with(project),
+                    "local_path must stay inside the project workspace"
+                );
+                Request::ColabUpload {
+                    local_path: abs,
+                    remote_path,
+                }
+            }
+            Self::ColabDownload {
+                remote_path,
+                local_path,
+                ..
+            } => {
+                let abs = storage::absolute(&project.join(local_path))?;
+                ensure!(
+                    abs.starts_with(project),
+                    "local_path must stay inside the project workspace"
+                );
+                Request::ColabDownload {
+                    remote_path,
+                    local_path: abs,
+                }
+            }
+            Self::DriveSync { force, pull, .. } => Request::DriveSync { force, pull },
         })
     }
 }
@@ -642,8 +794,15 @@ fn result_for(reply: Reply) -> Result<Value> {
     Ok(match reply {
         Reply::NotebookCells { revision, cells } => json!({"revision":revision,"cells":cells}),
         Reply::Snapshot(snapshot) => {
-            json!({"revision":snapshot.revision,"cells":snapshot.cells})
+            json!({
+                "revision": snapshot.revision,
+                "cells": snapshot.cells,
+                "backend": snapshot.backend,
+                "drive": snapshot.drive,
+            })
         }
+        Reply::ColabTransfer(report) => json!(report),
+        Reply::DriveSynced(outcome) => json!(outcome),
         Reply::Variables(variables) => json!({"variables":variables}),
         Reply::Connections(connections) => json!({"connections":connections}),
         Reply::Schema(schema) => json!({
@@ -724,6 +883,8 @@ fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
         "notebook must be a .tb or .ipynb file inside the project"
     );
     tool.authorize(&scope, project, &path)?;
+    let is_colab_status = matches!(&tool, Tool::ColabStatus { .. });
+    let is_colab_runtimes = matches!(&tool, Tool::ColabRuntimes { .. });
     let action = tool.changes_notebook();
     let request = tool.request(&scope, project)?;
     let client = Client::connect(Some(&path), None)?.named(scope.actor);
@@ -734,7 +895,33 @@ fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
             request: Box::new(request),
         })?
         .checked()?;
-    let mut value = result_for(reply)?;
+    let mut value = if is_colab_status {
+        let Reply::Snapshot(snapshot) = reply else {
+            bail!("unexpected colab_status reply");
+        };
+        let py = (!snapshot.python.as_os_str().is_empty()).then_some(snapshot.python.as_path());
+        let auth = crate::colab::auth_status(py)?;
+        json!({
+            "auth": auth,
+            "backend": snapshot.backend,
+            "drive": snapshot.drive,
+            "python_version": snapshot.python_version,
+        })
+    } else if is_colab_runtimes {
+        let Reply::Snapshot(snapshot) = reply else {
+            bail!("unexpected colab_runtimes reply");
+        };
+        let py = (!snapshot.python.as_os_str().is_empty()).then_some(snapshot.python.as_path());
+        let runtimes = crate::colab::list_runtimes(py)?;
+        let specs = crate::colab::list_specs(py).unwrap_or_default();
+        json!({
+            "runtimes": runtimes,
+            "specs": specs,
+            "active_backend": snapshot.backend,
+        })
+    } else {
+        result_for(reply)?
+    };
     value["notebook"] = json!(path);
     value["session"] = json!(client.id());
     if action && let Some(turn) = scope.turn_id {

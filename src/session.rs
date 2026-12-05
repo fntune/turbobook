@@ -247,6 +247,9 @@ struct Session {
     kernel_rss_bytes: Option<u64>,
     python_version: Option<String>,
     vars_generation: u64,
+    backend: crate::colab::KernelBackend,
+    pending_colab_restart: bool,
+    drive: Option<crate::drive::DriveSyncMeta>,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
     #[cfg(test)]
     schema_cache_dir: Option<PathBuf>,
@@ -309,12 +312,34 @@ fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<(
     }
     let actor = matches!(request.request, Request::Attach | Request::AttachAs { .. })
         .then(|| request.actor.clone());
+    let is_slow_request = matches!(
+        &request.request,
+        Request::SwitchBackend { .. }
+            | Request::ColabUpload { .. }
+            | Request::ColabDownload { .. }
+            | Request::DriveSync { .. }
+    ) || matches!(
+        &request.request,
+        Request::AtNotebook { request, .. }
+            if matches!(
+                request.as_ref(),
+                Request::SwitchBackend { .. }
+                    | Request::ColabUpload { .. }
+                    | Request::ColabDownload { .. }
+                    | Request::DriveSync { .. }
+            )
+    );
     let (respond, reply) = mpsc::sync_channel(1);
     let (signal, sent) = mpsc::channel();
     incoming
         .send(Message::Request(request, respond, sent))
         .map_err(|_| anyhow::anyhow!("session is closed"))?;
-    let reply = reply.recv_timeout(Duration::from_secs(20))?;
+    let timeout = if is_slow_request {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(20)
+    };
+    let reply = reply.recv_timeout(timeout)?;
     let accepted = !matches!(&reply, Reply::Error { .. });
     let sent = client::send(reader.get_mut(), &reply);
     let _ = signal.send(());
@@ -388,6 +413,10 @@ impl Session {
         {
             let _ = storage::add_recent(path);
         }
+        let drive = config
+            .path
+            .as_deref()
+            .and_then(|path| crate::drive::status_for_path(path, false));
         Ok(Self {
             config,
             python_verified: false,
@@ -437,6 +466,9 @@ impl Session {
             kernel_rss_bytes: None,
             python_version: None,
             vars_generation: 0,
+            backend: crate::colab::KernelBackend::Local,
+            pending_colab_restart: false,
+            drive,
             pending_worker_rpcs: HashMap::new(),
             #[cfg(test)]
             schema_cache_dir: None,
@@ -872,6 +904,8 @@ impl Session {
                     | Request::Run { .. }
                     | Request::Eval { .. }
                     | Request::RestartKernel { .. }
+                    | Request::SwitchBackend { .. }
+                    | Request::DriveSync { .. }
                     | Request::ClearOutputs { .. }
                     | Request::RunRange { .. }
                     | Request::MoveCell { .. }
@@ -986,6 +1020,11 @@ impl Session {
                         | Request::RunDetails { .. }
                         | Request::GetEdit { .. }
                         | Request::RestartKernel { .. }
+                        | Request::SwitchBackend { .. }
+                        | Request::ColabUpload { .. }
+                        | Request::ColabDownload { .. }
+                        | Request::DriveSync { .. }
+                        | Request::Snapshot
                         | Request::ClearOutputs { .. }
                         | Request::RunRange { .. }
                         | Request::MoveCell { .. }
@@ -1312,6 +1351,16 @@ impl Session {
             }
             Request::Eval { source, .. } => Reply::Run(self.enqueue(None, None, source, actor)),
             Request::RestartKernel { python } => self.restart_kernel(python, actor)?,
+            Request::SwitchBackend { target } => self.switch_backend(target, actor)?,
+            Request::ColabUpload {
+                local_path,
+                remote_path,
+            } => self.colab_upload(local_path, remote_path)?,
+            Request::ColabDownload {
+                remote_path,
+                local_path,
+            } => self.colab_download(remote_path, local_path)?,
+            Request::DriveSync { force, pull } => self.drive_sync(force, pull, actor)?,
             Request::ClearOutputs { cell } => self.clear_outputs(cell, actor)?,
             Request::RunRange {
                 scope,
@@ -1661,7 +1710,11 @@ impl Session {
             self.config.python = resolved;
             self.python_version = Some(version);
             self.python_verified = true;
+            self.backend = crate::colab::KernelBackend::Local;
+            self.pending_colab_restart = false;
             self.persist_config()?;
+        } else if self.backend.is_colab() {
+            self.pending_colab_restart = true;
         }
         self.worker_generation += 1;
         drop(self.worker.take());
@@ -1687,6 +1740,133 @@ impl Session {
         self.emit("kernel_restarted", None, Some(actor), None);
         self.replay.invalidate();
         Ok(Reply::Ok)
+    }
+
+    fn switch_backend(&mut self, target: crate::colab::KernelTarget, actor: &str) -> Response {
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let previous_backend = self.backend.clone();
+        let next_backend = match target {
+            crate::colab::KernelTarget::Local { python } => {
+                if let Some(path) = python {
+                    let (version, resolved) =
+                        client::resolve_python_with_version(Some(&path), &self.config.cwd)?;
+                    self.config.explicit_python = Some(resolved.clone());
+                    self.config.python = resolved;
+                    self.python_version = Some(version);
+                    self.python_verified = true;
+                    self.persist_config()?;
+                }
+                crate::colab::KernelBackend::Local
+            }
+            crate::colab::KernelTarget::ColabExisting { runtime_name } => {
+                let rt = crate::colab::get_runtime(py_hint, &runtime_name)?;
+                rt.to_backend()
+            }
+            crate::colab::KernelTarget::ColabNew {
+                variant,
+                accelerator,
+                shape,
+            } => {
+                let spec = crate::colab::ColabRuntimeSpec {
+                    variant,
+                    accelerator,
+                    shape,
+                };
+                let rt = crate::colab::create_runtime(py_hint, &spec)?;
+                rt.to_backend()
+            }
+        };
+
+        self.worker_generation += 1;
+        drop(self.worker.take());
+        self.fail_pending_worker_rpcs();
+        self.kernel_pid = None;
+        self.kernel_rss_bytes = None;
+        self.stdin_prompt = None;
+        self.pending_colab_restart = false;
+        self.backend = next_backend;
+
+        if self.backend.is_colab()
+            && let Err(err) = self.ensure_worker()
+        {
+            self.backend = previous_backend;
+            return Err(err.into());
+        }
+
+        self.vars_generation += 1;
+        if let Some(active) = self.active.clone() {
+            self.finish_run(&active, Outcome::Interrupted, PauseReason::RunFailed, false);
+        }
+        while let Some(pending_id) = self.pending.pop_front() {
+            if let Some(run) = self.runs.get_mut(&pending_id) {
+                run.outcome = Some(Outcome::Canceled);
+            }
+            self.emit("run_canceled", Some(&pending_id), Some(actor), None);
+        }
+        self.pause = None;
+        self.approved_source = None;
+        self.execution_count = 0;
+        self.results.clear();
+        self.prune_runs(None);
+        self.emit("backend_switched", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::Snapshot(self.snapshot()))
+    }
+
+    fn colab_upload(&self, local_path: PathBuf, remote_path: String) -> Response {
+        let runtime_name = self
+            .backend
+            .runtime_name()
+            .ok_or_else(|| Fault::conflict("session is not attached to a Google Colab runtime"))?;
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let report = crate::colab::upload_file(py_hint, runtime_name, &local_path, &remote_path)?;
+        Ok(Reply::ColabTransfer(report))
+    }
+
+    fn colab_download(&self, remote_path: String, local_path: PathBuf) -> Response {
+        let runtime_name = self
+            .backend
+            .runtime_name()
+            .ok_or_else(|| Fault::conflict("session is not attached to a Google Colab runtime"))?;
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let report = crate::colab::download_file(py_hint, runtime_name, &remote_path, &local_path)?;
+        Ok(Reply::ColabTransfer(report))
+    }
+
+    fn drive_sync(&mut self, force: bool, pull: bool, actor: &str) -> Response {
+        let path =
+            self.config.path.clone().ok_or_else(|| {
+                Fault::conflict("save the notebook before syncing with Google Drive")
+            })?;
+        if !pull && self.revision != self.saved {
+            self.save(self.revision, None, false, false, actor)?;
+        }
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let outcome = crate::drive::sync_notebook(py_hint, &path, force, pull)?;
+        if pull && !outcome.conflict {
+            let (notebook, hash) = storage::read_notebook(&path)?;
+            self.revisions = notebook
+                .cells
+                .iter()
+                .map(|cell| (cell.id.clone(), cell.source_revision()))
+                .collect();
+            self.notebook = notebook;
+            self.file_hash = Some(hash);
+            self.revision += 1;
+            self.saved = self.revision;
+            self.results.clear();
+            self.loaded_output_generation = self.sequence + 1;
+            self.cell_output_generations.clear();
+            let _ = self.checkpoint();
+        }
+        self.drive = Some(outcome.drive.clone());
+        self.emit("drive_synced", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::DriveSynced(outcome))
     }
 
     fn clear_outputs(&mut self, cell: Option<String>, actor: &str) -> Response {
@@ -2557,12 +2737,37 @@ impl Session {
                     }
                 }
             });
-            let worker = Worker::start(&self.config.python, &self.config.cwd, tx)?;
+            let worker = match &self.backend {
+                crate::colab::KernelBackend::Local => {
+                    Worker::start(&self.config.python, &self.config.cwd, tx)?
+                }
+                crate::colab::KernelBackend::Colab {
+                    runtime_name,
+                    kernel_id,
+                    ..
+                } => {
+                    let connect = serde_json::json!({
+                        "command": "connect",
+                        "runtime_name": runtime_name,
+                        "kernel_id": kernel_id,
+                        "restart": self.pending_colab_restart,
+                    });
+                    let w =
+                        Worker::start_colab(&self.config.python, &self.config.cwd, &connect, tx)?;
+                    self.pending_colab_restart = false;
+                    w
+                }
+            };
             let info = worker.info().clone();
             self.kernel_pid = Some(info.pid);
             self.kernel_rss_bytes = info.rss_bytes;
             if let Some(version) = info.python_version {
                 self.python_version = Some(version);
+            }
+            if let (crate::colab::KernelBackend::Colab { kernel_id, .. }, Some(remote_kernel_id)) =
+                (&mut self.backend, info.kernel_id)
+            {
+                *kernel_id = Some(remote_kernel_id);
             }
             self.worker = Some(worker);
         }
@@ -2984,6 +3189,7 @@ impl Session {
             );
         }
         let _ = storage::add_recent(&path);
+        self.drive = crate::drive::status_for_path(&path, false);
         self.emit("notebook_saved", None, Some(actor), None);
         Ok(Reply::Saved {
             revision,

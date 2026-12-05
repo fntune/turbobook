@@ -92,6 +92,8 @@ pub struct Cell {
     pub sql_connection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_view: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -250,6 +252,10 @@ pub struct Snapshot {
     pub python_version: Option<String>,
     #[serde(default)]
     pub vars_generation: u64,
+    #[serde(default)]
+    pub backend: crate::colab::KernelBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::DriveSyncMeta>,
 }
 
 impl Snapshot {
@@ -369,6 +375,8 @@ pub struct CellState {
     pub sql_connection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_view: Option<String>,
 }
 
 impl CellState {
@@ -388,6 +396,7 @@ impl CellState {
             output_collapsed: self.output_collapsed,
             sql_connection: self.sql_connection,
             sql_into: self.sql_into,
+            cell_view: self.cell_view,
         }
     }
 }
@@ -478,6 +487,10 @@ pub struct SessionState {
     pub python_version: Option<String>,
     #[serde(default)]
     pub vars_generation: u64,
+    #[serde(default)]
+    pub backend: crate::colab::KernelBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::DriveSyncMeta>,
 }
 
 impl SessionState {
@@ -504,6 +517,8 @@ impl SessionState {
             kernel_rss_bytes: self.kernel_rss_bytes,
             python_version: self.python_version,
             vars_generation: self.vars_generation,
+            backend: self.backend,
+            drive: self.drive,
         }
     }
 }
@@ -706,6 +721,23 @@ pub enum Request {
         #[serde(default)]
         python: Option<PathBuf>,
     },
+    SwitchBackend {
+        target: crate::colab::KernelTarget,
+    },
+    ColabUpload {
+        local_path: PathBuf,
+        remote_path: String,
+    },
+    ColabDownload {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    DriveSync {
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        pull: bool,
+    },
     ClearOutputs {
         cell: Option<String>,
     },
@@ -849,6 +881,7 @@ pub struct Event {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
     RunDetails {
         run: RunState,
@@ -898,6 +931,8 @@ pub enum Reply {
     Connections(Vec<ConnectionSummary>),
     Schema(crate::connections::SchemaCache),
     Completions(Vec<CompletionItem>),
+    ColabTransfer(crate::colab::ColabTransferReport),
+    DriveSynced(crate::drive::DriveSyncOutcome),
     Ok,
     Error {
         code: String,

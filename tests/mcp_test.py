@@ -81,7 +81,7 @@ def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
     cli.call("session", "start", second, "--python", sys.executable, attach=False)
     scope = cli.root / "scope.json"
     with hold_turn(scope), mcp(cli, scope) as client:
-        assert len(client.request("tools/list")["tools"]) == 26
+        assert len(client.request("tools/list")["tools"]) == 32
         client.tool("read_notebook", notebook=first, rejects="no active notebook tool scope")
         activate(scope, notebook=first)
         args = {"notebook": first, "source": "n = 8", "request_id": "add"}
