@@ -26,6 +26,7 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         }],
         active: None,
         pending: Vec::new(),
@@ -41,6 +42,8 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         kernel_rss_bytes: None,
         python_version: None,
         vars_generation: 0,
+        backend: Default::default(),
+        drive: None,
     }
 }
 
@@ -455,6 +458,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                 output_collapsed: false,
                 sql_connection: None,
                 sql_into: None,
+                cell_view: None,
             })
             .collect();
         notebook.receive(fixture, window, cx);
@@ -536,6 +540,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         },
                     }),
                     run: None,
@@ -740,6 +745,8 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             kernel_rss_bytes: None,
                             python_version: None,
                             vars_generation: 0,
+                            backend: Default::default(),
+                            drive: None,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -839,6 +846,7 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                         output_collapsed: false,
                         sql_connection: None,
                         sql_into: None,
+                        cell_view: None,
                     },
                 }),
                 run: None,
@@ -1222,6 +1230,8 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 kernel_rss_bytes: None,
                 python_version: None,
                 vars_generation: 0,
+                backend: Default::default(),
+                drive: None,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -1305,6 +1315,7 @@ fn markdown_cells_preview_edit_toggle_and_advance_on_shift_enter(cx: &mut TestAp
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.active = "md".into();
@@ -1414,6 +1425,7 @@ fn markdown_cells_preview_edit_toggle_and_advance_on_shift_enter(cx: &mut TestAp
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         },
                     }),
                     run: None,
@@ -1457,6 +1469,7 @@ fn soft_wrap_and_long_cells_grow_beyond_thirteen_lines(cx: &mut TestAppContext) 
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.ensure_field("multi", window, cx);
@@ -1505,6 +1518,7 @@ fn cell_nav_shortcuts_handle_a_b_dd_move_duplicate_and_kind_toggle(cx: &mut Test
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);
@@ -1611,6 +1625,7 @@ fn non_focus_stealing_sync_and_inactive_enter_preserve_focus(cx: &mut TestAppCon
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", true, false, window, cx);
@@ -1641,6 +1656,7 @@ fn non_focus_stealing_sync_and_inactive_enter_preserve_focus(cx: &mut TestAppCon
                 output_collapsed: false,
                 sql_connection: None,
                 sql_into: None,
+                cell_view: None,
             });
             notebook.receive(updated, window, cx);
             assert!(
@@ -1683,6 +1699,7 @@ fn vim_and_standard_undo_survive_mode_switch_cell_switch_and_sync(cx: &mut TestA
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);
@@ -1848,6 +1865,7 @@ fn markdown_focus_and_edit_state_stay_consistent_across_switches_recovery_and_in
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         snapshot.recovered_drafts.push(Draft {
             cell: Some("md".into()),
@@ -1985,6 +2003,7 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);

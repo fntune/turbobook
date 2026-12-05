@@ -1,0 +1,834 @@
+//! Sharp 0px Google Drive picker modal, Drive sync badge, and Colab file download modal.
+
+use std::path::PathBuf;
+
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
+    IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+    div, px,
+};
+use turbobook::{
+    drive::{DriveFileMeta, DriveSyncMeta, DriveSyncState, parse_drive_file_id},
+    protocol::{Reply, Request},
+};
+
+use crate::{appearance::Colors, connection::request, notebook::Notebook};
+
+pub(crate) struct DriveModalState {
+    pub url_input: Entity<InputState>,
+    pub search_input: Entity<InputState>,
+    pub files: Vec<DriveFileMeta>,
+    pub loading: bool,
+    pub opening: Option<String>,
+    pub error: Option<String>,
+    pub focus: FocusHandle,
+}
+
+pub(crate) struct ColabDownloadModalState {
+    pub remote_input: Entity<InputState>,
+    pub error: Option<String>,
+    pub focus: FocusHandle,
+}
+
+pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
+    match meta.state {
+        DriveSyncState::Synced => ("Drive", "Synced with Google Drive"),
+        DriveSyncState::Dirty => ("Drive", "Local changes not synced to Google Drive"),
+        DriveSyncState::Conflict => (
+            "Drive !",
+            "Remote Google Drive conflict — pull or force push",
+        ),
+        DriveSyncState::LocalOnly => ("Drive", "Local notebook"),
+    }
+}
+
+fn short_timestamp(ts: Option<&str>) -> String {
+    let Some(raw) = ts else {
+        return String::new();
+    };
+    raw.split('T').next().unwrap_or(raw).to_owned()
+}
+
+impl Notebook {
+    pub(crate) fn open_drive_modal(
+        &mut self,
+        focus_url: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://colab.research.google.com/drive/… or Drive ID")
+        });
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search .ipynb…"));
+        let focus = cx.focus_handle();
+
+        cx.subscribe_in(
+            &url_input,
+            window,
+            |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let target = entity.read(cx).value().to_string();
+                    this.open_drive_target(target, window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.refresh_drive_files(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        if focus_url {
+            url_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            search_input.update(cx, |input, cx| input.focus(window, cx));
+        }
+
+        self.drive_modal = Some(DriveModalState {
+            url_input,
+            search_input,
+            files: Vec::new(),
+            loading: true,
+            opening: None,
+            error: None,
+            focus,
+        });
+        cx.notify();
+        self.refresh_drive_files(window, cx);
+    }
+
+    pub(crate) fn close_drive_modal(&mut self, cx: &mut Context<Self>) {
+        self.drive_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_drive_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self
+            .drive_modal
+            .as_ref()
+            .map(|modal| modal.search_input.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(modal) = &mut self.drive_modal {
+            modal.loading = true;
+            modal.error = None;
+        }
+        cx.notify();
+        let py = self
+            .state
+            .as_ref()
+            .map(|s| s.python.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let bg = cx.background_executor().spawn(async move {
+            turbobook::drive::list_drive_notebooks(py.as_deref(), query.as_deref(), 40)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if let Some(modal) = &mut this.drive_modal {
+                    modal.loading = false;
+                    match result {
+                        Ok(files) => modal.files = files,
+                        Err(err) => modal.error = Some(format!("{err:#}")),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_drive_target(
+        &mut self,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = target.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        if parse_drive_file_id(&trimmed).is_none() {
+            if let Some(modal) = &mut self.drive_modal {
+                modal.error = Some("Invalid Google Colab/Drive URL or file ID.".to_owned());
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(modal) = &mut self.drive_modal {
+            modal.opening = Some(trimmed.clone());
+            modal.error = None;
+        }
+        cx.notify();
+        let py = self
+            .state
+            .as_ref()
+            .map(|s| s.python.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let bg = cx.background_executor().spawn(async move {
+            turbobook::drive::open_drive_notebook(py.as_deref(), &trimmed, None)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| match result {
+                Ok(report) => {
+                    this.drive_modal = None;
+                    let path = report.local_path;
+                    // Defer opening tab outside `&mut Notebook` to prevent re-entrant borrows.
+                    cx.defer(move |cx| crate::open_notebook_then(path, None, cx));
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(modal) = &mut this.drive_modal {
+                        modal.opening = None;
+                        modal.error = Some(format!("{err:#}"));
+                    } else {
+                        this.message = Some(format!("Open from Google Drive failed: {err:#}"));
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn push_notebook_to_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else {
+            self.message =
+                Some("Save this notebook locally before pushing to Google Drive.".into());
+            cx.notify();
+            return;
+        };
+        let py = self
+            .state
+            .as_ref()
+            .map(|s| s.python.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        self.message = Some("Pushing notebook to Google Drive…".into());
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            turbobook::drive::push_local_notebook(py.as_deref(), &path, None, None)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                match result {
+                    Ok(report) => {
+                        if let Some(state) = &mut this.state {
+                            state.drive = Some(report.drive.clone());
+                        }
+                        this.message =
+                            Some(format!("Pushed to Google Drive: {}", report.file.name));
+                    }
+                    Err(err) => {
+                        this.message = Some(format!("Push to Google Drive failed: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_notebook_with_drive(
+        &mut self,
+        force: bool,
+        pull: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.connected() {
+            return;
+        }
+        self.message = Some(if pull {
+            "Pulling from Google Drive…".into()
+        } else {
+            "Syncing with Google Drive…".into()
+        });
+        cx.notify();
+        self.request_remote(
+            move |client| request(&client, Request::DriveSync { force, pull }),
+            move |this, result, _, cx| {
+                match result {
+                    Ok(Reply::DriveSynced(outcome)) => {
+                        if let Some(state) = &mut this.state {
+                            state.drive = Some(outcome.drive.clone());
+                        }
+                        this.message = Some(if outcome.conflict {
+                            "Google Drive conflict: use Drive menu to Pull or Force Push.".into()
+                        } else {
+                            format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
+                        });
+                    }
+                    Ok(_) => {
+                        this.message = Some("Unexpected Drive sync response.".into());
+                    }
+                    Err(err) => {
+                        this.message = Some(format!("Google Drive sync failed: {err:#}"));
+                    }
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_colab_download_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_colab_attached() {
+            self.message = Some("Attach to a Google Colab runtime first.".into());
+            cx.notify();
+            return;
+        }
+        let remote_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("content/output.csv")
+                .default_value("content/")
+        });
+        let focus = cx.focus_handle();
+        remote_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.subscribe_in(
+            &remote_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_colab_download(window, cx);
+                }
+            },
+        )
+        .detach();
+        self.colab_download_modal = Some(ColabDownloadModalState {
+            remote_input,
+            error: None,
+            focus,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_colab_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(remote_path) = self
+            .colab_download_modal
+            .as_ref()
+            .map(|m| m.remote_input.read(cx).value().trim().to_owned())
+        else {
+            return;
+        };
+        if remote_path.is_empty() || remote_path.ends_with('/') {
+            if let Some(modal) = &mut self.colab_download_modal {
+                modal.error = Some("Enter a remote file path (e.g. content/results.csv).".into());
+                cx.notify();
+            }
+            return;
+        }
+        self.colab_download_modal = None;
+        cx.notify();
+
+        let suggested = PathBuf::from(&remote_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download.bin")
+            .to_owned();
+        let directory = self
+            .path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(ToOwned::to_owned)
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(local_path))) = answer.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.message = Some(format!("Downloading {remote_path} from Colab…"));
+                cx.notify();
+                this.request_remote(
+                    move |client| {
+                        request(
+                            &client,
+                            Request::ColabDownload {
+                                remote_path,
+                                local_path,
+                            },
+                        )
+                    },
+                    move |this, result, _, cx| {
+                        match result {
+                            Ok(Reply::ColabTransfer(report)) => {
+                                this.message = Some(format!(
+                                    "Downloaded {} ({} bytes)",
+                                    report.local_path.display(),
+                                    report.bytes
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                this.message = Some(format!("Colab download failed: {err:#}"));
+                            }
+                        }
+                        cx.notify();
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_drive_badge(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let drive = self.state.as_ref()?.drive.clone()?;
+        let connected = self.connected();
+        let (label, tip) = drive_badge_label(&drive);
+        let dot_color = match drive.state {
+            DriveSyncState::Synced => colors.success,
+            DriveSyncState::Dirty => colors.warning,
+            DriveSyncState::Conflict => colors.danger,
+            DriveSyncState::LocalOnly => colors.muted,
+        };
+        let is_conflict = drive.state == DriveSyncState::Conflict;
+        let web_url = drive.web_view_link.clone();
+        let weak = cx.weak_entity();
+        Some(
+            Button::new("drive-sync-pill")
+                .accessibility_id("drive-sync-pill")
+                .small()
+                .ghost()
+                .h(px(24.))
+                .px_2()
+                .bg(colors.plate_fill(false))
+                .border_1()
+                .border_color(if is_conflict {
+                    colors.danger.opacity(0.6)
+                } else {
+                    colors.stroke()
+                })
+                .dropdown_caret(true)
+                .tooltip(tip)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_conflict {
+                                    colors.danger
+                                } else {
+                                    colors.ink(0.88)
+                                })
+                                .child(label),
+                        ),
+                )
+                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+                    let w_sync = weak.clone();
+                    let w_pull = weak.clone();
+                    let w_force = weak.clone();
+                    let w_push_new = weak.clone();
+                    menu = menu
+                        .item(
+                            PopupMenuItem::new("Sync to Google Drive")
+                                .disabled(!connected)
+                                .on_click(move |_, window, cx| {
+                                    let _ = w_sync.update(cx, |this, cx| {
+                                        this.sync_notebook_with_drive(false, false, window, cx)
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Pull from Google Drive")
+                                .disabled(!connected)
+                                .on_click(move |_, window, cx| {
+                                    let _ = w_pull.update(cx, |this, cx| {
+                                        this.sync_notebook_with_drive(false, true, window, cx)
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Force Push (Overwrite Drive)")
+                                .disabled(!connected)
+                                .on_click(move |_, window, cx| {
+                                    let _ = w_force.update(cx, |this, cx| {
+                                        this.sync_notebook_with_drive(true, false, window, cx)
+                                    });
+                                }),
+                        )
+                        .separator();
+                    if let Some(url) = web_url.clone() {
+                        menu = menu.item(PopupMenuItem::new("Open in Colab Web").on_click(
+                            move |_, _, cx| {
+                                cx.open_url(&url);
+                            },
+                        ));
+                    }
+                    menu.item(PopupMenuItem::new("Push as New Drive Copy…").on_click(
+                        move |_, window, cx| {
+                            let _ = w_push_new
+                                .update(cx, |this, cx| this.push_notebook_to_drive(window, cx));
+                        },
+                    ))
+                })
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn render_drive_modal(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.drive_modal.as_ref()?;
+        let mono = cx.theme().mono_font_family.clone();
+        let url_input = modal.url_input.clone();
+        let search_input = modal.search_input.clone();
+        let loading = modal.loading;
+        let opening = modal.opening.clone();
+        let error = modal.error.clone();
+        let files = modal.files.clone();
+
+        let mut list_box = div()
+            .id("drive-files-list")
+            .flex()
+            .flex_col()
+            .max_h(px(280.))
+            .overflow_y_scroll()
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.surface);
+
+        if loading && files.is_empty() {
+            list_box = list_box.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Loading Google Drive notebooks…"),
+            );
+        } else if files.is_empty() {
+            list_box = list_box.child(
+                div()
+                    .px_3()
+                    .py_4()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("No .ipynb notebooks found."),
+            );
+        } else {
+            for (idx, file) in files.iter().enumerate() {
+                let fid = file.id.clone();
+                let is_opening = opening.as_deref() == Some(fid.as_str());
+                let date = short_timestamp(file.modified_time.as_deref());
+                list_box = list_box.child(
+                    div()
+                        .id(("drive-file-row", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py(px(7.))
+                        .border_b_1()
+                        .border_color(colors.hairline())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(colors.ink(0.06)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_drive_target(fid.clone(), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(colors.foreground)
+                                .child(file.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono.clone())
+                                .text_size(px(10.))
+                                .text_color(if is_opening {
+                                    colors.accent
+                                } else {
+                                    colors.muted
+                                })
+                                .child(if is_opening {
+                                    "Opening…".into()
+                                } else {
+                                    date
+                                }),
+                        ),
+                );
+            }
+        }
+
+        let url_for_btn = url_input.clone();
+        Some(
+            div()
+                .id("drive-picker-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::black().opacity(0.45))
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(64.))
+                .track_focus(&modal.focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_drive_modal(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_drive_modal(cx)),
+                )
+                .child(
+                    div()
+                        .id("drive-picker-modal")
+                        .w(px(560.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.overlay)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(colors.stroke())
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(colors.foreground)
+                                        .child("Google Drive & Colab"),
+                                )
+                                .child(
+                                    div()
+                                        .id("drive-picker-close")
+                                        .px_2()
+                                        .py(px(2.))
+                                        .cursor_pointer()
+                                        .font_family(mono.clone())
+                                        .text_size(px(11.))
+                                        .text_color(colors.muted)
+                                        .hover(|s| s.bg(colors.ink(0.08)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_drive_modal(cx);
+                                        }))
+                                        .child("ESC"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .p_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().flex_1().child(Input::new(&url_input).small()))
+                                        .child(
+                                            Button::new("drive-open-url")
+                                                .small()
+                                                .label("Open URL")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let target = url_for_btn
+                                                            .read(cx)
+                                                            .value()
+                                                            .to_string();
+                                                        this.open_drive_target(target, window, cx);
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().child(Input::new(&search_input).small()),
+                                        )
+                                        .child(
+                                            Button::new("drive-search-refresh")
+                                                .small()
+                                                .ghost()
+                                                .border_1()
+                                                .border_color(colors.stroke())
+                                                .label(if loading { "…" } else { "Search" })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.refresh_drive_files(window, cx);
+                                                })),
+                                        ),
+                                )
+                                .child(list_box)
+                                .children(error.map(|msg| {
+                                    div()
+                                        .px_2()
+                                        .py(px(6.))
+                                        .border_1()
+                                        .border_color(colors.danger.opacity(0.5))
+                                        .bg(colors.danger.opacity(0.08))
+                                        .text_xs()
+                                        .text_color(colors.danger)
+                                        .child(msg)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn render_colab_download_modal(
+        &self,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let modal = self.colab_download_modal.as_ref()?;
+        let remote_input = modal.remote_input.clone();
+        let error = modal.error.clone();
+        Some(
+            div()
+                .id("colab-download-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::black().opacity(0.45))
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(96.))
+                .track_focus(&modal.focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.colab_download_modal = None;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.colab_download_modal = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("colab-download-modal")
+                        .w(px(420.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.overlay)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors.foreground)
+                                .child("Download from Colab Runtime"),
+                        )
+                        .child(Input::new(&remote_input).small())
+                        .children(
+                            error.map(|msg| div().text_xs().text_color(colors.danger).child(msg)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("colab-dl-cancel")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.colab_download_modal = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("colab-dl-confirm")
+                                        .small()
+                                        .label("Save As…")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_colab_download(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_badge_labels_match_sync_states() {
+        let base = DriveSyncMeta {
+            file_id: "1AbCdEfGhIjK".into(),
+            name: "demo.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: Some("2026-12-05T10:00:00Z".into()),
+            head_revision_id: Some("rev-1".into()),
+            state: DriveSyncState::Synced,
+            message: None,
+        };
+        assert_eq!(drive_badge_label(&base).0, "Drive");
+        let conflict = DriveSyncMeta {
+            state: DriveSyncState::Conflict,
+            ..base
+        };
+        assert_eq!(drive_badge_label(&conflict).0, "Drive !");
+        assert_eq!(short_timestamp(Some("2026-12-05T10:00:00Z")), "2026-12-05");
+        assert_eq!(short_timestamp(None), "");
+    }
+}

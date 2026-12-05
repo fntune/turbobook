@@ -217,6 +217,11 @@ pub(crate) struct Notebook {
     pub lsp: crate::completion::LspManager,
     pub widgets: crate::widgets::WidgetHost,
     pub plot_lightbox: Option<crate::output::Plot>,
+    pub colab_runtimes: Vec<turbobook::colab::ColabRuntime>,
+    pub colab_loading: bool,
+    pub colab_forms: crate::colab_forms::ColabFormUiState,
+    pub drive_modal: Option<crate::drive_ui::DriveModalState>,
+    pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
     pub stdin_input: Option<(String, Entity<InputState>)>,
     pub sql_into_edit: Option<(String, Entity<InputState>)>,
     agents: agents::AgentPanel,
@@ -360,6 +365,11 @@ impl Notebook {
             lsp: Default::default(),
             widgets: Default::default(),
             plot_lightbox: None,
+            colab_runtimes: Vec::new(),
+            colab_loading: false,
+            colab_forms: Default::default(),
+            drive_modal: None,
+            colab_download_modal: None,
             stdin_input: None,
             sql_into_edit: None,
             agents: Default::default(),
@@ -631,6 +641,7 @@ impl Notebook {
                 CellChange::Delete { id } => {
                     self.collapsed_cells.remove(&id);
                     self.collapsed_outputs.remove(&id);
+                    self.colab_forms.clear_cell(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
                         self.outputs.remove(&output.owner);
                         self.stream_lines.remove(&output.owner);
@@ -689,6 +700,8 @@ impl Notebook {
                 || state.unknown_runs != meta.unknown_runs
                 || state.recovery_available != meta.recovery_available
                 || state.recovered_drafts.len() != meta.recovered_drafts.len()
+                || state.backend != meta.backend
+                || state.drive != meta.drive
                 || stdin_changed
                 || telemetry_changed;
             if state.pause != meta.pause {
@@ -2704,6 +2717,237 @@ impl Notebook {
             window,
             cx,
         );
+    }
+
+    pub(crate) fn is_colab_attached(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.backend.is_colab())
+    }
+
+    pub(crate) fn refresh_colab_runtimes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let py = self
+            .state
+            .as_ref()
+            .map(|s| s.python.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::list_runtimes(py.as_deref()) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                if let Ok(runtimes) = result {
+                    this.colab_runtimes = runtimes;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn switch_backend(
+        &mut self,
+        target: turbobook::colab::KernelTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.connected() {
+            self.message = Some("Connect to a notebook session before switching kernels.".into());
+            cx.notify();
+            return;
+        }
+        let status_msg = match &target {
+            turbobook::colab::KernelTarget::Local { .. } => {
+                "Switching to local Python kernel…".to_owned()
+            }
+            turbobook::colab::KernelTarget::ColabExisting { runtime_name } => {
+                format!("Attaching to Colab runtime {runtime_name}…")
+            }
+            turbobook::colab::KernelTarget::ColabNew {
+                variant,
+                accelerator,
+                shape,
+            } => format!(
+                "Provisioning {}…",
+                turbobook::colab::format_backend_label(variant, accelerator, shape)
+            ),
+        };
+        self.colab_loading = true;
+        self.message = Some(status_msg);
+        cx.notify();
+        self.request_remote(
+            move |client| request(&client, Request::SwitchBackend { target }),
+            move |this, result, window, cx| {
+                this.colab_loading = false;
+                match result {
+                    Ok(Reply::Snapshot(snapshot)) => {
+                        let label = snapshot
+                            .backend
+                            .display_label()
+                            .unwrap_or_else(|| "Local Python".to_owned());
+                        this.state = Some(snapshot);
+                        this.message = Some(format!("Kernel switched to {label}"));
+                        this.refresh_colab_runtimes(window, cx);
+                    }
+                    Ok(_) => {
+                        this.message = Some("Unexpected backend switch reply.".into());
+                    }
+                    Err(err) => {
+                        this.message = Some(format!("Colab switch failed: {err:#}"));
+                    }
+                }
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn connect_colab_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = crate::preferences::Preferences::current(cx);
+        let spec = turbobook::colab::parse_accelerator_spec(
+            &prefs.default_colab_accelerator,
+            prefs.colab_high_mem,
+        )
+        .unwrap_or_else(|_| turbobook::colab::ColabRuntimeSpec::gpu("T4", prefs.colab_high_mem));
+        self.switch_backend(
+            turbobook::colab::KernelTarget::ColabNew {
+                variant: spec.variant,
+                accelerator: spec.accelerator,
+                shape: spec.shape,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn terminate_colab_runtime(
+        &mut self,
+        runtime_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let py = self
+            .state
+            .as_ref()
+            .map(|s| s.python.clone())
+            .filter(|p| !p.as_os_str().is_empty());
+        let name_for_bg = runtime_name.clone();
+        self.message = Some(format!("Terminating Colab runtime {runtime_name}…"));
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::delete_runtime(py.as_deref(), &name_for_bg) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(deleted) => {
+                        this.colab_runtimes.retain(|rt| rt.name != deleted);
+                        this.message = Some(format!("Terminated {deleted}"));
+                        if this.state.as_ref().and_then(|s| s.backend.runtime_name())
+                            == Some(deleted.as_str())
+                        {
+                            this.switch_backend(
+                                turbobook::colab::KernelTarget::Local { python: None },
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        this.message = Some(format!("Failed to terminate runtime: {err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn insert_mount_drive_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = "from google.colab import drive\ndrive.mount('/content/drive')\n".to_owned();
+        let index = self.positions_index_after_active();
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                this.submit_cell(
+                    CellSubmission::Add {
+                        kind: CellKind::Code,
+                        source,
+                        index,
+                        run: None,
+                    },
+                    Box::new(|_, _, _, _| {}),
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn upload_file_to_colab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_colab_attached() {
+            self.message = Some("Attach to a Google Colab runtime first.".into());
+            cx.notify();
+            return;
+        }
+        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Upload File to Colab (/content/)".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = result.await else {
+                return;
+            };
+            let Some(local_path) = paths.into_iter().next() else {
+                return;
+            };
+            let filename = local_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("upload.bin")
+                .to_owned();
+            let remote_path = format!("content/{filename}");
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.message = Some(format!("Uploading {filename} to Colab…"));
+                cx.notify();
+                this.request_remote(
+                    move |client| {
+                        request(
+                            &client,
+                            Request::ColabUpload {
+                                local_path,
+                                remote_path,
+                            },
+                        )
+                    },
+                    move |this, result, _, cx| {
+                        match result {
+                            Ok(Reply::ColabTransfer(report)) => {
+                                this.message = Some(format!(
+                                    "Uploaded /{} ({} bytes)",
+                                    report.remote_path, report.bytes
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                this.message = Some(format!("Colab upload failed: {err:#}"));
+                            }
+                        }
+                        cx.notify();
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     pub fn undo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {

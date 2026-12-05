@@ -643,4 +643,50 @@ mod tests {
         assert_eq!(out_data["application/x-str+json"], json!("hello"));
         Ok(())
     }
+
+    #[test]
+    fn ipynb_round_trips_colab_metadata_accelerator_and_cell_view() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("colab_demo.ipynb");
+        let doc = json!({
+            "nbformat": 4,
+            "nbformat_minor": 0,
+            "metadata": {
+                "colab": {"provenance": [], "gpuType": "T4"},
+                "kernelspec": {"name": "python3", "display_name": "Python 3"},
+                "accelerator": "GPU"
+            },
+            "cells": [
+                {
+                    "id": "form-1",
+                    "cell_type": "code",
+                    "execution_count": null,
+                    "metadata": {
+                        "cellView": "form",
+                        "colab": {"base_uri": "https://localhost:8080/"}
+                    },
+                    "source": [
+                        "#@title Params\n",
+                        "epochs = 5 #@param {type:\"integer\"}\n"
+                    ],
+                    "outputs": []
+                }
+            ]
+        });
+        fs::write(&path, serde_json::to_vec_pretty(&doc)?)?;
+        let (nb, _) = storage::read_notebook(&path)?;
+        assert_eq!(nb.cells[0].cell_view().as_deref(), Some("form"));
+        let view = nb.cells[0].view(1, None, false);
+        assert_eq!(view.cell_view.as_deref(), Some("form"));
+
+        let reexported: Value = serde_json::from_str(&build_ipynb_string(&nb)?)?;
+        assert_eq!(reexported["metadata"]["accelerator"], "GPU");
+        assert_eq!(reexported["metadata"]["colab"]["gpuType"], "T4");
+        assert_eq!(reexported["cells"][0]["metadata"]["cellView"], "form");
+        assert_eq!(
+            reexported["cells"][0]["metadata"]["colab"]["base_uri"],
+            "https://localhost:8080/"
+        );
+        Ok(())
+    }
 }

@@ -2097,6 +2097,128 @@ impl Notebook {
         Ok(())
     }
 
+    fn switch_colab_backend(&mut self, arg: &str, screen: &mut InlineScreen) -> Result<()> {
+        let trimmed = arg.trim();
+        let target = if trimmed.eq_ignore_ascii_case("local") {
+            turbobook::colab::KernelTarget::Local { python: None }
+        } else if trimmed.starts_with("runtimes/") {
+            turbobook::colab::KernelTarget::ColabExisting {
+                runtime_name: trimmed.to_owned(),
+            }
+        } else {
+            let mut high_mem = false;
+            let mut accel = "cpu";
+            for token in trimmed.split_whitespace() {
+                if token.eq_ignore_ascii_case("high-ram")
+                    || token.eq_ignore_ascii_case("highmem")
+                    || token.eq_ignore_ascii_case("--high-mem")
+                {
+                    high_mem = true;
+                } else {
+                    accel = token;
+                }
+            }
+            let spec = turbobook::colab::parse_accelerator_spec(accel, high_mem)?;
+            turbobook::colab::KernelTarget::ColabNew {
+                variant: spec.variant,
+                accelerator: spec.accelerator,
+                shape: spec.shape,
+            }
+        };
+        let before_seq = self.cursor.sequence;
+        let Reply::Snapshot(snapshot) = self.request(Request::SwitchBackend { target })? else {
+            bail!("Could not switch kernel backend.");
+        };
+        self.sync_stream_until(screen, Duration::from_millis(400), |nb| {
+            nb.cursor.sequence > before_seq
+        })?;
+        let label = snapshot
+            .backend
+            .display_label()
+            .unwrap_or_else(|| python_label(&snapshot.python));
+        let mut lines = Vec::new();
+        self.push_cell_separator(&mut lines);
+        lines.push(Line::styled(
+            format!("── Switched kernel to {label} ──"),
+            style_action(),
+        ));
+        self.emit_lines(screen, lines)?;
+        self.notice = format!("Kernel: {label}");
+        Ok(())
+    }
+
+    fn show_colab_status(&mut self, screen: &mut InlineScreen) -> Result<()> {
+        let py = (!self.state.python.as_os_str().is_empty()).then_some(self.state.python.as_path());
+        let auth = turbobook::colab::auth_status(py)?;
+        let backend_str = self
+            .state
+            .backend
+            .display_label()
+            .unwrap_or_else(|| format!("Local ({})", python_label(&self.state.python)));
+        let auth_str = if auth.authenticated {
+            format!(
+                "authenticated ({})",
+                auth.source.as_deref().unwrap_or("token")
+            )
+        } else {
+            "not signed in".into()
+        };
+        let mut lines = Vec::new();
+        self.push_cell_separator(&mut lines);
+        lines.push(Line::styled(
+            format!("Colab: {auth_str} · Kernel: {backend_str}"),
+            style_action(),
+        ));
+        self.emit_lines(screen, lines)?;
+        self.notice = format!("Colab: {auth_str}");
+        Ok(())
+    }
+
+    fn stop_colab_runtime(&mut self, arg: &str, screen: &mut InlineScreen) -> Result<()> {
+        let runtime_name = if !arg.trim().is_empty() {
+            arg.trim().to_owned()
+        } else if let Some(rt) = self.state.backend.runtime_name() {
+            rt.to_owned()
+        } else {
+            bail!("Specify a Colab runtime name or attach to a Colab runtime first.");
+        };
+        let py = (!self.state.python.as_os_str().is_empty()).then_some(self.state.python.as_path());
+        let deleted = turbobook::colab::delete_runtime(py, &runtime_name)?;
+        if self.state.backend.runtime_name() == Some(deleted.as_str()) {
+            let _ = self.request(Request::SwitchBackend {
+                target: turbobook::colab::KernelTarget::Local { python: None },
+            });
+        }
+        let mut lines = Vec::new();
+        self.push_cell_separator(&mut lines);
+        lines.push(Line::styled(
+            format!("── Terminated Colab runtime {deleted} ──"),
+            style_warning(),
+        ));
+        self.emit_lines(screen, lines)?;
+        self.notice = format!("Terminated {deleted}");
+        Ok(())
+    }
+
+    fn sync_drive(&mut self, arg: &str, screen: &mut InlineScreen) -> Result<()> {
+        let low = arg.trim().to_ascii_lowercase();
+        let pull = low == "pull";
+        let force = low == "force";
+        let before_seq = self.cursor.sequence;
+        let Reply::DriveSynced(outcome) = self.request(Request::DriveSync { force, pull })? else {
+            bail!("Could not sync with Google Drive.");
+        };
+        self.sync_stream_until(screen, Duration::from_millis(400), |nb| {
+            nb.cursor.sequence > before_seq
+        })?;
+        self.notice = if outcome.conflict {
+            "Drive conflict: run :drive-sync pull or :drive-sync force".into()
+        } else {
+            format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
+        };
+        Ok(())
+    }
+
     fn run_range(&mut self, scope: RunScope, screen: &mut InlineScreen) -> Result<()> {
         if matches!(self.focus, Focus::Input) && self.draft().is_some() {
             self.publish(false, screen)?;
@@ -2148,6 +2270,12 @@ impl Notebook {
             PaletteCommand::Restart => {
                 let python = (!arg.is_empty()).then(|| PathBuf::from(arg));
                 self.restart_kernel(python, screen)?;
+            }
+            PaletteCommand::Colab => {
+                self.switch_colab_backend(arg, screen)?;
+            }
+            PaletteCommand::DriveSync => {
+                self.sync_drive(arg, screen)?;
             }
             PaletteCommand::ClearAll => self.clear_outputs(None, screen)?,
             PaletteCommand::ClearCell => {
@@ -2367,6 +2495,18 @@ impl Notebook {
             "restart" => {
                 let python = (!argument.is_empty()).then(|| PathBuf::from(argument));
                 self.restart_kernel(python, screen)?;
+            }
+            "colab" => {
+                self.switch_colab_backend(argument, screen)?;
+            }
+            "colab-status" => {
+                self.show_colab_status(screen)?;
+            }
+            "colab-stop" => {
+                self.stop_colab_runtime(argument, screen)?;
+            }
+            "drive-sync" => {
+                self.sync_drive(argument, screen)?;
             }
             "clear" => {
                 self.clear_outputs(None, screen)?;
@@ -3638,14 +3778,28 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                 style_muted(),
             ));
         } else {
-            let py = python_label(&notebook.state.python);
-            let dot_style = if notebook.state.python.as_os_str().is_empty() {
-                style_warning()
+            if let Some(colab_label) = notebook.state.backend.display_label() {
+                header_spans.push(Span::styled("● ", style_action()));
+                header_spans.push(Span::styled(visible_text(&colab_label), style_action()));
             } else {
-                style_green()
-            };
-            header_spans.push(Span::styled("● ", dot_style));
-            header_spans.push(Span::styled(visible_text(&py), style_muted()));
+                let py = python_label(&notebook.state.python);
+                let dot_style = if notebook.state.python.as_os_str().is_empty() {
+                    style_warning()
+                } else {
+                    style_green()
+                };
+                header_spans.push(Span::styled("● ", dot_style));
+                header_spans.push(Span::styled(visible_text(&py), style_muted()));
+            }
+            if let Some(ref drive) = notebook.state.drive {
+                header_spans.push(Span::styled(" · ", style_muted()));
+                let (label, style) = match drive.state {
+                    turbobook::drive::DriveSyncState::Conflict => ("Drive !", style_error()),
+                    turbobook::drive::DriveSyncState::Dirty => ("Drive •", style_warning()),
+                    _ => ("Drive", style_muted()),
+                };
+                header_spans.push(Span::styled(label, style));
+            }
         }
         if notebook.view_mode == ViewMode::Overview {
             header_spans.push(Span::styled("  ·  ", style_muted()));
@@ -4281,6 +4435,7 @@ mod tests {
             output_collapsed: false,
             sql_connection: conn.map(str::to_owned),
             sql_into: (kind == CellKind::Sql).then(|| "df".into()),
+            cell_view: None,
         };
 
         let cells = vec![

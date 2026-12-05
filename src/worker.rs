@@ -28,6 +28,7 @@ pub struct WorkerInfo {
     pub python_version: Option<String>,
     pub rss_bytes: Option<u64>,
     pub extended: bool,
+    pub kernel_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -73,6 +74,8 @@ enum Incoming {
         python_version: Option<String>,
         #[serde(default)]
         rss_bytes: Option<u64>,
+        #[serde(default)]
+        kernel_id: Option<String>,
     },
     StartupError {
         message: String,
@@ -167,10 +170,39 @@ impl Worker {
         Self::start_with_script(python, cwd, SCRIPT, sink)
     }
 
+    /// Start the remote Google Colab bridge worker, sending the connect command over the private
+    /// `socketpair` (never CLI argv) and waiting up to 35s for the remote Jupyter kernel handshake.
+    pub fn start_colab(
+        python: &Path,
+        cwd: &Path,
+        connect: &Value,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        Self::start_internal(
+            python,
+            cwd,
+            crate::colab::COLAB_SCRIPT,
+            Some(connect),
+            Duration::from_secs(35),
+            sink,
+        )
+    }
+
     pub(crate) fn start_with_script(
         python: &Path,
         cwd: &Path,
         script: &str,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        Self::start_internal(python, cwd, script, None, Duration::from_secs(8), sink)
+    }
+
+    fn start_internal(
+        python: &Path,
+        cwd: &Path,
+        script: &str,
+        initial_frame: Option<&Value>,
+        startup_timeout: Duration,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
         let (socket, child_socket) = UnixStream::pair().context("create Python worker socket")?;
@@ -207,13 +239,23 @@ impl Worker {
                 python_version: None,
                 rss_bytes: None,
                 extended: false,
+                kernel_id: None,
             },
         };
 
+        if let Some(frame_value) = initial_frame {
+            worker
+                .socket
+                .set_write_timeout(Some(Duration::from_secs(5)))?;
+            let mut frame = serde_json::to_vec(frame_value)?;
+            frame.push(b'\n');
+            (&worker.socket)
+                .write_all(&frame)
+                .context("send initial connect command to Colab worker")?;
+        }
+
         let mut reader = BufReader::new(worker.socket.try_clone()?);
-        worker
-            .socket
-            .set_read_timeout(Some(Duration::from_secs(8)))?;
+        worker.socket.set_read_timeout(Some(startup_timeout))?;
         match read_message(&mut reader)
             .with_context(|| format!("wait for Python at {} to start", python.display()))?
         {
@@ -222,6 +264,7 @@ impl Worker {
                 pid,
                 python_version,
                 rss_bytes,
+                kernel_id,
             } => {
                 worker.info = WorkerInfo {
                     pid: pid.unwrap_or(child_pid),
@@ -231,6 +274,7 @@ impl Worker {
                         || rss_bytes.is_some(),
                     python_version,
                     rss_bytes,
+                    kernel_id,
                 };
             }
             Incoming::Ready { version, .. } => {
@@ -290,11 +334,12 @@ impl Worker {
                                 error,
                             },
                             Ok(Incoming::Unknown) => continue,
-                            Ok(Incoming::Ready { .. } | Incoming::StartupError { .. }) => {
-                                WorkerEvent::Disconnected(
-                                    "unexpected Python startup message".into(),
-                                )
+                            Ok(Incoming::StartupError { message }) => {
+                                WorkerEvent::Disconnected(message)
                             }
+                            Ok(Incoming::Ready { .. }) => WorkerEvent::Disconnected(
+                                "unexpected Python startup message".into(),
+                            ),
                             Err(error) => WorkerEvent::Disconnected(format!("{error:#}")),
                         };
                         let disconnected = matches!(event, WorkerEvent::Disconnected(_));

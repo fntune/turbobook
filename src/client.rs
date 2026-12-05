@@ -570,6 +570,57 @@ impl Client {
         Ok(())
     }
 
+    pub fn switch_backend(&self, target: crate::colab::KernelTarget) -> Result<Snapshot> {
+        let Reply::Snapshot(snapshot) = self.call(Request::SwitchBackend { target })?.checked()?
+        else {
+            bail!("invalid switch backend reply");
+        };
+        Ok(snapshot)
+    }
+
+    pub fn colab_upload(
+        &self,
+        local_path: PathBuf,
+        remote_path: String,
+    ) -> Result<crate::colab::ColabTransferReport> {
+        let Reply::ColabTransfer(report) = self
+            .call(Request::ColabUpload {
+                local_path,
+                remote_path,
+            })?
+            .checked()?
+        else {
+            bail!("invalid colab upload reply");
+        };
+        Ok(report)
+    }
+
+    pub fn colab_download(
+        &self,
+        remote_path: String,
+        local_path: PathBuf,
+    ) -> Result<crate::colab::ColabTransferReport> {
+        let Reply::ColabTransfer(report) = self
+            .call(Request::ColabDownload {
+                remote_path,
+                local_path,
+            })?
+            .checked()?
+        else {
+            bail!("invalid colab download reply");
+        };
+        Ok(report)
+    }
+
+    pub fn drive_sync(&self, force: bool, pull: bool) -> Result<crate::drive::DriveSyncOutcome> {
+        let Reply::DriveSynced(outcome) =
+            self.call(Request::DriveSync { force, pull })?.checked()?
+        else {
+            bail!("invalid drive sync reply");
+        };
+        Ok(outcome)
+    }
+
     fn stream(&self) -> Result<UnixStream> {
         UnixStream::connect(self.socket())
             .with_context(|| format!("connect to session {}", self.id))
@@ -1589,6 +1640,8 @@ mod tests {
             kernel_rss_bytes: None,
             python_version: None,
             vars_generation: 0,
+            backend: crate::colab::KernelBackend::Local,
+            drive: None,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {

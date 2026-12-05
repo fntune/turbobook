@@ -66,6 +66,15 @@ turbobook import report.ipynb                             # writes report.tb
 turbobook export report.tb --format html -o report.html   # exports py, md, html, or ipynb
 ```
 
+- **Google Colab GPUs/TPUs & Google Drive:** Attach any live notebook to a remote Google Colab CPU, GPU (`T4`, `L4`, `A100`, `H100`), or TPU (`v5e1`) runtime, render `#@param`/`#@title` form cells natively, and open/sync Google Drive `.ipynb` files:
+
+```sh
+turbobook colab auth                                         # detects google-colab-cli, gcloud ADC, or OAuth
+turbobook session start train.ipynb --gpu T4                 # run cells on a remote Colab T4 GPU
+turbobook drive open "https://colab.research.google.com/drive/<ID>"
+turbobook drive sync                                         # conflict-checked push/pull with Google Drive
+```
+
 - **Open the same live session in the Mac app:** Open `analysis.tb` in `Turbobook.app` (or via Finder / **File → Open Notebook…**). Both surfaces attach to the same running Python interpreter and variables in real time.
 
 See [docs/keys.md](docs/keys.md) for the complete terminal and Mac shortcut reference.
@@ -99,7 +108,7 @@ turbobook --notebook analysis.tb save --revision <N>
 
 ### Connect via MCP (`turbobook mcp`)
 
-`turbobook mcp` exposes **26 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `restart_and_run_all`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`, `split_cell`, `merge_cells`, `set_cell_collapsed`, `set_sql_meta`, `undo_structure`, `redo_structure`, `variables`, `connections`, `schema`) over stdio JSON-RPC.
+`turbobook mcp` exposes **32 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `restart_and_run_all`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`, `split_cell`, `merge_cells`, `set_cell_collapsed`, `set_sql_meta`, `undo_structure`, `redo_structure`, `variables`, `connections`, `schema`, `colab_status`, `colab_runtimes`, `switch_backend`, `colab_upload`, `colab_download`, `drive_sync`) over stdio JSON-RPC.
 
 Create an owner-only scope file (`chmod 600`) identifying the agent actor, start or open your notebook session, and register the server in Claude Code, Codex, or any MCP client:
 
@@ -137,8 +146,8 @@ All surfaces talk over a local Unix socket to one session daemon per notebook, w
 | --- | --- | --- |
 | **Inline Terminal** | Scrollback-native Rust TUI with Python/SQL highlighting, Markdown cells, `Ctrl+G` Overview toggle, Vim editing, and `/` slash palette | `turbobook [file.tb\|file.ipynb]` |
 | **Agent CLI** | Structured JSON commands for cells, scratch eval, `vars`, `complete`, `connections`, `schema`, push `watch`, multi-format `export`, and `verify` | `turbobook <subcommand>` |
-| **MCP Server** | 26 scoped JSON-RPC stdio tools over live project notebooks | `turbobook mcp --project DIR --scope-file FILE` |
-| **Mac App (GPUI)** | Native macOS notebook with multi-tab projects, Variable Explorer, Data/Schema explorer, hybrid runtime+LSP autocomplete, SQL cells, rich DataFrame/Plot/SVG/JSON/LaTeX outputs, `_tb` widgets, and ACP agent threads | `./scripts/bundle-mac.sh` |
+| **MCP Server** | 32 scoped JSON-RPC stdio tools over live project notebooks, Colab runtimes, and Drive sync | `turbobook mcp --project DIR --scope-file FILE` |
+| **Mac App (GPUI)** | Native macOS notebook with multi-tab projects, Google Colab GPU/TPU switcher, Drive picker/sync, `#@param` forms, Variable & Data explorers, hybrid runtime+LSP autocomplete, SQL cells, rich outputs, `_tb` widgets, and ACP agent threads | `./scripts/bundle-mac.sh` |
 | **VS Code & Zed** | Run existing cells in a live Turbobook session from your editor | [VS Code](integrations/vscode/README.md) · [Zed](integrations/zed/README.md) |
 
 ---

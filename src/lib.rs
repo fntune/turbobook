@@ -1,5 +1,8 @@
 pub mod client;
+pub mod colab;
+pub mod colab_forms;
 pub mod connections;
+pub mod drive;
 pub mod editor;
 pub mod export;
 pub mod feedback;

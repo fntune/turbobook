@@ -13,6 +13,11 @@ use turbobook::lsp::LspBackend;
 pub(crate) const DEFAULT_FONT_SIZE: u8 = 13;
 pub(crate) const MIN_FONT_SIZE: u8 = 11;
 pub(crate) const MAX_FONT_SIZE: u8 = 24;
+pub(crate) const DEFAULT_COLAB_ACCELERATOR: &str = "T4";
+
+fn default_colab_accelerator() -> String {
+    DEFAULT_COLAB_ACCELERATOR.to_owned()
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,7 +162,7 @@ impl AdapterConfig {
     }
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Preferences {
     #[serde(default)]
     pub material: Material,
@@ -174,6 +179,27 @@ pub(crate) struct Preferences {
     pub adapter: Option<AdapterConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_folders: Vec<PathBuf>,
+    #[serde(default = "default_colab_accelerator")]
+    pub default_colab_accelerator: String,
+    #[serde(default)]
+    pub colab_high_mem: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            material: Material::default(),
+            workspace_opacity: None,
+            theme: ThemePreference::default(),
+            font_size: None,
+            editing_mode: EditingMode::default(),
+            lsp_backend: LspBackend::default(),
+            adapter: None,
+            project_folders: Vec::new(),
+            default_colab_accelerator: default_colab_accelerator(),
+            colab_high_mem: false,
+        }
+    }
 }
 
 pub(crate) fn current_lsp_backend(cx: &App) -> LspBackend {

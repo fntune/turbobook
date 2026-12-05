@@ -720,6 +720,7 @@ mod tests {
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         });
                         snapshot.cells.push(Cell {
                             id: "third".into(),
@@ -736,6 +737,7 @@ mod tests {
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         });
                         book.receive(snapshot, window, cx);
                         book.enter_now("cell", false, false, window, cx);
