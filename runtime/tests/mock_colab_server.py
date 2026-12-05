@@ -516,6 +516,12 @@ class MockColabServer:
 
             # Provide mock helper for interruptible wait & rich display
             def _wait_interruptible(secs: float) -> None:
+                send_msg(
+                    "iopub",
+                    "stream",
+                    {"name": "stdout", "text": "__WAIT_READY__\n"},
+                    parent_header,
+                )
                 deadline = time.time() + secs
                 while time.time() < deadline:
                     if kernel.interrupt_event.is_set():

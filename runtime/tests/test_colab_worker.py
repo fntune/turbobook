@@ -234,8 +234,12 @@ class ColabWorkerTests(unittest.TestCase):
             self.assertIn("[REDACTED]", err_out["output"]["text"])
             self.assertEqual(err_fin["outcome"], "failed")
 
-            # 6. Interrupt
+            # 6. Interrupt (wait until remote kernel confirms execution started)
             send({"command": "execute", "run": "r4", "source": "_wait_interruptible(10.0)"})
+            while True:
+                ev = recv()
+                if ev["event"] == "output" and "__WAIT_READY__" in (ev["output"].get("text") or ""):
+                    break
             send({"command": "interrupt", "run": "r4"})
             while True:
                 ev = recv()
