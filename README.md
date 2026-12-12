@@ -1,15 +1,15 @@
 # turbobook
 
-**Local Python notebooks for your terminal, your Mac, and your coding agents — backed by one shared live Python session.**
+**Local Python notebooks for your terminal, your Mac, and your coding agents. Each open notebook has one live Python session.**
 
 [![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 `turbobook` is a native Rust CLI and inline terminal notebook (inspired by [fx](https://github.com/vercel-labs/fx)), paired with a native macOS GPUI app and a local session daemon. Completed cells stream directly into your terminal scrollback while the active prompt grows inline with syntax highlighting, Vim motions, Markdown & SQL cells, `Ctrl+G` Overview mode, and a `/` slash command palette. Open the same `.tb` or `.ipynb` file in the terminal, Mac app, CLI, MCP client, VS Code, or Zed and share one live Python kernel.
 
-![turbobook inline terminal notebook with a rendered Markdown cell, executed Python cells with timing badges, and a syntax-highlighted inline prompt](./docs/hero.svg)
+[![The notebook terminal and agent CLI show the result 42 from the same live Python session.](docs/shared-session.png)](docs/shared-session.mp4)
 
-*Live capture of the Rust inline terminal: rendered Markdown (`Md [1]`), syntax-highlighted Python cells (`In [2]:`, `In [3]:`) with stdout, `Out [3]:`, and execution timings in scrollback, and an active `┃ ` prompt below.*
+[Watch the 45-second recording](docs/shared-session.mp4) · [Run the same steps](#share-a-session-with-the-cli)
 
 ---
 
@@ -21,7 +21,11 @@ Requires **Python 3.12+** (active virtual environment, notebook-local `.venv`, o
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/fntune/turbobook/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+turbobook --version
 ```
+
+The installer selects the [latest stable release](https://github.com/fntune/turbobook/releases/latest). Stable v0.2.0 includes 26 MCP tools. The source on this branch targets v0.3.0-beta.1 and adds six Colab and Drive tools. Build this branch from source to use those features.
 
 ### Build from source (Cargo)
 
@@ -36,7 +40,7 @@ cargo build --release --locked
 
 ### Native Mac app (GPUI)
 
-Download the prebuilt Apple Silicon `Turbobook-*.app.zip` from [GitHub Releases](https://github.com/fntune/turbobook/releases/latest), or build from source (requires Apple Silicon macOS with Xcode):
+The Mac app in the stable v0.2.0 release has an ad hoc signature. Gatekeeper can block that download. You can build from source on Apple Silicon with Xcode.
 
 ```sh
 ./scripts/bundle-mac.sh
@@ -49,9 +53,18 @@ open desktop/target/bundle/Turbobook.app
 
 ```sh
 turbobook                          # start a new scratch notebook in your terminal
-turbobook examples/demo.tb         # open an existing .tb notebook
 turbobook analysis.tb              # open or create analysis.tb
 ```
+
+To download and open a sample from any directory, run this command. It creates a new directory so it cannot replace a notebook that you already have.
+
+```sh
+( mkdir turbobook-demo && cd turbobook-demo &&
+  curl -fsSLo demo.tb https://raw.githubusercontent.com/fntune/turbobook/v0.2.0/examples/demo.tb &&
+  turbobook demo.tb )
+```
+
+Type `/all` at the empty prompt and press `Enter` to run the three cells in order. The sample reports a median of `13.0 ms`, a maximum of `90 ms`, and two values greater than twice the median.
 
 Inside the inline terminal:
 
@@ -66,28 +79,53 @@ turbobook import report.ipynb                             # writes report.tb
 turbobook export report.tb --format html -o report.html   # exports py, md, html, or ipynb
 ```
 
-- **Google Colab GPUs/TPUs & Google Drive:** Attach any live notebook to a remote Google Colab CPU, GPU (`T4`, `L4`, `A100`, `H100`), or TPU (`v5e1`) runtime, render `#@param`/`#@title` form cells natively, and open/sync Google Drive `.ipynb` files:
+- **Google Colab and Google Drive (v0.3.0-beta.1 source):** Attach a live notebook to a remote Colab CPU, GPU (`T4`, `L4`, `A100`, `H100`), or TPU (`v5e1`, `v6e1`, `v28`). The Mac app can show Colab forms declared with `#@param` and `#@title`. Open and sync Google Drive `.ipynb` files with the CLI or Mac app.
+
+To sign in for the first time, install [uv](https://docs.astral.sh/uv/) and run the first command in your terminal. Follow the Google sign-in instructions from the [Colab CLI](https://github.com/googlecolab/google-colab-cli). These commands list sessions and check access without starting a GPU.
 
 ```sh
-turbobook colab auth                                         # detects google-colab-cli, gcloud ADC, or OAuth
-turbobook session start train.ipynb --gpu T4                 # run cells on a remote Colab T4 GPU
-turbobook drive open "https://colab.research.google.com/drive/<ID>"
-turbobook drive sync                                         # conflict-checked push/pull with Google Drive
+uvx --from google-colab-cli colab sessions
+turbobook colab auth
+turbobook colab runtimes
 ```
+
+To request a remote T4 GPU, run `turbobook session start train.ipynb --gpu T4`. This can use Colab compute units.
+
+To work on a Drive notebook, pass its URL to `turbobook drive open`. Start a session with the local path from the response, then use `turbobook --notebook PATH drive sync` to push changes if the Drive file still has the revision Turbobook recorded.
 
 - **Open the same live session in the Mac app:** Open `analysis.tb` in `Turbobook.app` (or via Finder / **File → Open Notebook…**). Both surfaces attach to the same running Python interpreter and variables in real time.
 
 See [docs/keys.md](docs/keys.md) for the complete terminal and Mac shortcut reference.
 
+### Share a session with the CLI
+
+1. In a directory that has no `shared.tb`, open the notebook with `turbobook shared.tb`.
+2. In the notebook, enter `samples = [12, 18, 42]` and press `Ctrl+J`. Leave the notebook open.
+3. In a second terminal in the same directory, run the following command. It adds a cell, reads `samples`, and defines `peak` in the live session. The optional `jq` filter in the recording shows only the outcome and result.
+
+   ```sh
+   printf 'peak = max(samples)\npeak\n' |
+     turbobook --notebook shared.tb --actor agent \
+       cell add --stdin --run --request-id agent-1
+   ```
+
+4. The first terminal shows the new cell and its result, `42`. Enter `peak + 1` and press `Ctrl+J` to get `43`.
+
+To keep the notebook, press `Esc`, enter `:w`, and press `Enter`.
+
+### Analytics
+
+Analytics are off by default in v0.3.0-beta.1. If you opt in, PostHog counts sessions and successful notebook cell runs. A new random ID applies to each session. Use `turbobook analytics enable`, `turbobook analytics disable`, or `turbobook analytics status`. In the Mac app, go to **Settings → Privacy**. [Analytics reference](docs/analytics.md)
+
 ---
 
 ## For coding agents
 
-Point your agent at **[`docs/llms.txt`](docs/llms.txt)** (or fetch `https://raw.githubusercontent.com/fntune/turbobook/main/docs/llms.txt`) for the complete, self-contained CLI, MCP, revision, and queue specification.
+Give your agent the CLI and MCP reference for your build. The [reference in this checkout](docs/llms.txt) covers v0.3.0-beta.1.
 
 ### Drive a live notebook from the CLI
 
-Every `turbobook` subcommand prints newline-delimited JSON envelopes (`{"version":1,"type":"...","data":...}`) by default — no `--json` flag needed. Pass `--notebook PATH` or `--session ID` to target a session and `--actor NAME` to tag run history.
+Commands for live sessions print newline-delimited JSON envelopes (`{"version":1,"type":"...","data":...}`). Pass `--notebook PATH` or `--session ID` to select a session. Pass `--actor NAME` to identify the caller in run history.
 
 ```sh
 # 1. Start a headless shared session (or attach to one already open in Terminal / Mac app)
@@ -99,16 +137,19 @@ printf 'import math\nx = math.sqrt(1764)\nx\n' \
 printf 'x == 42\n' \
   | turbobook --notebook analysis.tb --actor agent eval --stdin --request-id check-1
 
-# 3. Inspect cells, stream live events, check runs, and save
+# 3. Inspect cells and save the notebook revision you inspected (requires jq)
 turbobook --notebook analysis.tb cell list
-turbobook --notebook analysis.tb session status --metadata --previews
+state=$(turbobook --notebook analysis.tb session status --metadata --previews)
+printf '%s\n' "$state" | jq .
+turbobook --notebook analysis.tb save --revision "$(printf '%s\n' "$state" | jq -er '.data.revision')"
+
+# 4. Read prior events and follow new events until Ctrl+C
 turbobook --notebook analysis.tb watch --after 0
-turbobook --notebook analysis.tb save --revision <N>
 ```
 
 ### Connect via MCP (`turbobook mcp`)
 
-`turbobook mcp` exposes **32 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `restart_and_run_all`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`, `split_cell`, `merge_cells`, `set_cell_collapsed`, `set_sql_meta`, `undo_structure`, `redo_structure`, `variables`, `connections`, `schema`, `colab_status`, `colab_runtimes`, `switch_backend`, `colab_upload`, `colab_download`, `drive_sync`) over stdio JSON-RPC.
+`turbobook mcp` exchanges JSON-RPC messages over standard input and output. Stable v0.2.0 has 26 live notebook tools. This branch has 32. Ask your installed server for its tool list with `tools/list`, then use the [agent reference for this branch](docs/llms.txt).
 
 Create an owner-only scope file (`chmod 600`) identifying the agent actor, start or open your notebook session, and register the server in Claude Code, Codex, or any MCP client:
 
@@ -146,7 +187,7 @@ All surfaces talk over a local Unix socket to one session daemon per notebook, w
 | --- | --- | --- |
 | **Inline Terminal** | Scrollback-native Rust TUI with Python/SQL highlighting, Markdown cells, `Ctrl+G` Overview toggle, Vim editing, and `/` slash palette | `turbobook [file.tb\|file.ipynb]` |
 | **Agent CLI** | Structured JSON commands for cells, scratch eval, `vars`, `complete`, `connections`, `schema`, push `watch`, multi-format `export`, and `verify` | `turbobook <subcommand>` |
-| **MCP Server** | 32 scoped JSON-RPC stdio tools over live project notebooks, Colab runtimes, and Drive sync | `turbobook mcp --project DIR --scope-file FILE` |
+| **MCP Server** | Scoped tools for live project notebooks. This branch adds Colab runtime and Drive sync tools. | `turbobook mcp --project DIR --scope-file FILE` |
 | **Mac App (GPUI)** | Native macOS notebook with multi-tab projects, Google Colab GPU/TPU switcher, Drive picker/sync, `#@param` forms, Variable & Data explorers, hybrid runtime+LSP autocomplete, SQL cells, rich outputs, `_tb` widgets, and ACP agent threads | `./scripts/bundle-mac.sh` |
 | **VS Code & Zed** | Run existing cells in a live Turbobook session from your editor | [VS Code](integrations/vscode/README.md) · [Zed](integrations/zed/README.md) |
 
@@ -154,7 +195,7 @@ All surfaces talk over a local Unix socket to one session daemon per notebook, w
 
 ## Documentation
 
-- [docs/llms.txt](docs/llms.txt) — Complete agent reference (CLI, 16 MCP tools, revisions, queue pauses, recipes)
+- [docs/llms.txt](docs/llms.txt) — Agent reference for CLI commands, 32 MCP tools, revisions, queue pauses, and examples on this branch
 - [docs/keys.md](docs/keys.md) — Terminal and Mac app keyboard shortcuts, `/` slash commands, and `:` commands
 - [docs/format.md](docs/format.md) — `.tb` v1 JSON format (`code` and `markdown` cells, metadata, `.ipynb` import/export)
 - [docs/native-notebook.md](docs/native-notebook.md) — Native Mac app UX, shared session model, rich outputs, and crash recovery

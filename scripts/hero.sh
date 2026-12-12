@@ -1,46 +1,52 @@
 #!/usr/bin/env bash
-# Re-render docs/hero.svg: run turbobook on examples/demo.tb inside a detached
-# tmux session, run every cell, open the last one in vim normal mode, capture
-# the pane with its colors and convert it to SVG.
-#
-# Needs: go, tmux, python3 (with `python` on PATH for the kernel).
-# Run from the repository root: scripts/hero.sh
 set -euo pipefail
 
-COLS=100
-ROWS=22
-SOCK=turbobook-hero   # private tmux server, so your own sessions are untouched
-SESSION=hero
-
 cd "$(dirname "$0")/.."
-go build -o turbobook .
+root="$PWD"
+binary="${TURBOBOOK_BIN:-$root/target/release/turbobook}"
+if [[ -z "${TURBOBOOK_BIN:-}" ]]; then
+  cargo build --release --locked
+fi
+binary="$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")"
+test -x "$binary"
+python_path="$(python -c 'import sys; sys.stdout.write(sys.executable)')"
 
-home=$(mktemp -d)        # empty HOME, so the recent-files list stays out of the shot
-capture=$(mktemp)
+sandbox="$(mktemp -d /tmp/turbobook-hero.XXXXXX)"
+socket="$sandbox/t"
+cols=100
+rows=22
+tm() { tmux -S "$socket" -f /dev/null "$@"; }
 cleanup() {
-  tmux -L "$SOCK" kill-session -t "$SESSION" 2>/dev/null || true
-  rm -rf "$home" "$capture"
+  tm kill-server 2>/dev/null || true
+  rm -rf "$sandbox"
 }
 trap cleanup EXIT
 
-t() { tmux -L "$SOCK" "$@"; }
+cp examples/demo.tb "$sandbox/demo.tb"
+cd "$sandbox"
+export TURBOBOOK_STATE_DIR="$sandbox/state"
+tm new-session -d -s hero -x "$cols" -y "$rows" -c "$sandbox" \
+  env "HOME=$sandbox" TERM=xterm-256color "$binary" --python "$python_path" demo.tb
 
-t -f /dev/null new-session -d -s "$SESSION" -x "$COLS" -y "$ROWS" \
-  "HOME=$home TERM=xterm-256color ./turbobook examples/demo.tb"
-sleep 2                  # kernel start-up
-
-for _ in 1 2 3; do
-  t send-keys -t "$SESSION" C-j   # Ctrl+J runs the focused cell
-  sleep 1
-  t send-keys -t "$SESSION" j     # next cell
+for ((attempt = 0; attempt < 50; attempt++)); do
+  if "$binary" --notebook demo.tb session status --metadata >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
 done
-sleep 0.5
-t send-keys -t "$SESSION" Enter   # edit the last cell in normal mode
-sleep 0.5
-t send-keys -t "$SESSION" 3       # 3w: three words forward
-t send-keys -t "$SESSION" w
-sleep 0.5
+"$binary" --notebook demo.tb cell run-all --request-id hero
 
-t capture-pane -t "$SESSION" -e -p > "$capture"
-python3 scripts/ansi2svg.py "$capture" docs/hero.svg --cols "$COLS" --rows "$ROWS"
-echo "wrote docs/hero.svg"
+capture=""
+for ((attempt = 0; attempt < 50; attempt++)); do
+  capture="$(tm capture-pane -e -p -t hero)"
+  if [[ "$capture" == *"max: 90 ms"* && "$capture" == *"(2, [42, 90])"* ]]; then
+    break
+  fi
+  sleep 0.1
+done
+if [[ "$capture" != *"max: 90 ms"* || "$capture" != *"(2, [42, 90])"* ]]; then
+  printf 'The terminal did not show the sample results.\n' >&2
+  exit 1
+fi
+
+printf '%s\n' "$capture" | python "$root/scripts/ansi2svg.py" - "$root/docs/hero.svg" --cols "$cols" --rows "$rows"
