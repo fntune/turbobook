@@ -54,14 +54,14 @@ cargo build --locked
 ```bash
 # Full Python worker + CLI/session/stream/MCP/terminal suite via uv
 uv run --no-project \
-  --with pytest --with pandas --with polars --with matplotlib \
+  --with pytest --with pandas --with polars --with matplotlib --with duckdb --with pyarrow \
   pytest
 
 # Fast worker-only unit tests
 uv run --no-project --with pytest --with matplotlib pytest runtime/tests/test_worker.py
 ```
 
-(If you already have `pytest`, `pandas`, `polars`, and `matplotlib` installed in your active Python environment, `python -m pytest` works identically.)
+If your active environment has the packages above, use `python -m pytest`. DuckDB requires PyArrow to read the Polars table in the SQL integration test.
 
 ### Native macOS GPUI app (macOS)
 
@@ -116,7 +116,20 @@ bash -n scripts/bundle-mac.sh
 
 ## Releases
 
-Maintainers cut a release by pushing a `v*` tag (for example `v1.0.0`), or test the pipeline beforehand using the **Release** workflow's `workflow_dispatch` trigger with `dry_run: true`.
+Push a `v*` tag on a commit in `main` to publish a release. Use `v` followed by the full version from `Cargo.toml` and `desktop/Cargo.toml`. For a manual release, select `main` or the release tag in the **Release** workflow. Set `tag` to the existing release tag and set `dry_run` to `false`. The tag must point to the commit that runs the workflow. The workflow verifies the tag again before publication and stops if a release or draft already uses that tag.
+
+A tag such as `v0.3.0-beta.1` creates a GitHub prerelease and keeps it out of the latest-release download. The Mac app uses `0.3.0` as the bundle version shown to users. The release tag and Cargo versions keep the full `0.3.0-beta.1` version.
+
+The release requires the same Linux, macOS, and VS Code checks as pull requests. These checks run on the commit that produces the archives. The workflow stops before signing if a check or build fails.
+
+Run either rehearsal from **Actions → Release → Run workflow**.
+
+| Inputs | Result |
+|--------|--------|
+| `dry_run: true`, `sign_mac: false` | Build the CLI archives and an ad-hoc Mac app archive. You can use any branch. |
+| `dry_run: true`, `sign_mac: true` | Run all checks, then build, sign, notarize, and verify the Mac app on a clean runner. Select `main` or a `v*` tag on `main`. Leave `tag` empty on `main` to use the package version with `-dryrun` in the archive name. |
+
+Download rehearsal results from the workflow run artifacts. Neither rehearsal publishes a GitHub Release.
 
 The `.github/workflows/release.yml` workflow builds and publishes:
 
@@ -124,6 +137,17 @@ The `.github/workflows/release.yml` workflow builds and publishes:
 - Native macOS app archive for Apple Silicon (`Turbobook-<tag>-darwin-arm64.app.zip`, packaged via `./scripts/bundle-mac.sh` and `ditto`)
 - Combined SHA-256 `checksums.txt` across all release assets
 
-When `APPLE_DEVELOPER_IDENTITY` and `APPLE_CERT_P12` (plus optional `APPLE_CERT_P12_PASSWORD`) repository secrets are configured, `Turbobook.app` is signed with Developer ID and hardened runtime; when `APPLE_NOTARY_KEY` / `APPLE_NOTARY_KEY_ID` / `APPLE_NOTARY_ISSUER_ID` (or `APPLE_NOTARY_APPLE_ID` / `APPLE_NOTARY_PASSWORD` / `APPLE_NOTARY_TEAM_ID`) are also set, it is notarized and stapled before archiving. Without Apple secrets, the workflow cleanly falls back to ad-hoc signing.
+Configure the GitHub environment `mac-release` with a required reviewer and deployment access for `main` and `v*` tags. Use repository rules to restrict release tag creation to trusted maintainers and block tag updates and deletions. Store Apple credentials only in this environment.
+
+- Set `APPLE_DEVELOPER_IDENTITY` to the full Developer ID Application certificate name, including the team ID. Set `APPLE_CERT_P12` to the base64-encoded PKCS#12 certificate and private key. Set `APPLE_CERT_P12_PASSWORD` if the file has a password.
+- For Apple notarization, set `APPLE_NOTARY_KEY` to the base64-encoded team API private key and set `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`. You can also use `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, and `APPLE_NOTARY_TEAM_ID` for Apple ID authentication with an app-specific password.
+
+Set the public repository variables `TURBOBOOK_POSTHOG_KEY` and `TURBOBOOK_POSTHOG_HOST` to include the PostHog project configuration in release builds.
+
+Set the public repository variable `APPLE_TEAM_ID` to the 10-character Developer ID team ID. The verification job uses this ID to check who signed the app and its helper.
+
+After approval, the signing job signs the Mac app and its helper with Developer ID and hardened runtime. Apple must accept the notarization submission. The job attaches the notarization ticket to the app. This step is called stapling. It extracts the final ZIP and checks both signatures, the ticket, and Gatekeeper approval.
+
+A separate GitHub-hosted Mac downloads that ZIP by its artifact ID and repeats those checks. It checks the bundle and CLI versions and runs the bundled demo notebook. The app must also open a live editor for that notebook. A failed check blocks release assembly and publication. Assembly uses the same artifact ID for the signed Mac ZIP.
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0; optional when dry_run is true)"
+        description: "Existing release tag for publication (e.g. v0.3.0-beta.1)"
         required: false
         type: string
         default: ""
@@ -16,6 +16,11 @@ on:
         required: false
         type: boolean
         default: true
+      sign_mac:
+        description: "Sign and notarize the Mac app in a dry run (main or a v* tag)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,48 +30,32 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      app_version: ${{ steps.meta.outputs.app_version }}
+      cli_version: ${{ steps.meta.outputs.cli_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
       publish: ${{ steps.meta.outputs.publish }}
+      sign_mac: ${{ steps.meta.outputs.sign_mac }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
 
       - name: Resolve release metadata
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            tag="${GITHUB_REF_NAME}"
-            publish="true"
-          else
-            tag="${INPUT_TAG}"
-            if [ "${INPUT_DRY_RUN}" = "true" ]; then
-              publish="false"
-              if [ -z "$tag" ]; then
-                crate_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
-                tag="v${crate_version:-0.0.0}-dryrun"
-              fi
-            else
-              publish="true"
-              if [ -z "$tag" ]; then
-                echo "error: 'tag' input is required when dry_run is false." >&2
-                exit 1
-              fi
-            fi
-          fi
+          INPUT_SIGN_MAC: ${{ inputs.sign_mac }}
+        run: python scripts/release-metadata.py
 
-          if [[ ! "$tag" =~ ^v[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || [[ "$tag" == *".."* ]]; then
-            echo "error: invalid release tag '$tag' (expected e.g. v0.2.0)." >&2
-            exit 1
-          fi
-
-          version="${tag#v}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
-          echo "Prepared release metadata: tag=${tag}, version=${version}, publish=${publish}"
+  checks:
+    needs: prepare
+    if: needs.prepare.outputs.sign_mac == 'true'
+    uses: ./.github/workflows/ci.yml
 
   build-cli:
     needs: prepare
@@ -91,7 +80,10 @@ jobs:
             cross_linux_arm64: true
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Linux ARM64 cross-compiler
         if: matrix.cross_linux_arm64
@@ -111,6 +103,8 @@ jobs:
       - name: Build Rust CLI
         env:
           RUST_TARGET: ${{ matrix.target }}
+          TURBOBOOK_POSTHOG_KEY: ${{ vars.TURBOBOOK_POSTHOG_KEY }}
+          TURBOBOOK_POSTHOG_HOST: ${{ vars.TURBOBOOK_POSTHOG_HOST }}
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
@@ -141,7 +135,7 @@ jobs:
           tar -tzf "dist/${pkg}.tar.gz"
 
       - name: Upload CLI tarball
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-${{ matrix.os }}-${{ matrix.arch }}
           path: dist/turbobook-*.tar.gz
@@ -151,7 +145,10 @@ jobs:
     needs: prepare
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Install Rust toolchain
         run: |
@@ -159,81 +156,54 @@ jobs:
           rustup show
           rustup target add aarch64-apple-darwin
 
-      - name: Configure Apple Developer ID signing
+      - name: Build and package the Mac app with an ad-hoc signature
         env:
-          APPLE_DEVELOPER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
-          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
-          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
-        run: |
-          set -euo pipefail
-          if [ -n "${APPLE_DEVELOPER_IDENTITY:-}" ] && [ -n "${APPLE_CERT_P12:-}" ]; then
-            keychain_path="${RUNNER_TEMP}/turbobook-signing.keychain-db"
-            keychain_password="$(openssl rand -base64 32)"
-            cert_path="${RUNNER_TEMP}/developer-id.p12"
-
-            printf '%s' "$APPLE_CERT_P12" | tr -d '[:space:]' | base64 --decode > "$cert_path"
-            chmod 600 "$cert_path"
-
-            security create-keychain -p "$keychain_password" "$keychain_path"
-            security set-keychain-settings -lut 21600 "$keychain_path"
-            security unlock-keychain -p "$keychain_password" "$keychain_path"
-            security import "$cert_path" \
-              -P "${APPLE_CERT_P12_PASSWORD:-}" \
-              -A -t cert -f pkcs12 \
-              -k "$keychain_path"
-            security set-key-partition-list \
-              -S apple-tool:,apple:,codesign: \
-              -s -k "$keychain_password" \
-              "$keychain_path"
-
-            existing_keychains=()
-            while IFS= read -r kc; do
-              kc="$(printf '%s' "$kc" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
-              if [ -n "$kc" ]; then
-                existing_keychains+=("$kc")
-              fi
-            done < <(security list-keychains -d user)
-            security list-keychains -d user -s "$keychain_path" "${existing_keychains[@]}"
-            rm -f "$cert_path"
-
-            echo "KEYCHAIN_PATH=${keychain_path}" >> "$GITHUB_ENV"
-            echo "SIGNING_MODE=developer-id" >> "$GITHUB_ENV"
-            echo "Configured Developer ID signing keychain."
-          else
-            echo "SIGNING_MODE=ad-hoc" >> "$GITHUB_ENV"
-            echo "Apple Developer ID signing secrets not configured; falling back to ad-hoc signing."
-          fi
-
-      - name: Build and bundle Turbobook.app
-        env:
-          APPLE_DEVELOPER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          TURBOBOOK_POSTHOG_KEY: ${{ vars.TURBOBOOK_POSTHOG_KEY }}
+          TURBOBOOK_POSTHOG_HOST: ${{ vars.TURBOBOOK_POSTHOG_HOST }}
         run: |
           set -euo pipefail
           bundle_dir="${RUNNER_TEMP}/mac-bundle"
-          if [ "${SIGNING_MODE}" = "developer-id" ]; then
-            CODESIGN_IDENTITY="$APPLE_DEVELOPER_IDENTITY" \
-            CODESIGN_KEYCHAIN="$KEYCHAIN_PATH" \
-            RUST_TARGET="aarch64-apple-darwin" \
-            APP_VERSION="$RELEASE_VERSION" \
-            OUTPUT_DIR="$bundle_dir" \
-            ./scripts/bundle-mac.sh
-          else
-            RUST_TARGET="aarch64-apple-darwin" \
-            APP_VERSION="$RELEASE_VERSION" \
-            OUTPUT_DIR="$bundle_dir" \
-            ./scripts/bundle-mac.sh
-          fi
-
+          OUTPUT_DIR="$bundle_dir" RUST_TARGET=aarch64-apple-darwin ./scripts/bundle-mac.sh
           app_path="${bundle_dir}/Turbobook.app"
-          test -x "${app_path}/Contents/MacOS/Turbobook"
-          test -x "${app_path}/Contents/Helpers/turbobook"
-          test -f "${app_path}/Contents/Info.plist"
           "${app_path}/Contents/Helpers/turbobook" --version
+          mkdir -p dist
+          zip_path="dist/Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app_path" "$zip_path"
+          ./scripts/verify-mac-archive.sh "$zip_path"
 
-      - name: Archive, optionally notarize, and staple Turbobook.app
+      - name: Upload the staged Mac archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-app-adhoc
+          path: dist/Turbobook-*-darwin-arm64.app.zip
+          if-no-files-found: error
+
+  sign-mac-app:
+    needs: [prepare, checks, build-cli, build-mac-app]
+    if: needs.prepare.outputs.sign_mac == 'true'
+    runs-on: macos-latest
+    environment: mac-release
+    outputs:
+      archive_id: ${{ steps.archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-app-adhoc
+          path: staged
+
+      - name: Sign, notarize, and validate the Mac release archive
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          APPLE_DEVELOPER_IDENTITY: ${{ secrets.APPLE_DEVELOPER_IDENTITY }}
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
           APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -242,80 +212,91 @@ jobs:
           APPLE_NOTARY_TEAM_ID: ${{ secrets.APPLE_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
-          app_path="${RUNNER_TEMP}/mac-bundle/Turbobook.app"
-          mkdir -p dist
-          zip_path="dist/Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip"
+          asset="Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip"
+          ./scripts/sign-mac-release.sh "staged/$asset" "dist/$asset"
 
-          ditto -c -k --sequesterRsrc --keepParent "$app_path" "$zip_path"
-
-          notarized=false
-          if [ "${SIGNING_MODE}" = "developer-id" ]; then
-            if [ -n "${APPLE_NOTARY_KEY:-}" ] && [ -n "${APPLE_NOTARY_KEY_ID:-}" ] && [ -n "${APPLE_NOTARY_ISSUER_ID:-}" ]; then
-              key_path="${RUNNER_TEMP}/notary-key.p8"
-              printf '%s' "$APPLE_NOTARY_KEY" | tr -d '[:space:]' | base64 --decode > "$key_path"
-              chmod 600 "$key_path"
-              xcrun notarytool submit "$zip_path" \
-                --key "$key_path" \
-                --key-id "$APPLE_NOTARY_KEY_ID" \
-                --issuer "$APPLE_NOTARY_ISSUER_ID" \
-                --wait
-              rm -f "$key_path"
-              notarized=true
-            elif [ -n "${APPLE_NOTARY_APPLE_ID:-}" ] && [ -n "${APPLE_NOTARY_PASSWORD:-}" ] && [ -n "${APPLE_NOTARY_TEAM_ID:-}" ]; then
-              xcrun notarytool submit "$zip_path" \
-                --apple-id "$APPLE_NOTARY_APPLE_ID" \
-                --password "$APPLE_NOTARY_PASSWORD" \
-                --team-id "$APPLE_NOTARY_TEAM_ID" \
-                --wait
-              notarized=true
-            else
-              echo "Developer ID signed without notarization secrets; skipping Apple notarization."
-            fi
-          else
-            echo "Ad-hoc signed bundle; skipping Apple notarization."
-          fi
-
-          if [ "$notarized" = "true" ]; then
-            xcrun stapler staple "$app_path"
-            xcrun stapler validate "$app_path"
-            spctl --assess --type execute --verbose=4 "$app_path"
-            rm -f "$zip_path"
-            ditto -c -k --sequesterRsrc --keepParent "$app_path" "$zip_path"
-          fi
-
-          verify_dir="$(mktemp -d "${RUNNER_TEMP}/verify-app.XXXXXX")"
-          trap 'rm -rf "$verify_dir"' EXIT
-          ditto -x -k "$zip_path" "$verify_dir"
-          test -x "${verify_dir}/Turbobook.app/Contents/MacOS/Turbobook"
-          test -x "${verify_dir}/Turbobook.app/Contents/Helpers/turbobook"
-          ls -lh "$zip_path"
-
-      - name: Clean up Apple signing credentials
-        if: always()
-        run: |
-          if [ -n "${KEYCHAIN_PATH:-}" ] && [ -f "${KEYCHAIN_PATH}" ]; then
-            security delete-keychain "$KEYCHAIN_PATH" || true
-          fi
-          rm -f "${RUNNER_TEMP}/developer-id.p12" "${RUNNER_TEMP}/notary-key.p8"
-
-      - name: Upload Mac app archive
-        uses: actions/upload-artifact@v4
+      - name: Upload the verified Mac release archive
+        id: archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mac-app-darwin-arm64
+          name: mac-app-signed
           path: dist/Turbobook-*-darwin-arm64.app.zip
           if-no-files-found: error
 
-  publish:
-    needs: [prepare, build-cli, build-mac-app]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  verify-mac-app:
+    needs: [prepare, sign-mac-app]
+    if: needs.prepare.outputs.sign_mac == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 10
     steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Require the signing job's artifact ID
+        env:
+          ARCHIVE_ID: ${{ needs.sign-mac-app.outputs.archive_id }}
+        run: ': "${ARCHIVE_ID:?Missing signed Mac archive artifact ID}"'
+
+      - name: Download the signed Mac archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.sign-mac-app.outputs.archive_id }}
+          path: signed
+          merge-multiple: true
+
+      - name: Verify and run the signed Mac app
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          CLI_VERSION: ${{ needs.prepare.outputs.cli_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_TEAM_ID:?Set the APPLE_TEAM_ID repository variable to the public Developer ID team ID}"
+          ./scripts/test-mac-release.sh "signed/Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip" \
+            "$APPLE_TEAM_ID" "$CLI_VERSION" "$APP_VERSION"
+
+  assemble:
+    needs: [prepare, checks, build-cli, build-mac-app, sign-mac-app, verify-mac-app]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.build-cli.result == 'success' &&
+      needs.build-mac-app.result == 'success' &&
+      ((needs.prepare.outputs.sign_mac == 'true' && needs.checks.result == 'success' &&
+        needs.sign-mac-app.result == 'success' && needs.verify-mac-app.result == 'success') ||
+       (needs.prepare.outputs.sign_mac == 'false' && needs.prepare.outputs.publish == 'false'))
+    runs-on: ubuntu-latest
+    outputs:
+      bundle_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - name: Download CLI archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: cli-*
           path: dist
           merge-multiple: true
+
+      - name: Download the Mac archive verified on the clean runner
+        if: needs.prepare.outputs.sign_mac == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.sign-mac-app.outputs.archive_id }}
+          path: dist
+          merge-multiple: true
+
+      - name: Download the ad-hoc Mac archive for the unsigned rehearsal
+        if: needs.prepare.outputs.sign_mac == 'false'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: mac-app-adhoc
+          path: dist
 
       - name: Generate SHA-256 checksums
         env:
@@ -323,24 +304,16 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          expected=(
-            "turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz"
-            "turbobook-${RELEASE_TAG}-linux-x86_64.tar.gz"
-            "turbobook-${RELEASE_TAG}-linux-arm64.tar.gz"
-            "Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip"
-          )
-          for artifact in "${expected[@]}"; do
-            if [ ! -f "$artifact" ]; then
-              echo "error: missing expected release artifact: $artifact" >&2
-              exit 1
-            fi
-          done
-          LC_ALL=C sha256sum "${expected[@]}" > checksums.txt
-          cat checksums.txt
+          LC_ALL=C sha256sum \
+            "turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz" \
+            "turbobook-${RELEASE_TAG}-linux-x86_64.tar.gz" \
+            "turbobook-${RELEASE_TAG}-linux-arm64.tar.gz" \
+            "Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip" > checksums.txt
           sha256sum -c checksums.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        id: bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ needs.prepare.outputs.tag }}
           path: |
@@ -349,15 +322,64 @@ jobs:
             dist/checksums.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: needs.prepare.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v2
+  publish:
+    needs: [prepare, checks, sign-mac-app, verify-mac-app, assemble]
+    if: needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.sign_mac == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: public-release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Require the release bundle artifact ID
+        env:
+          BUNDLE_ID: ${{ needs.assemble.outputs.bundle_id }}
+        run: ': "${BUNDLE_ID:?Missing combined release bundle artifact ID}"'
+
+      - name: Download the verified release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          tag_name: ${{ needs.prepare.outputs.tag }}
-          name: ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
-            dist/turbobook-*.tar.gz
-            dist/Turbobook-*.app.zip
-            dist/checksums.txt
+          artifact-ids: ${{ needs.assemble.outputs.bundle_id }}
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          release_flags=(--verify-tag --title "$RELEASE_TAG" --generate-notes)
+          case "$RELEASE_PRERELEASE" in
+            true) release_flags+=(--prerelease --latest=false) ;;
+            false) ;;
+            *) printf 'error: invalid prerelease flag\n' >&2; exit 1 ;;
+          esac
+          cd dist
+          sha256sum -c checksums.txt
+          release_tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -Fxq "$RELEASE_TAG" <<< "$release_tags"; then
+            printf 'error: a release or draft already exists for %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          gh auth setup-git
+          tag_ref="refs/tags/$RELEASE_TAG"
+          remote_sha="$(git ls-remote --exit-code "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+            "$tag_ref" "$tag_ref^{}" | awk -v ref="$tag_ref" '
+              $2 == ref { direct = $1 }
+              $2 == ref "^{}" { peeled = $1 }
+              END { print (peeled != "" ? peeled : direct) }
+            ')"
+          if [[ "$remote_sha" != "$GITHUB_SHA" ]]; then
+            printf 'error: release tag %s no longer points to %s\n' "$RELEASE_TAG" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "${release_flags[@]}" \
+            "turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz" \
+            "turbobook-${RELEASE_TAG}-linux-x86_64.tar.gz" \
+            "turbobook-${RELEASE_TAG}-linux-arm64.tar.gz" \
+            "Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip" \
+            checksums.txt

@@ -36,6 +36,11 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Change or inspect consent for anonymous product analytics.
+    Analytics {
+        #[command(subcommand)]
+        command: AnalyticsCommand,
+    },
     /// Serve live notebook tools over MCP standard input and output.
     Mcp {
         #[arg(long)]
@@ -144,6 +149,16 @@ enum Command {
         #[command(subcommand)]
         command: DriveCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum AnalyticsCommand {
+    /// Enable analytics for new sessions.
+    Enable,
+    /// Disable analytics.
+    Disable,
+    /// Show consent and build availability.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -644,6 +659,14 @@ fn execute(
     };
     match command {
         Command::Mcp { .. } => unreachable!("MCP owns stdout"),
+        Command::Analytics { command } => {
+            let status = match command {
+                AnalyticsCommand::Enable => turbobook::analytics::set_enabled(true)?,
+                AnalyticsCommand::Disable => turbobook::analytics::set_enabled(false)?,
+                AnalyticsCommand::Status => turbobook::analytics::status()?,
+            };
+            print("analytics", json!(status))
+        }
         Command::Session {
             command:
                 SessionCommand::Start {

@@ -373,6 +373,7 @@ main() {
             printf '  export PATH="%s:$%s"\n' "$INSTALL_DIR" "PATH"
             ;;
     esac
+    printf '\nOpen or create a notebook: turbobook analysis.tb\n'
 }
 
 main "$@"

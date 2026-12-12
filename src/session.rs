@@ -200,6 +200,7 @@ struct LegacyEvent {
 
 struct Session {
     config: Config,
+    analytics: Option<crate::analytics::Session>,
     python_verified: bool,
     notebook: Notebook,
     edits: History,
@@ -286,13 +287,18 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
             return Err(err);
         }
     };
+    session.analytics = crate::analytics::Session::start();
     session.run(commands);
-    let _registry = client::registry_lock(&session.config.root)?;
+    let registry = client::registry_lock(&session.config.root)?;
     if let Some(path) = &session.config.path {
         let binding = client::binding(&session.config.root, path);
         if storage::read_optional::<String>(&binding)?.as_deref() == Some(&session.config.id) {
             storage::remove(&binding)?;
         }
+    }
+    drop(registry);
+    if let Some(analytics) = session.analytics.take() {
+        analytics.flush();
     }
     Ok(())
 }
@@ -419,6 +425,7 @@ impl Session {
             .and_then(|path| crate::drive::status_for_path(path, false));
         Ok(Self {
             config,
+            analytics: None,
             python_verified: false,
             notebook,
             edits: edits.into(),
@@ -2922,6 +2929,12 @@ impl Session {
         let run = self.runs.get_mut(id).expect("active run");
         run.outcome = Some(outcome);
         run.duration_ms = duration_ms;
+        if outcome == Outcome::Succeeded
+            && run.cell.is_some()
+            && let Some(analytics) = &self.analytics
+        {
+            analytics.cell_succeeded();
+        }
         self.active = None;
         let updated_cell = self
             .notebook
@@ -3625,6 +3638,42 @@ mod tests {
         let mut session = Session::load(config, tx).expect("load dummy session");
         session.recovery_path = root.join("recovery.json");
         session
+    }
+
+    #[test]
+    fn analytics_counts_only_successful_notebook_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let (analytics, events) = crate::analytics::test_event_queue();
+        session.analytics = Some(analytics);
+        let cell = session.insert_kind(CellKind::Code, "1".into(), 0);
+
+        for (notebook_cell, outcome) in [
+            (true, Outcome::Succeeded),
+            (true, Outcome::Failed),
+            (true, Outcome::Canceled),
+            (false, Outcome::Succeeded),
+            (true, Outcome::Succeeded),
+        ] {
+            let run = session.enqueue(
+                notebook_cell.then(|| cell.id.clone()),
+                notebook_cell.then_some(cell.revision),
+                cell.source.clone(),
+                "cli",
+            );
+            session.active = session.pending.pop_front();
+            session.finish(&run.id, outcome, PauseReason::RunFailed);
+        }
+
+        drop(session);
+        assert_eq!(
+            Value::Array(events.collect()),
+            serde_json::json!([
+                "turbobook_session_started",
+                "turbobook_cell_succeeded",
+                "turbobook_cell_succeeded",
+            ])
+        );
     }
 
     fn insert_completed_run(session: &mut Session, id: &str, payload: &str) {

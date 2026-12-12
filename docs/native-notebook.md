@@ -1,6 +1,6 @@
 # Native Mac App & Shared Python Session
 
-Turbobook is a local Python notebook for the terminal and macOS. The Rust inline terminal, native GPUI Mac app, agent CLI, MCP server, VS Code, and Zed can all attach to the same `.tb` notebook and share one live Python 3.12+ interpreter.
+Turbobook is a local Python notebook for the terminal and macOS. The Rust inline terminal, native GPUI Mac app, agent CLI, MCP server, VS Code, and Zed can attach to the same `.tb` or `.ipynb` notebook and share one live Python 3.12+ interpreter.
 
 ---
 
@@ -9,12 +9,15 @@ Turbobook is a local Python notebook for the terminal and macOS. The Rust inline
 The Rust CLI and inline terminal run on **macOS and Linux** with **Python 3.12+**. The Python worker is embedded directly inside the `turbobook` binary.
 
 ```sh
-# Quick install
+# Install the latest stable CLI
 curl -fsSL https://raw.githubusercontent.com/fntune/turbobook/main/scripts/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 
 # Or build from source (Rust 1.99.0 via rust-toolchain.toml)
 cargo build --release --locked
 ```
+
+Stable v0.2.0 has 26 MCP tools. This checkout targets v0.3.0-beta.1 and adds Google Colab runtimes, Colab forms, Google Drive sync, and six MCP tools for those features.
 
 Build the native GPUI Mac app on Apple Silicon macOS with Xcode installed:
 
@@ -85,7 +88,9 @@ An editor-started session (`lifetime: "editor"`) exits when its last attached ed
 ### Terminal, CLI & MCP
 
 - **Inline terminal:** Run `turbobook analysis.tb` to share the exact same kernel in your terminal with real-time delta synchronization, Markdown cells, syntax highlighting, and the `/` command palette.
-- **Agent CLI & MCP server:** Every CLI command returns structured JSON, and `turbobook mcp --project DIR --scope-file FILE` exposes all 16 live notebook tools over stdio JSON-RPC. See **[docs/llms.txt](llms.txt)** for the full CLI, MCP, revision, queue-pause, and `.ipynb` specification.
+- **Agent CLI and MCP server:** Commands for live sessions return newline-delimited JSON. Start the MCP server with `turbobook mcp --project DIR --scope-file FILE`. It advertises 32 tools on this branch. [CLI and MCP reference](llms.txt)
+
+Watch the terminal and agent CLI share one Python session in the [45-second recording](shared-session.mp4). You can also [run the same steps](../README.md#share-a-session-with-the-cli).
 
 ### VS Code & Zed
 
@@ -107,6 +112,16 @@ If VS Code or Zed cannot locate the Rust CLI on `PATH`, point it at `Turbobook.a
 ---
 
 ## Development & Verification
+
+To record the demo again, build the CLI and install tmux, jq, FFmpeg, and Pillow for your Python interpreter. The recording script starts a private tmux server and captures its two terminal panes.
+
+```sh
+cargo build --release --locked
+python scripts/demo.py --binary target/release/turbobook --output docs/shared-session.mp4
+ffmpeg -y -ss 27 -i docs/shared-session.mp4 -frames:v 1 docs/shared-session.png
+```
+
+To update the standalone terminal screenshot, run `scripts/hero.sh` with tmux and Python available. [Terminal screenshot](hero.svg)
 
 ```sh
 cargo fmt --all -- --check

@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod client;
 pub mod colab;
 pub mod colab_forms;

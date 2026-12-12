@@ -25,6 +25,8 @@ class TerminalTest(unittest.TestCase):
             "TURBOBOOK_RUNTIME_DIR": str(self.root / "run"),
             "TURBOBOOK_STATE_DIR": str(self.root / "state"),
         }
+        # The captured terminal must support syntax and traceback colors.
+        self.environment.pop("NO_COLOR", None)
         self.server = f"tb-{uuid4().hex[:10]}"
         self.addCleanup(self.cleanup)
         self.command = (

@@ -1,12 +1,12 @@
 # Turbobook — Agent Reference (llms.txt)
 
 > Self-contained specification for coding agents driving live Turbobook Python notebooks over the CLI or MCP server.
-> Verified against Turbobook v0.2.0 (`src/cli.rs`, `src/mcp.rs`, `src/session.rs`, `src/protocol.rs`, `src/ipynb.rs`).
+> This reference covers the v0.3.0-beta.1 source, which advertises 32 MCP tools. Stable v0.2.0 advertises 26 and has no Colab or Drive commands. Query the installed server with `tools/list` after `initialize`.
 
 ## 1. Mental Model
 
 - **One live session daemon per notebook.** Terminal, Mac app (GPUI), CLI, MCP, VS Code, and Zed all attach over a local Unix socket to the same Python 3.12+ interpreter and share live variables, cell revisions, and outputs.
-- **Structured JSON everywhere.** Every CLI subcommand prints newline-delimited JSON envelopes to stdout (`{"version":1,"type":"<kind>","data":...}` or `{"version":1,"type":"ok"}`). There is no `--json` flag on `turbobook` — JSON is always on.
+- **Structured output.** Commands for live sessions print newline-delimited JSON envelopes to stdout (`{"version":1,"type":"<kind>","data":...}` or `{"version":1,"type":"ok"}`). Use the command output directly, without a `--json` flag. The MCP server uses JSON-RPC.
 - **Stable IDs + optimistic concurrency.** Cells have permanent UUIDs (`id`) and monotonically increasing source `revision` numbers (starting at `1`). Mutations require the reviewed cell `revision`; `save` requires the reviewed notebook `revision`.
 - **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict.
 - **Session lifetimes.** Sessions started by an editor (`lifetime: "editor"`) close when the last editor detaches. Sessions started by `turbobook session start` (`lifetime: "headless"`) stay alive until `turbobook session stop`. Attaching to an open notebook joins the existing session and preserves its lifetime.
@@ -26,7 +26,7 @@ turbobook [GLOBAL_FLAGS] <SUBCOMMAND> [ARGS...]      # structured JSON agent CLI
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--notebook <PATH>` | auto if 1 session open | Target session by `.tb` path (conflicts with `--session`). |
+| `--notebook <PATH>` | auto if 1 session open | Select a session by its `.tb` or `.ipynb` path. Use this flag or `--session`. |
 | `--session <ID>` | auto if 1 session open | Target session by session ID. |
 | `--python <PATH>` | venv / `.venv` / `PATH` | Python 3.12+ interpreter path (used by terminal, `session start`, `session restart`, `verify`). |
 | `--actor <NAME>` | `cli` | Actor identifier recorded in run history, edit history, and output provenance. |
@@ -51,7 +51,7 @@ turbobook [GLOBAL_FLAGS] <SUBCOMMAND> [ARGS...]      # structured JSON agent CLI
 turbobook session start [FILE] [--metadata]          # start headless session (optional --python, --notebook)
 turbobook session list                               # list all running sessions
 turbobook session status [--metadata] [--previews]   # full snapshot, or lightweight metadata (+ bounded previews)
-turbobook session restart [--python PATH]            # restart Python kernel (optionally switch interpreter)
+turbobook session restart [--python PATH] [--run-all [--detach]]
 turbobook session stop [--force]                     # stop session (--force discards unsaved edits & stops runs)
 ```
 
@@ -65,13 +65,13 @@ turbobook cell list                                  # list notebook revision, c
 turbobook cell get <ID> [--metadata]                 # full cell, or --metadata for {session, id, revision}
 turbobook cell locate <NUMBER>                       # resolve 1-based cell number to {session, id, revision}
 
-turbobook cell add --stdin [--type code|markdown] [--index N] \
+turbobook cell add --stdin [--type code|markdown|sql] [--index N] \
   [--run --request-id KEY [--detach]]                # insert cell (0-based --index; default appends)
 
 turbobook cell edit <ID> --revision N --stdin \
   [--run --request-id KEY [--detach]]                # replace source at reviewed revision
 
-turbobook cell set-type <ID> --revision N <code|markdown>  # switch cell kind (code <-> markdown)
+turbobook cell set-type <ID> --revision N <code|markdown|sql>
 turbobook cell delete <ID> --revision N              # delete cell at reviewed revision
 turbobook cell clear <ID>                            # clear outputs & exec metadata on one cell
 turbobook cell clear --all                           # clear outputs & exec metadata on all cells
@@ -80,6 +80,12 @@ turbobook cell move <ID> --revision N --up           # move cell up by one posit
 turbobook cell move <ID> --revision N --down         # move cell down by one position
 turbobook cell move <ID> --revision N --to <INDEX>   # move cell to 0-based index
 turbobook cell duplicate <ID> --revision N           # copy cell (source + type, no outputs) directly below
+turbobook cell split <ID> --offset N [--revision N]  # split at a UTF-8 byte offset
+turbobook cell merge <ID> [--revision N]            # join this cell and the next cell
+turbobook cell collapse <ID> [--collapsed BOOL] [--output-collapsed BOOL]
+turbobook cell sql-meta <ID> [--connection NAME] [--into VARIABLE]
+turbobook cell undo                                 # undo the last structural edit
+turbobook cell redo                                 # repeat the last undone structural edit
 
 turbobook cell run <ID> --revision N --request-id KEY [--detach] [--metadata]
 turbobook cell run-all --request-id KEY [--detach]   # queue all code cells top-to-bottom
@@ -118,12 +124,38 @@ turbobook queue resume <PAUSE>                       # resume queue paused after
 
 ```sh
 turbobook watch [--after N]                          # push-stream ordered session events as NDJSON (default after=0)
-turbobook save --revision N [--path FILE] [--overwrite]  # atomic write of reviewed notebook revision
+turbobook save --revision N [--path FILE] [--overwrite] [--clean]
 turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # lossless nbformat v4 .ipynb -> .tb
-turbobook export <FILE.tb> [-o|--output FILE.ipynb] [--force]   # lossless .tb -> nbformat v4.5 .ipynb
+turbobook export <FILE.tb> [--format py|md|html|ipynb] [-o|--output FILE] [--force]
 turbobook verify <FILE.tb>                           # run saved .tb top-to-bottom in a fresh Python interpreter
 turbobook recover <restore|discard>                  # restore or discard local crash-recovery WAL
 ```
+
+### Colab and Google Drive (v0.3.0-beta.1)
+
+```sh
+turbobook colab auth [--login|--logout|--import-oauth FILE]
+turbobook colab specs                               # list CPU, GPU, and TPU runtime specifications
+turbobook colab runtimes                            # list runtimes in the current Google account
+turbobook session start train.ipynb --gpu T4        # start a session and attach it to a new T4 runtime
+turbobook --notebook train.ipynb colab attach <ID>   # attach an existing runtime by ID
+turbobook --notebook train.ipynb colab upload weights.txt content/weights.txt
+turbobook --notebook train.ipynb colab download content/results.txt results.txt
+turbobook --notebook train.ipynb colab attach local  # return to local Python
+turbobook colab stop <ID>                           # terminate a remote runtime
+turbobook drive list [--query TEXT] [--limit N]
+turbobook drive open <URL_OR_ID> [--dir DIR]         # download a notebook and record its Drive revision
+turbobook drive push FILE [--name NAME] [--folder ID]
+turbobook --notebook FILE drive sync [--pull|--force]
+```
+
+Use `--colab` for a new CPU runtime, `--gpu MODEL` or `--tpu MODEL` for a new accelerator runtime, and `--runtime ID` for an existing runtime. Use `--high-mem` when the new runtime needs the high-memory configuration. Changing the attached kernel starts a different Python session and its own variables. Switching to local Python leaves the remote runtime running. Stop the remote runtime explicitly to end its quota usage.
+
+`drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes.
+
+### Analytics (v0.3.0-beta.1)
+
+Analytics are off by default. Run `turbobook analytics status` to check consent and availability in your build. Use `turbobook analytics enable` or `turbobook analytics disable` to change consent. See `docs/analytics.md` for the events and settings.
 
 ---
 
@@ -136,22 +168,22 @@ turbobook mcp --project /abs/path/to/project --scope-file /abs/path/to/private/s
 ```
 
 - Speaks MCP JSON-RPC 2.0 over stdio (`initialize`, `ping`, `tools/list`, `tools/call`).
-- `--project` must be an existing directory. Every tool call's `notebook` argument must resolve to a `.tb` file inside `--project` that already has a live session (`turbobook session start PATH` or open in Terminal / Mac app).
-- `--scope-file` is re-read on every tool call. It must be a regular file (symlinks rejected via `O_NOFOLLOW`), owned by the current UID, and mode `0600` (`chmod 600`). Deleting the file immediately revokes access.
+- `--project` must be an existing directory. Each `notebook` argument selects a `.tb` or `.ipynb` path inside that directory. Open it in the terminal or Mac app, or run `turbobook session start PATH`, before making tool calls.
+- `--scope-file` identifies the caller and allowed operations. Turbobook reads it on each call. Use a regular file owned by the current user with `chmod 600`. Removing this file revokes access on the next call.
 - Scope JSON schema (`deny_unknown_fields`):
   - General project scope: `{"actor": "my-agent"}`
   - Inline cell scope (restricts writes/runs to one cell at a reviewed revision):
     `{"actor": "my-agent", "notebook": "analysis.tb", "session": "<session_id>", "cell": "<cell_id>", "revision": 3}`
   - Managed Mac app agent turns also set `"turn_id"` and hold an OS file lock on `<scope_file>.<turn_id>.lock` as a live lease.
 
-### Exact 16 MCP Tools
+### 32 MCP tools
 
 All tool input schemas enforce `"additionalProperties": false`. Arguments marked with `?` are optional. Every successful call returns both `content[0].text` (JSON string) and `structuredContent` (JSON object) augmented with `"notebook"` and `"session"`.
 
 | # | Tool Name | Arguments (`?` = optional) | Behavior & Return Shape |
 | --- | --- | --- | --- |
 | 1 | `read_notebook` | `notebook`, `cell?` | Read live cell IDs, types, sources, revisions, `exec_count`/`exec_ms`, and output references. Supply `cell` to read one cell. Returns `{revision, cells}`. |
-| 2 | `add_cell` | `notebook`, `source`, `request_id`, `type?` | Append a `"code"` (default) or `"markdown"` cell. Returns `{cell, revision, edit}`. |
+| 2 | `add_cell` | `notebook`, `source`, `request_id`, `type?` | Append a `"code"` (default), `"markdown"`, or `"sql"` cell. Returns `{cell, revision, edit}`. |
 | 3 | `edit_cell` | `notebook`, `cell`, `revision`, `source`, `request_id` | Replace source of `cell` at `revision`. Returns `{cell, revision, edit}`. |
 | 4 | `delete_cell` | `notebook`, `cell`, `revision`, `request_id` | Delete `cell` at `revision`. Returns `{cell, revision, edit}`. |
 | 5 | `run_cell` | `notebook`, `cell`, `revision`, `request_id` | Queue `cell` at `revision` asynchronously. Returns `{run, cell, revision, outcome, pause}`. Poll with `get_run`. |
@@ -165,9 +197,25 @@ All tool input schemas enforce `"additionalProperties": false`. Arguments marked
 | 13 | `run_below` | `notebook`, `cell`, `request_id` | Queue `cell` (if code) and all code cells below it. Returns `{runs: [...]}`. |
 | 14 | `move_cell` | `notebook`, `cell`, `revision`, `direction?`, `index?` | Move `cell` at `revision` using **either** `direction` (`"up"` or `"down"`) **or** 0-based `index`. Returns `{ok: true}`. |
 | 15 | `duplicate_cell` | `notebook`, `cell`, `revision` | Duplicate `cell` at `revision` directly below it (copies `type` & `source`, fresh UUID, no outputs). Returns `{cell, revision, type}`. |
-| 16 | `set_cell_type` | `notebook`, `cell`, `revision`, `type` | Switch `cell` at `revision` to `"code"` or `"markdown"`. Converting to Markdown clears outputs. Returns `{cell, revision, type}`. |
+| 16 | `set_cell_type` | `notebook`, `cell`, `revision`, `type` | Switch the cell type to `"code"`, `"markdown"`, or `"sql"` at the reviewed revision. Returns cell metadata. |
+| 17 | `split_cell` | `notebook`, `cell`, `offset`, `revision?` | Split the source at a zero-based UTF-8 byte offset. Insert the second part below the original cell. |
+| 18 | `merge_cells` | `notebook`, `cell`, `revision?` | Join the source of this cell and the next cell with a newline. |
+| 19 | `set_cell_collapsed` | `notebook`, `cell`, `collapsed?`, `output_collapsed?` | Set the source or output collapse state. Returns cell metadata. |
+| 20 | `set_sql_meta` | `notebook`, `cell`, `connection?`, `into?` | Set the SQL connection name and the Python variable that receives the results. Returns cell metadata. |
+| 21 | `undo_structure` | `notebook` | Undo the last structural edit. |
+| 22 | `redo_structure` | `notebook` | Repeat the last undone structural edit. |
+| 23 | `restart_and_run_all` | `notebook` | Restart the kernel, then queue executable cells in notebook order. Returns `{runs}`. |
+| 24 | `variables` | `notebook` | List live user variables. Returns `{variables}`. |
+| 25 | `connections` | `notebook` | List redacted SQL connection metadata. Returns `{connections}`. |
+| 26 | `schema` | `notebook`, `connection`, `refresh?` | List tables and columns for the selected SQL connection. Set `refresh` to query the live database. Returns `{connection, updated_at, tables}`. |
+| 27 | `colab_status` | `notebook` | Report credentials, the attached kernel, the Drive link, and the Python version. Returns `{auth, backend, drive, python_version}`. |
+| 28 | `colab_runtimes` | `notebook` | List active runtimes and available accelerator configurations. Returns `{runtimes, specs, active_backend}`. |
+| 29 | `switch_backend` | `notebook`, `target`, `runtime?`, `accelerator?`, `high_mem?`, `python?` | Use `local` with an optional Python path, `colab_existing` with a runtime ID, or `colab_new` with an optional accelerator (default `cpu`). Returns `{revision, cells, backend, drive}`. |
+| 30 | `colab_upload` | `notebook`, `local_path`, `remote_path` | Upload a project file to the attached runtime filesystem. |
+| 31 | `colab_download` | `notebook`, `remote_path`, `local_path` | Download a runtime file to a path inside the project. |
+| 32 | `drive_sync` | `notebook`, `force?`, `pull?` | Push edits to the linked Drive file and reject conflicts by default. Set `pull` to load the remote copy or `force` to overwrite remote changes. |
 
-**Inline scope authorization:** When the scope file pins `cell` + `revision`, only `read_notebook`, `get_run`, `get_edit`, `edit_cell` (on that cell at `revision`), `run_cell` (on that cell at `revision` or the replacement accepted from the same actor), and `clear_outputs` (on that cell) are permitted.
+**Inline scope authorization.** A scope with a cell and revision permits notebook reads, run and edit inspection, variable and SQL inspection, and Colab status and runtime listing. It permits an edit at the reviewed revision, a run, or an output clear only on the selected cell.
 
 ---
 
