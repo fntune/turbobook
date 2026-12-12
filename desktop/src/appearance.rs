@@ -489,6 +489,7 @@ struct Settings {
     colab_runtimes: Vec<turbobook::colab::ColabRuntime>,
     colab_busy: bool,
     analytics: Option<turbobook::analytics::Status>,
+    privacy_refresh: Option<gpui_kit::Task<()>>,
     notice: Option<String>,
 }
 
@@ -526,6 +527,7 @@ impl Settings {
             colab_runtimes: Vec::new(),
             colab_busy: false,
             analytics: None,
+            privacy_refresh: None,
             notice: None,
         }
     }
@@ -667,23 +669,45 @@ impl Settings {
         if self.page != page {
             self.page = page;
             self.notice = None;
+            self.privacy_refresh = None;
             if page == SettingsPage::Privacy {
                 self.update_analytics(turbobook::analytics::status());
+                // The CLI can change consent while the Privacy tab is visible.
+                let executor = cx.background_executor().clone();
+                self.privacy_refresh = Some(cx.spawn(async move |weak, cx| {
+                    loop {
+                        executor.timer(std::time::Duration::from_secs(1)).await;
+                        if weak
+                            .update(cx, |this, cx| {
+                                if this.update_analytics(turbobook::analytics::status()) {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
             }
             cx.notify();
         }
     }
 
-    fn update_analytics(&mut self, result: anyhow::Result<turbobook::analytics::Status>) {
-        match result {
-            Ok(status) => {
-                self.analytics = Some(status);
-                self.notice = None;
-            }
-            Err(error) => {
-                self.notice = Some(format!("Could not access the analytics setting. {error}"));
-            }
+    fn update_analytics(&mut self, result: anyhow::Result<turbobook::analytics::Status>) -> bool {
+        let (status, notice) = match result {
+            Ok(status) => (Some(status), None),
+            Err(error) => (
+                None,
+                Some(format!("Could not access the analytics setting. {error}")),
+            ),
+        };
+        if self.analytics == status && self.notice == notice {
+            return false;
         }
+        self.analytics = status;
+        self.notice = notice;
+        true
     }
 
     fn privacy(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -697,7 +721,7 @@ impl Settings {
             Some(status) if status.active => {
                 "On for new sessions. Turn off to stop future requests."
             }
-            Some(_) => "Off. No usage events are sent.",
+            Some(_) => "Off for new sessions.",
         };
         let reset = self.analytics.is_none();
         let label = if reset {
@@ -2316,6 +2340,41 @@ mod tests {
 
         let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.lsp_backend, LspBackend::Off);
+    }
+
+    #[gpui_kit::test]
+    fn visible_privacy_tab_refreshes_stale_consent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(dir.path().join("settings.json"), cx).unwrap();
+            init_material(cx);
+        });
+        let handle = cx.open_window(size(px(500.), px(445.)), |window, cx| {
+            Settings::new(SettingsPage::Appearance, window, cx)
+        });
+        let current = turbobook::analytics::status().unwrap();
+        handle
+            .update(cx, |settings, _, cx| {
+                settings.select_page(SettingsPage::Privacy, cx);
+                // Simulate the previous value without writing the user's consent file.
+                settings.analytics = Some(turbobook::analytics::Status {
+                    enabled: !current.enabled,
+                    ..current
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        handle
+            .update(cx, |settings, _, cx| {
+                assert_eq!(settings.analytics, Some(current));
+                settings.select_page(SettingsPage::Appearance, cx);
+                assert!(settings.privacy_refresh.is_none());
+            })
+            .unwrap();
     }
 
     #[gpui_kit::test]

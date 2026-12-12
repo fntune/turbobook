@@ -1,6 +1,6 @@
 # Product analytics
 
-Turbobook sends product usage events only after you enable analytics. Use **Settings → Privacy** in the Mac app or these commands.
+Turbobook sends product usage events only after you enable analytics. Use **Settings → Privacy** in the Mac app or these commands. The open Privacy tab checks for changes from the CLI once per second.
 
 ```sh
 turbobook analytics status
