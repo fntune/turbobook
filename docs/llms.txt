@@ -144,14 +144,14 @@ turbobook mcp --project /abs/path/to/project --scope-file /abs/path/to/private/s
     `{"actor": "my-agent", "notebook": "analysis.tb", "session": "<session_id>", "cell": "<cell_id>", "revision": 3}`
   - Managed Mac app agent turns also set `"turn_id"` and hold an OS file lock on `<scope_file>.<turn_id>.lock` as a live lease.
 
-### Exact 16 MCP Tools
+### 26 MCP tools
 
 All tool input schemas enforce `"additionalProperties": false`. Arguments marked with `?` are optional. Every successful call returns both `content[0].text` (JSON string) and `structuredContent` (JSON object) augmented with `"notebook"` and `"session"`.
 
 | # | Tool Name | Arguments (`?` = optional) | Behavior & Return Shape |
 | --- | --- | --- | --- |
 | 1 | `read_notebook` | `notebook`, `cell?` | Read live cell IDs, types, sources, revisions, `exec_count`/`exec_ms`, and output references. Supply `cell` to read one cell. Returns `{revision, cells}`. |
-| 2 | `add_cell` | `notebook`, `source`, `request_id`, `type?` | Append a `"code"` (default) or `"markdown"` cell. Returns `{cell, revision, edit}`. |
+| 2 | `add_cell` | `notebook`, `source`, `request_id`, `type?` | Append a `"code"` (default), `"markdown"`, or `"sql"` cell. Returns `{cell, revision, edit}`. |
 | 3 | `edit_cell` | `notebook`, `cell`, `revision`, `source`, `request_id` | Replace source of `cell` at `revision`. Returns `{cell, revision, edit}`. |
 | 4 | `delete_cell` | `notebook`, `cell`, `revision`, `request_id` | Delete `cell` at `revision`. Returns `{cell, revision, edit}`. |
 | 5 | `run_cell` | `notebook`, `cell`, `revision`, `request_id` | Queue `cell` at `revision` asynchronously. Returns `{run, cell, revision, outcome, pause}`. Poll with `get_run`. |
@@ -165,7 +165,17 @@ All tool input schemas enforce `"additionalProperties": false`. Arguments marked
 | 13 | `run_below` | `notebook`, `cell`, `request_id` | Queue `cell` (if code) and all code cells below it. Returns `{runs: [...]}`. |
 | 14 | `move_cell` | `notebook`, `cell`, `revision`, `direction?`, `index?` | Move `cell` at `revision` using **either** `direction` (`"up"` or `"down"`) **or** 0-based `index`. Returns `{ok: true}`. |
 | 15 | `duplicate_cell` | `notebook`, `cell`, `revision` | Duplicate `cell` at `revision` directly below it (copies `type` & `source`, fresh UUID, no outputs). Returns `{cell, revision, type}`. |
-| 16 | `set_cell_type` | `notebook`, `cell`, `revision`, `type` | Switch `cell` at `revision` to `"code"` or `"markdown"`. Converting to Markdown clears outputs. Returns `{cell, revision, type}`. |
+| 16 | `set_cell_type` | `notebook`, `cell`, `revision`, `type` | Switch `cell` at `revision` to `"code"`, `"markdown"`, or `"sql"`. Converting to Markdown clears outputs. Returns `{cell, revision, type}`. |
+| 17 | `split_cell` | `notebook`, `cell`, `offset`, `revision?` | Split the source at a zero-based UTF-8 byte offset. Insert the second part below the original cell. |
+| 18 | `merge_cells` | `notebook`, `cell`, `revision?` | Join the source of this cell and the next cell with a newline. |
+| 19 | `set_cell_collapsed` | `notebook`, `cell`, `collapsed?`, `output_collapsed?` | Set the source or output collapse state. Returns cell metadata. |
+| 20 | `set_sql_meta` | `notebook`, `cell`, `connection?`, `into?` | Set the SQL connection name and the Python variable that receives the results. Returns cell metadata. |
+| 21 | `undo_structure` | `notebook` | Undo the last structural edit. |
+| 22 | `redo_structure` | `notebook` | Repeat the last undone structural edit. |
+| 23 | `restart_and_run_all` | `notebook` | Restart the kernel, then queue executable cells in notebook order. Returns `{runs}`. |
+| 24 | `variables` | `notebook` | List live user variables. Returns `{variables}`. |
+| 25 | `connections` | `notebook` | List redacted SQL connection metadata. Returns `{connections}`. |
+| 26 | `schema` | `notebook`, `connection`, `refresh?` | List tables and columns for the selected SQL connection. Set `refresh` to query the live database. Returns `{connection, updated_at, tables}`. |
 
 **Inline scope authorization:** When the scope file pins `cell` + `revision`, only `read_notebook`, `get_run`, `get_edit`, `edit_cell` (on that cell at `revision`), `run_cell` (on that cell at `revision` or the replacement accepted from the same actor), and `clear_outputs` (on that cell) are permitted.
 

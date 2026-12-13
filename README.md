@@ -1,152 +1,80 @@
-# turbobook
+# Turbobook
 
-**Local Python notebooks for your terminal, your Mac, and your coding agents — backed by one shared live Python session.**
+**One live Python kernel for your notebook, terminal, and coding agent.**
 
-[![CI](https://github.com/fntune/turbobook/actions/workflows/ci.yml/badge.svg)](https://github.com/fntune/turbobook/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+Open a Jupyter notebook, run the expensive cells once, and ask your agent a follow-up question. It can use the variables already in memory and add the answer as a cell you can read, edit, and run again.
 
-`turbobook` is a native Rust CLI and inline terminal notebook (inspired by [fx](https://github.com/vercel-labs/fx)), paired with a native macOS GPUI app and a local session daemon. Completed cells stream directly into your terminal scrollback while the active prompt grows inline with syntax highlighting, Vim motions, Markdown & SQL cells, `Ctrl+G` Overview mode, and a `/` slash command palette. Open the same `.tb` or `.ipynb` file in the terminal, Mac app, CLI, MCP client, VS Code, or Zed and share one live Python kernel.
+[Try the example](#try-it-with-a-coding-agent) · [Mac app](#mac-app) · [Agent guide](docs/llms.txt) · [Keyboard shortcuts](docs/keys.md) · [Releases](https://github.com/fntune/turbobook/releases)
 
-![turbobook inline terminal notebook with a rendered Markdown cell, executed Python cells with timing badges, and a syntax-highlighted inline prompt](./docs/hero.svg)
+![A latency report in Turbobook with Python code, Markdown, results, and execution times in the terminal](docs/hero.svg)
 
-*Live capture of the Rust inline terminal: rendered Markdown (`Md [1]`), syntax-highlighted Python cells (`In [2]:`, `In [3]:`) with stdout, `Out [3]:`, and execution timings in scrollback, and an active `┃ ` prompt below.*
+## Try it with a coding agent
 
----
+**What fraction of requests took more than twice the median time?** You can answer this with the three cells in the sample notebook and one new cell from your agent.
 
-## Install
+### 1. Install the terminal app
 
-Requires **Python 3.12+** (active virtual environment, notebook-local `.venv`, or `PATH`) on **macOS or Linux**. The Python worker is embedded directly inside the single `turbobook` binary.
-
-### Quick install (macOS & Linux)
+Use Python 3.12 or later on an Apple Silicon Mac or on Linux (x86-64 or ARM64). You can use your existing virtual environment. The installer downloads the [v0.2.0 binary](https://github.com/fntune/turbobook/releases/tag/v0.2.0).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/fntune/turbobook/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/fntune/turbobook/v0.2.0/scripts/install.sh |
+  sh -s -- --version v0.2.0
+export PATH="$HOME/.local/bin:$PATH"
+turbobook --version
 ```
 
-### Build from source (Cargo)
+### 2. Open the sample
 
-Requires Rust (`rust-toolchain.toml` pins Rust `1.99.0`).
+The installer installs the terminal app. Download the [sample notebook](examples/demo.tb) into a new directory.
 
 ```sh
-git clone https://github.com/fntune/turbobook
+mkdir turbobook-demo && cd turbobook-demo &&
+  curl -fsSLo demo.tb https://raw.githubusercontent.com/fntune/turbobook/v0.2.0/examples/demo.tb &&
+  turbobook demo.tb
+```
+
+Type `/all` and press Enter. The median is **13 ms**. Two requests took more than 26 ms, one at **42 ms** and one at **90 ms**. Leave the notebook open.
+
+### 3. Add one cell from a second terminal
+
+Open a second terminal in `turbobook-demo`. Give a trusted coding agent the [agent guide](docs/llms.txt) and this instruction.
+
+> Use the open demo.tb session. Add and run one Python cell that calculates the percentage of slow requests. Use the existing slow and latencies_ms variables. Do not rerun the other cells.
+
+You can try the same workflow without an agent account. Run this command instead of sending the prompt.
+
+```sh
+printf '%s\n' 'round(100 * len(slow) / len(latencies_ms), 1)' |
+  "$HOME/.local/bin/turbobook" --notebook demo.tb --actor agent cell add \
+    --stdin --run --request-id percentage-1
+```
+
+The fourth cell returns **20.0**. Both terminals used the same Python process. Press Esc in the notebook, type `:w`, and press Enter to save the calculation with the result.
+
+## Work in your editor
+
+| Task | How to do it |
+| --- | --- |
+| Open a Jupyter notebook | Run `turbobook report.ipynb`. You can also open a native [`.tb` notebook](docs/format.md). |
+| Stay in the terminal | Press Ctrl+J to run a cell. Use Esc for Vim motions and Ctrl+G for the notebook overview. Completed cells remain in terminal scrollback. |
+| Inspect a running session | Run `turbobook --notebook demo.tb vars` from the sample directory. |
+| Use an MCP client | [Connect an agent](docs/llms.txt) with a scope file. The Model Context Protocol server exposes 26 tools for notebook cells, execution, variables, and SQL. |
+| Run cells from your editor | See the [VS Code](integrations/vscode/README.md) and [Zed](integrations/zed/README.md) instructions. |
+| Share a report | Run `turbobook export demo.tb --format html -o report.html` after saving. |
+
+Only connect agents you trust. In v0.2.0, agents can execute Python in your live session. Even scratch code can change variables or files. Check the [privacy guide](docs/privacy.md) before sharing notebook content.
+
+## Mac app
+
+The [native Mac app](docs/native-notebook.md) lets you inspect variables, view plots and tables, and open the same notebook alongside the terminal. The v0.2.0 Mac download has an ad hoc signature. Gatekeeper can block it. To build locally on Apple Silicon, install Rust and Xcode and run these commands.
+
+```sh
+git clone https://github.com/fntune/turbobook.git
 cd turbobook
-cargo build --release --locked
-# binary at ./target/release/turbobook
-```
-
-### Native Mac app (GPUI)
-
-Download the prebuilt Apple Silicon `Turbobook-*.app.zip` from [GitHub Releases](https://github.com/fntune/turbobook/releases/latest), or build from source (requires Apple Silicon macOS with Xcode):
-
-```sh
 ./scripts/bundle-mac.sh
 open desktop/target/bundle/Turbobook.app
 ```
 
----
+To build only the terminal app from the repository, run `cargo build --release --locked`. The executable is `target/release/turbobook`.
 
-## Quick start
-
-```sh
-turbobook                          # start a new scratch notebook in your terminal
-turbobook examples/demo.tb         # open an existing .tb notebook
-turbobook analysis.tb              # open or create analysis.tb
-```
-
-Inside the inline terminal:
-
-- **Write & run:** Type Python in the growing `┃ ` prompt and press `Ctrl+Enter` (or `Ctrl+J`) to run. Completed cells and outputs stay in normal terminal scrollback.
-- **Slash commands & Overview:** Type `/` on an empty prompt (or press `Ctrl+P` anywhere) for `/run`, `/all`, `/above`, `/below`, `/restart`, `/clear`, `/md`, `/code`, `/sql`, `/dup`, `/move`, `/delete`, `/save`, `/save-clean`, `/export`, and more. Press `Ctrl+G` to toggle between inline REPL and Full-Overview TUI mode.
-- **Vim & cell navigation:** Press `Esc` for Vim Normal mode, then `Ctrl+D` to navigate cells (`j`/`k` select, `Enter` edit, `a`/`b` insert below/above, `J`/`K` move, `c` duplicate, `m`/`y`/`s` Markdown/code/SQL, `x` clear output, `dd` delete).
-- **Save, Save Clean & SQL:** `:w [path]` (or `:w!` to overwrite), `:w-clean` (strip outputs on disk while keeping live outputs), `:connect <name>`, `:connections`, `:schema [table]`, `:wq`, `:q`, `:q!`.
-- **Direct `.ipynb` & multi-format export:** Open `.ipynb` notebooks directly (`turbobook report.ipynb`), or convert/export to `.py`, `.md`, standalone `.html`, or `.ipynb`:
-
-```sh
-turbobook import report.ipynb                             # writes report.tb
-turbobook export report.tb --format html -o report.html   # exports py, md, html, or ipynb
-```
-
-- **Open the same live session in the Mac app:** Open `analysis.tb` in `Turbobook.app` (or via Finder / **File → Open Notebook…**). Both surfaces attach to the same running Python interpreter and variables in real time.
-
-See [docs/keys.md](docs/keys.md) for the complete terminal and Mac shortcut reference.
-
----
-
-## For coding agents
-
-Point your agent at **[`docs/llms.txt`](docs/llms.txt)** (or fetch `https://raw.githubusercontent.com/fntune/turbobook/main/docs/llms.txt`) for the complete, self-contained CLI, MCP, revision, and queue specification.
-
-### Drive a live notebook from the CLI
-
-Every `turbobook` subcommand prints newline-delimited JSON envelopes (`{"version":1,"type":"...","data":...}`) by default — no `--json` flag needed. Pass `--notebook PATH` or `--session ID` to target a session and `--actor NAME` to tag run history.
-
-```sh
-# 1. Start a headless shared session (or attach to one already open in Terminal / Mac app)
-turbobook session start analysis.tb
-
-# 2. Add and run a code cell, or run scratch code without modifying cells
-printf 'import math\nx = math.sqrt(1764)\nx\n' \
-  | turbobook --notebook analysis.tb --actor agent cell add --stdin --run --request-id setup-1
-printf 'x == 42\n' \
-  | turbobook --notebook analysis.tb --actor agent eval --stdin --request-id check-1
-
-# 3. Inspect cells, stream live events, check runs, and save
-turbobook --notebook analysis.tb cell list
-turbobook --notebook analysis.tb session status --metadata --previews
-turbobook --notebook analysis.tb watch --after 0
-turbobook --notebook analysis.tb save --revision <N>
-```
-
-### Connect via MCP (`turbobook mcp`)
-
-`turbobook mcp` exposes **26 live notebook tools** (`read_notebook`, `add_cell`, `edit_cell`, `delete_cell`, `run_cell`, `run_scratch`, `get_run`, `get_edit`, `restart_kernel`, `restart_and_run_all`, `clear_outputs`, `run_all`, `run_above`, `run_below`, `move_cell`, `duplicate_cell`, `set_cell_type`, `split_cell`, `merge_cells`, `set_cell_collapsed`, `set_sql_meta`, `undo_structure`, `redo_structure`, `variables`, `connections`, `schema`) over stdio JSON-RPC.
-
-Create an owner-only scope file (`chmod 600`) identifying the agent actor, start or open your notebook session, and register the server in Claude Code, Codex, or any MCP client:
-
-```sh
-mkdir -p ~/.turbobook/scopes
-printf '{"actor":"coding-agent"}\n' > ~/.turbobook/scopes/agent.json
-chmod 600 ~/.turbobook/scopes/agent.json
-turbobook session start /abs/path/to/project/analysis.tb
-```
-
-```json
-{
-  "mcpServers": {
-    "turbobook": {
-      "command": "turbobook",
-      "args": [
-        "mcp",
-        "--project", "/abs/path/to/project",
-        "--scope-file", "/Users/you/.turbobook/scopes/agent.json"
-      ]
-    }
-  }
-}
-```
-
-The Mac app also runs local ACP coding agents directly inside notebooks (**Settings → Local Agent**, `⌘K` inline or **Threads** in the right panel) and manages scoped turn leases automatically.
-
----
-
-## Surfaces & architecture
-
-All surfaces talk over a local Unix socket to one session daemon per notebook, with an embedded Python 3.12+ worker and atomic `.tb` JSON persistence.
-
-| Surface | What it does | Entry point |
-| --- | --- | --- |
-| **Inline Terminal** | Scrollback-native Rust TUI with Python/SQL highlighting, Markdown cells, `Ctrl+G` Overview toggle, Vim editing, and `/` slash palette | `turbobook [file.tb\|file.ipynb]` |
-| **Agent CLI** | Structured JSON commands for cells, scratch eval, `vars`, `complete`, `connections`, `schema`, push `watch`, multi-format `export`, and `verify` | `turbobook <subcommand>` |
-| **MCP Server** | 26 scoped JSON-RPC stdio tools over live project notebooks | `turbobook mcp --project DIR --scope-file FILE` |
-| **Mac App (GPUI)** | Native macOS notebook with multi-tab projects, Variable Explorer, Data/Schema explorer, hybrid runtime+LSP autocomplete, SQL cells, rich DataFrame/Plot/SVG/JSON/LaTeX outputs, `_tb` widgets, and ACP agent threads | `./scripts/bundle-mac.sh` |
-| **VS Code & Zed** | Run existing cells in a live Turbobook session from your editor | [VS Code](integrations/vscode/README.md) · [Zed](integrations/zed/README.md) |
-
----
-
-## Documentation
-
-- [docs/llms.txt](docs/llms.txt) — Complete agent reference (CLI, 16 MCP tools, revisions, queue pauses, recipes)
-- [docs/keys.md](docs/keys.md) — Terminal and Mac app keyboard shortcuts, `/` slash commands, and `:` commands
-- [docs/format.md](docs/format.md) — `.tb` v1 JSON format (`code` and `markdown` cells, metadata, `.ipynb` import/export)
-- [docs/native-notebook.md](docs/native-notebook.md) — Native Mac app UX, shared session model, rich outputs, and crash recovery
-- [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [LICENSE](LICENSE)
+[Get help](docs/support.md) · [Report a security issue](SECURITY.md) · [Contribute](CONTRIBUTING.md) · [MIT license](LICENSE)
