@@ -23,6 +23,26 @@ const runs = z.object({
   })),
 });
 
+const savedNotebook = z.object({
+  cells: z.array(z.object({
+    id: z.string(),
+    source: z.string(),
+    meta: z.object({ turbobook_source_revision: z.number().int().positive().optional() }),
+  })),
+});
+
+async function verifySavedCell(path: string, cell: vscode.NotebookCell): Promise<Buffer> {
+  const bytes = await readFile(path);
+  const identity = cellIdentity.parse(cell.metadata);
+  const saved = savedNotebook.parse(JSON.parse(bytes.toString("utf8")));
+  const stored = saved.cells.find(({ id }) => id === identity.id);
+  assert.ok(stored);
+  assert.equal(stored.source, cell.document.getText());
+  // A cell without a recorded edit is at its initial revision.
+  assert.equal(stored.meta.turbobook_source_revision ?? 1, identity.revision);
+  return bytes;
+}
+
 function required(name: string): string {
   const value = process.env[name];
   assert.ok(value, `Set ${name} for the extension host smoke test.`);
@@ -155,7 +175,6 @@ export async function run(): Promise<void> {
   const proof = required("TURBOBOOK_TEST_PROOF");
   const python = process.env.TURBOBOOK_TEST_PYTHON;
   const savedCellId = process.env.TURBOBOOK_TEST_SAVED_CELL_ID;
-  const original = await readFile(notebook);
   const session = await new Cli(executable).status({ notebook });
   const before = await readRuns(executable, session.id);
 
@@ -202,17 +221,17 @@ export async function run(): Promise<void> {
   assert.equal(record.source, cell.document.getText());
   assert.equal(record.actor, "vscode");
   assert.equal(record.outcome, "succeeded");
-  assert.deepEqual(await readFile(notebook), original);
+  const firstSave = await verifySavedCell(notebook, cell);
   if (python) {
     const command = (args: string[], input?: string) => execFileSync(executable, args, { input });
     const updated = "x + 20";
-    const edit = (id: string) => command([
-      "--session", id, "cell", "edit", cellId, "--revision", "1", "--stdin",
+    command([
+      "--session", session.id, "cell", "edit", cellId, "--revision", String(identity.revision), "--stdin",
     ], updated);
-    edit(session.id);
     await runCell(cell);
     assert.deepEqual(await readRuns(executable, session.id), after);
     assert.deepEqual(cellOutput(cell), ["42"]);
+    assert.deepEqual(await readFile(notebook), firstSave);
     await waitForSource(editor.notebook, cellId, updated, async () => {
       if (process.env.TURBOBOOK_TEST_INTERACTIVE_REFRESH === "1") {
         const other = join(dirname(notebook), "other.tb");
@@ -231,24 +250,28 @@ export async function run(): Promise<void> {
     await vscode.window.showNotebookDocument(editor.notebook);
     await runCell(fresh);
     assert.deepEqual(cellOutput(fresh), ["62"]);
+    const secondSave = await verifySavedCell(notebook, fresh);
 
     command(["--session", session.id, "session", "stop", "--force"]);
     command(["session", "start", notebook, "--python", python, "--metadata"]);
     const replacement = await new Cli(executable).status({ notebook });
     assert.notEqual(replacement.id, session.id);
-    edit(replacement.id);
+    const reloaded = replacement.cells.find(({ id }) => id === cellId);
+    assert.ok(reloaded);
+    assert.equal(reloaded.source, updated);
+    assert.equal(reloaded.revision, cellIdentity.parse(fresh.metadata).revision);
     await runCell(fresh);
     assert.deepEqual(await readRuns(executable, replacement.id), []);
     await vscode.commands.executeCommand("turbobook.openSession", notebook);
     assert.notEqual(vscode.window.activeNotebookEditor?.notebook.uri.toString(), editor.notebook.uri.toString());
-    assert.deepEqual(await readFile(notebook), original);
+    assert.deepEqual(await readFile(notebook), secondSave);
   }
   await writeFile(proof, JSON.stringify({
     vscodeVersion: vscode.version,
     notebook: editor.notebook.uri.toString(),
     session: session.id,
     readOnly: true,
-    diskUnchanged: true,
+    savedRevisionVerified: true,
     outputs,
     run: record,
     refreshOrdering: true,

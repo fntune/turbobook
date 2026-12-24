@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     agent_runtime::{Attachment, NotebookLink, ThreadStore, TurnContext, TurnStatus},
     agent_ui::{Project, ProjectEvent, ThreadId},
-    appearance::{Colors, PaneTab},
+    appearance::{Colors, PaneTab, agent_text_size},
     preferences::{Preferences, project_for_notebook},
 };
 use gpui_kit::{
@@ -17,19 +17,23 @@ use gpui_kit::{
     },
     div,
 };
-use turbobook::protocol::{EditKind, EditRef, VarInfo};
+use turbobook::protocol::{EditKind, EditRef, ExperimentRef, VarInfo};
 
+mod composer;
+mod controls;
 mod conversation;
 mod edits;
+mod experiments;
 mod navigator;
 mod threads;
+
+use composer::Composer;
 
 const REPLY_RUNNING: &str = "Wait for the agent reply to finish, then try again.";
 const RUNTIME_SCHEMA_CONTEXT_URI: &str = "turbobook://context/runtime-schema";
 const SCHEMA_CONTEXT_MAX_CHARS: usize = 2000;
 const RUNTIME_VARS_MAX_ITEMS: usize = 40;
 const RUNTIME_VARS_MAX_CHARS: usize = 2000;
-const RUNTIME_VAR_PREVIEW_MAX_CHARS: usize = 80;
 const RUNTIME_VAR_MAX_COLUMNS: usize = 12;
 const FIX_TRACEBACK_MAX_LINES: usize = 12;
 const FIX_TRACEBACK_MAX_CHARS: usize = 1000;
@@ -40,6 +44,7 @@ struct RuntimeVarsCache {
     vars: Vec<VarInfo>,
 }
 
+#[derive(Default)]
 struct RuntimeContextState {
     enabled: bool,
     vars: Option<RuntimeVarsCache>,
@@ -47,19 +52,6 @@ struct RuntimeContextState {
     loading: Option<(String, u64)>,
     schema_connections: usize,
     pending_thread_send: Option<u64>,
-}
-
-impl Default for RuntimeContextState {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            vars: None,
-            fetched: None,
-            loading: None,
-            schema_connections: 0,
-            pending_thread_send: None,
-        }
-    }
 }
 
 struct Inline {
@@ -74,6 +66,7 @@ struct Inline {
 
 #[derive(Default)]
 pub(super) struct AgentPanel {
+    branch_policy: Option<turbobook::guided::Policy>,
     project: Option<Entity<Project>>,
     observer: Option<Subscription>,
     explicit_root: Option<PathBuf>,
@@ -88,18 +81,21 @@ pub(super) struct AgentPanel {
     composers: HashMap<String, Entity<TextareaState>>,
     rename_thread: Option<(ThreadId, Entity<InputState>)>,
     conversations: HashMap<ThreadId, conversation::Conversation>,
+    experiments: experiments::Cache,
     navigation: Option<(NotebookLink, Option<ReviewReturn>)>,
     edits: edits::Edits,
     review: Option<Review>,
     receipt_focus: Option<ReceiptFocus>,
     runtime_context: RuntimeContextState,
+    pending_reviews: Vec<turbobook::guided::Review>,
+    review_preview: Option<controls::ReviewPreview>,
+    review_generation: u64,
+    pending_draft: Option<String>,
+    choice: Option<crate::preferences::AdapterConfig>,
+    draft: Option<Entity<TextareaState>>,
 }
 
 impl AgentPanel {
-    pub(super) fn inline_cell(&self) -> Option<&str> {
-        self.inline.as_ref().map(|form| form.cell.as_str())
-    }
-
     pub(super) fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.inline
             .as_ref()
@@ -114,6 +110,7 @@ struct ReviewReturn {
     target: ThreadId,
     receipt: Option<ReceiptFocus>,
     position: Option<conversation::ReadingPosition>,
+    experiment: Option<ExperimentRef>,
 }
 
 #[derive(Clone)]
@@ -132,13 +129,18 @@ struct Review {
     shown: usize,
 }
 
-struct AgentDetail(WeakEntity<Notebook>);
+struct AgentDetail {
+    notebook: WeakEntity<Notebook>,
+    _subscription: Subscription,
+}
 
 impl Render for AgentDetail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.0
+        let content = self
+            .notebook
             .update(cx, |notebook, cx| notebook.render_threads(window, cx))
-            .unwrap_or_else(|_| div().into_any_element())
+            .unwrap_or_else(|_| div().into_any_element());
+        div().flex().flex_col().size_full().child(content)
     }
 }
 
@@ -147,6 +149,9 @@ fn stack() -> Div {
 }
 fn row() -> Div {
     div().flex().items_center().flex_wrap().gap(px(5.))
+}
+fn short_agent_pane(window: &Window) -> bool {
+    window.viewport_size().height <= px(460.)
 }
 fn action(
     id: impl Into<ElementId>,
@@ -161,12 +166,68 @@ fn action(
         .on_click(cx.listener(move |n, _, w, cx| f(n, w, cx)))
 }
 
+fn decision_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    f: impl Fn(&mut Notebook, &mut Window, &mut Context<Notebook>) + 'static,
+    cx: &Context<Notebook>,
+) -> Button {
+    let label = label.into();
+    let text_size = agent_text_size(12., cx);
+    Button::new(id)
+        .small()
+        .h(text_size + px(12.))
+        .px(px(8.))
+        .accessibility_label(label.clone())
+        .child(div().text_size(text_size).child(label))
+        .on_click(cx.listener(move |n, _, w, cx| f(n, w, cx)))
+}
+
+fn link_name(link: &NotebookLink) -> std::borrow::Cow<'_, str> {
+    link.notebook
+        .as_deref()
+        .and_then(Path::file_name)
+        .map_or_else(|| "Untitled".into(), |name| name.to_string_lossy())
+}
+
 fn prompt(
     placeholder: &'static str,
     window: &mut Window,
     cx: &mut Context<Notebook>,
 ) -> Entity<TextareaState> {
-    cx.new(|cx| TextareaState::new(window, cx).placeholder(placeholder))
+    let input = cx.new(|cx| {
+        TextareaState::new(window, cx)
+            .auto_grow(1, 6)
+            .placeholder(placeholder)
+    });
+    // Textarea handles typing and wrapping. Only refresh the surrounding
+    // controls when focus or the availability of Send changes.
+    let mut ready = false;
+    cx.subscribe(&input, move |book, field, event: &InputEvent, cx| {
+        match event {
+            InputEvent::Change => {
+                let next = composer::has_message(field.read(cx));
+                if next == ready {
+                    return;
+                }
+                ready = next;
+            }
+            InputEvent::Focus | InputEvent::Blur => {}
+            _ => return,
+        }
+        if book
+            .agents
+            .inline
+            .as_ref()
+            .is_some_and(|i| i.prompt == field)
+        {
+            cx.notify();
+        } else if let Some(detail) = &book.agents.detail {
+            detail.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+    input
 }
 
 fn status_text(status: &TurnStatus) -> String {
@@ -190,17 +251,6 @@ fn status_text(status: &TurnStatus) -> String {
             }
         }
     }
-}
-
-fn compact_single_line(text: &str, max_chars: usize) -> String {
-    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single.chars().count() <= max_chars {
-        return single;
-    }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = single.chars().take(keep).collect();
-    out.push('…');
-    out
 }
 
 fn trim_traceback_tail(traceback: &str) -> String {
@@ -277,12 +327,6 @@ fn format_runtime_var_line(var: &VarInfo) -> String {
             line.push_str(", ...");
         }
         line.push(']');
-    } else {
-        let preview = compact_single_line(&var.preview, RUNTIME_VAR_PREVIEW_MAX_CHARS);
-        if !preview.is_empty() {
-            line.push_str(" = ");
-            line.push_str(&preview);
-        }
     }
     line
 }
@@ -354,10 +398,14 @@ impl Notebook {
         self.agents
             .detail
             .get_or_insert_with(|| {
-                let notebook = cx.weak_entity();
-                cx.new(|_| AgentDetail(notebook))
+                let notebook = cx.entity();
+                cx.new(|cx| AgentDetail {
+                    notebook: notebook.downgrade(),
+                    _subscription: cx.observe(&notebook, |_, _, cx| cx.notify()),
+                })
             })
             .clone()
+            .cached(div().flex_1().min_h_0().w_full().style().clone())
             .into_any_element()
     }
 
@@ -378,6 +426,14 @@ impl Notebook {
             .or_else(|| self.agents.explicit_root.clone())
     }
 
+    pub(super) fn agent_ssh_reconnected(&self, cx: &mut Context<Self>) {
+        if self.remote_connection().is_some()
+            && let Some(project) = &self.agents.project
+        {
+            project.update(cx, |project, cx| project.refresh_remote(cx));
+        }
+    }
+
     pub(super) fn agent_sources_changed(&mut self, cx: &mut Context<Self>) {
         if let Some(project) = &self.agents.project {
             project.update(cx, |_, cx| cx.emit(ProjectEvent::SourceChanged));
@@ -390,6 +446,34 @@ impl Notebook {
         }
         self.agents.binding_attempted = true;
         self.agents.bound_path = self.path.clone();
+        if self.branch_id().is_some()
+            && let Some(root) = self.agents.explicit_root.clone()
+        {
+            let project = match self.remote_connection().cloned() {
+                Some(remote) => Project::open_remote(root, remote, cx),
+                None => Project::open(root, cx),
+            };
+            self.set_agent_project(Some(project), window, cx);
+            return;
+        }
+        if let Some(remote) = self.remote_connection().cloned() {
+            let Some(client) = self.connection_client() else {
+                self.agents.binding_attempted = false;
+                return;
+            };
+            let root = self
+                .path
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_owned))
+                .or_else(|| client.directory().ok());
+            if let Some(root) = root {
+                let project = Project::open_remote(root, remote, cx);
+                self.set_agent_project(Some(project), window, cx);
+            } else {
+                self.agents.binding_attempted = false;
+            }
+            return;
+        }
         let root = match &self.path {
             Some(path) => Preferences::current(cx).project_root(
                 path,
@@ -400,10 +484,13 @@ impl Notebook {
             ),
             None => match self.agents.explicit_root.clone() {
                 Some(p) => Ok(p),
-                None => {
-                    self.set_agent_project(None, window, cx);
-                    return;
-                }
+                None => match self.connection_client() {
+                    Some(client) => client.directory(),
+                    None => {
+                        self.agents.binding_attempted = false;
+                        return;
+                    }
+                },
             },
         };
         match root {
@@ -457,10 +544,14 @@ impl Notebook {
             .as_ref()
             .map(|project| cx.subscribe_in(project, window, Self::on_project_event));
         self.agents.project = project;
+        self.agents.choice = None;
         self.agents.selected = None;
         self.agents.navigator.reset();
         self.agents.composers.clear();
+        self.agents.draft = None;
+        self.agents.pending_draft = None;
         self.agents.conversations.clear();
+        self.reset_experiment_history();
         self.agents.composer_thread = None;
         self.agents.thread_prompt = None;
         self.agents.rename_thread = None;
@@ -484,6 +575,10 @@ impl Notebook {
             leave(self, window, cx);
             return;
         };
+        if project.is_hosted() {
+            leave(self, window, cx);
+            return;
+        }
         if project.has_running_turn() {
             self.message = Some(REPLY_RUNNING.into());
             cx.notify();
@@ -579,6 +674,7 @@ impl Notebook {
         let summary_changed = !matches!(
             event,
             ProjectEvent::SourceChanged
+                | ProjectEvent::ReplyAppended(_)
                 | ProjectEvent::Turn {
                     summary_changed: false,
                     ..
@@ -611,6 +707,30 @@ impl Notebook {
                 self.select_agent(ThreadId(id.clone()), window, cx);
                 self.focus_thread_composer(id, window, cx);
             }
+            ProjectEvent::InlineSubmitted { id, error }
+                if self.agents.pending_draft.as_ref() == Some(id) =>
+            {
+                self.agents.pending_draft = None;
+                if let Some(error) = error {
+                    self.message = Some(error.clone());
+                } else if let Some(input) = &self.agents.draft
+                    && project
+                        .read(cx)
+                        .thread(id)
+                        .and_then(|t| t.turns.first())
+                        .is_some_and(|turn| turn.prompt.as_str() == input.read(cx).value().as_ref())
+                {
+                    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                    self.agents.draft = None;
+                    if self.agents.selected.is_none() && pane_open {
+                        self.select_agent(ThreadId(id.clone()), window, cx);
+                        if focused {
+                            self.focus_thread_composer(id, window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            }
             ProjectEvent::InlineSubmitted { id, error } => {
                 if let Some(inline) = self
                     .agents
@@ -631,9 +751,10 @@ impl Notebook {
                     {
                         if self.active == inline.cell && inline.focus.contains_focused(window, cx) {
                             self.close_inline(window, cx);
-                        } else if let Some(inline) = self.agents.inline.take() {
-                            self.remeasure(&inline.cell);
+                        } else {
+                            self.agents.inline = None;
                         }
+                        self.select_agent(ThreadId(id.clone()), window, cx);
                     } else {
                         inline.pending = None;
                     }
@@ -645,6 +766,7 @@ impl Notebook {
                 if self.agents.selected.as_ref() == Some(target) {
                     self.agents.selected = None;
                     self.agents.receipt_focus = None;
+                    self.reset_experiment_history();
                 }
                 if self.agents.composer_thread.as_deref() == Some(&target.0) {
                     self.agents.composer_thread = None;
@@ -680,6 +802,7 @@ impl Notebook {
                 cx.notify();
             }
             ProjectEvent::Ready | ProjectEvent::Catalog | ProjectEvent::Created { .. } => {
+                self.refresh_experiment_history(window, cx);
                 if pane_open && let Some(detail) = &self.agents.detail {
                     detail.update(cx, |_, cx| cx.notify());
                 }
@@ -688,6 +811,32 @@ impl Notebook {
                     cx.notify();
                 } else if pane_open || navigator_open {
                     cx.notify();
+                }
+            }
+            ProjectEvent::ReplyAppended(target) => {
+                if !pane_open
+                    || self.agents.selected.as_ref() != Some(target)
+                    || self.agents.review.is_some()
+                    || self
+                        .workspace
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                        .is_some_and(|workspace| {
+                            workspace.read(cx).active_notebook() != cx.entity()
+                        })
+                {
+                    return;
+                }
+                // The first batch needs a row. Later batches only need the text view.
+                let updated =
+                    self.agents
+                        .conversations
+                        .get_mut(target)
+                        .is_some_and(|conversation| {
+                            conversation.update_stream_text(project, target, window, cx)
+                        });
+                if !updated && let Some(detail) = &self.agents.detail {
+                    detail.update(cx, |_, cx| cx.notify());
                 }
             }
             ProjectEvent::Turn {
@@ -701,6 +850,9 @@ impl Notebook {
                     cx.notify();
                 }
                 if *summary_changed {
+                    if self.agents.selected.as_ref() == Some(target) {
+                        self.refresh_experiment_history(window, cx);
+                    }
                     if let Some(origin) =
                         project.read(cx).thread(&target.0).and_then(|t| t.origin())
                         && origin.notebook == self.path
@@ -757,7 +909,11 @@ impl Notebook {
     }
 
     pub(crate) fn ask_active_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_inline(&self.active.clone(), window, cx);
+        if self.agents.inline.is_some() {
+            self.close_inline(window, cx);
+        } else {
+            self.open_inline(&self.active.clone(), window, cx);
+        }
     }
 
     pub(crate) fn fix_cell_error(
@@ -768,7 +924,6 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.agents.runtime_context.enabled = true;
         self.open_inline(id, window, cx);
         let fix_prompt = build_fix_error_prompt(summary, traceback);
         if let Some(inline) = self.agents.inline.as_ref().filter(|i| i.cell == id) {
@@ -776,7 +931,6 @@ impl Notebook {
                 input.set_value(fix_prompt, window, cx);
             });
             inline.prompt.read(cx).focus_handle(cx).focus(window, cx);
-            self.remeasure(id);
             cx.notify();
         }
     }
@@ -954,68 +1108,6 @@ impl Notebook {
         (var_count, self.agents.runtime_context.schema_connections)
     }
 
-    pub(super) fn render_runtime_context_chip(
-        &self,
-        id: &'static str,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        use gpui_kit::TestSupportExt as _;
-        let colors = Colors::from(cx);
-        let enabled = self.agents.runtime_context.enabled;
-        let (var_count, schema_count) = self.runtime_context_counts();
-        let has_data = var_count > 0 || schema_count > 0;
-        let label = match (var_count > 0, schema_count > 0) {
-            (true, true) => "Runtime + Schema".to_owned(),
-            (true, false) => format!("Runtime ({var_count})"),
-            (false, true) => "Schema".to_owned(),
-            (false, false) => "Context".to_owned(),
-        };
-        let aria = if enabled {
-            format!("{label} attached (click to exclude)")
-        } else {
-            format!("{label} excluded (click to attach)")
-        };
-        let dot_color = if enabled && has_data {
-            colors.accent
-        } else if enabled {
-            colors.muted
-        } else {
-            colors.muted.opacity(0.35)
-        };
-        let (bg, border, text_color) = if enabled && has_data {
-            (
-                colors.accent.opacity(0.10),
-                colors.accent.opacity(0.42),
-                colors.accent,
-            )
-        } else if enabled {
-            (colors.ink(0.04), colors.stroke(), colors.foreground)
-        } else {
-            (gpui_kit::transparent_black(), colors.stroke(), colors.muted)
-        };
-        div()
-            .id(id)
-            .role(gpui_kit::Role::Button)
-            .aria_label(aria)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .px(px(6.))
-            .py(px(2.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .text_size(px(11.))
-            .text_color(text_color)
-            .hover(move |style| style.bg(colors.ink(0.08)))
-            .on_click(cx.listener(|n, _, w, cx| n.toggle_runtime_context(w, cx)))
-            .child(div().size(px(6.)).rounded_full().bg(dot_color))
-            .child(label)
-            .test_support()
-            .into_any_element()
-    }
-
     pub(crate) fn open_inline(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let id = id.to_owned();
         if self.active != id {
@@ -1033,8 +1125,8 @@ impl Notebook {
         }
         self.bind_project(window, cx);
         self.ensure_field(&id, window, cx);
-        if let Some(previous) = &self.agents.inline {
-            self.remeasure(&previous.cell);
+        if !crate::appearance::Shell::pane_pinned(window) && self.shell.pane_open {
+            self.close_pane(window, cx);
         }
         if !self.agents.inline.as_ref().is_some_and(|i| i.cell == id) {
             let Some(field) = self.fields.get(&id) else {
@@ -1061,47 +1153,13 @@ impl Notebook {
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
-        self.remeasure(&id);
         cx.notify();
     }
 
     fn close_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(i) = self.agents.inline.take() {
-            self.remeasure(&i.cell);
-        }
+        self.agents.inline = None;
         self.focus_active_cell(window, cx);
         cx.notify();
-    }
-
-    fn composer(&self, input: &Entity<TextareaState>, inline: bool, cx: &Context<Self>) -> Div {
-        let label = if inline {
-            "Cell agent prompt"
-        } else {
-            "Project thread message"
-        };
-        let mut field = div().capture_action(cx.listener(move |n, enter: &Enter, w, cx| {
-            if enter.secondary {
-                cx.stop_propagation();
-                if inline {
-                    n.send_inline(w, cx);
-                } else {
-                    n.send_thread(false, w, cx);
-                }
-            }
-        }));
-        if inline {
-            field = field.capture_action(cx.listener(|n, _: &Escape, w, cx| {
-                cx.stop_propagation();
-                n.close_inline(w, cx);
-            }));
-        }
-        field.child(
-            Textarea::new(input)
-                .bg(Colors::from(cx).panel)
-                .aria_label(label)
-                .h(px(if inline { 52. } else { 62. }))
-                .bordered(!inline),
-        )
     }
 
     fn inline_context(&self, id: &str, selection: Option<String>) -> Option<TurnContext> {
@@ -1133,6 +1191,7 @@ impl Notebook {
             });
         }
         Some(TurnContext {
+            policy: None,
             notebook: Some(path.clone()),
             cell: Some(id.into()),
             revision: Some(cell.revision),
@@ -1141,10 +1200,10 @@ impl Notebook {
         })
     }
 
-    fn send_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_inline(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = &self.agents.inline else { return };
         let text = i.prompt.read(cx).value().to_string();
-        if text.trim().is_empty() || self.publishing || i.pending.is_some() {
+        if self.publishing || i.pending.is_some() {
             return;
         }
         if !self.connected() {
@@ -1152,17 +1211,18 @@ impl Notebook {
             cx.notify();
             return;
         }
-        let save_first = self.path.is_none();
-        if !save_first && Preferences::current(cx).adapter.is_none() {
+        if self.agent_config(cx).is_none() {
             crate::appearance::open_agent_settings(cx);
             return;
         }
-        if !save_first
-            && !self
-                .agents
-                .project
-                .as_ref()
-                .is_some_and(|p| p.read(cx).ready())
+        if text.trim().is_empty() {
+            return;
+        }
+        if !self
+            .agents
+            .project
+            .as_ref()
+            .is_some_and(|p| p.read(cx).ready())
         {
             self.message = Some(
                 "The project agent is unavailable. Check the project folder and agent settings."
@@ -1186,52 +1246,7 @@ impl Notebook {
             return;
         }
         let input = i.prompt.clone();
-        if id.is_empty() {
-            let source = i.source.clone();
-            let insert = self.active_mode() == Mode::Insert;
-            if save_first && source.trim().is_empty() {
-                self.choose_save(true, false, window, cx);
-                return;
-            }
-            let submission = CellSubmission::Add {
-                kind: CellKind::Code,
-                source: source.clone(),
-                index: None,
-                run: None,
-            };
-            self.submit_cell(
-                submission,
-                Box::new(move |n, accepted, w, cx| {
-                    let stable = accepted.id.clone();
-                    let revision = accepted.revision;
-                    if n.reconcile_publish_reply("", source, accepted, w, cx)
-                        && let Some(inline) = n.agents.inline.as_mut().filter(|i| i.prompt == input)
-                    {
-                        inline.cell = stable.clone();
-                        inline.revision = Some(revision);
-                        n.enter_now(&stable, insert, true, w, cx);
-                        if save_first {
-                            n.choose_save(true, false, w, cx);
-                        } else {
-                            n.start_inline(&input, text, cx);
-                        }
-                    }
-                }),
-                window,
-                cx,
-            );
-        } else if save_first {
-            self.save(false, false, window, cx);
-        } else {
-            self.publish(
-                false,
-                Box::new(move |n, _, cx| {
-                    n.start_inline(&input, text, cx);
-                }),
-                window,
-                cx,
-            );
-        }
+        self.start_inline(&input, text, cx);
     }
 
     fn refresh_inline_context(&mut self, cx: &mut Context<Self>) {
@@ -1266,24 +1281,43 @@ impl Notebook {
         else {
             return;
         };
-        let Some(mut context) = self.inline_context(&i.cell, i.selection.clone()) else {
-            self.message = Some("Select an applied cell in a saved notebook.".into());
-            cx.notify();
+        let Some(session) = self.state.as_ref().map(|s| s.id.clone()) else {
             return;
         };
-        if context.attachments[0].text != i.source {
-            self.refresh_inline_context(cx);
-            return;
+        let mut context = self
+            .inline_context(&i.cell, None)
+            .unwrap_or_else(|| TurnContext {
+                session: Some(session.clone()),
+                notebook: self.path.clone(),
+                cell: i.revision.map(|_| i.cell.clone()),
+                revision: i.revision,
+                ..Default::default()
+            });
+        context.policy = Some(self.agent_policy(cx));
+        let text_to_share = i.selection.as_ref().unwrap_or(&i.source).clone();
+        let title = if i.selection.is_some() {
+            "Selection"
+        } else {
+            "Current cell"
+        };
+        if let Some(first) = context.attachments.first_mut() {
+            first.text = text_to_share;
+            first.title = title.into();
+        } else {
+            context.attachments.push(Attachment {
+                uri: "turbobook://context/current".into(),
+                title: title.into(),
+                text: text_to_share,
+                session: Some(session),
+            });
         }
         if self.agents.runtime_context.enabled
             && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
         {
             context.attachments.push(runtime_ctx);
         }
-        let (Some(config), Some(project)) = (
-            Preferences::current(cx).adapter,
-            self.agents.project.clone(),
-        ) else {
+        let (Some(config), Some(project)) = (self.agent_config(cx), self.agents.project.clone())
+        else {
             return;
         };
         match project.update(cx, |p, cx| p.start(None, config, text, context, false, cx)) {
@@ -1300,110 +1334,143 @@ impl Notebook {
         cx.notify();
     }
 
-    pub(crate) fn render_inline(
-        &mut self,
-        id: &str,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
+    pub(crate) fn render_agent_prompt(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let Some(inline) = self.agents.inline.as_ref().filter(|i| i.cell == id) else {
-            let project = self.agents.project.as_ref()?.read(cx);
-            let threads = project.cell_threads(self.path.as_ref()?, id);
-            let selected = threads
-                .iter()
-                .find(|id| {
-                    project
-                        .live
-                        .get(&ThreadId((*id).clone()))
-                        .is_some_and(|turn| !turn.permissions.is_empty())
-                })
-                .or_else(|| threads.first())?;
-            let target = ThreadId(selected.clone());
-            let label = match project.live.get(&target) {
-                Some(turn) if !turn.permissions.is_empty() => "Permission needed",
-                Some(turn) if turn.status == TurnStatus::Running => "View request",
-                _ => "View reply",
-            };
-            return Some(
-                row()
-                    .child(action(
-                        (
-                            ElementId::from("cell-agent-reply"),
-                            SharedString::from(id.to_owned()),
-                        ),
-                        label,
-                        move |n, w, cx| n.activate_agent(target.clone(), w, cx),
-                        cx,
-                    ))
-                    .into_any_element(),
-            );
+        use crate::appearance::Shell;
+        use gpui_kit::{MouseButton, TestSupportExt as _};
+        let inline = self.agents.inline.as_ref()?;
+        let navigator = if self.project_picker_open() && Shell::navigator_pinned(window) {
+            self.shell.effective_left_width()
+        } else {
+            px(0.)
         };
+        let agent = if self.shell.pane_open && Shell::pane_pinned(window) {
+            self.shell.effective_right_width(window)
+        } else {
+            px(0.)
+        };
+        // When the pinned sidebars leave too little room for all three modes,
+        // center the prompt across the workspace without resizing the notebook.
+        let (left, right) = if window.viewport_size().width - navigator - agent < px(394.) {
+            (px(0.), px(0.))
+        } else if crate::preferences::AgentSide::on_left(cx) {
+            (agent, navigator)
+        } else {
+            (navigator, agent)
+        };
+        let id = inline.cell.as_str();
         let colors = Colors::from(cx);
         let dirty = self.fields.get(id).is_some_and(|f| f.dirty(id, cx));
-        let label = if self.path.is_none() {
-            "Save notebook…"
-        } else if Preferences::current(cx).adapter.is_none() {
-            "Configure agent…"
-        } else if id.is_empty() {
-            "Create cell and ask"
-        } else if dirty {
-            "Apply edits and ask"
-        } else {
-            "Ask"
-        };
         let scope = if id.is_empty() {
             "New cell".into()
         } else {
             self.agent_cell_label(id)
         };
-        let mut controls = row();
-        if inline.pending.is_none() {
-            controls = controls
-                .child(action("inline-send", label, |n, w, cx| n.send_inline(w, cx), cx).primary());
-        } else {
-            controls = controls.child("Sending…");
-        }
-        controls = controls
-            .child(self.render_runtime_context_chip("inline-runtime-context", cx))
-            .child(action(
-                "inline-close",
-                "Close",
-                |n, w, cx| n.close_inline(w, cx),
-                cx,
-            ));
+        let header = row()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Turbobook Agent"),
+            )
+            .child(div().text_xs().text_color(colors.muted).child(format!(
+                "{scope}{}",
+                if dirty { " · Unapplied edits" } else { "" }
+            )))
+            .child(div().flex_1())
+            .child(
+                action("inline-close", "Esc", Self::close_inline, cx)
+                    .accessibility_label("Dismiss agent prompt"),
+            );
+        let prompt = stack()
+            .id("agent-prompt")
+            .test_support()
+            .track_focus(&inline.focus)
+            .capture_action(cx.listener(|n, _: &Escape, w, cx| {
+                cx.stop_propagation();
+                n.close_inline(w, cx);
+            }))
+            .occlude()
+            .w_full()
+            .max_w(px(560.))
+            .max_h_full()
+            .overflow_y_scroll()
+            .rounded(px(16.))
+            .shadow_lg()
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.ink(0.16))
+            .p_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .children(inline.selection.as_ref().map(|s| {
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child(format!("Selection · {s}"))
+            }))
+            .child(self.composer(&inline.prompt, Composer::Inline, None, window, cx));
         Some(
-            stack()
-                .track_focus(&inline.focus)
-                .bg(colors.panel)
-                .border_1()
-                .border_color(colors.border)
-                .p(px(8.))
-                .child(div().text_xs().text_color(colors.muted).child(format!(
-                    "{scope}{}",
-                    if dirty { " · Unapplied edits" } else { "" }
-                )))
-                .children(
-                    inline
-                        .selection
-                        .as_ref()
-                        .map(|s| div().truncate().text_xs().child(format!("Selection · {s}"))),
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(left)
+                .right(right)
+                .occlude()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(48.))
+                .px_4()
+                .pb_3()
+                .bg(gpui_kit::black().opacity(0.08))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|n, _, w, cx| n.close_inline(w, cx)),
                 )
-                .child(self.composer(&inline.prompt, true, cx))
-                .child(controls)
+                .child(prompt)
                 .into_any_element(),
         )
     }
 
     fn follow_link(&mut self, link: NotebookLink, window: &mut Window, cx: &mut Context<Self>) {
+        self.follow_agent_receipt(link, None, window, cx);
+    }
+
+    fn follow_agent_receipt(
+        &mut self,
+        link: NotebookLink,
+        experiment: Option<ExperimentRef>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let origin = self.agents.selected.clone().map(|target| ReviewReturn {
             window: window.window_handle(),
             position: self.agents.conversations.get(&target).map(|c| c.position()),
             target,
             receipt: self.agents.receipt_focus.clone(),
+            experiment,
         });
-        if self.path.as_ref() == Some(&link.notebook) {
+        if self.state.as_ref().is_some_and(|s| s.id == link.session)
+            || (link.notebook.is_some() && self.path == link.notebook)
+        {
             self.agents.navigation = Some((link, origin));
             self.finish_agent_navigation(window, cx);
+            return;
+        }
+        let Some(path) = link.notebook.clone() else {
+            self.message =
+                Some("Reconnect to the original untitled session to inspect this result.".into());
+            cx.notify();
+            return;
+        };
+        if let Some(connection) = self.remote_connection().cloned() {
+            crate::open_remote_notebook(connection, Some(path), cx);
             return;
         }
         let project = self
@@ -1413,7 +1480,7 @@ impl Notebook {
             .map(|p| p.read(cx).root.clone());
         cx.defer(move |cx| {
             crate::open_notebook_then(
-                link.notebook.clone(),
+                path,
                 Some(Box::new(move |book, w, cx| {
                     book.update(cx, |n, cx| {
                         if let Some(root) = project {
@@ -1453,6 +1520,7 @@ impl Notebook {
             }
             self.shell.tab = PaneTab::Threads;
             self.shell.pane_open = true;
+            self.retry_failed_experiment_history(window, cx);
             cx.notify();
         } else if let Some(cell) = link.cell {
             if self.cell(&cell).is_some() {
@@ -1549,12 +1617,7 @@ impl Notebook {
             )
             .track_focus(&review.back),
         );
-        let name = review
-            .link
-            .notebook
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let name = link_name(&review.link);
         if review.link.edit.is_some() {
             pane = pane.child(format!("Applied edit · {name}"));
             if let Some(diff) = &review.diff {
@@ -1567,17 +1630,37 @@ impl Notebook {
             }
         }
         if let Some(id) = review.link.run.clone() {
-            pane = pane.child(format!("Run · {name}"));
-            if !self
+            let experiment = review.origin.experiment.clone();
+            pane = pane.child(if experiment.is_some() {
+                format!("Explore experiment · {name}")
+            } else {
+                format!("Run · {name}")
+            });
+            let current_session = self
                 .state
                 .as_ref()
-                .is_some_and(|s| s.id == review.link.session)
+                .is_some_and(|s| s.id == review.link.session);
+            if current_session
+                && self.runs.get(&id).is_some_and(|view| {
+                    experiment.as_ref().is_none_or(|reference| {
+                        review.link.notebook == self.path
+                            && view.run.cell.is_none()
+                            && view.run.actor == reference.actor
+                    })
+                })
             {
-                pane = pane.child("Run from an earlier Python session.");
-            } else if self.runs.contains_key(&id) {
                 pane = pane.child(self.run_detail(&id, Colors::from(cx), window, cx));
-            } else {
+            } else if let Some(reference) = experiment {
+                pane = pane.child(self.saved_experiment_detail(
+                    &reference,
+                    Colors::from(cx),
+                    window,
+                    cx,
+                ));
+            } else if current_session {
                 pane = pane.child("Waiting for the run.");
+            } else {
+                pane = pane.child("Run from an earlier Python session.");
             }
         }
         pane.into_any_element()
@@ -1791,7 +1874,9 @@ mod tests {
                     cx,
                 );
                 assert!(n.agents.inline.is_none());
-                assert!(!n.shell.pane_open);
+                assert!(n.shell.pane_open);
+                assert_eq!(n.shell.tab, PaneTab::Threads);
+                assert_eq!(n.agents.selected, Some(ThreadId("ask".into())));
                 assert!(
                     n.fields["cell"]
                         .input
@@ -1829,7 +1914,7 @@ mod tests {
         window
             .update(cx, |n, w, _| {
                 assert_eq!(n.active, EMPTY_CELL);
-                assert!(snapshots(w).iter().any(|e| e.label() == Some("View reply")));
+                assert!(!snapshots(w).iter().any(|e| e.label() == Some("View reply")));
             })
             .unwrap();
     }
@@ -1958,7 +2043,8 @@ mod tests {
             both.text
                 .contains("- df: DataFrame (120, 3) [id: int64, email: object, score: float64]")
         );
-        assert!(both.text.contains("- threshold: float = 0.75"));
+        assert!(both.text.contains("- threshold: float"));
+        assert!(!both.text.contains("0.75"));
         assert!(both.text.contains("SQL schemas:"));
         assert!(
             both.text.contains(
@@ -1977,7 +2063,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn fix_cell_error_opens_inline_prompt_with_trimmed_error_and_enables_context(
+    fn fix_cell_error_opens_inline_prompt_with_trimmed_error_and_preserves_context_choice(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         cx.update(gpui_kit::init);
@@ -1997,7 +2083,7 @@ mod tests {
         cx.run_until_parked();
         window
             .update(cx, |notebook, window, cx| {
-                assert!(notebook.agents.runtime_context.enabled);
+                assert!(!notebook.agents.runtime_context.enabled);
                 let inline = notebook.agents.inline.as_ref().expect("inline opened");
                 assert_eq!(inline.cell, "cell");
                 let text = inline.prompt.read(cx).value();
@@ -2005,7 +2091,7 @@ mod tests {
                 assert!(text.contains("File \"cell\", line 1"));
                 assert!(inline.prompt.read(cx).focus_handle(cx).is_focused(window));
                 notebook.toggle_runtime_context(window, cx);
-                assert!(!notebook.agents.runtime_context.enabled);
+                assert!(notebook.agents.runtime_context.enabled);
             })
             .unwrap();
     }
@@ -2110,7 +2196,8 @@ mod tests {
                     .runtime_and_schema_context(cx)
                     .expect("runtime + schema attachment");
                 assert_eq!(attachment.title, "Runtime + Schema");
-                assert!(attachment.text.contains("- limit_n: int = 50"));
+                assert!(attachment.text.contains("- limit_n: int"));
+                assert!(!attachment.text.contains(" = 50"));
                 assert!(
                     attachment
                         .text

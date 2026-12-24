@@ -1,0 +1,156 @@
+//! Opt-in rendering benchmark for the generated scroll fixture.
+//! The user starts the stream. This observes the run and scrolls the same GPUI
+//! list as a wheel gesture. It never creates cells or submits code.
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::*;
+
+impl Notebook {
+    pub(crate) fn start_scroll_benchmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.controls.benchmark_started
+            || !self
+                .state
+                .as_ref()
+                .and_then(|s| s.active.as_ref())
+                .and_then(|id| self.runs.get(id))
+                .is_some_and(|r| r.run.cell.as_deref() == Some("keyboard-1"))
+        {
+            return;
+        }
+        self.controls.benchmark_started = true;
+        let start = Instant::now();
+        self.scroll_sample(start, start, 0, window, cx);
+    }
+
+    fn scroll_sample(
+        &self,
+        start: Instant,
+        last: Instant,
+        frames: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let now = Instant::now();
+                if frames == 0 || now.duration_since(start) >= Duration::from_secs(25) {
+                    eprintln!(
+                        "scroll-test time={:.6} elapsed={:.4} frames={frames} row={}",
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .expect("system time")
+                            .as_secs_f64(),
+                        now.duration_since(start).as_secs_f64(),
+                        this.scroll.logical_scroll_top().item_ix
+                    );
+                    if frames != 0 {
+                        return;
+                    }
+                }
+                this.scroll
+                    .scroll_by(px(3200. * now.duration_since(last).as_secs_f32()));
+                this.scroll_sample(start, now, frames + 1, window, cx);
+                // A wheel event invalidates the enclosing list view only.
+                let content = this.content_view.as_ref().expect("rendered notebook");
+                content.update(cx, |_, cx| cx.notify());
+            });
+        });
+    }
+}
+
+#[cfg(feature = "agent-benchmark")]
+impl Notebook {
+    pub(super) fn observe_stream(window: &Window, cx: &Context<Self>) {
+        let mode = match std::env::var("TURBOBOOK_AGENT_BENCHMARK") {
+            Ok(mode) => mode,
+            Err(std::env::VarError::NotPresent) => return,
+            Err(error) => panic!("Invalid TURBOBOOK_AGENT_BENCHMARK: {error}"),
+        };
+        let scroll = match mode.as_str() {
+            "still" => false,
+            "scroll" => true,
+            _ => panic!("TURBOBOOK_AGENT_BENCHMARK requires still or scroll"),
+        };
+        eprintln!(
+            "tb-stream {:.9} {} {mode} {} {:?} {:?}",
+            objc2_quartz_core::CACurrentMediaTime(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos(),
+            window.is_window_active(),
+            cx.power_mode(),
+            cx.thermal_state(),
+        );
+        if scroll {
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = weak.update(cx, |book, cx| {
+                    if !book.controls.benchmark_started {
+                        book.controls.benchmark_started = true;
+                        book.agent_sample(Instant::now(), 0., 0, window, cx);
+                    }
+                });
+            });
+        }
+    }
+
+    fn agent_sample(
+        &self,
+        start: Instant,
+        last: f32,
+        next_sample_ms: u128,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |book, cx| {
+                let duration = start.elapsed();
+                let elapsed = duration.as_secs_f32();
+                let top = book.scroll.logical_scroll_top();
+                let now = objc2_quartz_core::CACurrentMediaTime();
+                eprintln!(
+                    "tb-step {:.9} {} {} {} {:?} {:?}",
+                    now,
+                    top.item_ix,
+                    f32::from(top.offset_in_item),
+                    window.is_window_active(),
+                    cx.power_mode(),
+                    cx.thermal_state(),
+                );
+                if elapsed >= 10. {
+                    book.controls.benchmark_started = false;
+                    return;
+                }
+                // Sample the previous layout of the top cell at most ten times per second.
+                // Use the same position as tb-step, before moving the list again.
+                let mut next_sample_ms = next_sample_ms;
+                if duration.as_millis() >= next_sample_ms {
+                    next_sample_ms = duration.as_millis() + 100;
+                    if let Some(field) = book
+                        .rows
+                        .get(top.item_ix)
+                        .and_then(|id| book.fields.get(id))
+                    {
+                        let editor = field.input.read(cx);
+                        if let Some(shaped) = editor.laid_out_visual_rows() {
+                            eprintln!(
+                                "tb-editor {now:.9} {} {shaped} {}",
+                                top.item_ix,
+                                visual_line_count(editor),
+                            );
+                        }
+                    }
+                }
+                // Travel 1,200 points and back each two seconds, independent of FPS.
+                let position = 1200. * (1. - (elapsed % 2. - 1.).abs());
+                book.scroll.scroll_by(px(position - last));
+                book.agent_sample(start, position, next_sample_ms, window, cx);
+                let content = book.content_view.as_ref().expect("rendered notebook");
+                content.update(cx, |_, cx| cx.notify());
+            });
+        });
+    }
+}

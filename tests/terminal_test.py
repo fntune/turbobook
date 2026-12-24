@@ -25,6 +25,8 @@ class TerminalTest(unittest.TestCase):
             "TURBOBOOK_RUNTIME_DIR": str(self.root / "run"),
             "TURBOBOOK_STATE_DIR": str(self.root / "state"),
         }
+        # The captured terminal must support syntax and traceback colors.
+        self.environment.pop("NO_COLOR", None)
         self.server = f"tb-{uuid4().hex[:10]}"
         self.addCleanup(self.cleanup)
         self.command = (
@@ -178,7 +180,7 @@ class TerminalTest(unittest.TestCase):
         self.assert_visible("Insert")
         cell = self.cli("cell", "add", "--stdin", source="41 + 1")["data"]
         release = self.root / "release"
-        self.cli("eval", "--stdin", "--detach", "--request-id", "hold", source=(
+        self.cli("cell", "add", "--stdin", "--run", "--detach", "--request-id", "hold", source=(
             f"from pathlib import Path\nimport time\nwhile not Path({str(release)!r}).exists(): time.sleep(.01)"
         ))
         queued = self.cli("cell", "run", cell["id"], "--revision", str(cell["revision"]),
@@ -186,7 +188,7 @@ class TerminalTest(unittest.TestCase):
         self.cli("cell", "edit", cell["id"], "--revision", str(cell["revision"]),
                  "--stdin", source="41 + 2")
         release.touch()
-        choices = self.assert_visible(":resolve submitted", history=True)
+        choices = self.assert_visible(":resolve current", history=True)
         for text in ("Original code", "41 + 1", "Updated code", "41 + 2"):
             self.assertIn(text, choices)
         self.keys("Escape")

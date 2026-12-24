@@ -6,9 +6,11 @@ use std::{
     thread,
 };
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use turbobook::{
-    client::{Client, SessionSubscription},
+    branches::{BranchInfo, BranchRequest},
+    client::{Attachment, Client, SessionSubscription},
+    hosting::SshConnection,
     protocol::{ActorKind, Lifetime, Reply, Request, StreamFrame},
 };
 
@@ -40,6 +42,59 @@ impl Connection {
             python,
             helper.as_deref().unwrap_or(&executable),
         )?;
+        Self::from_client(client)
+    }
+
+    pub fn open_remote(
+        connection: &SshConnection,
+        path: Option<&Path>,
+        python: Option<&Path>,
+        session: Option<&str>,
+    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+        let client = match session {
+            Some(id) => Client::connect_remote(connection, id)?,
+            None => Client::open_remote(connection, path, python)?,
+        };
+        Self::from_client(client)
+    }
+
+    pub fn open_branch(
+        branch: &BranchInfo,
+        remote: Option<&SshConnection>,
+    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+        let path = branch.path.as_deref().context("Missing branch path")?;
+        let session = branch
+            .session
+            .as_deref()
+            .context("Missing branch session")?;
+        let client = match remote {
+            Some(host) => Client::connect_remote(host, session)?,
+            None => Client::for_notebook(path)?.context("No live session for this branch")?,
+        };
+        // Restore can replace the session without changing the private notebook path.
+        // Verify a replacement before attaching the editor or forwarding a pending draft.
+        if client.id() != session {
+            let result = request(
+                &client,
+                Request::AtNotebook {
+                    path: path.to_owned(),
+                    expected_session: Some(client.id().to_owned()),
+                    request: Box::new(Request::Branch {
+                        action: BranchRequest::ListBranches,
+                    }),
+                },
+            )?;
+            ensure!(
+                matches!(result, Reply::Branch(state) if state.current == branch.id),
+                "The replacement session belongs to another notebook."
+            );
+        }
+        Self::from_client(client)
+    }
+
+    pub(crate) fn from_client(
+        client: Client,
+    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
         let attachment = client.attach_as(ActorKind::Mac)?;
         let actor = attachment.id().to_owned();
         let client = client.named(actor.clone());
@@ -54,8 +109,13 @@ impl Connection {
         thread::Builder::new()
             .name("notebook-subscription".into())
             .spawn(move || {
-                receive(subscription_client, subscription, &reader_task, &sender);
-                drop(attachment);
+                receive(
+                    subscription_client,
+                    attachment,
+                    subscription,
+                    &reader_task,
+                    &sender,
+                );
             })
             .context("start the notebook subscription reader")?;
         Ok((
@@ -70,6 +130,10 @@ impl Connection {
 
     pub fn client(&self) -> Client {
         self.client.clone()
+    }
+
+    pub fn session_id(&self) -> &str {
+        self.client.id()
     }
 
     pub fn actor(&self) -> &str {
@@ -89,10 +153,12 @@ impl Drop for Connection {
 
 fn receive(
     client: Client,
+    attachment: Attachment,
     mut subscription: SessionSubscription,
     reader: &Mutex<Reader>,
     sender: &async_channel::Sender<Result<StreamFrame>>,
 ) {
+    let mut attachment = Some(attachment);
     let mut cursor = None;
     let mut resumed = false;
     loop {
@@ -121,10 +187,25 @@ fn receive(
             let _ = sender.send_blocking(Err(failure));
             return;
         }
-        match client
-            .subscribe(cursor.clone())
-            .and_then(|next| Ok((next.shutdown_handle()?, next)))
-        {
+        let mut reconnect = || -> Result<_> {
+            if client.remote_connection().is_some() {
+                drop(attachment.take());
+                // Give the server time to observe EOF on the previous editor channel.
+                for attempt in 0..3 {
+                    match client.reattach_as(ActorKind::Mac) {
+                        Ok(next) => {
+                            attachment = Some(next);
+                            break;
+                        }
+                        Err(error) if attempt == 2 => return Err(error),
+                        Err(_) => thread::sleep(std::time::Duration::from_millis(100)),
+                    }
+                }
+            }
+            let next = client.subscribe(cursor.clone())?;
+            Ok((next.shutdown_handle()?, next))
+        };
+        match reconnect() {
             Ok((socket, next)) => {
                 let mut reader = reader.lock().expect("subscription reader lock");
                 if reader.closed {

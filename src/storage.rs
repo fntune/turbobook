@@ -12,6 +12,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub(crate) const EXECUTION_HISTORY_KEY: &str = "turbobook_execution_history";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Notebook {
     #[serde(deserialize_with = "version_one")]
@@ -44,7 +46,7 @@ fn version_one<'de, D: serde::Deserializer<'de>>(de: D) -> Result<u32, D::Error>
     )))
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StoredCell {
     pub id: String,
     #[serde(default, rename = "type", deserialize_with = "cell_kind")]
@@ -198,6 +200,16 @@ impl StoredCell {
         }
     }
 
+    pub fn cell_view(&self) -> Option<String> {
+        self.meta
+            .get("ipynb")
+            .and_then(Value::as_object)
+            .and_then(|ipynb| ipynb.get("cellView"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn clear_result(&mut self) {
         self.outputs.clear();
         self.meta.remove("exec_count");
@@ -207,12 +219,18 @@ impl StoredCell {
     }
 
     pub fn view(&self, revision: u64, result: Option<u64>, previous: bool) -> Cell {
+        let mut cell = self.source_view(revision, result, previous);
+        cell.outputs = self.outputs.clone();
+        cell
+    }
+
+    pub(crate) fn source_view(&self, revision: u64, result: Option<u64>, previous: bool) -> Cell {
         Cell {
             id: self.id.clone(),
             kind: self.kind,
             source: self.source.clone(),
             revision,
-            outputs: self.outputs.clone(),
+            outputs: Vec::new(),
             result_revision: result.or_else(|| self.result_revision()),
             result_actor: self.result_actor(),
             previous_session: previous,
@@ -222,6 +240,7 @@ impl StoredCell {
             output_collapsed: self.output_collapsed(),
             sql_connection: self.sql_connection(),
             sql_into: self.sql_into(),
+            cell_view: self.cell_view(),
         }
     }
 }
@@ -325,7 +344,16 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("path needs a parent")?;
-    let mut file = NamedTempFile::new_in(parent)?;
+    let mut file = match NamedTempFile::new_in(parent) {
+        Ok(file) => file,
+        // An Open panel can grant access to the file alone. Foundation can stage
+        // the atomic replacement without creating a sibling in that directory.
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            return replace_selected_file(path, bytes);
+        }
+        Err(error) => return Err(error.into()),
+    };
     if let Ok(metadata) = fs::metadata(path) {
         file.as_file().set_permissions(metadata.permissions())?;
     }
@@ -335,6 +363,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("replace {}", path.display()))?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+fn replace_selected_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    use objc2_foundation::{NSData, NSDataWritingOptions, NSURL};
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_file_path(path).context("invalid selected file URL")?;
+        NSData::with_bytes(bytes)
+            .writeToURL_options_error(&url, NSDataWritingOptions::Atomic)
+            .map_err(|error| anyhow::anyhow!("replace {}: {error}", path.display()))
+    })
 }
 
 pub(crate) fn remove(path: &Path) -> Result<()> {
@@ -480,6 +519,21 @@ pub(crate) fn add_recent(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[test]
+    fn replace_selected_notebook_preserves_other_files_and_reports_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("Training loss – 10 epochs.tb");
+        let other = dir.path().join("other.tb");
+        fs::write(&file, b"old")?;
+        fs::write(&other, b"other")?;
+        replace_selected_file(&file, b"new")?;
+        assert_eq!(fs::read(file)?, b"new");
+        assert_eq!(fs::read(other)?, b"other");
+        assert!(replace_selected_file(dir.path(), b"invalid").is_err());
+        Ok(())
+    }
 
     #[test]
     fn update_recent_moves_existing_entry_to_front() -> Result<()> {

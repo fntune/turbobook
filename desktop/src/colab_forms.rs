@@ -1,0 +1,627 @@
+//! Sharp 0px native GPUI renderer for Google Colab `#@title` and `#@param` form cells.
+
+use std::collections::HashMap;
+
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement as _, MouseButton, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    component::{
+        ActiveTheme as _, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+use turbobook::colab_forms::{
+    ColabForm, ColabParam, ColabParamKind, FormDisplayMode, parse_colab_form, rewrite_colab_param,
+};
+
+use crate::{appearance::Colors, notebook::Notebook};
+
+struct CachedParamInput {
+    state: Entity<InputState>,
+    last_value: String,
+    _subscription: Subscription,
+}
+
+#[derive(Default)]
+pub(crate) struct ColabFormUiState {
+    pub mode_overrides: HashMap<String, FormDisplayMode>,
+    inputs: HashMap<(String, String), CachedParamInput>,
+}
+
+impl ColabFormUiState {
+    pub(crate) fn effective_mode(&self, cell_id: &str, form: &ColabForm) -> FormDisplayMode {
+        self.mode_overrides
+            .get(cell_id)
+            .copied()
+            .unwrap_or(form.display_mode)
+    }
+
+    pub(crate) fn set_mode(&mut self, cell_id: String, mode: FormDisplayMode) {
+        self.mode_overrides.insert(cell_id, mode);
+    }
+
+    pub(crate) fn clear_cell(&mut self, cell_id: &str) {
+        self.mode_overrides.remove(cell_id);
+        self.inputs.retain(|(cid, _), _| cid != cell_id);
+    }
+}
+
+pub(crate) fn step_slider_value(
+    current: &str,
+    min: f64,
+    max: f64,
+    step: f64,
+    delta_steps: i32,
+) -> String {
+    let base = current.trim().parse::<f64>().unwrap_or(min);
+    let safe_step = if step > 0.0 { step } else { 1.0 };
+    let next = (base + f64::from(delta_steps) * safe_step).clamp(min, max);
+    if (safe_step.fract()).abs() < 1e-9 && (min.fract()).abs() < 1e-9 {
+        format!("{}", next.round() as i64)
+    } else {
+        let rounded = (next * 1_000_000.0).round() / 1_000_000.0;
+        format!("{rounded}")
+    }
+}
+
+impl Notebook {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_colab_param_change(
+        &mut self,
+        cell_id: &str,
+        param_name: &str,
+        new_value: &str,
+        kind: &ColabParamKind,
+        run_auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_source = self
+            .fields
+            .get(cell_id)
+            .map(|field| field.input.read(cx).value().to_string())
+            .or_else(|| self.cell(cell_id).map(|cell| cell.source.clone()))
+            .unwrap_or_default();
+        let Some(updated) = rewrite_colab_param(&current_source, param_name, new_value, kind)
+        else {
+            return;
+        };
+        if updated == current_source {
+            return;
+        }
+        self.apply_cell_text_replacement(cell_id, updated, window, cx);
+        if run_auto && self.connected() {
+            self.run_cell(cell_id, window, cx);
+        }
+    }
+
+    pub(crate) fn colab_form_for_cell(
+        &self,
+        cell_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<ColabForm> {
+        let cell = self.cell(cell_id)?;
+        if cell.kind != turbobook::protocol::CellKind::Code {
+            return None;
+        }
+        let source = self
+            .fields
+            .get(cell_id)
+            .map(|f| f.input.read(cx).value().to_string())
+            .unwrap_or_else(|| cell.source.clone());
+        parse_colab_form(&source, cell.cell_view.as_deref())
+    }
+
+    fn ensure_colab_param_input(
+        &mut self,
+        cell_id: &str,
+        param: &ColabParam,
+        run_auto: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let key = (cell_id.to_owned(), param.name.clone());
+        if let Some(existing) = self.colab_forms.inputs.get_mut(&key) {
+            if existing.last_value != param.value {
+                existing.last_value = param.value.clone();
+                let val = param.value.clone();
+                existing.state.update(cx, |input, cx| {
+                    if input.value().as_ref() != val {
+                        input.set_value(val, window, cx);
+                    }
+                });
+            }
+            return existing.state.clone();
+        }
+
+        let placeholder = match &param.kind {
+            ColabParamKind::String {
+                placeholder: Some(ph),
+            } => ph.clone(),
+            ColabParamKind::Date => "YYYY-MM-DD".into(),
+            ColabParamKind::Integer => "0".into(),
+            ColabParamKind::Number => "0.0".into(),
+            ColabParamKind::Raw => "Python expression".into(),
+            _ => String::new(),
+        };
+        let initial = param.value.clone();
+        let state = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).default_value(initial.clone());
+            if !placeholder.is_empty() {
+                input = input.placeholder(placeholder);
+            }
+            input
+        });
+        let cid = cell_id.to_owned();
+        let pname = param.name.clone();
+        let pkind = param.kind.clone();
+        let subscription = cx.subscribe_in(
+            &state,
+            window,
+            move |this, entity, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    let next = entity.read(cx).value().to_string();
+                    this.apply_colab_param_change(
+                        &cid, &pname, &next, &pkind, run_auto, window, cx,
+                    );
+                }
+            },
+        );
+        self.colab_forms.inputs.insert(
+            key,
+            CachedParamInput {
+                state: state.clone(),
+                last_value: initial,
+                _subscription: subscription,
+            },
+        );
+        state
+    }
+
+    pub(crate) fn render_colab_form_card(
+        &mut self,
+        cell_id: &str,
+        form: &ColabForm,
+        mode: FormDisplayMode,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let title = form
+            .title
+            .clone()
+            .unwrap_or_else(|| "Parameters".to_owned());
+
+        let mut mode_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(1.))
+            .p(px(1.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.ink(0.03));
+        for (target_mode, label) in [
+            (FormDisplayMode::Form, "Form"),
+            (FormDisplayMode::Code, "Code"),
+            (FormDisplayMode::Both, "Both"),
+        ] {
+            let selected = mode == target_mode;
+            let cid = cell_id.to_owned();
+            mode_bar = mode_bar.child(
+                div()
+                    .id((
+                        ElementId::from(format!("colab-form-mode-{label}")),
+                        SharedString::from(cell_id.to_owned()),
+                    ))
+                    .h(px(18.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .font_family(mono.clone())
+                    .text_size(px(10.))
+                    .text_color(if selected {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    })
+                    .when(selected, |d| d.bg(colors.plate_fill(true)))
+                    .when(!selected, |d| d.hover(|s| s.bg(colors.ink(0.06))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.colab_forms.set_mode(cid.clone(), target_mode);
+                        this.remeasure(&cid);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py(px(6.))
+            .border_b_1()
+            .border_color(colors.hairline())
+            .bg(colors.ink(0.025))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.foreground)
+                            .truncate()
+                            .child(title),
+                    )
+                    .when(form.run_auto, |r| {
+                        r.child(
+                            div()
+                                .px(px(4.))
+                                .py(px(1.))
+                                .border_1()
+                                .border_color(colors.accent.opacity(0.4))
+                                .bg(colors.accent.opacity(0.10))
+                                .font_family(mono.clone())
+                                .text_size(px(9.))
+                                .text_color(colors.accent)
+                                .child("AUTO"),
+                        )
+                    }),
+            )
+            .child(mode_bar);
+
+        let mut rows = div().flex().flex_col().gap(px(6.)).px_3().py(px(8.));
+        for (idx, param) in form.params.iter().enumerate() {
+            let control = self.render_colab_param_control(
+                cell_id,
+                idx,
+                param,
+                form.run_auto,
+                colors,
+                window,
+                cx,
+            );
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .w(px(136.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(colors.muted)
+                            .child(param.name.clone()),
+                    )
+                    .child(div().flex_1().min_w_0().child(control)),
+            );
+        }
+
+        let show_body = mode != FormDisplayMode::Code && !form.params.is_empty();
+        div()
+            .id((
+                ElementId::from("colab-form-card"),
+                SharedString::from(cell_id.to_owned()),
+            ))
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .w_full()
+            .border_b_1()
+            .border_color(colors.hairline())
+            .bg(colors.ink(0.015))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .when(show_body, |d| d.child(rows))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_colab_param_control(
+        &mut self,
+        cell_id: &str,
+        idx: usize,
+        param: &ColabParam,
+        run_auto: bool,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        match &param.kind {
+            ColabParamKind::Boolean => {
+                let checked = matches!(
+                    param.value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "yes"
+                );
+                let cid = cell_id.to_owned();
+                let pname = param.name.clone();
+                let next_val = if checked { "False" } else { "True" };
+                div()
+                    .id((
+                        ElementId::from(format!("colab-bool-{idx}")),
+                        SharedString::from(cell_id.to_owned()),
+                    ))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_colab_param_change(
+                            &cid,
+                            &pname,
+                            next_val,
+                            &ColabParamKind::Boolean,
+                            run_auto,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .size(px(15.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if checked {
+                                colors.accent
+                            } else {
+                                colors.stroke()
+                            })
+                            .bg(if checked {
+                                colors.accent
+                            } else {
+                                colors.surface
+                            })
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if checked {
+                                gpui_kit::rgb(0xffffff).into()
+                            } else {
+                                colors.muted
+                            })
+                            .child(if checked { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono)
+                            .text_size(px(11.))
+                            .text_color(colors.foreground)
+                            .child(if checked { "True" } else { "False" }),
+                    )
+                    .into_any_element()
+            }
+            ColabParamKind::Slider { min, max, step } => {
+                let min = *min;
+                let max = *max;
+                let step = *step;
+                let val_num = param.value.trim().parse::<f64>().unwrap_or(min);
+                let ratio = if (max - min).abs() > 1e-12 {
+                    ((val_num - min) / (max - min)).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let dec_val = step_slider_value(&param.value, min, max, step, -1);
+                let inc_val = step_slider_value(&param.value, min, max, step, 1);
+                let cid_dec = cell_id.to_owned();
+                let cid_inc = cell_id.to_owned();
+                let pname_dec = param.name.clone();
+                let pname_inc = param.name.clone();
+                let kind_dec = param.kind.clone();
+                let kind_inc = param.kind.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id((
+                                ElementId::from(format!("colab-slider-dec-{idx}")),
+                                SharedString::from(cell_id.to_owned()),
+                            ))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .bg(colors.surface)
+                            .hover(|s| s.bg(colors.ink(0.08)))
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(colors.foreground)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_colab_param_change(
+                                    &cid_dec, &pname_dec, &dec_val, &kind_dec, run_auto, window, cx,
+                                );
+                            }))
+                            .child("−"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .bg(colors.ink(0.06))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(ratio))
+                                    .bg(colors.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id((
+                                ElementId::from(format!("colab-slider-inc-{idx}")),
+                                SharedString::from(cell_id.to_owned()),
+                            ))
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .bg(colors.surface)
+                            .hover(|s| s.bg(colors.ink(0.08)))
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .text_color(colors.foreground)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.apply_colab_param_change(
+                                    &cid_inc, &pname_inc, &inc_val, &kind_inc, run_auto, window, cx,
+                                );
+                            }))
+                            .child("+"),
+                    )
+                    .child(
+                        div()
+                            .min_w(px(46.))
+                            .font_family(mono)
+                            .text_size(px(11.))
+                            .text_color(colors.foreground)
+                            .child(param.value.clone()),
+                    )
+                    .into_any_element()
+            }
+            ColabParamKind::Dropdown {
+                options,
+                allow_input,
+            } => {
+                let current = param.value.clone();
+                let options = options.clone();
+                let allow_input = *allow_input;
+                let weak = cx.weak_entity();
+                let cid = cell_id.to_owned();
+                let pname = param.name.clone();
+                let pkind = param.kind.clone();
+                let dropdown = Button::new((
+                    ElementId::from(format!("colab-dropdown-{idx}")),
+                    SharedString::from(cell_id.to_owned()),
+                ))
+                .small()
+                .ghost()
+                .h(px(24.))
+                .px_2()
+                .bg(colors.surface)
+                .border_1()
+                .border_color(colors.stroke())
+                .dropdown_caret(true)
+                .label(if current.is_empty() {
+                    "Select…".to_owned()
+                } else {
+                    current.clone()
+                })
+                .dropdown_menu_with_anchor(
+                    gpui_kit::Anchor::TopLeft,
+                    move |mut menu, _, _| {
+                        for opt in &options {
+                            let is_sel = opt == &current;
+                            let title = if is_sel {
+                                format!("✓ {opt}")
+                            } else {
+                                opt.clone()
+                            };
+                            let wk = weak.clone();
+                            let cid = cid.clone();
+                            let pname = pname.clone();
+                            let pkind = pkind.clone();
+                            let val = opt.clone();
+                            menu = menu.item(PopupMenuItem::new(title).on_click(
+                                move |_, window, cx| {
+                                    let _ = wk.update(cx, |this, cx| {
+                                        this.apply_colab_param_change(
+                                            &cid, &pname, &val, &pkind, run_auto, window, cx,
+                                        );
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    },
+                );
+                if allow_input {
+                    let input_state =
+                        self.ensure_colab_param_input(cell_id, param, run_auto, window, cx);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(dropdown)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(90.))
+                                .child(Input::new(&input_state).small()),
+                        )
+                        .into_any_element()
+                } else {
+                    dropdown.into_any_element()
+                }
+            }
+            ColabParamKind::String { .. }
+            | ColabParamKind::Integer
+            | ColabParamKind::Number
+            | ColabParamKind::Date
+            | ColabParamKind::Raw => {
+                let input_state =
+                    self.ensure_colab_param_input(cell_id, param, run_auto, window, cx);
+                div()
+                    .max_w(px(340.))
+                    .child(Input::new(&input_state).small())
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_stepping_clamps_and_formats_int_and_float() {
+        assert_eq!(step_slider_value("32", 8.0, 128.0, 8.0, 1), "40");
+        assert_eq!(step_slider_value("8", 8.0, 128.0, 8.0, -1), "8");
+        assert_eq!(step_slider_value("128", 8.0, 128.0, 8.0, 1), "128");
+        assert_eq!(step_slider_value("0.25", 0.0, 1.0, 0.25, 1), "0.5");
+        assert_eq!(step_slider_value("bad", 10.0, 50.0, 5.0, 1), "15");
+    }
+
+    #[test]
+    fn form_ui_state_tracks_display_mode_overrides() {
+        let mut ui = ColabFormUiState::default();
+        let form = parse_colab_form(
+            "#@title Demo { display-mode: \"form\" }\nx = 1 #@param {type:\"integer\"}",
+            None,
+        )
+        .unwrap();
+        assert_eq!(ui.effective_mode("c1", &form), FormDisplayMode::Form);
+        ui.set_mode("c1".into(), FormDisplayMode::Both);
+        assert_eq!(ui.effective_mode("c1", &form), FormDisplayMode::Both);
+        ui.clear_cell("c1");
+        assert_eq!(ui.effective_mode("c1", &form), FormDisplayMode::Form);
+    }
+}

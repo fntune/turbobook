@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{cell::Cell, ops::Range};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
@@ -8,14 +8,14 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputEvent, InputState},
+        input::{EditorState, Input, InputEvent, InputState},
         tooltip::Tooltip,
     },
     div, px,
 };
 use turbobook::protocol::CellKind;
 
-use crate::{appearance::Colors, notebook::Notebook};
+use crate::{appearance::Colors, notebook::Notebook, preferences::EditingMode};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FindMatch {
@@ -146,17 +146,35 @@ pub(crate) struct FindBar {
     pub case_sensitive: bool,
     pub matches: Vec<FindMatch>,
     pub current: Option<usize>,
+    focus: FocusHandle,
     return_focus: Option<FocusHandle>,
+    return_cell: String,
+    selection: Option<FindSelection>,
+    pub(crate) reveal_pending: Cell<bool>,
+}
+
+struct FindSelection {
+    input: Entity<EditorState>,
+    prior_range: Range<usize>,
+    prior_reversed: bool,
+}
+
+impl FindSelection {
+    fn restore(self, cx: &mut App) {
+        self.input.update(cx, |input, cx| {
+            input.set_selection_focus(None, cx);
+            input.set_selected_range_with_direction(self.prior_range, self.prior_reversed, cx);
+        });
+    }
 }
 
 impl FindBar {
     pub(crate) fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.find_input.read(cx).focus_handle(cx).is_focused(window)
-            || self
-                .replace_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window)
+        self.focus.contains_focused(window, cx)
+    }
+
+    pub(crate) fn current_match(&self) -> Option<&FindMatch> {
+        self.current.and_then(|index| self.matches.get(index))
     }
 
     pub(crate) fn count_label(&self) -> String {
@@ -178,6 +196,7 @@ impl Notebook {
         let initial_selection = self
             .fields
             .get(&self.active)
+            .filter(|field| field.input.read(cx).focus_handle(cx).is_focused(window))
             .map(|field| field.input.read(cx).selected_text().to_string())
             .filter(|s| !s.is_empty() && !s.contains('\n'));
         if let Some(bar) = &mut self.find_bar {
@@ -189,7 +208,7 @@ impl Notebook {
                     .update(cx, |input, cx| input.set_value(sel, window, cx));
             }
             bar.find_input.read(cx).focus_handle(cx).focus(window, cx);
-            self.refresh_find_matches(false, window, cx);
+            self.refresh_find_matches(window, cx);
             cx.notify();
             return;
         }
@@ -208,7 +227,7 @@ impl Notebook {
             window,
             |notebook, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    notebook.refresh_find_matches(true, window, cx);
+                    notebook.refresh_find_matches(window, cx);
                 }
             },
         );
@@ -221,20 +240,54 @@ impl Notebook {
             case_sensitive: false,
             matches: Vec::new(),
             current: None,
+            focus: cx.focus_handle(),
             return_focus,
+            return_cell: self.active.clone(),
+            selection: None,
+            reveal_pending: Cell::new(false),
         });
-        self.refresh_find_matches(true, window, cx);
+        self.refresh_find_matches(window, cx);
         cx.notify();
     }
 
     pub(crate) fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bar) = self.find_bar.take() else {
+        let Some(mut bar) = self.find_bar.take() else {
             return;
         };
-        if let Some(focus) = bar.return_focus {
-            focus.focus(window, cx);
+        if let Some(matched) = bar.current_match().cloned()
+            && (matched.cell_id == crate::notebook::EMPTY_CELL
+                || self.cell(&matched.cell_id).is_some())
+            && !self.source_readonly(&matched.cell_id)
+            && let Some(selection) = bar.selection.take()
+        {
+            self.refresh_editing_mode(cx);
+            selection.input.update(cx, |input, cx| {
+                input.set_selection_focus(None, cx);
+                if self.editing_mode == EditingMode::Vim {
+                    let start = matched.byte_range.start;
+                    input.set_selected_range(start..start, cx);
+                }
+            });
+            self.enter(&matched.cell_id, false, window, cx);
         } else {
-            self.focus_active_cell(window, cx);
+            if let Some(selection) = bar.selection.take() {
+                selection.restore(cx);
+            }
+            let can_return = self.active == bar.return_cell
+                || (!self.has_draft()
+                    && (bar.return_cell == crate::notebook::EMPTY_CELL
+                        || self.cell(&bar.return_cell).is_some()));
+            if can_return && self.active != bar.return_cell {
+                self.active = bar.return_cell;
+                if !self.row_visible(self.row(&self.active)) {
+                    self.reveal_row(&self.active, cx);
+                }
+            }
+            if let Some(focus) = bar.return_focus.filter(|_| can_return) {
+                focus.focus(window, cx);
+            } else {
+                self.focus_active_cell(window, cx);
+            }
         }
         cx.notify();
     }
@@ -260,20 +313,18 @@ impl Notebook {
         cells
     }
 
-    pub(crate) fn refresh_find_matches(
-        &mut self,
-        jump: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn refresh_find_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bar) = &self.find_bar else {
             return;
         };
         let query = bar.find_input.read(cx).value().to_string();
         let case_sensitive = bar.case_sensitive;
-        let previous = bar.current.and_then(|i| bar.matches.get(i)).cloned();
-        let cells = self.searchable_cells(cx);
-        let matches = find_matches(&cells, &query, case_sensitive);
+        let previous = bar.current_match().cloned();
+        let matches = if query.is_empty() {
+            Vec::new()
+        } else {
+            find_matches(&self.searchable_cells(cx), &query, case_sensitive)
+        };
         let next_current = if matches.is_empty() {
             None
         } else if let Some(prev) = previous {
@@ -295,39 +346,67 @@ impl Notebook {
             bar.matches = matches;
             bar.current = next_current;
         }
-        if jump && let Some(idx) = next_current {
-            self.focus_find_match(idx, window, cx);
-        }
-        cx.notify();
+        self.show_find_match(window, cx);
     }
 
-    fn focus_find_match(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(matched) = self
-            .find_bar
-            .as_ref()
-            .and_then(|bar| bar.matches.get(index))
-            .cloned()
-        else {
+    fn show_find_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bar = self.find_bar.as_mut().expect("Find is open");
+        let Some(matched) = bar.current_match().cloned() else {
+            if let Some(selection) = bar.selection.take() {
+                selection.restore(cx);
+            }
+            bar.reveal_pending.set(false);
+            cx.notify();
             return;
         };
+        let focus = bar.focus.clone();
         if self.collapsed_cells.remove(&matched.cell_id) {
             self.remeasure(&matched.cell_id);
         }
         self.ensure_field(&matched.cell_id, window, cx);
-        self.active = matched.cell_id.clone();
+        let Some(field) = self.fields.get(&matched.cell_id) else {
+            return;
+        };
+        let input = field.input.clone();
+        if !self.has_draft() {
+            self.active.clone_from(&matched.cell_id);
+            self.cancel_cell_keys();
+            self.controls.reading = None;
+            self.lsp.clear_popups();
+        }
         if self
             .cell(&matched.cell_id)
             .is_some_and(|c| c.kind == CellKind::Markdown)
+            && self.editing_markdown.as_deref() != Some(&matched.cell_id)
         {
             self.editing_markdown = Some(matched.cell_id.clone());
             self.remeasure(&matched.cell_id);
         }
-        self.reveal_row(&matched.cell_id, cx);
-        if let Some(field) = self.fields.get(&matched.cell_id) {
-            let range = matched.byte_range.clone();
-            field.input.update(cx, |input, cx| {
-                input.set_selected_range_with_direction(range, false, cx);
+        let bar = self.find_bar.as_mut().expect("Find is open");
+        if bar
+            .selection
+            .as_ref()
+            .is_none_or(|selection| selection.input != input)
+        {
+            if let Some(selection) = bar.selection.take() {
+                selection.restore(cx);
+            }
+            let state = input.read(cx);
+            let prior_range = state.selected_range();
+            let prior_reversed = state.cursor() == prior_range.start;
+            bar.selection = Some(FindSelection {
+                input: input.clone(),
+                prior_range,
+                prior_reversed,
             });
+        }
+        bar.reveal_pending.set(true);
+        input.update(cx, |input, cx| {
+            input.set_selection_focus(Some(focus), cx);
+            input.set_selected_range(matched.byte_range, cx);
+        });
+        if !self.row_visible(self.row(&matched.cell_id)) {
+            self.reveal_row(&matched.cell_id, cx);
         }
         cx.notify();
     }
@@ -345,7 +424,7 @@ impl Notebook {
             None => 0,
         };
         bar.current = Some(next);
-        self.focus_find_match(next, window, cx);
+        self.show_find_match(window, cx);
     }
 
     pub(crate) fn find_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -361,14 +440,14 @@ impl Notebook {
             Some(i) => i - 1,
         };
         bar.current = Some(prev);
-        self.focus_find_match(prev, window, cx);
+        self.show_find_match(window, cx);
     }
 
     pub(crate) fn toggle_find_case(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(bar) = &mut self.find_bar {
             bar.case_sensitive = !bar.case_sensitive;
         }
-        self.refresh_find_matches(true, window, cx);
+        self.refresh_find_matches(window, cx);
     }
 
     pub(crate) fn toggle_find_replace(&mut self, cx: &mut Context<Self>) {
@@ -400,7 +479,7 @@ impl Notebook {
             .unwrap_or_default();
         let updated = replace_single(&current_text, matched.byte_range.clone(), &replacement);
         self.apply_cell_text_replacement(&matched.cell_id, updated, window, cx);
-        self.refresh_find_matches(true, window, cx);
+        self.refresh_find_matches(window, cx);
     }
 
     pub(crate) fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -429,7 +508,7 @@ impl Notebook {
         for (cell_id, updated) in updates {
             self.apply_cell_text_replacement(&cell_id, updated, window, cx);
         }
-        self.refresh_find_matches(false, window, cx);
+        self.refresh_find_matches(window, cx);
     }
 
     pub(crate) fn render_find_bar(
@@ -589,6 +668,7 @@ impl Notebook {
         Some(
             div()
                 .id("find-replace-bar")
+                .track_focus(&bar.focus)
                 .role(Role::Region)
                 .aria_label("Find and Replace")
                 .absolute()
@@ -644,6 +724,190 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{
+        Bounds, TestAppContext, WindowBounds, WindowOptions, point, size, test::TestWindowExt as _,
+    };
+    use turbobook::protocol::Snapshot;
+
+    fn search_window(
+        cx: &mut TestAppContext,
+        mode: EditingMode,
+        snapshot: Snapshot,
+    ) -> gpui_kit::AnyWindowHandle {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(dir.path().join("settings.json"), cx).unwrap();
+            cx.global_mut::<crate::preferences::Preferences>()
+                .editing_mode = mode;
+            crate::appearance::init(cx);
+            crate::menu(cx);
+            crate::appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1000.), px(640.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| {
+                    cx.new(|cx| {
+                        let mut book = Notebook::unconnected(None, cx);
+                        book.receive(snapshot, window, cx);
+                        book.enter_now("cell", false, false, window, cx);
+                        book
+                    })
+                },
+            )
+            .unwrap()
+        });
+        cx.run_until_parked();
+        handle
+    }
+
+    fn observe_search<T>(
+        cx: &mut TestAppContext,
+        handle: gpui_kit::AnyWindowHandle,
+        observe: impl FnOnce(&Notebook, &Window, &App) -> T,
+    ) -> T {
+        cx.run_until_parked();
+        cx.update_window(handle, |root, window, cx| {
+            window.render_frame(cx);
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            observe(book.read(cx), window, cx)
+        })
+        .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn find_bar_keeps_highlight_and_returns_typing_to_match(cx: &mut TestAppContext) {
+        for mode in [EditingMode::Vim, EditingMode::Standard] {
+            let mut snapshot = crate::notebook::tests::state(1, "first = val_loss");
+            let first = snapshot.cells[0].clone();
+            for row in 1..30 {
+                snapshot.cells.push(turbobook::protocol::Cell {
+                    id: format!("row-{row}"),
+                    source: if row == 15 {
+                        "middle = val_loss".into()
+                    } else {
+                        format!("other = {row}")
+                    },
+                    ..first.clone()
+                });
+            }
+            let handle = search_window(cx, mode, snapshot);
+            cx.simulate_keystrokes(handle, "cmd-f");
+            cx.simulate_input(handle, "val_loss");
+            cx.simulate_keystrokes(handle, "enter");
+            observe_search(cx, handle, |book, window, cx| {
+                let find = book.find_bar.as_ref().unwrap();
+                assert_eq!(find.count_label(), "2/2");
+                assert!(find.has_focus(window, cx));
+                let input = book.fields["row-15"].input.read(cx);
+                assert_eq!(input.selected_text().to_string(), "val_loss");
+                assert!(input.has_selection_focus(window, cx));
+                assert!(!input.focus_handle(cx).is_focused(window));
+                assert!(book.row_visible(book.row("row-15")));
+            });
+
+            cx.simulate_keystrokes(handle, "escape");
+            observe_search(cx, handle, |book, window, cx| {
+                assert!(book.find_bar.is_none());
+                assert_eq!(book.active, "row-15");
+                let input = book.fields["row-15"].input.read(cx);
+                assert!(input.focus_handle(cx).is_focused(window));
+            });
+            cx.simulate_keystrokes(handle, if mode == EditingMode::Vim { "i x" } else { "x" });
+            observe_search(cx, handle, |book, _, cx| {
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).text(),
+                    "first = val_loss"
+                );
+                assert_eq!(
+                    book.fields["row-15"].input.read(cx).text(),
+                    if mode == EditingMode::Vim {
+                        "middle = xval_loss"
+                    } else {
+                        "middle = x"
+                    }
+                );
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn find_bar_returns_to_original_editor_after_no_match(cx: &mut TestAppContext) {
+        let mut snapshot = crate::notebook::tests::state(1, "start");
+        snapshot.cells.push(turbobook::protocol::Cell {
+            id: "other".into(),
+            source: "target".into(),
+            ..snapshot.cells[0].clone()
+        });
+        let handle = search_window(cx, EditingMode::Vim, snapshot);
+        cx.simulate_keystrokes(handle, "cmd-f");
+        cx.simulate_input(handle, "target");
+        observe_search(cx, handle, |book, _, _| {
+            assert_eq!(book.find_bar.as_ref().unwrap().count_label(), "1/1");
+            assert_eq!(book.active, "other");
+        });
+
+        cx.simulate_input(handle, "z");
+        observe_search(cx, handle, |book, window, cx| {
+            assert_eq!(book.find_bar.as_ref().unwrap().count_label(), "0/0");
+            let other = book.fields["other"].input.read(cx);
+            assert!(other.selected_range().is_empty());
+            assert!(!other.has_selection_focus(window, cx));
+        });
+
+        cx.simulate_keystrokes(handle, "escape i x");
+        observe_search(cx, handle, |book, window, cx| {
+            assert!(book.find_bar.is_none());
+            assert_eq!(book.active, "cell");
+            let original = book.fields["cell"].input.read(cx);
+            assert!(original.focus_handle(cx).is_focused(window));
+            assert_eq!(original.text(), "xstart");
+            assert_eq!(book.fields["other"].input.read(cx).text(), "target");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn find_bar_scrolls_to_both_ends_of_a_long_cell(cx: &mut TestAppContext) {
+        let source = format!(
+            "first = val_loss\n{}# {}val_loss",
+            "# train model\n".repeat(120),
+            "validation ".repeat(40),
+        );
+        let handle = search_window(
+            cx,
+            EditingMode::Vim,
+            crate::notebook::tests::state(1, &source),
+        );
+        cx.simulate_keystrokes(handle, "cmd-f");
+        cx.simulate_input(handle, "val_loss");
+        let assert_visible = |cx: &mut TestAppContext, count: &str| {
+            observe_search(cx, handle, |book, window, cx| {
+                let find = book.find_bar.as_ref().unwrap();
+                assert_eq!(find.count_label(), count);
+                assert!(find.has_focus(window, cx));
+                let input = book.fields["cell"].input.read(cx);
+                assert!(input.display_map().display_row_count() > source.lines().count());
+                assert!(input.laid_out_visual_rows().unwrap() < 60);
+                let bounds = input.range_to_bounds(&input.selected_range()).unwrap();
+                let viewport = book.scroll.viewport_bounds();
+                assert!(
+                    bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom(),
+                    "match {count} is at {bounds:?}, outside the notebook viewport {viewport:?}"
+                );
+            });
+        };
+        assert_visible(cx, "1/2");
+        cx.simulate_keystrokes(handle, "enter");
+        assert_visible(cx, "2/2");
+        cx.simulate_keystrokes(handle, "shift-enter");
+        assert_visible(cx, "1/2");
+    }
 
     #[test]
     fn find_and_replace_handles_multi_cell_case_sensitivity_and_unicode() {
@@ -680,71 +944,16 @@ mod tests {
 
     #[gpui_kit::test]
     fn find_bar_gpui_navigates_and_replaces_across_cells(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::{
-            Bounds, WindowBounds, WindowOptions, point, size, test::TestWindowExt as _,
-        };
-        use turbobook::protocol::Cell;
-
-        let dir = tempfile::tempdir().unwrap();
-        let prefs_path = dir.path().join("settings.json");
-        let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::preferences::load(prefs_path, cx).unwrap();
-            crate::appearance::init(cx);
-            crate::menu(cx);
-            crate::appearance::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(1000.), px(640.)),
-                    ))),
-                    ..WindowOptions::default()
-                },
-                cx,
-                |window, cx| {
-                    cx.new(|cx| {
-                        let mut book = Notebook::unconnected(None, cx);
-                        let mut snapshot = crate::notebook::tests::state(1, "alpha = 1");
-                        snapshot.cells.push(Cell {
-                            id: "second".into(),
-                            kind: CellKind::Code,
-                            source: "Alpha = beta + alpha".into(),
-                            revision: 1,
-                            outputs: Vec::new(),
-                            result_revision: None,
-                            result_actor: None,
-                            previous_session: false,
-                            exec_count: None,
-                            exec_ms: None,
-                            collapsed: false,
-                            output_collapsed: false,
-                            sql_connection: None,
-                            sql_into: None,
-                        });
-                        snapshot.cells.push(Cell {
-                            id: "third".into(),
-                            kind: CellKind::Code,
-                            source: "print(beta)".into(),
-                            revision: 1,
-                            outputs: Vec::new(),
-                            result_revision: None,
-                            result_actor: None,
-                            previous_session: false,
-                            exec_count: None,
-                            exec_ms: None,
-                            collapsed: false,
-                            output_collapsed: false,
-                            sql_connection: None,
-                            sql_into: None,
-                        });
-                        book.receive(snapshot, window, cx);
-                        book.enter_now("cell", false, false, window, cx);
-                        book
-                    })
-                },
-            )
-            .unwrap()
-        });
+        let mut snapshot = crate::notebook::tests::state(1, "alpha = 1");
+        let first = snapshot.cells[0].clone();
+        for (id, source) in [("second", "Alpha = beta + alpha"), ("third", "print(beta)")] {
+            snapshot.cells.push(turbobook::protocol::Cell {
+                id: id.into(),
+                source: source.into(),
+                ..first.clone()
+            });
+        }
+        let handle = search_window(cx, EditingMode::Vim, snapshot);
 
         // Cmd+F opens Find Bar; typing "alpha" finds 3 matches across cells 1 & 2.
         cx.update_window(handle, |_, window, cx| {
@@ -801,7 +1010,7 @@ mod tests {
             // Replace All "beta" -> "delta" across cells 2 & 3.
             let find = book.read(cx).find_bar.as_ref().unwrap().find_input.clone();
             find.update(cx, |s, cx| s.set_value("beta".to_owned(), window, cx));
-            book.update(cx, |b, cx| b.refresh_find_matches(false, window, cx));
+            book.update(cx, |b, cx| b.refresh_find_matches(window, cx));
             rep.update(cx, |s, cx| s.set_value("delta".to_owned(), window, cx));
             book.update(cx, |b, cx| b.replace_all_matches(window, cx));
             assert_eq!(

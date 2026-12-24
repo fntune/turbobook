@@ -3,5 +3,12 @@ mod cli;
 mod terminal;
 
 fn main() {
-    std::process::exit(cli::main());
+    match turbobook::hosting::run_if_requested() {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(cli::main()),
+        Err(error) => {
+            eprintln!("Turbobook host: {error:#}");
+            std::process::exit(4);
+        }
+    }
 }

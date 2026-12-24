@@ -1,9 +1,12 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod chart;
+mod colab_forms;
 mod command_palette;
 mod completion;
 mod connection;
+mod drive_ui;
 mod find_bar;
 mod notebook;
 mod output;
@@ -68,6 +71,16 @@ actions!(
         RestartAndRunAll,
         ClearAllOutputs,
         SwitchInterpreter,
+        OpenFromDrive,
+        OpenColabUrl,
+        PushToDrive,
+        SyncWithDrive,
+        ConnectColabDefault,
+        SwitchLocalPython,
+        OpenColabSettings,
+        MountColabDrive,
+        UploadToColab,
+        DownloadFromColab,
         ZoomIn,
         ZoomOut,
         ResetZoom,
@@ -172,10 +185,20 @@ fn workspace_window_options(cx: &mut App) -> WindowOptions {
     if let Some(titlebar) = base.titlebar.as_mut() {
         titlebar.traffic_light_position = Some(point(px(14.), px(14.)));
     }
+    // Use a 16:10 Store window when the screen has room for the menu bar and Dock.
+    let initial_size = if cfg!(feature = "mac-app-store")
+        && cx.primary_display().is_some_and(|display| {
+            let screen = display.bounds().size;
+            screen.width >= px(1340.) && screen.height >= px(900.)
+        }) {
+        size(px(1280.), px(800.))
+    } else {
+        size(px(1220.), px(780.))
+    };
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1220.), px(780.)),
+            initial_size,
             cx,
         ))),
         window_min_size: Some(size(px(620.), px(380.))),
@@ -199,7 +222,10 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
 
 fn open_restored(cx: &mut App) {
     let state = workspace_state::WorkspaceState::current(cx);
-    let active_path = state.active_tab_path.clone();
+    let active_path = state
+        .active_tab_path
+        .clone()
+        .filter(|_| state.active_remote.is_none());
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new_restored(state, window, cx))
@@ -212,6 +238,41 @@ fn open_restored(cx: &mut App) {
             cx.activate(true);
         }
         Err(error) => eprintln!("Turbobook: {error:#}"),
+    }
+}
+
+pub(crate) fn open_remote_notebook(
+    connection: turbobook::hosting::SshConnection,
+    path: Option<PathBuf>,
+    cx: &mut App,
+) {
+    if cx.global::<Documents>().windows.is_empty() {
+        open(None, cx);
+    }
+    let target = cx
+        .active_window()
+        .into_iter()
+        .chain(cx.windows().into_iter().rev())
+        .find(|handle| {
+            handle
+                .downcast::<gpui_kit::base::Root>()
+                .and_then(|root| root.read(cx).ok())
+                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
+                .is_some()
+        });
+    if let Some(handle) = target {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
+                if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                    && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_remote_notebook(connection, path, window, cx);
+                    });
+                    window.activate_window();
+                }
+            });
+        });
     }
 }
 
@@ -249,7 +310,9 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
                             workspace.read(cx).tabs_for_project(Some(p.as_path()), cx)
                         }))
                         .chain(workspace.read(cx).tabs_for_project(None, cx))
-                        .find(|tab| workspace::same_notebook_path(tab.path.as_deref(), &path))
+                        .find(|tab| {
+                            !tab.remote && workspace::same_notebook_path(tab.path.as_deref(), &path)
+                        })
                         .map(|tab| tab.id)
                 });
         if let Some(tab_id) = matched {
@@ -837,6 +900,54 @@ fn menu(cx: &mut App) {
     cx.on_action(|_: &SwitchInterpreter, cx| {
         with_active_notebook(cx, |book, window, cx| book.switch_interpreter(window, cx));
     });
+    cx.on_action(|_: &OpenFromDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_drive_modal(false, window, cx)
+        });
+    });
+    cx.on_action(|_: &OpenColabUrl, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_drive_modal(true, window, cx)
+        });
+    });
+    cx.on_action(|_: &PushToDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.push_notebook_to_drive(window, cx)
+        });
+    });
+    cx.on_action(|_: &SyncWithDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.sync_notebook_with_drive(false, false, window, cx)
+        });
+    });
+    cx.on_action(|_: &ConnectColabDefault, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.connect_colab_default(window, cx)
+        });
+    });
+    cx.on_action(|_: &SwitchLocalPython, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.switch_backend(
+                turbobook::colab::KernelTarget::Local { python: None },
+                window,
+                cx,
+            )
+        });
+    });
+    cx.on_action(|_: &OpenColabSettings, cx| cx.defer(appearance::open_colab_settings));
+    cx.on_action(|_: &MountColabDrive, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.insert_mount_drive_cell(window, cx)
+        });
+    });
+    cx.on_action(|_: &UploadToColab, cx| {
+        with_active_notebook(cx, |book, window, cx| book.upload_file_to_colab(window, cx));
+    });
+    cx.on_action(|_: &DownloadFromColab, cx| {
+        with_active_notebook(cx, |book, window, cx| {
+            book.open_colab_download_modal(window, cx)
+        });
+    });
     cx.on_action(|_: &AskActiveAgent, cx| {
         with_active_notebook(cx, |book, window, cx| book.ask_active_agent(window, cx));
     });
@@ -947,12 +1058,16 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("New Cell", NewCell),
             MenuItem::separator(),
             MenuItem::action("Open Notebook…", OpenNotebook),
+            MenuItem::action("Open from Google Drive…", OpenFromDrive),
+            MenuItem::action("Open Colab URL…", OpenColabUrl),
             MenuItem::submenu(recent),
             MenuItem::action("Open Project Folder…", OpenProject),
             MenuItem::separator(),
             MenuItem::action("Save", SaveNotebook),
             MenuItem::action("Save As…", SaveNotebookAs),
             MenuItem::action("Save Clean", SaveNotebookClean),
+            MenuItem::action("Push to Google Drive…", PushToDrive),
+            MenuItem::action("Sync with Google Drive", SyncWithDrive),
             MenuItem::submenu(export),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseNotebook),
@@ -978,6 +1093,13 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Restart & Run All", RestartAndRunAll),
             MenuItem::action("Clear All Outputs", ClearAllOutputs),
             MenuItem::separator(),
+            MenuItem::action("Connect Google Colab", ConnectColabDefault),
+            MenuItem::action("Switch to Local Python", SwitchLocalPython),
+            MenuItem::action("Mount Google Drive Cell", MountColabDrive),
+            MenuItem::action("Upload File to Colab…", UploadToColab),
+            MenuItem::action("Download from Colab…", DownloadFromColab),
+            MenuItem::action("Colab Settings…", OpenColabSettings),
+            MenuItem::separator(),
             MenuItem::action("Switch Interpreter…", SwitchInterpreter),
         ]),
         Menu::new("View").items([
@@ -986,7 +1108,7 @@ fn install_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Toggle Project Navigator", ShowProjectAgents),
             MenuItem::action("Toggle Outline", ToggleOutline),
-            MenuItem::action("Toggle Activity & Threads", ToggleRightPane),
+            MenuItem::action("Toggle Turbobook Agent & Activity", ToggleRightPane),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -1021,7 +1143,7 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     let (open_requests, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {
         for path in urls.iter().filter_map(|url| notebook_url(url)) {

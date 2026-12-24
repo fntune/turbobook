@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Turbobook</title>
+  <defs>
+    <linearGradient id="ink" x2=".38" y2="1">
+      <stop stop-color="#304373"/><stop offset=".65" stop-color="#101c39"/><stop offset="1" stop-color="#08112a"/>
+    </linearGradient>
+    <linearGradient id="page" x2=".3" y2="1">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#b5d6ff"/>
+    </linearGradient>
+    <linearGradient id="cover" x1=".13" y1=".12" x2=".94" y2=".89">
+      <stop stop-color="#5effea"/><stop offset=".48" stop-color="#21bafd"/><stop offset="1" stop-color="#3454ef"/>
+    </linearGradient>
+    <linearGradient id="line" x2="0" y2="1">
+      <stop stop-color="#7088b6"/><stop offset="1" stop-color="#1e2949"/>
+    </linearGradient>
+  </defs>
+  <rect x="101" y="108" width="822" height="822" rx="187" fill="#06132a" opacity=".15"/>
+  <rect x="100" y="100" width="824" height="824" rx="188" fill="url(#ink)" stroke="url(#line)" stroke-width="6"/>
+  <g transform="rotate(-8 512 512)">
+    <rect x="296" y="244" width="451" height="587" rx="65" fill="#000c25" opacity=".6"/>
+    <rect x="280" y="226" width="461" height="575" rx="65" fill="url(#page)"/>
+    <rect x="279" y="209" width="462" height="543" rx="61" fill="url(#cover)" stroke="#94ecff" stroke-width="6"/>
+    <path fill="#071d53" d="M351 212h19v537h-19z" opacity=".28"/>
+    <path d="M460 372l117 103-117 103" fill="none" stroke="#102044" stroke-width="50" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M554 593h91" stroke="#fff" stroke-linecap="round" stroke-width="38"/>
+    <path d="M340 778h341" stroke="#6294ca" stroke-width="6" stroke-linecap="round"/>
+  </g>
+</svg>

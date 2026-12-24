@@ -33,3 +33,59 @@ The first check closes and reopens the tested project while a different project 
 The second check also removes write access from reply recovery. It uses the native app termination request and the last-window close action to verify that the app keeps the project open. It checks that **Copy Reply** copies the exact reply. It restores write access to reply recovery and uses **Retry Save** before the restart checks.
 
 Each check records the package hashes, screenshots, recognized transcript text, and the final thread. Each requires one prompt and one Python execution.
+
+## Keyboard tests and continuous scrolling on macOS
+
+Use a new file in a test project. The generator writes saved outputs. It does not run Python cells in Turbobook.
+
+```sh
+uv run --no-project --with numpy --with matplotlib python scripts/desktop/scroll_fixture.py "$TMPDIR/scroll-test.tb" --live --blocks 500
+cargo test --locked --manifest-path desktop/Cargo.toml resizing_a_visible_preceding_cell
+cargo build --release --locked --manifest-path desktop/Cargo.toml --features scroll-benchmark
+```
+
+The file contains 10,004 cells. The first four cells print a log, return 6, return 55 and raise a test error. Run only these cells. The next 10,000 cells contain saved data. Run the first cell manually in the benchmark build. It starts 25 seconds of vertical movement at 3,200 points per second. The test changes the list offset and updates the notebook view on each GPUI frame callback. This measures continuous rendering with a live kernel. It excludes physical trackpad input. Normal builds omit the benchmark.
+
+Use Instruments with the Game Performance Overview template on the desktop process. Record the rate for the GPUIView Metal layer during the movement. Weight each rate by its sample duration. GPUI callback counts measure scheduled work. Use the Metal layer rate to report presented frames.
+
+In the normal build, run the first cell with Shift+Return and wait for selection to advance. Press i. Check the top of the active gutter through completion. Repeat with an expanded log. Inspect live output with Command+Option+Return and return with Escape. Select the last saved cell with G, fold its source with zc and open its chart and table with Space.
+
+## Scrolling while the Agent pane updates
+
+Build the optional Mac diagnostic executable from the repository root.
+
+```sh
+cargo build --locked --release --manifest-path desktop/Cargo.toml --features agent-benchmark
+```
+
+Use this executable in a test bundle with the matching CLI. Keep one notebook window open and use the same notebook, window size and reply for each comparison. Use a notebook with at least 1,200 points of scroll range. Launch with `TURBOBOOK_AGENT_BENCHMARK=scroll` and redirect stderr to a private log. Send one long Ask prompt. The first reply text starts five round trips in the notebook list over ten seconds. Each trip covers 1,200 points down and back. It uses the same list as a wheel event. This tests layout and presentation without relying on the timing of wheel events. For a control, use `TURBOBOOK_AGENT_BENCHMARK=still`. Let the reply finish before quitting.
+
+Analyze the log with the maximum refresh rate of the display. For a 120 Hz display, use the following command.
+
+```sh
+python3 scripts/desktop/frames.py /path/to/private.log --hz 120
+```
+
+Keep the display setting, notebook, pane width and prompt fixed. Leave `TURBOBOOK_FRAME_SOURCE` unset to test the current renderer. On macOS 14 and later, set `TURBOBOOK_FRAME_SOURCE=ca` to acquire each Metal surface on the main thread as in beta.18. Use `TURBOBOOK_FRAME_SOURCE=appkit` for the earlier AppKit transaction path. Test each method more than once. Only diagnostic builds accept this override.
+
+To repeat a CPU load on macOS, start the following command in a second terminal after the app opens a new log and before you send the request. Choose a worker count at or below the logical CPU count. Ten workers can occupy ten cores. Use a separate file for each run.
+
+```sh
+python3 scripts/desktop/frame_load.py /path/to/private.log --workers 10 > load.json
+```
+
+Each worker compresses a fixed block of bytes. All workers stop after the ten-second scroll interval. The tool rejects an inactive window or an old start marker. It reports the delay until all workers started, total CPU seconds and elapsed time. Keep these values with the frame report. Compare a replay under load with an unloaded replay and record live replies separately.
+
+To compare compressed or plain logs, run the analyzer with all paths. The command writes JSON to standard output. Warnings go to standard error. Strict mode rejects a log if the test lost focus, the content did not move in scroll mode, the reply was short or some text had no confirmed presentation.
+
+```sh
+python3 scripts/desktop/frames.py previous.log.gz current.log.gz --hz 120 --strict > comparison.json
+```
+
+The report separates callbacks, position changes, draw submissions and distinct nonzero Metal presentation times. Zero timestamps do not establish display. If any draw loses key window status, separate that run from foreground measurements. A short reply, a hidden window or a change of display can invalidate a comparison. The text interval starts when the conversation view receives a new cumulative byte count. It ends at the first reported presentation with that much parsed text. Several provider events can combine in one view update. The time excludes the network and does not establish when the user could read the words.
+
+Use `fps` to compare with beta.17. It counts distinct display times for draws that began in the measurement interval. Use `fps_in_window` for frames that appeared during that interval. The two counts can differ at either boundary. The report counts gaps above 1.5 refresh periods between consecutive display times in the interval. At 120 Hz, this threshold is 12.5 ms. A gap does not establish how many refreshes the display attempted. An estimated target from the display link does not establish a GPU deadline. The analyzer reports target timing only for callbacks that have an estimate.
+
+The diagnostic build records timestamps, byte counts and window state. It also attaches a Metal handler for each drawable. Standard packages exclude this feature. Check production builds with Instruments or an independent screen sample. Record which profiler was active.
+
+The report splits each complete callback interval into stages in `callback_timing`. The field `drawable_wait_ms` measures time inside the draw call before submission. The field `worker_acquisition` measures the background request independently. It includes time in the worker queue, time inside Metal, and the delay before GPUI can use the surface. These intervals can overlap. Do not add them to the callback times. Each `tb-editor` sample gives the timestamp, top cell index, number of rows shaped for the last layout and total display rows. A rendered row can include part of a wrapped line.

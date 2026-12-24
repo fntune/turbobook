@@ -103,6 +103,90 @@ def result_text(run: dict[str, Any]) -> str:
     return "".join(output.get("text", "") for output in run["outputs"])
 
 
+@pytest.mark.parametrize("example", ["demo", "checkpoints"])
+def test_installed_example_is_complete_and_never_overwrites(cli: App, example: str) -> None:
+    filename = f"{example}.tb"
+    result = cli.call("example", example, attach=False)
+    assert result["path"] == filename
+    path = cli.root / filename
+    assert path.read_bytes() == (REPO / "examples" / filename).read_bytes()
+    path.write_text("user data")
+    cli.call("example", example, code=4, attach=False)
+    assert path.read_text() == "user data"
+
+
+def test_live_revision_is_saved_before_dispatch_and_kept_after_delete(cli: App) -> None:
+    cli.start()
+    source = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "doc = json.loads(Path('analysis notebook.tb').read_text())\n"
+        "doc['cells'][0]['meta']['turbobook_source_revision']\n"
+    )
+    cell = cli.call("cell", "add", "--stdin", source="0")
+    run = cli.call(
+        "cell", "edit", cell["id"], "--revision", str(cell["revision"]),
+        "--stdin", "--run", "--request-id", "read-saved", source=source,
+    )["run"]
+    assert result_text(run) == "2"
+    disk = json.loads(cli.notebook.read_text(encoding="utf-8"))
+    assert disk["cells"][0]["source"] == source
+    cli.call("cell", "delete", cell["id"], "--revision", "2")
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    cli.call("session", "stop")
+
+    cli.start()
+    history = cli.call("run", "history", "--cell", cell["id"])
+    assert [row["id"] for row in history["executions"]] == [run["id"]]
+    archived = cli.call("run", "history", run["id"])
+    assert archived["source"] == source
+    assert archived["revision"] == 2
+    assert archived["actor"] == {"kind": "cli", "id": "cli"}
+    assert archived["outcome"] == "succeeded"
+    assert archived["output_count"] == 1
+    assert archived["output_previews"][0]["output"]["text"] == "2"
+    assert json.loads(cli.notebook.read_text(encoding="utf-8"))["cells"] == []
+
+
+def test_live_run_stops_before_dispatch_when_notebook_changes_on_disk(cli: App) -> None:
+    cli.start()
+    source = "from pathlib import Path\nPath('executed').touch()"
+    cell = cli.call("cell", "add", "--stdin", source=source)
+    cli.call("save", "--revision", str(cli.status()["revision"]))
+    original = cli.notebook.read_bytes()
+    cli.notebook.write_bytes(original + b"\n")
+
+    run = cli.call(
+        "cell", "run", cell["id"], "--revision", str(cell["revision"]),
+        "--request-id", "refuse-unsaved", code=1,
+    )["run"]
+    assert run["outcome"] == "failed"
+    assert not run["started"]
+    assert "changed on disk" in result_text(run)
+    assert not (cli.root / "executed").exists()
+    assert cli.call("run", "history")["executions"] == []
+
+
+def test_untitled_live_execution_uses_private_notebook_and_preserves_save_as(cli: App) -> None:
+    session = cli.call("session", "start", "--python", sys.executable, attach=False)
+
+    def untitled(*args: str, source: str | None = None) -> Any:
+        return cli.call("--session", session["id"], *args, source=source, attach=False)
+
+    run = untitled(
+        "cell", "add", "--stdin", "--run", "--request-id", "private", source="6 * 7",
+    )["run"]
+    assert result_text(run) == "42"
+    assert untitled("session", "status")["path"] is None
+    private, = (cli.root / "state" / "recovery").glob("untitled-*.tb")
+    assert private.stat().st_mode & 0o077 == 0
+    assert json.loads(private.read_text(encoding="utf-8"))["cells"][0]["source"] == "6 * 7"
+
+    untitled("save", "--revision", str(untitled("session", "status")["revision"]), "--path", str(cli.notebook))
+    assert not private.exists()
+    assert cli.call("run", "history", run["id"])["source"] == "6 * 7"
+
+
 def test_concurrent_opens_join_and_shared_globals_persist(cli: App) -> None:
     with concurrent.futures.ThreadPoolExecutor(2) as clients:
         starts = [clients.submit(cli.start) for _ in range(2)]
@@ -127,18 +211,22 @@ def test_concurrent_opens_join_and_shared_globals_persist(cli: App) -> None:
     assert len(cells) == 2
     assert cells[-1]["result_revision"] == updated["run"]["revision"]
 
-    scratch = cli.call("eval", "--stdin", "--request-id", "scratch", source="x - 1")
+    scratch = cli.call("eval", "--stdin", "--import", "x", "--request-id", "scratch",
+                       source="x -= 1\nx")
     assert result_text(scratch["run"]) == "40"
     assert len(cli.call("cell", "list")["cells"]) == 2
     kept = cli.call("run", "keep", scratch["run"]["id"])
-    assert kept["outputs"][0]["text"] == "40"
+    assert kept["outputs"] == []
+    assert cli.call("cell", "get", kept["id"]).get("result_revision") is None
     assert len(cli.call("cell", "list")["cells"]) == 3
+    main = cli.call("eval", "--stdin", "--import", "x", "--request-id", "check-main", source="x")
+    assert result_text(main["run"]) == "41"
 
 
 def test_queue_pauses_for_changed_source_and_python_failure(cli: App) -> None:
     cli.start()
     slow = cli.call(
-        "eval", "--stdin", "--request-id", "block", "--detach",
+        "cell", "add", "--run", "--stdin", "--request-id", "block", "--detach",
         source="""from pathlib import Path
 import sys, time
 sys.stdout.write("waiting")
@@ -183,7 +271,7 @@ while not Path("release").exists() and time.monotonic() < deadline:
     # Failure WITH a pending run in the queue pauses with run_failed.
     gate = cli.root / "fail-gate"
     gated_fail = cli.call(
-        "eval", "--stdin", "--request-id", "fail", "--detach",
+        "cell", "add", "--run", "--stdin", "--request-id", "fail", "--detach",
         source="""from pathlib import Path
 import time
 Path("fail-started").touch()
@@ -216,7 +304,8 @@ deadline = time.monotonic() + 10
 while not Path("release").exists() and time.monotonic() < deadline:
     time.sleep(0.025)
 attempts"""
-    with cli.launch("eval", "--stdin", "--request-id", "once", source=source) as client:
+    submit = ("cell", "add", "--run", "--stdin", "--request-id", "once")
+    with cli.launch(*submit, source=source) as client:
         cli.wait_for(lambda: (cli.root / "started").is_file())
         original = cli.status()["active"]
         assert original is not None
@@ -224,18 +313,19 @@ attempts"""
         client.wait(timeout=3)
     (cli.root / "release").touch()
 
-    repeated = cli.call("eval", "--stdin", "--request-id", "once", source=source)["run"]
+    repeated = cli.call(*submit, source=source)["run"]
     assert repeated["id"] == original
     assert result_text(repeated) == "1"
-    rejected = cli.call("eval", "--stdin", "--request-id", "once", source="2", code=2)
+    rejected = cli.call(*submit, source="2", code=2)
     assert rejected["code"] == "conflict"
-    assert result_text(cli.call("eval", "--stdin", "--request-id", "attempts", source="attempts")["run"]) == "1"
+    assert result_text(cli.call("eval", "--stdin", "--import", "attempts",
+                                "--request-id", "attempts", source="attempts")["run"]) == "1"
 
 
 def test_interrupt_and_continue_in_the_same_interpreter(cli: App) -> None:
     cli.start()
     active = cli.call(
-        "eval", "--stdin", "--request-id", "active", "--detach",
+        "cell", "add", "--run", "--stdin", "--request-id", "active", "--detach",
         source="""import time
 from pathlib import Path
 x = 41
@@ -248,7 +338,8 @@ time.sleep(20)""",
     assert interrupted["run"]["outcome"] == "interrupted"
     assert interrupted["pause"] is None
     assert cli.call("queue")["pause"] is None
-    assert result_text(cli.call("eval", "--stdin", "--request-id", "next", source="x + 1")["run"]) == "42"
+    following = cli.call("cell", "add", "--run", "--stdin", "--request-id", "next", source="x + 1")
+    assert result_text(following["run"]) == "42"
 
 
 def test_legacy_save_reopen_and_independent_verification(cli: App) -> None:
@@ -263,7 +354,7 @@ def test_legacy_save_reopen_and_independent_verification(cli: App) -> None:
     assert snapshot["cells"][0]["id"] == "legacy"
     assert not (cli.root / "executed").exists()
 
-    cli.call("eval", "--stdin", "--request-id", "scratch", source="x = 41")
+    cli.call("cell", "add", "--run", "--stdin", "--request-id", "setup", source="x = 41")
     run = cli.call("cell", "run", "legacy", "--revision", "1", "--request-id", "legacy-run")["run"]
     assert result_text(run) == "42"
     stale = cli.call("save", "--revision", str(snapshot["revision"]), code=2)
@@ -292,9 +383,8 @@ def test_legacy_save_reopen_and_independent_verification(cli: App) -> None:
 
 def test_recovery_restores_cells_without_replaying_inflight_python(cli: App) -> None:
     first = cli.start()
-    added = cli.call("cell", "add", "--stdin", source="x + 1")
     in_flight = cli.call(
-        "eval", "--stdin", "--request-id", "side-effect", "--detach",
+        "cell", "add", "--run", "--stdin", "--request-id", "side-effect", "--detach",
         source="""from pathlib import Path
 import time
 with Path("counter").open("a") as file:
@@ -302,6 +392,7 @@ with Path("counter").open("a") as file:
 time.sleep(20)""",
     )
     cli.wait_for(lambda: (cli.root / "counter").is_file() and (cli.root / "counter").read_text() == "once")
+    added = cli.call("cell", "add", "--stdin", source="x + 1")
     proc_root = Path("/proc")
     if proc_root.is_dir():
         owners = []
@@ -335,8 +426,8 @@ time.sleep(20)""",
     assert second["unknown_runs"] == [in_flight["id"]]
     cli.call("recover", "restore")
     recovered = cli.status()
-    assert recovered["cells"][0]["id"] == added["id"]
-    assert recovered["cells"][0]["source"] == "x + 1"
+    assert recovered["cells"][1]["id"] == added["id"]
+    assert recovered["cells"][1]["source"] == "x + 1"
     assert recovered["pending"] == []
     assert (cli.root / "counter").read_text() == "once"
 
@@ -354,6 +445,8 @@ Plot()"""
     assert destination.read_bytes() == base64.b64decode(PNG)
 
     cell = cli.call("run", "keep", run["id"])
+    assert cell["outputs"] == []
+    cli.call("cell", "run", cell["id"], "--revision", str(cell["revision"]), "--request-id", "keep-plot")
     cli.call("save", "--revision", str(cli.status()["revision"]))
     cli.call("session", "stop")
     reopened = cli.start()
@@ -427,19 +520,21 @@ def test_core_notebook_operations_via_cli(cli: App) -> None:
     # Restart kernel: invalid python fails without destroying running kernel globals.
     bad = cli.call("session", "restart", "--python", str(cli.root / "missing-py"), code=2)
     assert bad["code"] == "session_error"
-    assert result_text(cli.call("eval", "--stdin", "--request-id", "still-alive", source="a")["run"]) == "10"
+    assert result_text(cli.call("eval", "--stdin", "--import", "a",
+                                "--request-id", "still-alive", source="a")["run"]) == "10"
 
     # Valid restart kills worker, resets globals & exec_count, marks existing outputs previous_session.
     cli.call("cell", "run", c1["id"], "--revision", "1", "--request-id", "before-restart")
     cli.call("session", "restart", "--python", sys.executable)
     assert cli.call("cell", "get", c1["id"])["previous_session"] is True
-    missing_global = cli.call("eval", "--stdin", "--request-id", "after-restart", source="a", code=1)
+    missing_global = cli.call("cell", "add", "--run", "--stdin", "--request-id",
+                              "after-restart", source="a", code=1)
     assert missing_global["run"]["outcome"] == "failed"
     assert missing_global["run"]["outputs"][-1]["ename"] == "NameError"
 
     # Restart during an active + queued run interrupts active and cancels pending without pausing.
     blocker = cli.call(
-        "eval", "--stdin", "--request-id", "block-restart", "--detach",
+        "cell", "add", "--run", "--stdin", "--request-id", "block-restart", "--detach",
         source="from pathlib import Path\nimport time\nPath('r-active').touch()\ntime.sleep(20)",
     )
     cli.wait_for(lambda: (cli.root / "r-active").is_file())
@@ -543,7 +638,7 @@ def test_converting_cell_to_markdown_blocks_current_resolve_and_output_leak(cli:
     # Hold the worker busy so c1's run stays queued while we convert c1 to markdown.
     gate = cli.root / "md-gate"
     cli.call(
-        "eval", "--stdin", "--request-id", "md-block", "--detach",
+        "cell", "add", "--stdin", "--run", "--request-id", "md-block", "--detach",
         source="""from pathlib import Path
 import time
 Path("md-blocked").touch()
@@ -567,12 +662,12 @@ while not Path("md-gate").exists() and time.monotonic() < deadline:
         "run", "resolve", pause["id"], "current", "--revision", "2", code=2,
     )
     assert rejected["code"] == "invalid"
-    # Resolving with `submitted` executes the originally submitted Python code,
-    # but MUST NOT leak Python outputs or exec telemetry onto the now-Markdown cell.
-    cli.call("run", "resolve", pause["id"], "submitted")
-    finished = cli.call("run", "wait", queued["id"])["run"]
-    assert finished["outcome"] == "succeeded"
-    assert result_text(finished) == "123"
+    # Old protocol callers cannot bypass the saved-cell rule.
+    cli.call("run", "resolve", pause["id"], "submitted", code=2)
+    cli.call("run", "resolve", pause["id"], "cancel")
+    canceled = cli.call("run", "wait", queued["id"], code=1)["run"]
+    assert canceled["outcome"] == "canceled"
+    assert not canceled["started"]
     cell_after = cli.call("cell", "get", c1["id"])
     assert cell_after["type"] == "markdown"
     assert cell_after["outputs"] == []
@@ -622,7 +717,7 @@ def test_direct_ipynb_clean_save_multi_export_and_structure_ops(cli: App) -> Non
     sql = nb("cell", "add", "--stdin", "--type", "sql", source="SELECT 1")
     sql = nb("cell", "sql-meta", sql["id"], "--connection", "local", "--into", "df_sql")
     assert sql["sql_connection"] == "local" and sql["sql_into"] == "df_sql"
-    nb("cell", "delete", sql["id"], "--revision", "1")
+    nb("cell", "delete", sql["id"], "--revision", str(sql["revision"]))
 
     # Run via restart --run-all and check vars command
     runs = nb("session", "restart", "--run-all")["runs"]
@@ -646,6 +741,8 @@ def test_direct_ipynb_clean_save_multi_export_and_structure_ops(cli: App) -> Non
     disk_full = json.loads(ipynb.read_text(encoding="utf-8"))
     assert disk_full["cells"][0]["execution_count"] == 1
     assert len(disk_full["cells"][0]["outputs"]) == 1
+    saved_meta = disk_full["cells"][0]["metadata"]["turbobook"]
+    assert saved_meta["source_revision"] == saved_meta["result_revision"] == runs[0]["revision"]
 
     # Multi-format export (.py, .md, .html, .ipynb) directly from .ipynb
     for fmt, needle in [
@@ -660,3 +757,7 @@ def test_direct_ipynb_clean_save_multi_export_and_structure_ops(cli: App) -> Non
         assert needle in out_path.read_text(encoding="utf-8")
 
     nb("session", "stop")
+    cli.call("session", "start", str(ipynb), "--python", sys.executable, attach=False)
+    archived = nb("run", "history", runs[0]["id"])
+    assert archived["source"] == merged["source"]
+    assert archived["revision"] == runs[0]["revision"]

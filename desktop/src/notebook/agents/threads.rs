@@ -4,11 +4,11 @@ use super::{
     navigator::thread_title,
 };
 use crate::{
-    agent_runtime::activity_label,
-    agent_ui::{LiveTurn, ThreadChange, configured_agent_name},
+    agent_runtime::{ConversationFork, activity_label},
+    agent_ui::{Permission, ThreadChange, configured_agent_name},
 };
 use gpui_kit::{
-    Role,
+    Role, TestSupportExt as _,
     assets::IconName,
     base::SelectableText,
     component::{
@@ -36,6 +36,11 @@ enum AttachmentPosition {
 struct AttachmentLabel<'a> {
     title: &'a str,
     details: Option<String>,
+}
+
+struct PermissionFocus {
+    handle: FocusHandle,
+    focused: std::cell::Cell<bool>,
 }
 
 impl AttachmentLabel<'_> {
@@ -103,11 +108,7 @@ impl Notebook {
     }
 
     fn link_label(&self, link: &NotebookLink, fallback: Option<&TurnContext>, cx: &App) -> String {
-        let name = link
-            .notebook
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let name = link_name(link);
         let label = if link.edit.is_some() {
             "Review edit".into()
         } else if link.run.is_some() {
@@ -116,7 +117,9 @@ impl Notebook {
             link.cell.as_ref().map_or_else(
                 || "Open notebook".into(),
                 |id| {
-                    self.open_notebook_for(&link.notebook, cx)
+                    link.notebook
+                        .as_deref()
+                        .and_then(|path| self.open_notebook_for(path, cx))
                         .filter(|book| book.state.is_some())
                         .map(|book| book.agent_cell_label(id))
                         .or_else(|| fallback.and_then(captured_cell_label).map(str::to_owned))
@@ -279,26 +282,24 @@ impl Notebook {
             if self.agents.runtime_context.pending_thread_send == Some(self.generation) {
                 return;
             }
-            let Some(ThreadId(id)) = self.agents.selected.as_ref() else {
+            if self.agents.selected.is_none() && self.agents.pending_draft.is_some() {
                 return;
-            };
-            let Some(input) = self
-                .agents
-                .thread_prompt
-                .as_ref()
-                .filter(|_| self.agents.composer_thread.as_deref() == Some(id.as_str()))
-            else {
+            }
+            let Some(input) = self.current_composer() else {
                 return;
             };
             if input.read(cx).value().trim().is_empty() {
                 return;
             }
             if self.agents.runtime_context.enabled && self.needs_runtime_vars_refresh() {
+                let input = input.clone();
                 self.agents.runtime_context.pending_thread_send = Some(self.generation);
                 self.fetch_runtime_vars_then(
-                    Box::new(|this, window, cx| {
+                    Box::new(move |this, window, cx| {
                         this.agents.runtime_context.pending_thread_send = None;
-                        this.dispatch_thread_send(false, window, cx);
+                        if this.current_composer() == Some(&input) {
+                            this.dispatch_thread_send(false, window, cx);
+                        }
                     }),
                     window,
                     cx,
@@ -313,39 +314,62 @@ impl Notebook {
         let Some(project) = self.agents.project.clone() else {
             return;
         };
-        let Some(ThreadId(id)) = self.agents.selected.clone() else {
-            return;
-        };
-        let target = ThreadId(id.clone());
+        let target = self.agents.selected.clone();
         let p = project.read(cx);
-        if p.busy(&target) {
-            return;
+        let thread = match &target {
+            Some(target) if p.busy(target) => return,
+            Some(target) => {
+                let Some(thread) = p.thread(&target.0) else {
+                    return;
+                };
+                Some(thread)
+            }
+            None => None,
+        };
+        if let Some(thread) = thread {
+            if let Some(branch) = thread.notebook_branch() {
+                if self.branch_id() != Some(branch) {
+                    self.message = Some("Open this conversation in its notebook branch.".into());
+                    cx.notify();
+                    return;
+                }
+            } else if self.branch_id().is_some()
+                && thread
+                    .turns
+                    .first()
+                    .is_some_and(|turn| turn.context.notebook != self.path)
+            {
+                self.message = Some("Choose Fork conversation at a completed reply first.".into());
+                cx.notify();
+                return;
+            }
         }
-        let Some(thread) = p.thread(&id) else {
+        let Some(config) = thread
+            .map(|t| t.agent.clone())
+            .or_else(|| self.agent_config(cx))
+        else {
+            crate::appearance::open_agent_settings(cx);
             return;
         };
-        let config = thread.agent.clone();
         let retry = thread
-            .turns
-            .last()
+            .and_then(|t| t.turns.last())
             .filter(|t| matches!(t.status, TurnStatus::NeedsNewSession(_)));
-        let (text, context) = if fresh {
+        let (text, mut context) = if fresh {
             let Some(previous) = retry else { return };
             (previous.prompt.clone(), previous.context.clone())
         } else {
-            let Some(input) = self
-                .agents
-                .thread_prompt
-                .as_ref()
-                .filter(|_| self.agents.composer_thread.as_deref() == Some(id.as_str()))
-            else {
+            let Some(input) = self.current_composer() else {
                 return;
             };
             let text = input.read(cx).value().to_string();
             if text.trim().is_empty() {
                 return;
             }
-            let mut attachments = p.attachments.get(&id).cloned().unwrap_or_default();
+            let mut attachments = target
+                .as_ref()
+                .and_then(|t| p.attachments.get(&t.0))
+                .cloned()
+                .unwrap_or_default();
             if self.agents.runtime_context.enabled
                 && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
                 && !attachments.iter().any(|item| item.uri == runtime_ctx.uri)
@@ -356,7 +380,7 @@ impl Notebook {
                 text,
                 TurnContext {
                     notebook: thread
-                        .origin()
+                        .and_then(|t| t.origin())
                         .and_then(|context| context.notebook.clone())
                         .or_else(|| self.path.clone()),
                     attachments,
@@ -364,25 +388,54 @@ impl Notebook {
                 },
             )
         };
+        if context.notebook != self.path {
+            self.message = Some("Open the original notebook before continuing this thread.".into());
+            cx.notify();
+            return;
+        }
+        context.policy = Some(self.agent_policy(cx));
+        context.session = self.state.as_ref().map(|s| s.id.clone());
+        if let Some(cell) = thread
+            .and_then(|t| t.origin())
+            .and_then(|origin| origin.cell.as_deref())
+            .and_then(|id| self.cell(id))
+        {
+            context.cell = Some(cell.id.clone());
+            context.revision = Some(cell.revision);
+        }
         let result = project.update(cx, |p, cx| {
-            p.start(Some(id.clone()), config, text, context, fresh, cx)?;
-            if !fresh && p.attachments.remove(&id).is_some() {
-                p.turn_changed(&target, false, cx);
+            let id = p.start(
+                target.as_ref().map(|t| t.0.clone()),
+                config,
+                text,
+                context,
+                fresh,
+                cx,
+            )?;
+            if !fresh
+                && let Some(target) = &target
+                && p.attachments.remove(&id).is_some()
+            {
+                p.turn_changed(target, false, cx);
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(id)
         });
         match result {
-            Ok(()) if !fresh => {
+            Ok(id) if target.is_none() => {
+                self.message = None;
+                self.agents.pending_draft = Some(id);
+            }
+            Ok(id) if !fresh => {
                 self.agents.thread_prompt = Some(prompt("Message this agent…", window, cx));
                 self.focus_thread_composer(&id, window, cx);
             }
-            Ok(()) => {}
+            Ok(_) => {}
             Err(e) => self.message = Some(e.to_string()),
         }
         cx.notify();
     }
 
-    fn attach_context(&mut self, whole: bool, cx: &mut Context<Self>) {
+    pub(super) fn attach_context(&mut self, whole: bool, cx: &mut Context<Self>) {
         let Some(project) = self.agents.project.clone() else {
             return;
         };
@@ -514,8 +567,120 @@ impl Notebook {
         );
     }
 
+    pub(super) fn agent_picker(
+        &self,
+        id: &'static str,
+        new_thread: bool,
+        current: Option<crate::preferences::AdapterConfig>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let weak = cx.weak_entity();
+        let mut button = Button::new(id).ghost().small();
+        if new_thread {
+            button = button
+                .icon(IconName::Plus)
+                .accessibility_label("New conversation")
+                .disabled(
+                    self.agents
+                        .project
+                        .as_ref()
+                        .is_some_and(|p| p.read(cx).creating),
+                )
+                .tooltip("New conversation");
+        } else {
+            let name = current.as_ref().map_or("Agent", configured_agent_name);
+            button = button
+                .px(px(6.))
+                .h(px(28.))
+                .rounded(px(8.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .child(name),
+                )
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .xsmall()
+                        .text_color(Colors::from(cx).muted),
+                )
+                .tooltip(format!("{name} · Choose agent"))
+                .accessibility_label("Choose notebook agent")
+                .disabled(
+                    self.agents.pending_draft.is_some()
+                        || self
+                            .agents
+                            .inline
+                            .as_ref()
+                            .is_some_and(|i| i.pending.is_some()),
+                );
+        }
+        button.dropdown_menu(move |mut menu, _, cx| {
+            let Some(book) = weak.upgrade() else {
+                return menu;
+            };
+            let n = book.read(cx);
+            let Some(project) = &n.agents.project else {
+                return menu;
+            };
+            let p = project.read(cx);
+            let mut options = p.available_agents.clone();
+            if p.is_remote() {
+                options.extend(
+                    p.remote_fx()
+                        .map(|path| turbobook::guided::fx::adapter(path.to_owned())),
+                );
+            } else {
+                let prefs = Preferences::current(cx);
+                if !prefs
+                    .adapter
+                    .as_ref()
+                    .is_some_and(turbobook::guided::fx::managed)
+                {
+                    options.extend(
+                        turbobook::guided::fx::detect().map(turbobook::guided::fx::adapter),
+                    );
+                }
+                options.extend(prefs.adapter);
+            }
+            for agent in options {
+                let label = configured_agent_name(&agent);
+                let label = if current.as_ref() == Some(&agent) {
+                    format!("✓  {label}")
+                } else {
+                    label.into()
+                };
+                let weak = weak.clone();
+                let project = project.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |n, cx| {
+                        if n.agents.project.as_ref() != Some(&project) {
+                            return;
+                        }
+                        n.agents.choice = Some(agent.clone());
+                        if new_thread {
+                            n.create_thread(window, cx);
+                        } else if let Some(inline) = &n.agents.inline {
+                            inline.prompt.read(cx).focus_handle(cx).focus(window, cx);
+                        } else if let Some(input) = &n.agents.draft {
+                            input.read(cx).focus_handle(cx).focus(window, cx);
+                        }
+                        if let Some(detail) = &n.agents.detail {
+                            detail.update(cx, |_, cx| cx.notify());
+                        }
+                        cx.notify();
+                    });
+                }));
+            }
+            menu.separator().item(
+                PopupMenuItem::new("Connections…")
+                    .on_click(|_, _, cx| crate::appearance::open_agent_settings(cx)),
+            )
+        })
+    }
+
     pub(super) fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(config) = Preferences::current(cx).adapter else {
+        let Some(config) = self.agent_config(cx) else {
             crate::appearance::open_agent_settings(cx);
             return;
         };
@@ -529,6 +694,7 @@ impl Notebook {
         &self,
         turn: &str,
         context: &TurnContext,
+        actor: Option<&str>,
         links: &[NotebookLink],
         cx: &Context<Self>,
     ) -> Div {
@@ -536,6 +702,7 @@ impl Notebook {
         for (i, link) in links.iter().enumerate() {
             let label = self.link_label(link, Some(context), cx);
             let link = link.clone();
+            let experiment = actor.and_then(|actor| experiments::reference(context, actor, &link));
             let turn_id = turn.to_owned();
             let mut button = action(
                 ("agent-receipt", i),
@@ -546,7 +713,7 @@ impl Notebook {
                         index: i,
                         focus: cx.focus_handle(),
                     });
-                    n.follow_link(link.clone(), w, cx);
+                    n.follow_agent_receipt(link.clone(), experiment.clone(), w, cx);
                 },
                 cx,
             );
@@ -601,6 +768,73 @@ impl Notebook {
         cx.notify();
     }
 
+    fn confirm_fork_conversation(
+        &mut self,
+        target: &ThreadId,
+        through_turn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(project), Some(branch)) = (self.agents.project.clone(), self.branch_id()) else {
+            return;
+        };
+        let Some(source) = project.read(cx).thread(&target.0) else {
+            return;
+        };
+        let Some(agent) = self.agent_config(cx) else {
+            crate::appearance::open_agent_settings(cx);
+            return;
+        };
+        let change = source.agent != agent;
+        let provider = configured_agent_name(&agent);
+        let previous = configured_agent_name(&source.agent);
+        let notice = if previous != provider {
+            format!("The agent connection will change from {previous} to {provider}. ")
+        } else if change {
+            format!("This conversation will use a different connection for {provider}. ")
+        } else {
+            String::new()
+        };
+        let detail = format!(
+            "{notice}Copy completed questions and replies through this reply to {}. When you send a message, the provider configured for {provider} will receive this text, including any private data in it. The app does not copy attachments or permissions. The new conversation starts in Ask with Turbo off.",
+            self.branch_title().unwrap_or("this branch"),
+        );
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            if change {
+                "Share earlier messages with another agent?"
+            } else {
+                "Fork conversation here?"
+            },
+            Some(&detail),
+            &["Fork conversation", "Cancel"],
+            cx,
+        );
+        let request = ConversationFork {
+            thread: target.0.clone(),
+            through_turn: through_turn.into(),
+            branch: branch.to_owned(),
+            agent,
+            confirm_provider_change: change,
+        };
+        cx.spawn_in(window, async move |weak, cx| {
+            if answer.await.ok() != Some(0) {
+                return;
+            }
+            let _ = weak.update_in(cx, |notebook, window, cx| {
+                if notebook.agents.project.as_ref() == Some(&project)
+                    && notebook.branch_id() == Some(request.branch.as_str())
+                {
+                    notebook.agents.branch_policy = Some(Default::default());
+                    notebook.agents.runtime_context = Default::default();
+                    let owner = window.window_handle().window_id();
+                    project.update(cx, |p, cx| p.fork(request, owner, cx));
+                }
+            });
+        })
+        .detach();
+    }
+
     fn confirm_delete_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(project), Some(target)) =
             (self.agents.project.clone(), self.agents.selected.clone())
@@ -641,16 +875,16 @@ impl Notebook {
         &self,
         project: &Entity<Project>,
         target: &ThreadId,
-        live: &LiveTurn,
-        cx: &Context<Self>,
+        permissions: Vec<Permission>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
-        if live.status == TurnStatus::Running && !live.cancel_requested {
+        if !permissions.is_empty() {
             let mut view = stack();
             let colors = Colors::from(cx);
-            let permissions = live.permissions.clone();
             let target = target.clone();
             for (i, permission) in permissions.into_iter().enumerate() {
-                let crate::agent_ui::Permission { id, title, choices } = permission;
+                let Permission { id, title, choices } = permission;
                 let mut options = row();
                 for (j, (option, title)) in choices
                     .into_iter()
@@ -660,43 +894,101 @@ impl Notebook {
                 {
                     let p = project.clone();
                     let k = target.clone();
+                    let thread = target.clone();
+                    let notebook = cx.weak_entity();
                     let r = id.clone();
+                    let request = SharedString::from(format!("{}:{id}", target.0));
+                    let focus = window.use_keyed_state(
+                        (ElementId::from(("permission-focus", j)), request.clone()),
+                        cx,
+                        |_, cx| PermissionFocus {
+                            handle: cx.focus_handle(),
+                            focused: std::cell::Cell::new(false),
+                        },
+                    );
                     options = options.child(
-                        action(
-                            (
-                                ElementId::from(("permission", i)),
-                                SharedString::from(j.to_string()),
-                            ),
-                            title,
-                            move |_, _, cx| {
-                                p.update(cx, |p, cx| p.answer(&k, &r, option.as_deref(), cx))
-                            },
-                            cx,
-                        )
-                        .secondary(),
+                        div()
+                            .child(
+                                decision_button(
+                                    (ElementId::from(("permission", j)), request),
+                                    title,
+                                    move |_, _, cx| {
+                                        p.update(cx, |p, cx| {
+                                            p.answer(&k, &r, option.as_deref(), cx)
+                                        })
+                                    },
+                                    cx,
+                                )
+                                .track_focus(&focus.read(cx).handle)
+                                .secondary(),
+                            )
+                            .on_children_prepainted(move |bounds, w, cx| {
+                                let focus = focus.read(cx);
+                                let focused = focus.handle.is_focused(w);
+                                let was_focused = focus.focused.replace(focused);
+                                if !focused || was_focused {
+                                    return;
+                                }
+                                let viewport = w.content_mask().bounds;
+                                let button = bounds[0];
+                                let distance = (button.top() - viewport.top() - px(2.)).min(px(0.))
+                                    + (button.bottom() - viewport.bottom() + px(2.)).max(px(0.));
+                                if distance == px(0.) {
+                                    return;
+                                }
+                                let notebook = notebook.clone();
+                                let thread = thread.clone();
+                                w.defer(cx, move |w, cx| {
+                                    if let Some(book) = notebook.upgrade()
+                                        && let Some(conversation) =
+                                            book.read(cx).agents.conversations.get(&thread)
+                                    {
+                                        conversation.scroll_to_reveal(distance);
+                                        w.refresh();
+                                    }
+                                });
+                            }),
                     );
                 }
                 view = view.child(
                     stack()
                         .p_2()
+                        .rounded(px(9.))
                         .bg(colors.warning.opacity(0.08))
                         .border_1()
                         .border_color(colors.warning)
-                        .child(div().text_color(colors.warning).child("Permission needed"))
-                        .child(title)
+                        .child(
+                            div()
+                                .text_size(agent_text_size(12., cx))
+                                .text_color(colors.warning)
+                                .child("Permission needed"),
+                        )
+                        .child(
+                            div()
+                                .id(("permission-title", i))
+                                .role(Role::Label)
+                                .aria_label(title.clone())
+                                .test_support()
+                                .text_size(agent_text_size(13., cx))
+                                .child(title),
+                        )
                         .child(options),
                 );
             }
-            let p = project.clone();
-            view = view.child(action(
-                "agent-cancel",
-                "Cancel request",
-                move |_, _, cx| p.update(cx, |p, cx| p.cancel(&target, cx)),
-                cx,
-            ));
             return Some(view);
         }
         None
+    }
+
+    fn current_composer(&self) -> Option<&Entity<TextareaState>> {
+        match &self.agents.selected {
+            Some(target) => self
+                .agents
+                .thread_prompt
+                .as_ref()
+                .filter(|_| self.agents.composer_thread.as_ref() == Some(&target.0)),
+            None => self.agents.draft.as_ref(),
+        }
     }
 
     fn ensure_thread_composer(
@@ -753,13 +1045,12 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let project_data = project.read(cx);
-        let Some(turn) = Self::conversation_turns(project_data, target).get(index) else {
+        let Some(turn) = Self::conversation_turns(project.read(cx), target).get(index) else {
             return div().into_any_element();
         };
         let id = turn.id().to_owned();
         let revision = turn.revision();
-        let (prompt, context, text, status, activity, links, controls) = match turn {
+        let (prompt, context, text, status, activity, links, actor, permissions) = match turn {
             Turn::Saved(turn) => (
                 &turn.prompt,
                 &turn.context,
@@ -767,7 +1058,8 @@ impl Notebook {
                 &turn.status,
                 &turn.activity,
                 &turn.links,
-                None,
+                Some(turn.actor.as_str()),
+                Vec::new(),
             ),
             Turn::Live(turn) => (
                 &turn.prompt,
@@ -776,7 +1068,12 @@ impl Notebook {
                 &turn.status,
                 &turn.activity,
                 &turn.links,
-                self.live_controls(project, target, turn, cx),
+                None,
+                if turn.status == TurnStatus::Running && !turn.cancel_requested {
+                    turn.permissions.clone()
+                } else {
+                    Vec::new()
+                },
             ),
         };
         let colors = Colors::from(cx);
@@ -789,7 +1086,15 @@ impl Notebook {
             .border_color(colors.border)
             .py_2()
             .text_sm()
-            .child(div().text_color(colors.accent).child(prompt.clone()))
+            .child(
+                div()
+                    .rounded(px(12.))
+                    .px_3()
+                    .py_2()
+                    .bg(colors.accent.opacity(if colors.dark { 0.16 } else { 0.10 }))
+                    .text_color(colors.foreground)
+                    .child(prompt.clone()),
+            )
             .children((!context.attachments.is_empty()).then(|| {
                 stack().children(context.attachments.iter().enumerate().map(
                     |(attachment_index, attachment)| {
@@ -809,6 +1114,10 @@ impl Notebook {
         let status_label = if matches!(turn, Turn::Live(turn) if turn.cancel_requested && turn.status == TurnStatus::Running)
         {
             "Cancelling…".into()
+        } else if *status == TurnStatus::Running
+            && let Some(last) = activity.last()
+        {
+            controls::activity_caption(last).to_owned()
         } else {
             status_text(status)
         };
@@ -830,7 +1139,7 @@ impl Notebook {
                 header,
                 move |n, _, cx| {
                     if let Some(view) = n.agents.conversations.get_mut(&thread) {
-                        view.toggle_activity(&turn, index);
+                        view.toggle(conversation::Section::Activity, &turn, index);
                     }
                     if let Some(detail) = &n.agents.detail {
                         detail.update(cx, |_, cx| cx.notify());
@@ -854,37 +1163,61 @@ impl Notebook {
             }
             log
         });
-        let receipts = (!links.is_empty()).then(|| self.links_view(&id, context, links, cx));
+        let receipts = (!links.is_empty()).then(|| self.links_view(&id, context, actor, links, cx));
         let running = *status == TurnStatus::Running;
-        let status_color = if matches!(status, TurnStatus::Failed(_)) {
+        let can_fork = self.branch_id().is_some() && *status == TurnStatus::Complete;
+        let experiments: Vec<_> = links
+            .iter()
+            .filter_map(|link| self.conversation_experiment(context, actor, link))
+            .collect();
+        let status_color = if running {
+            colors.accent
+        } else if matches!(status, TurnStatus::Failed(_)) {
             cx.theme().danger
         } else {
             colors.muted
         };
         if !text.is_empty() {
+            let conversation = self
+                .agents
+                .conversations
+                .get_mut(target)
+                .expect("conversation exists");
             let body = if running {
-                SelectableText::new("live-agent-text", text.clone()).into_any_element()
+                let change = conversation.text_change(&id, revision, text);
+                conversation.stream_reply(index, &id, revision, change, window, cx)
+            } else if let Some(body) =
+                conversation.cached_markdown(index, &id, revision, text, colors, cx)
+            {
+                body
             } else {
-                let conversation = self
-                    .agents
-                    .conversations
-                    .get_mut(target)
-                    .expect("conversation exists");
-                if let Some(body) =
-                    conversation.cached_markdown(index, &id, revision, text, colors, cx)
-                {
-                    body
-                } else {
-                    let source = SharedString::from(text.clone());
-                    conversation.prepare_markdown(index, &id, revision, source, window, cx)
-                }
+                let source = SharedString::from(text.clone());
+                conversation.prepare_markdown(index, &id, revision, source, window, cx)
             };
             item = item.child(body);
         }
-        item.id((ElementId::from("agent-turn"), SharedString::from(id)))
+        let evidence = self.experiment_evidence(target, &id, index, &experiments, window, cx);
+        let controls = self.live_controls(project, target, permissions, window, cx);
+        let fork = can_fork.then(|| {
+            let target = target.clone();
+            let turn = id.clone();
+            action(
+                ("fork-conversation", index),
+                "Fork conversation…",
+                move |n, w, cx| n.confirm_fork_conversation(&target, &turn, w, cx),
+                cx,
+            )
+            .disabled(project.read(cx).creating)
+        });
+        item.children(evidence)
+            .id((ElementId::from("agent-turn"), SharedString::from(id)))
             .role(Role::ListItem)
             .children(retained_activity)
-            .child(div().text_xs().text_color(status_color).child(status_label))
+            .child(
+                row()
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .children(fork),
+            )
             .children(receipts)
             .children(controls)
             .into_any_element()
@@ -897,15 +1230,18 @@ impl Notebook {
     ) -> AnyElement {
         self.bind_project(window, cx);
         let colors = Colors::from(cx);
+        let short = short_agent_pane(window);
         let mut pane = stack()
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_3()
+            .p(px(if short { 8. } else { 12. }))
             .text_sm()
             .text_color(colors.foreground);
+
         let Some(project) = self.agents.project.clone() else {
             return pane
+                .children(self.review_card(window, cx))
                 .child(
                     div()
                         .flex_1()
@@ -919,6 +1255,7 @@ impl Notebook {
                             div()
                                 .size(px(28.))
                                 .bg(colors.ink(0.05))
+                                .rounded(px(9.))
                                 .border_1()
                                 .border_color(colors.stroke())
                                 .flex()
@@ -940,6 +1277,59 @@ impl Notebook {
                 )
                 .into_any_element();
         };
+        let weak = cx.weak_entity();
+        let history = project.clone();
+        let p = project.read(cx);
+        let actions = row()
+            .flex_nowrap()
+            .flex_shrink_0()
+            .child(
+                Button::new("agent-history")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Clock)
+                    .accessibility_label("Recent conversations")
+                    .tooltip("Recent conversations")
+                    .disabled(p.threads.is_empty())
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        let history = history.read(cx);
+                        for thread in history.threads.iter().take(12) {
+                            let target = ThreadId(thread.id.clone());
+                            let title = thread_title(thread, history.live.get(&target));
+                            let book = weak.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                                    let _ = book.update(cx, |n, cx| {
+                                        n.activate_agent(target.clone(), w, cx)
+                                    });
+                                }));
+                        }
+                        let book = weak.clone();
+                        menu.item(PopupMenuItem::new("All conversations…").on_click(
+                            move |_, w, cx| {
+                                let _ = book.update(cx, |n, cx| n.show_conversations(w, cx));
+                            },
+                        ))
+                    }),
+            )
+            .child(self.agent_picker("agent-new-thread", true, self.agent_config(cx), cx));
+        let actions = if short && self.agents.selected.is_some() {
+            Some(actions)
+        } else {
+            pane = pane.child(
+                row()
+                    .flex_nowrap()
+                    .child(Icon::new(IconName::Bot).small().text_color(colors.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Turbobook Agent"),
+                    )
+                    .child(actions),
+            );
+            None
+        };
         if let Some(error) = &project.read(cx).error {
             let p = project.clone();
             pane = pane.child(
@@ -947,6 +1337,7 @@ impl Notebook {
                     .flex_nowrap()
                     .items_start()
                     .p_2()
+                    .rounded(px(9.))
                     .bg(colors.warning.opacity(0.08))
                     .child(
                         div()
@@ -972,77 +1363,50 @@ impl Notebook {
             );
         }
         let Some(target) = self.agents.selected.clone() else {
-            let p = project.read(cx);
-            if p.threads.is_empty() && p.live.is_empty() {
-                let mut empty = div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .px_4()
-                    .child(
-                        div()
-                            .size(px(28.))
-                            .bg(colors.ink(0.05))
-                            .border_1()
-                            .border_color(colors.stroke())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(colors.muted)
-                            .child(Icon::new(IconName::Bot).xsmall()),
-                    )
-                    .child(div().text_xs().text_color(colors.muted).child("No threads"));
-                if !p.creating {
-                    empty = empty.child(
-                        action(
-                            "empty-new-thread",
-                            "New thread",
-                            |n, w, cx| n.create_thread(w, cx),
-                            cx,
-                        )
-                        .primary(),
-                    );
-                }
-                pane = pane.child(empty);
-            } else {
-                pane = pane.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .px_4()
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .bg(colors.ink(0.05))
-                                .border_1()
-                                .border_color(colors.stroke())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(colors.muted)
-                                .child(Icon::new(IconName::Bot).xsmall()),
-                        )
-                        .child(
-                            action(
-                                "threads-open-navigator",
-                                "Projects (⌘B)",
-                                Self::show_project_picker,
-                                cx,
-                            )
-                            .secondary(),
-                        ),
-                );
+            if let Some(review) = self.review_card(window, cx) {
+                return pane.child(div().flex_1()).child(review).into_any_element();
             }
+            if self.agents.draft.is_none() {
+                self.agents.draft = Some(prompt("Ask about your notebook…", window, cx));
+                self.refresh_runtime_context(window, cx);
+            }
+            let input = self.agents.draft.as_ref().expect("initialized draft");
+            pane = pane
+                .child(self.agent_welcome(colors, cx))
+                .child(self.composer(input, Composer::Draft, None, window, cx));
             return pane.into_any_element();
         };
-        self.render_thread(pane, &project, &target, &target.0, window, cx)
+        self.render_thread(pane, &project, &target, actions, window, cx)
+    }
+
+    fn agent_welcome(&self, colors: Colors, cx: &Context<Self>) -> Div {
+        stack()
+            .flex_1()
+            .min_h_0()
+            .justify_center()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child("Start with a cell"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Share the selected code with your agent."),
+            )
+            .child(
+                action(
+                    "ask-selected",
+                    "Ask about this cell   ⌘K",
+                    Self::ask_active_agent,
+                    cx,
+                )
+                .secondary(),
+            )
     }
 
     fn render_thread(
@@ -1050,22 +1414,31 @@ impl Notebook {
         pane: Div,
         project: &Entity<Project>,
         target: &ThreadId,
-        id: &str,
+        actions: Option<Div>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = project.read(cx);
+        let id = target.0.as_str();
         let Some(thread) = p.thread(id) else {
-            return pane.child("This thread is unavailable.").into_any_element();
+            return pane
+                .children(actions)
+                .child("This thread is unavailable.")
+                .into_any_element();
         };
         let busy = p.busy(target);
+        let running = p
+            .live
+            .get(target)
+            .filter(|turn| turn.status == TurnStatus::Running)
+            .map(|turn| turn.cancel_requested);
         let title = thread_title(thread, p.live.get(target));
         let agent_name = configured_agent_name(&thread.agent);
         let source = thread
             .origin()
             .and_then(|context| {
                 Some(NotebookLink {
-                    notebook: context.notebook.clone()?,
+                    notebook: context.notebook.clone(),
                     session: context.session.clone()?,
                     cell: context.cell.clone(),
                     revision: context.revision,
@@ -1126,53 +1499,23 @@ impl Notebook {
                     ),
             );
         }
+        let attachments = p
+            .attachments
+            .get(id)
+            .filter(|a| !a.is_empty())
+            .map(|_| attachments);
+        let review = self.review_card(window, cx);
+        let short = short_agent_pane(window);
         let body = if empty {
-            div()
-                .flex_1()
-                .text_color(Colors::from(cx).muted)
-                .child("Send the first message.")
-                .into_any_element()
+            review
+                .is_none()
+                .then(|| self.agent_welcome(Colors::from(cx), cx).into_any_element())
         } else {
-            self.conversation_view(target, project, window, cx)
+            let min_height = px(if short && review.is_some() { 0. } else { 56. });
+            Some(self.conversation_view(target, project, window, cx, min_height))
         };
         let input = self.ensure_thread_composer(id, window, cx);
-        let weak = cx.weak_entity();
         let colors = Colors::from(cx);
-        let mut controls = row().justify_between().child(
-            row()
-                .child(
-                    Button::new("attach-context")
-                        .small()
-                        .ghost()
-                        .label("Attach…")
-                        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |menu, _, _| {
-                            let cell = weak.clone();
-                            let notebook = weak.clone();
-                            menu.item(PopupMenuItem::new("Current cell").on_click(
-                                move |_, _, cx| {
-                                    let _ = cell.update(cx, |n, cx| n.attach_context(false, cx));
-                                },
-                            ))
-                            .item(
-                                PopupMenuItem::new("Notebook").on_click(move |_, _, cx| {
-                                    let _ = notebook.update(cx, |n, cx| n.attach_context(true, cx));
-                                }),
-                            )
-                        }),
-                )
-                .child(self.render_runtime_context_chip("thread-runtime-context", cx)),
-        );
-        if !busy {
-            controls = controls.child(
-                action(
-                    "thread-send",
-                    "Send",
-                    |n, w, cx| n.send_thread(false, w, cx),
-                    cx,
-                )
-                .primary(),
-            );
-        }
         let rename = self
             .agents
             .rename_thread
@@ -1205,7 +1548,8 @@ impl Notebook {
                                 cx.notify();
                             },
                             cx,
-                        )),
+                        ))
+                        .children(actions),
                 )
         } else {
             let weak = cx.weak_entity();
@@ -1217,11 +1561,18 @@ impl Notebook {
                         .role(Role::Heading)
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(13.))
+                        .text_size(agent_text_size(13., cx))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .truncate()
                         .child(title),
                 )
+                .children(
+                    self.agents
+                        .conversations
+                        .get(target)
+                        .and_then(|view| view.latest_button(cx)),
+                )
+                .children(actions)
                 .child(
                     Button::new("thread-actions")
                         .small()
@@ -1250,38 +1601,45 @@ impl Notebook {
                         }),
                 )
         };
-        let composer_dock = stack()
-            .gap_1()
-            .p_2()
-            .border_1()
-            .border_color(colors.stroke())
-            .bg(colors.card_fill(true))
-            .child(attachments)
-            .child(self.composer(&input, false, cx))
-            .child(controls);
+        let composer_dock = review.unwrap_or_else(|| {
+            self.composer(
+                &input,
+                Composer::Reply {
+                    target,
+                    project,
+                    running,
+                    busy,
+                },
+                attachments,
+                window,
+                cx,
+            )
+            .into_any_element()
+        });
         pane.child(
             stack()
                 .gap_1()
-                .pb_2()
+                .pb(px(if short { 4. } else { 8. }))
                 .border_b_1()
                 .border_color(colors.hairline())
                 .child(header)
-                .child(
+                .children((!short || source.is_some()).then(|| {
                     row()
                         .gap_1()
                         .child(
                             div()
                                 .px(px(6.))
                                 .py(px(1.))
+                                .rounded_full()
                                 .bg(colors.ink(0.06))
                                 .text_size(px(11.))
                                 .text_color(colors.muted)
                                 .child(agent_name),
                         )
-                        .children(source),
-                ),
+                        .children(source)
+                })),
         )
-        .child(body)
+        .children(body)
         .children(retry.then(|| {
             stack()
                 .child(
@@ -1313,6 +1671,53 @@ mod tests {
     use gpui_kit::{TestAppContext, size};
 
     #[gpui_kit::test]
+    fn changing_agent_discloses_the_recipient_before_a_fork(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let adapter = |name: &str| AdapterConfig {
+            cli: None,
+            executable: root.join(name),
+            arguments: vec![],
+        };
+        let source = store.create("Original", adapter("codex")).unwrap();
+        let project = cx.new(|_| Project::with_store(root.clone(), store.clone()));
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.agents.binding_attempted = true;
+            book.set_agent_project(Some(project), window, cx);
+            book.agents.choice = Some(adapter("claude"));
+            book.branches.attached = Some(turbobook::branches::BranchInfo {
+                id: "child".into(),
+                name: "Trial".into(),
+                parent: Some("original".into()),
+                checkpoint: Some("saved".into()),
+                inherited: 1,
+                path: None,
+                session: Some("session".into()),
+                available: true,
+                last_run: None,
+                compute: "Local".into(),
+            });
+            book
+        });
+        window
+            .update(cx, |book, window, cx| {
+                book.confirm_fork_conversation(&ThreadId(source.id), "selected", window, cx);
+            })
+            .unwrap();
+        let (title, detail) = cx.pending_prompt().unwrap();
+        assert!(title.contains("another agent"));
+        assert!(detail.contains("from Codex to Claude Code"));
+        assert!(detail.contains("provider configured for Claude Code"));
+        assert!(detail.contains("private data"));
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[gpui_kit::test]
     fn rename_and_confirmed_deletion_update_two_windows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let temp = tempfile::tempdir().unwrap();
@@ -1322,6 +1727,7 @@ mod tests {
             .create(
                 "Original",
                 AdapterConfig {
+                    cli: None,
                     executable: "/usr/bin/false".into(),
                     arguments: vec![],
                 },

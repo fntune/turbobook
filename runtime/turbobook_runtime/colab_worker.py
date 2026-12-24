@@ -1,0 +1,2439 @@
+"""Self-contained Google Colab & Drive bridge worker for Turbobook.
+
+The public REST client uses the Python standard library. Personal Colab sessions
+can also use the Google CLI from its own isolated Python environment.
+
+Two execution modes:
+1. `--api`: Reads a single JSON request from stdin, performs an authenticated
+   Colaboratory or Google Drive REST call, and prints a single JSON reply to stdout.
+2. `<socket_fd>`: Runs as a Turbobook worker over a private AF_UNIX socketpair,
+   speaking the exact same NDJSON protocol as `worker.py` while proxying execution,
+   streaming outputs, stdin, interrupts, variables, completions, and SQL to a remote
+   Google Colab Jupyter kernel over RFC 6455 WebSockets.
+"""
+
+import base64
+import datetime
+import hashlib
+import http.server
+import importlib.util
+import json
+import logging
+import os
+import queue
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from http import HTTPStatus
+from pathlib import Path
+from typing import Any, NoReturn
+
+if sys.flags.isolated and importlib.util.find_spec("colab_cli") is not None:
+    import keyring
+    from colab_cli import client as google_colab
+    from google.auth.exceptions import GoogleAuthError
+    from google.auth.transport.requests import AuthorizedSession, Request as GoogleRequest
+    from google.oauth2.credentials import Credentials
+    from keyring.errors import NoKeyringError
+else:
+    google_colab = None
+
+COLAB_SCOPE = "https://www.googleapis.com/auth/colaboratory"
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+EMAIL_SCOPE = "https://www.googleapis.com/auth/userinfo.email"
+DEFAULT_COLAB_API_BASE = "https://colaboratory.googleapis.com"
+DEFAULT_DRIVE_API_BASE = "https://www.googleapis.com"
+DEFAULT_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+KEYRING_COLAB_CLI_SERVICE = "google-colab-cli"
+KEYRING_COLAB_CLI_USER = "oauth_token"
+COLAB_CLI_SOURCE = "google-colab-cli (keyring)"
+KEYRING_TB_SERVICE = "turbobook-google-oauth"
+KEYRING_TB_USER = "oauth_token"
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+MAX_TEXT_BYTES = 1024 * 1024
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+PROXY_REFRESH_MARGIN_SECS = 300
+MAX_EXPLORATIONS = 4
+EXPERIMENT_TIMEOUT = 120.0
+_SQL_ERROR = "Colab supports DuckDB and SQLite with a runtime file path or :memory: only."
+KERNEL_CREATE_TIMEOUT = 30.0
+KERNEL_CHANNEL_TIMEOUT = 20.0
+KERNEL_DELETE_TIMEOUT = 8.0
+KERNEL_CHECK_TIMEOUT = 3.0
+
+_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@?#]+:)[^/\s@?#]+(@)")
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_QUERY_TOKEN_RE = re.compile(
+    r"((?:colab-runtime-proxy-token|access_token|token)=)[^&\s\"']+", re.IGNORECASE
+)
+
+
+def _colab_api_base() -> str:
+    return os.environ.get("TURBOBOOK_COLAB_API_BASE", DEFAULT_COLAB_API_BASE).rstrip("/")
+
+
+def _drive_api_base() -> str:
+    return os.environ.get("TURBOBOOK_DRIVE_API_BASE", DEFAULT_DRIVE_API_BASE).rstrip("/")
+
+
+def _oauth_token_url() -> str:
+    return os.environ.get("TURBOBOOK_OAUTH_TOKEN_URL", DEFAULT_OAUTH_TOKEN_URL)
+
+
+def _scrub_text(text: str, extra_secrets: list[str] | None = None) -> str:
+    cleaned = _URL_CRED_RE.sub(r"\1[REDACTED]\2", text)
+    cleaned = _BEARER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
+    if extra_secrets:
+        for secret in sorted((s for s in extra_secrets if s and len(s) >= 4), key=len, reverse=True):
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def _clip(text: str, limit: int = MAX_TEXT_BYTES) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", errors="ignore") + "\n… [truncated]"
+
+
+def _parse_iso_timestamp(value: str | None) -> float | None:
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        normalized = value.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Hybrid Google Auth Discovery
+# ---------------------------------------------------------------------------
+
+
+def _read_keyring_secret(service: str, account: str) -> str | None:
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            return None
+    elif sys.platform.startswith("linux") and shutil.which("secret-tool"):
+        try:
+            proc = subprocess.run(
+                ["secret-tool", "lookup", "service", service, "username", account],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            return None
+    return None
+
+
+def _write_keyring_secret(service: str, account: str, secret: str) -> bool:
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                [
+                    "security",
+                    "add-generic-password",
+                    "-U",
+                    "-s",
+                    service,
+                    "-a",
+                    account,
+                    "-w",
+                    secret,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    return False
+
+
+def _delete_keyring_secret(service: str, account: str) -> None:
+    if sys.platform == "darwin":
+        try:
+            subprocess.run(
+                ["security", "delete-generic-password", "-s", service, "-a", account],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
+def _config_dir() -> Path:
+    override = os.environ.get("TURBOBOOK_CONFIG_DIR")
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "turbobook"
+
+
+def _read_oauth_file(path: Path, source: str, *, required: bool = False) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if not required:
+            return None
+        raise RuntimeError(f"The configured {source} credential file is missing.") from None
+    except (OSError, UnicodeError):
+        raise RuntimeError(f"Cannot read the {source} credential file.") from None
+
+
+def _parse_saved_oauth(raw: str, source: str, *, allow_plaintext: bool = False) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        if (
+            allow_plaintext
+            and len(raw) > 20
+            and not raw.startswith(("{", "[", "\""))
+            and not any(character.isspace() for character in raw)
+        ):
+            return {"token": raw}
+        raise RuntimeError(f"The saved {source} credential is invalid.") from None
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"The saved {source} credential is invalid.")
+    return parsed
+
+
+def _refresh_oauth_token(
+    client_id: str,
+    refresh_token: str,
+    client_secret: str | None = None,
+) -> dict[str, Any]:
+    form: dict[str, str] = {
+        "client_id": client_id,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }
+    if client_secret:
+        form["client_secret"] = client_secret
+    data = urllib.parse.urlencode(form).encode("utf-8")
+    req = urllib.request.Request(
+        _oauth_token_url(),
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str) or not payload["access_token"]:
+        raise RuntimeError("OAuth token refresh did not return access_token")
+    expires_in = int(payload.get("expires_in", 3600))
+    payload["expiry"] = time.time() + expires_in
+    return payload
+
+
+def _extract_token_from_json(
+    raw_obj: dict[str, Any],
+    source_name: str,
+    *,
+    save_fn: Callable[[dict[str, Any]], object] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    token = raw_obj.get("access_token") or raw_obj.get("token")
+    expiry_ts: float | None = None
+    if isinstance(raw_obj.get("expiry"), (int, float)):
+        expiry_ts = float(raw_obj["expiry"])
+    elif isinstance(raw_obj.get("expiry"), str):
+        expiry_ts = _parse_iso_timestamp(raw_obj["expiry"])
+    elif isinstance(raw_obj.get("expires_at"), (int, float)):
+        expiry_ts = float(raw_obj["expires_at"])
+
+    expired = expiry_ts is not None and time.time() >= (expiry_ts - 60)
+    if isinstance(token, str) and token and not expired:
+        return token, {
+            "source": source_name,
+            "scopes": raw_obj.get("scopes") or raw_obj.get("scope") or [],
+            "account": raw_obj.get("account") or raw_obj.get("email"),
+        }
+
+    refresh_token = raw_obj.get("refresh_token")
+    client_id = raw_obj.get("client_id")
+    client_secret = raw_obj.get("client_secret")
+    if refresh_token and client_id:
+        try:
+            refreshed = _refresh_oauth_token(str(client_id), str(refresh_token), client_secret)
+        except (OSError, RuntimeError, ValueError):
+            raise RuntimeError(f"Cannot refresh the saved {source_name} credential. Sign in again.") from None
+        updated = dict(raw_obj)
+        updated["access_token"] = refreshed["access_token"]
+        updated["token"] = refreshed["access_token"]
+        updated["expiry"] = refreshed["expiry"]
+        if refreshed.get("scope"):
+            updated["scopes"] = str(refreshed["scope"]).split()
+        if save_fn is not None:
+            try:
+                save_fn(updated)
+            except OSError:
+                pass
+        return str(refreshed["access_token"]), {
+            "source": source_name,
+            "scopes": updated.get("scopes") or [],
+            "account": updated.get("account") or updated.get("email"),
+        }
+    raise RuntimeError(f"The saved {source_name} credential has no usable access token. Sign in again.")
+
+
+def _resolve_colab_cli_token() -> tuple[str, dict[str, Any]] | None:
+    if google_colab is not None:
+        try:
+            raw = keyring.get_password(KEYRING_COLAB_CLI_SERVICE, KEYRING_COLAB_CLI_USER)
+        except NoKeyringError:
+            raw = None
+        if raw is not None:
+            parsed = _parse_saved_oauth(raw, COLAB_CLI_SOURCE)
+            try:
+                login = Credentials.from_authorized_user_info(parsed)
+            except (TypeError, ValueError):
+                raise RuntimeError("The saved Colab CLI credential is invalid. Sign in with `colab sessions`.") from None
+            if not login.valid:
+                try:
+                    login.refresh(GoogleRequest())
+                except GoogleAuthError:
+                    raise RuntimeError("Cannot refresh the saved Colab CLI credential. Sign in with `colab sessions`.") from None
+                keyring.set_password(KEYRING_COLAB_CLI_SERVICE, KEYRING_COLAB_CLI_USER, login.to_json())
+            return login.token, {
+                "source": COLAB_CLI_SOURCE, "scopes": login.scopes or [], "account": login.account,
+            }
+    else:
+        raw = _read_keyring_secret(KEYRING_COLAB_CLI_SERVICE, KEYRING_COLAB_CLI_USER)
+        if raw is not None:
+            return _extract_token_from_json(
+                _parse_saved_oauth(raw, COLAB_CLI_SOURCE, allow_plaintext=True),
+                COLAB_CLI_SOURCE,
+                save_fn=lambda updated: _write_keyring_secret(
+                    KEYRING_COLAB_CLI_SERVICE, KEYRING_COLAB_CLI_USER, json.dumps(updated)
+                ),
+            )
+
+    legacy_file = os.environ.get("TURBOBOOK_COLAB_CLI_TOKEN_FILE")
+    legacy = Path(legacy_file) if legacy_file else Path.home() / ".config" / "colab-cli" / "token.json"
+    source = "google-colab-cli (file)"
+    raw = _read_oauth_file(legacy, source, required=bool(legacy_file))
+    if raw is None:
+        return None
+    return _extract_token_from_json(_parse_saved_oauth(raw, source), source)
+
+
+def _resolve_custom_oauth_token() -> tuple[str, dict[str, Any]] | None:
+    source = "turbobook-oauth"
+    raw = _read_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER)
+    token_file = _config_dir() / "google-oauth-token.json"
+    if raw is None:
+        raw = _read_oauth_file(token_file, source)
+    if raw is None:
+        return None
+
+    def _save(updated: dict[str, Any]) -> None:
+        encoded = json.dumps(updated)
+        if not _write_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER, encoded):
+            token_file.parent.mkdir(parents=True, exist_ok=True)
+            token_file.write_text(encoded, encoding="utf-8")
+            os.chmod(token_file, 0o600)
+
+    return _extract_token_from_json(_parse_saved_oauth(raw, source), source, save_fn=_save)
+
+
+def _resolve_adc_token() -> tuple[str, dict[str, Any]] | None:
+    adc_env = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    cloud_config = os.environ.get("CLOUDSDK_CONFIG")
+    cloud_config_dir = Path(cloud_config) if cloud_config else Path.home() / ".config" / "gcloud"
+    path = Path(adc_env) if adc_env else cloud_config_dir / "application_default_credentials.json"
+    source = "gcloud ADC"
+    raw = _read_oauth_file(path, source, required=bool(adc_env))
+    if raw is not None:
+        parsed = _parse_saved_oauth(raw, source)
+        if parsed.get("type") == "authorized_user":
+            return _extract_token_from_json(parsed, source)
+
+    gcloud = shutil.which("gcloud")
+    if gcloud:
+        commands = [(source, [gcloud, "auth", "application-default", "print-access-token"])]
+        if raw is None:
+            commands.append(("gcloud CLI", [gcloud, "auth", "print-access-token"]))
+        for source_name, args in commands:
+            try:
+                proc = subprocess.run(
+                    args, capture_output=True, text=True, timeout=6, check=False
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            token = proc.stdout.strip()
+            if proc.returncode == 0 and token and "\n" not in token:
+                return token, {"source": source_name, "scopes": [], "account": None}
+
+    if raw is not None:
+        raise RuntimeError("Cannot get an access token from the configured gcloud ADC credential.")
+    return None
+
+
+def resolve_access_token(explicit_token: str | None = None) -> tuple[str, dict[str, Any]]:
+    if explicit_token is not None:
+        if not isinstance(explicit_token, str) or not explicit_token.strip():
+            raise ValueError("An explicit Colab access token must be a nonempty string.")
+        return explicit_token.strip(), {"source": "explicit", "scopes": [], "account": None}
+    env_token = os.environ.get("TURBOBOOK_COLAB_TOKEN", "").strip()
+    if env_token:
+        return env_token, {"source": "TURBOBOOK_COLAB_TOKEN", "scopes": [], "account": None}
+
+    for resolver in (
+        _resolve_custom_oauth_token,
+        _resolve_colab_cli_token,
+        _resolve_adc_token,
+    ):
+        found = resolver()
+        if found is not None:
+            return found
+
+    raise RuntimeError(
+        "No Google Colab credentials found. Sign in with `colab` (`uv tool install google-colab-cli && colab status`), "
+        "`gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/userinfo.email,"
+        "https://www.googleapis.com/auth/colaboratory,https://www.googleapis.com/auth/drive`, "
+        "or set TURBOBOOK_COLAB_TOKEN."
+    )
+
+
+def _load_custom_oauth_client() -> tuple[str, str | None] | None:
+    cfg = _config_dir() / "google-oauth.json"
+    if not cfg.is_file():
+        return None
+    data = json.loads(cfg.read_text(encoding="utf-8"))
+    section = data.get("installed") or data.get("web") or data
+    client_id = section.get("client_id")
+    if not client_id:
+        return None
+    return str(client_id), section.get("client_secret")
+
+
+def _run_pkce_oauth_login() -> dict[str, Any]:
+    client = _load_custom_oauth_client()
+    if client is None:
+        raise RuntimeError(
+            f"Missing custom OAuth client JSON at {_config_dir() / 'google-oauth.json'}."
+        )
+    client_id, client_secret = client
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    state = secrets.token_urlsafe(16)
+    result_box: dict[str, str | None] = {"code": None, "error": None}
+    done = threading.Event()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlsplit(self.path)
+            params = urllib.parse.parse_qs(parsed.query)
+            if params.get("state", [None])[0] != state:
+                result_box["error"] = "OAuth state mismatch"
+            elif "error" in params:
+                result_box["error"] = params["error"][0]
+            else:
+                result_box["code"] = params.get("code", [None])[0]
+            body = b"<html><body><h3>Turbobook Google sign-in complete.</h3><p>You can close this tab.</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            done.set()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/callback"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(
+            {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "response_type": "code",
+                "scope": f"openid {EMAIL_SCOPE} {COLAB_SCOPE} {DRIVE_SCOPE}",
+                "access_type": "offline",
+                "prompt": "consent",
+                "state": state,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        webbrowser.open(auth_url)
+        if not done.wait(timeout=180):
+            raise RuntimeError("Timed out waiting for Google OAuth sign-in in browser.")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if result_box["error"] or not result_box["code"]:
+        raise RuntimeError(f"Google OAuth sign-in failed: {result_box['error'] or 'missing code'}")
+
+    form: dict[str, str] = {
+        "client_id": client_id,
+        "code": result_box["code"],
+        "code_verifier": verifier,
+        "grant_type": "authorization_code",
+        "redirect_uri": redirect_uri,
+    }
+    if client_secret:
+        form["client_secret"] = client_secret
+    req = urllib.request.Request(
+        _oauth_token_url(),
+        data=urllib.parse.urlencode(form).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        tok = json.loads(resp.read().decode("utf-8"))
+    tok["client_id"] = client_id
+    if client_secret:
+        tok["client_secret"] = client_secret
+    tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
+    tok["scopes"] = str(tok.get("scope", "")).split()
+    encoded = json.dumps(tok)
+    if not _write_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER, encoded):
+        token_file = _config_dir() / "google-oauth-token.json"
+        token_file.parent.mkdir(parents=True, exist_ok=True)
+        token_file.write_text(encoded, encoding="utf-8")
+        os.chmod(token_file, 0o600)
+    return {"authenticated": True, "source": "turbobook-oauth"}
+
+
+# ---------------------------------------------------------------------------
+# HTTP Helper for Colaboratory & Google Drive APIs
+# ---------------------------------------------------------------------------
+
+
+class _HttpRequestError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: Any = None,
+    raw_bytes: bytes | None = None,
+    timeout: float = 30.0,
+    secrets_to_scrub: list[str] | None = None,
+    include_http_status: bool = False,
+) -> Any:
+    req_headers = dict(headers or {})
+    data: bytes | None = raw_bytes
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = resp.read()
+            ctype = resp.headers.get("Content-Type", "")
+            if not payload:
+                data = {}
+            elif "json" in ctype or payload.lstrip().startswith((b"{", b"[")):
+                data = json.loads(payload.decode("utf-8"))
+            else:
+                data = payload
+            return (resp.status, data) if include_http_status else data
+    except urllib.error.HTTPError as err:
+        detail = ""
+        try:
+            detail = err.read().decode("utf-8", errors="replace")[:512]
+        except Exception:
+            pass
+        msg = f"HTTP {err.code} {err.reason}: {detail}".strip()
+        raise _HttpRequestError(_scrub_text(msg, secrets_to_scrub), status=err.code) from None
+    except Exception as err:
+        raise _HttpRequestError(_scrub_text(str(err), secrets_to_scrub)) from None
+
+
+def _http_bytes(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 60.0,
+    secrets_to_scrub: list[str] | None = None,
+) -> bytes:
+    req = urllib.request.Request(url, headers=dict(headers or {}), method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as err:
+        detail = ""
+        try:
+            detail = err.read().decode("utf-8", errors="replace")[:512]
+        except Exception:
+            pass
+        raise RuntimeError(
+            _scrub_text(f"HTTP {err.code} {err.reason}: {detail}".strip(), secrets_to_scrub)
+        ) from None
+    except Exception as err:
+        raise RuntimeError(_scrub_text(str(err), secrets_to_scrub)) from None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Stdlib RFC 6455 WebSocket Client (ws:// and wss://)
+# ---------------------------------------------------------------------------
+
+
+class _WebSocketClient:
+    """Minimal, thread-safe RFC 6455 WebSocket client over Python stdlib sockets."""
+
+    def __init__(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in {"ws", "wss"}:
+            raise ValueError(f"Unsupported WebSocket scheme: {parsed.scheme!r}")
+        host = parsed.hostname
+        if not host:
+            raise ValueError("WebSocket URL missing host")
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        if parsed.scheme == "wss":
+            ctx = ssl.create_default_context()
+            sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+        else:
+            sock = raw_sock
+        sock.settimeout(timeout)
+
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        host_header = host if (parsed.port is None) else f"{host}:{port}"
+        req_lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_header}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {ws_key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        for k, v in (headers or {}).items():
+            req_lines.append(f"{k}: {v}")
+        req_lines.append("\r\n")
+        sock.sendall("\r\n".join(req_lines).encode("utf-8"))
+
+        response_buf = bytearray()
+        while b"\r\n\r\n" not in response_buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise RuntimeError("WebSocket handshake closed by server")
+            response_buf.extend(chunk)
+            if len(response_buf) > 65536:
+                sock.close()
+                raise RuntimeError("WebSocket handshake header too large")
+
+        header_end = response_buf.index(b"\r\n\r\n")
+        header_text = bytes(response_buf[:header_end]).decode("latin-1")
+        self._leftover = bytes(response_buf[header_end + 4 :])
+        status_line = header_text.splitlines()[0]
+        if " 101 " not in status_line:
+            sock.close()
+            raise RuntimeError(f"WebSocket upgrade failed: {status_line}")
+
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        resp_headers: dict[str, str] = {}
+        for line in header_text.splitlines()[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+        if resp_headers.get("sec-websocket-accept") != expected_accept:
+            sock.close()
+            raise RuntimeError("Invalid Sec-WebSocket-Accept from server")
+
+        sock.settimeout(None)
+        self._sock = sock
+        self._send_lock = threading.Lock()
+        self._closed = False
+
+    def _recv_exact(self, n: int) -> bytes:
+        out = bytearray()
+        if self._leftover:
+            take = min(n, len(self._leftover))
+            out.extend(self._leftover[:take])
+            self._leftover = self._leftover[take:]
+        while len(out) < n:
+            chunk = self._sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("WebSocket connection closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask_key = secrets.token_bytes(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        with self._send_lock:
+            if self._closed:
+                raise RuntimeError("WebSocket is closed")
+            self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str | None:
+        fragments: list[bytes] = []
+        message_opcode: int | None = None
+        while True:
+            head = self._recv_exact(2)
+            fin = (head[0] & 0x80) != 0
+            opcode = head[0] & 0x0F
+            masked = (head[1] & 0x80) != 0
+            length = head[1] & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._recv_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._recv_exact(8))[0]
+            if length > MAX_FRAME_BYTES:
+                raise RuntimeError(f"WebSocket frame too large ({length} bytes)")
+            mask_key = self._recv_exact(4) if masked else b""
+            payload = self._recv_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                try:
+                    self._send_frame(0x8, payload[:2])
+                except Exception:
+                    pass
+                self.close()
+                return None
+            if opcode == 0x9:  # Ping
+                try:
+                    self._send_frame(0xA, payload)
+                except Exception:
+                    pass
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x1, 0x2):
+                message_opcode = opcode
+                fragments = [payload]
+            elif opcode == 0x0:
+                fragments.append(payload)
+            else:
+                continue
+
+            if fin:
+                full = b"".join(fragments)
+                if message_opcode == 0x2:
+                    return full.decode("utf-8", errors="replace")
+                return full.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Colaboratory & Drive REST Operations
+# ---------------------------------------------------------------------------
+
+
+def _google_headers(access_token: str, api_base: str) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {access_token}", "Accept": "application/json"}
+    project = os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT")
+    if project is not None and api_base in {DEFAULT_COLAB_API_BASE, DEFAULT_DRIVE_API_BASE}:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.:-]*", project):
+            raise ValueError("GOOGLE_CLOUD_QUOTA_PROJECT must contain a Google Cloud project ID.")
+        headers["X-Goog-User-Project"] = project
+    return headers
+
+
+def _colab_headers(access_token: str) -> dict[str, str]:
+    return {**_google_headers(access_token, _colab_api_base()), "X-Colab-Client-Agent": "turbobook"}
+
+
+def _proxy_headers(proxy_token: str) -> dict[str, str]:
+    return {
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+        "X-Colab-Client-Agent": "turbobook",
+        "Accept": "application/json",
+    }
+
+
+def api_auth_status(params: dict[str, Any]) -> dict[str, Any]:
+    colab_cli = google_colab is not None or shutil.which("colab") is not None
+    gcloud = shutil.which("gcloud") is not None
+    custom_oauth = _load_custom_oauth_client() is not None
+    try:
+        token, meta = resolve_access_token(params.get("token"))
+        return {
+            "authenticated": True,
+            "source": meta.get("source"),
+            "account": meta.get("account"),
+            "scopes": meta.get("scopes") or [],
+            "colab_cli_available": colab_cli,
+            "gcloud_available": gcloud,
+            "custom_oauth_configured": custom_oauth,
+            "token_present": bool(token),
+        }
+    except Exception as err:
+        return {
+            "authenticated": False,
+            "source": None,
+            "account": None,
+            "scopes": [],
+            "colab_cli_available": colab_cli,
+            "gcloud_available": gcloud,
+            "custom_oauth_configured": custom_oauth,
+            "error": str(err),
+        }
+
+
+def api_list_specs(params: dict[str, Any]) -> dict[str, Any]:
+    """List runtime specifications available to the caller."""
+    token, _ = resolve_access_token(params.get("token"))
+    url = f"{_colab_api_base()}/v1beta/runtimespecs"
+    data = _http_json("GET", url, headers=_colab_headers(token), secrets_to_scrub=[token])
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Colab runtime specifications response")
+    entries = data.get("runtimeSpecs", [])
+    if not isinstance(entries, list):
+        raise ValueError("Invalid list of Colab runtime specifications")
+
+    specs: list[dict[str, str]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid Colab runtime specification")
+        if entry.get("eligible") is not True:
+            continue
+        key = entry.get("key")
+        if not isinstance(key, dict):
+            raise ValueError("Eligible Colab runtime specification has no key")
+
+        spec: dict[str, str] = {}
+        for field in ("variant", "accelerator", "shape"):
+            value = key.get(field)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"Eligible Colab runtime specification has an invalid {field}")
+            spec[field] = value
+        specs.append(spec)
+    return {"specs": specs}
+
+
+def _runtime_access(params: dict[str, Any]) -> tuple[str, Any]:
+    token, meta = resolve_access_token(params.get("token"))
+    if (google_colab is not None and meta["source"] == COLAB_CLI_SOURCE
+            and _colab_api_base() == DEFAULT_COLAB_API_BASE):
+        session = AuthorizedSession(Credentials(token=token))
+        return token, google_colab.Client(google_colab.Prod(), session)
+    return token, None
+
+
+def _cli_runtime(assignment: Any, spec: dict[str, str] | None = None) -> dict[str, Any]:
+    if spec is None:
+        variant = assignment.variant.name
+        spec = {
+            "variant": "VARIANT_CPU" if variant == "DEFAULT" else f"VARIANT_{variant}",
+            "accelerator": assignment.accelerator.value,
+            "shape": "SHAPE_HIGHMEM" if assignment.machine_shape.name == "HIGH_RAM" else "SHAPE_STANDARD",
+        }
+    proxy = assignment.runtime_proxy_info
+    return {
+        "name": f"runtimes/{assignment.endpoint}",
+        "runtimeSpec": spec,
+        "connectionInfo": {
+            "url": proxy.url, "token": proxy.token, "expireTime": proxy.expires_at().isoformat(),
+        },
+    }
+
+
+def _cli_assignment(client: Any, name: str) -> Any:
+    for assignment in client.list_assignments():
+        if f"runtimes/{assignment.endpoint}" == name:
+            return assignment
+    raise ValueError("This runtime is no longer in the signed-in Colab account.")
+
+
+def api_list_runtimes(params: dict[str, Any]) -> dict[str, Any]:
+    token, client = _runtime_access(params)
+    if client is not None:
+        return {"runtimes": [_sanitize_runtime(_cli_runtime(a)) for a in client.list_assignments()]}
+    url = f"{_colab_api_base()}/v1beta/runtimes"
+    data = _http_json("GET", url, headers=_colab_headers(token), secrets_to_scrub=[token])
+    runtimes = data.get("runtimes") or []
+    sanitized = [_sanitize_runtime(rt) for rt in runtimes]
+    return {"runtimes": sanitized}
+
+
+def _sanitize_runtime(rt: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "name": rt.get("name", ""),
+        "runtimeSpec": rt.get("runtimeSpec") or {},
+        "version": rt.get("version"),
+    }
+    conn = rt.get("connectionInfo")
+    if isinstance(conn, dict):
+        out["connectionInfo"] = {
+            "url": conn.get("url", ""),
+            "expireTime": conn.get("expireTime"),
+            "hasToken": bool(conn.get("token")),
+        }
+    return out
+
+
+def api_create_runtime(params: dict[str, Any]) -> dict[str, Any]:
+    token, client = _runtime_access(params)
+    variant = params.get("variant") or "VARIANT_CPU"
+    accelerator = params.get("accelerator") or "NONE"
+    shape = params.get("shape") or "SHAPE_STANDARD"
+    body: dict[str, Any] = {
+        "runtimeSpec": {
+            "variant": variant,
+            "accelerator": accelerator,
+            "shape": shape,
+        }
+    }
+    if params.get("version"):
+        body["version"] = params["version"]
+    if client is not None:
+        if "version" in body:
+            raise ValueError("The Colab CLI cannot select a runtime version.")
+        variants = {
+            "VARIANT_CPU": google_colab.Variant.DEFAULT,
+            "VARIANT_GPU": google_colab.Variant.GPU,
+            "VARIANT_TPU": google_colab.Variant.TPU,
+        }
+        if variant not in variants or shape not in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}:
+            raise ValueError("Invalid Colab runtime variant or shape.")
+        if not isinstance(accelerator, str):
+            raise ValueError("A Colab accelerator name must be a string.")
+        try:
+            accelerator_type = google_colab.Accelerator(accelerator.upper())
+        except ValueError:
+            supported = ", ".join(member.value for member in google_colab.Accelerator)
+            raise ValueError(
+                f"Accelerator {accelerator!r} is unavailable with the personal Colab CLI. "
+                f"Supported accelerators are {supported}."
+            ) from None
+        assigned = client.assign(
+            uuid.uuid4(), variants[variant], accelerator_type,
+            google_colab.resolve_assign_shape(accelerator_type, high_mem=shape == "SHAPE_HIGHMEM"),
+        )
+        # The CLI looks up and retries assignments under this fresh notebook ID.
+        return {"runtime": _sanitize_runtime(_cli_runtime(assigned, body["runtimeSpec"])), "created": True}
+    url = f"{_colab_api_base()}/v1beta/runtimes"
+    status, data = _http_json(
+        "POST",
+        url,
+        headers=_colab_headers(token),
+        body=body,
+        timeout=60.0,
+        secrets_to_scrub=[token],
+        include_http_status=True,
+    )
+    runtime = _sanitize_runtime(data) if isinstance(data, dict) else {}
+    return {"runtime": runtime, "created": status == HTTPStatus.CREATED}
+
+
+def api_get_runtime(params: dict[str, Any], *, include_token: bool = False) -> dict[str, Any]:
+    token, client = _runtime_access(params)
+    runtime_name = str(params["runtime_name"]).lstrip("/")
+    if not runtime_name.startswith("runtimes/"):
+        runtime_name = f"runtimes/{runtime_name}"
+    if client is not None:
+        data = _cli_runtime(_cli_assignment(client, runtime_name))
+    else:
+        url = f"{_colab_api_base()}/v1beta/{runtime_name}"
+        data = _http_json("GET", url, headers=_colab_headers(token), secrets_to_scrub=[token])
+    if include_token:
+        return {"runtime": data, "personal": client is not None}
+    return {"runtime": _sanitize_runtime(data)}
+
+
+def api_delete_runtime(params: dict[str, Any]) -> dict[str, Any]:
+    token, client = _runtime_access(params)
+    runtime_name = str(params["runtime_name"]).lstrip("/")
+    if not runtime_name.startswith("runtimes/"):
+        runtime_name = f"runtimes/{runtime_name}"
+    if client is not None:
+        client.unassign(_cli_assignment(client, runtime_name).endpoint)
+    else:
+        url = f"{_colab_api_base()}/v1beta/{runtime_name}"
+        _http_json("DELETE", url, headers=_colab_headers(token), secrets_to_scrub=[token])
+    return {"deleted": runtime_name}
+
+
+def api_upload_file(params: dict[str, Any]) -> dict[str, Any]:
+    rt = api_get_runtime(params, include_token=True)["runtime"]
+    conn = rt.get("connectionInfo") or {}
+    base_url = str(conn.get("url") or "").rstrip("/")
+    proxy_token = str(conn.get("token") or "")
+    if not base_url or not proxy_token:
+        raise RuntimeError("Colab runtime did not return connectionInfo")
+    local_path = Path(params["local_path"])
+    remote_path = str(params["remote_path"]).lstrip("/")
+    raw = local_path.read_bytes()
+    encoded = base64.b64encode(raw).decode("ascii")
+    quoted = urllib.parse.quote(remote_path, safe="/")
+    url = f"{base_url}/api/contents/{quoted}"
+    _http_json(
+        "PUT",
+        url,
+        headers=_proxy_headers(proxy_token),
+        body={"type": "file", "format": "base64", "content": encoded},
+        timeout=120.0,
+        secrets_to_scrub=[proxy_token],
+    )
+    return {"remote_path": remote_path, "bytes": len(raw)}
+
+
+def api_download_file(params: dict[str, Any]) -> dict[str, Any]:
+    rt = api_get_runtime(params, include_token=True)["runtime"]
+    conn = rt.get("connectionInfo") or {}
+    base_url = str(conn.get("url") or "").rstrip("/")
+    proxy_token = str(conn.get("token") or "")
+    if not base_url or not proxy_token:
+        raise RuntimeError("Colab runtime did not return connectionInfo")
+    remote_path = str(params["remote_path"]).lstrip("/")
+    local_path = Path(params["local_path"])
+    quoted = urllib.parse.quote(remote_path, safe="/")
+    url = f"{base_url}/files/{quoted}"
+    raw = _http_bytes(
+        "GET",
+        url,
+        headers=_proxy_headers(proxy_token),
+        timeout=120.0,
+        secrets_to_scrub=[proxy_token],
+    )
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=local_path.parent, delete=False) as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp_name = tmp.name
+    os.replace(tmp_name, local_path)
+    return {"local_path": str(local_path), "bytes": len(raw)}
+
+
+def api_drive_list(params: dict[str, Any]) -> dict[str, Any]:
+    token, _ = resolve_access_token(params.get("token"))
+    query_text = str(params.get("query") or "").strip()
+    limit = int(params.get("limit") or 30)
+    q = (
+        "(mimeType = 'application/vnd.google.colaboratory' or name contains '.ipynb') "
+        "and trashed = false"
+    )
+    if query_text:
+        safe_q = query_text.replace("\\", "\\\\").replace("'", "\\'")
+        q = f"({q}) and name contains '{safe_q}'"
+    qs = urllib.parse.urlencode(
+        {
+            "q": q,
+            "orderBy": "modifiedTime desc",
+            "pageSize": str(max(1, min(limit, 100))),
+            "fields": "files(id,name,modifiedTime,headRevisionId,webViewLink,mimeType,size)",
+        }
+    )
+    url = f"{_drive_api_base()}/drive/v3/files?{qs}"
+    data = _http_json(
+        "GET",
+        url,
+        headers=_google_headers(token, _drive_api_base()),
+        secrets_to_scrub=[token],
+    )
+    files = data.get("files") or []
+    for f in files:
+        if not f.get("webViewLink") and f.get("id"):
+            f["webViewLink"] = f"https://colab.research.google.com/drive/{f['id']}"
+    return {"files": files}
+
+
+def api_drive_get_meta(params: dict[str, Any]) -> dict[str, Any]:
+    token, _ = resolve_access_token(params.get("token"))
+    file_id = urllib.parse.quote(str(params["file_id"]), safe="")
+    qs = urllib.parse.urlencode(
+        {"fields": "id,name,modifiedTime,headRevisionId,webViewLink,mimeType,size"}
+    )
+    url = f"{_drive_api_base()}/drive/v3/files/{file_id}?{qs}"
+    meta = _http_json(
+        "GET",
+        url,
+        headers=_google_headers(token, _drive_api_base()),
+        secrets_to_scrub=[token],
+    )
+    if not meta.get("webViewLink") and meta.get("id"):
+        meta["webViewLink"] = f"https://colab.research.google.com/drive/{meta['id']}"
+    return {"file": meta}
+
+
+def api_drive_download(params: dict[str, Any]) -> dict[str, Any]:
+    token, _ = resolve_access_token(params.get("token"))
+    file_id = str(params["file_id"])
+    meta = api_drive_get_meta({"file_id": file_id, "token": token})["file"]
+    quoted_id = urllib.parse.quote(file_id, safe="")
+    url = f"{_drive_api_base()}/drive/v3/files/{quoted_id}?alt=media"
+    raw = _http_bytes(
+        "GET",
+        url,
+        headers=_google_headers(token, _drive_api_base()),
+        timeout=60.0,
+        secrets_to_scrub=[token],
+    )
+    dest = Path(params["local_path"])
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+        tmp.write(raw)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        tmp_name = tmp.name
+    os.replace(tmp_name, dest)
+    digest = hashlib.sha256(raw).hexdigest()
+    return {"file": meta, "local_path": str(dest), "sha256": digest, "bytes": len(raw)}
+
+
+def api_drive_upload_update(params: dict[str, Any]) -> dict[str, Any]:
+    token, _ = resolve_access_token(params.get("token"))
+    file_id = str(params["file_id"])
+    force = bool(params.get("force", False))
+    expected_rev = params.get("expected_revision_id")
+    expected_mod = params.get("expected_modified_time")
+
+    if not force and (expected_rev or expected_mod):
+        remote = api_drive_get_meta({"file_id": file_id, "token": token})["file"]
+        rev_changed = expected_rev and remote.get("headRevisionId") and (
+            remote.get("headRevisionId") != expected_rev
+        )
+        mod_changed = (
+            not expected_rev
+            and expected_mod
+            and remote.get("modifiedTime")
+            and remote.get("modifiedTime") != expected_mod
+        )
+        if rev_changed or mod_changed:
+            return {"conflict": True, "remote": remote}
+
+    local_path = Path(params["local_path"])
+    raw = local_path.read_bytes()
+    quoted_id = urllib.parse.quote(file_id, safe="")
+    qs = urllib.parse.urlencode(
+        {
+            "uploadType": "media",
+            "fields": "id,name,modifiedTime,headRevisionId,webViewLink,mimeType,size",
+        }
+    )
+    url = f"{_drive_api_base()}/upload/drive/v3/files/{quoted_id}?{qs}"
+    updated = _http_json(
+        "PATCH",
+        url,
+        headers={
+            **_google_headers(token, _drive_api_base()),
+            "Content-Type": "application/json",
+        },
+        raw_bytes=raw,
+        timeout=60.0,
+        secrets_to_scrub=[token],
+    )
+    if not updated.get("webViewLink") and updated.get("id"):
+        updated["webViewLink"] = f"https://colab.research.google.com/drive/{updated['id']}"
+    return {
+        "conflict": False,
+        "file": updated,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+def api_drive_create(params: dict[str, Any]) -> dict[str, Any]:
+    token, _ = resolve_access_token(params.get("token"))
+    local_path = Path(params["local_path"])
+    name = str(params.get("name") or local_path.name)
+    if not name.endswith(".ipynb"):
+        name = f"{name}.ipynb"
+    raw = local_path.read_bytes()
+
+    metadata: dict[str, Any] = {
+        "name": name,
+        "mimeType": "application/vnd.google.colaboratory",
+    }
+    folder_id = params.get("folder_id")
+    if folder_id:
+        metadata["parents"] = [str(folder_id)]
+
+    boundary = f"turbobook_{secrets.token_hex(12)}"
+    body_parts = [
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8"),
+        json.dumps(metadata).encode("utf-8"),
+        f"\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n".encode("utf-8"),
+        raw,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    body = b"".join(body_parts)
+    qs = urllib.parse.urlencode(
+        {
+            "uploadType": "multipart",
+            "fields": "id,name,modifiedTime,headRevisionId,webViewLink,mimeType,size",
+        }
+    )
+    url = f"{_drive_api_base()}/upload/drive/v3/files?{qs}"
+    created = _http_json(
+        "POST",
+        url,
+        headers={
+            **_google_headers(token, _drive_api_base()),
+            "Content-Type": f"multipart/related; boundary={boundary}",
+        },
+        raw_bytes=body,
+        timeout=60.0,
+        secrets_to_scrub=[token],
+    )
+    if not created.get("webViewLink") and created.get("id"):
+        created["webViewLink"] = f"https://colab.research.google.com/drive/{created['id']}"
+    return {
+        "file": created,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+def run_api_mode() -> int:
+    raw = sys.stdin.read()
+    try:
+        req = json.loads(raw)
+        action = req.get("action")
+        params = req.get("params") or {}
+        dispatch = {
+            "auth_status": api_auth_status,
+            "auth_oauth_login": lambda _: _run_pkce_oauth_login(),
+            "auth_logout": _api_auth_logout,
+            "list_specs": api_list_specs,
+            "list_runtimes": api_list_runtimes,
+            "create_runtime": api_create_runtime,
+            "get_runtime": api_get_runtime,
+            "delete_runtime": api_delete_runtime,
+            "upload_file": api_upload_file,
+            "download_file": api_download_file,
+            "drive_list": api_drive_list,
+            "drive_get_meta": api_drive_get_meta,
+            "drive_download": api_drive_download,
+            "drive_upload_update": api_drive_upload_update,
+            "drive_create": api_drive_create,
+        }
+        handler = dispatch.get(action)
+        if handler is None:
+            raise ValueError(f"Unknown Colab API action: {action!r}")
+        result = handler(params)
+        sys.stdout.write(json.dumps({"ok": True, "data": result}) + "\n")
+        sys.stdout.flush()
+        return 0
+    except Exception as err:
+        sys.stdout.write(json.dumps({"ok": False, "error": _scrub_text(str(err))}) + "\n")
+        sys.stdout.flush()
+        return 0
+
+
+def _api_auth_logout(_: dict[str, Any]) -> dict[str, Any]:
+    _delete_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER)
+    token_file = _config_dir() / "google-oauth-token.json"
+    if token_file.exists():
+        token_file.unlink()
+    return {"logged_out": True}
+
+
+# ---------------------------------------------------------------------------
+# Remote Colab Jupyter Kernel Worker (Turbobook Socketpair Protocol)
+# ---------------------------------------------------------------------------
+
+_REMOTE_INFO_CODE = """
+import json as _tb_j, os as _tb_o, resource as _tb_r, sys as _tb_s
+_tb_rss = _tb_r.getrusage(_tb_r.RUSAGE_SELF).ru_maxrss
+if _tb_s.platform.startswith("linux"):
+    _tb_rss *= 1024
+print("__TB_INFO__" + _tb_j.dumps({
+    "pid": _tb_o.getpid(),
+    "python_version": f"{_tb_s.version_info.major}.{_tb_s.version_info.minor}.{_tb_s.version_info.micro}",
+    "rss_bytes": int(_tb_rss),
+}))
+""".strip()
+
+_REMOTE_VARS_CODE = """
+import json as _tb_j, types as _tb_t
+_tb_skip = {"In", "Out", "get_ipython", "exit", "quit", "open", "display"}
+_tb_out = []
+for _tb_k, _tb_v in list(globals().items()):
+    if _tb_k.startswith("_") or _tb_k in _tb_skip or isinstance(_tb_v, _tb_t.ModuleType):
+        continue
+    _tb_ty = type(_tb_v).__name__
+    _tb_mod = getattr(type(_tb_v), "__module__", None)
+    _tb_shape = None
+    _tb_cols = []
+    try:
+        if hasattr(_tb_v, "shape") and isinstance(_tb_v.shape, tuple):
+            _tb_shape = f"({', '.join(str(x) for x in _tb_v.shape)})"
+        elif isinstance(_tb_v, (list, tuple, dict, set)):
+            _tb_shape = f"({len(_tb_v)},)"
+    except Exception:
+        pass
+    try:
+        if hasattr(_tb_v, "dtypes") and hasattr(_tb_v, "columns"):
+            _tb_cols = [[str(c), str(_tb_v.dtypes[c])] for c in list(_tb_v.columns)[:32]]
+        elif hasattr(_tb_v, "schema") and isinstance(_tb_v.schema, dict):
+            _tb_cols = [[str(c), str(dt)] for c, dt in list(_tb_v.schema.items())[:32]]
+    except Exception:
+        pass
+    try:
+        _tb_prev = repr(_tb_v)[:160]
+    except Exception:
+        _tb_prev = f"<{_tb_ty}>"
+    _tb_out.append({
+        "name": _tb_k,
+        "type_name": _tb_ty,
+        "module": _tb_mod if _tb_mod != "builtins" else None,
+        "shape": _tb_shape,
+        "preview": _tb_prev,
+        "columns": _tb_cols,
+    })
+    if len(_tb_out) >= 200:
+        break
+print("__TB_VARS__" + _tb_j.dumps(_tb_out))
+""".strip()
+
+
+def _jupyter_output_to_turbobook(
+    msg_type: str, content: dict[str, Any], secrets_to_scrub: list[str]
+) -> dict[str, Any] | None:
+    if msg_type == "stream":
+        name = content.get("name", "stdout")
+        if name not in ("stdout", "stderr"):
+            name = "stdout"
+        text = _clip(_scrub_text(str(content.get("text", "")), secrets_to_scrub))
+        return {"type": name, "name": name, "text": text}
+
+    if msg_type in ("execute_result", "display_data"):
+        raw_data = content.get("data") or {}
+        data: dict[str, str] = {}
+        for mime, val in raw_data.items():
+            if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                val = "".join(val)
+            payload = val if isinstance(val, str) else json.dumps(val)
+            if mime == "image/png":
+                # Colab wraps base64 lines. Live previews and exports require a single line.
+                payload = payload.replace("\r", "").replace("\n", "")
+            data[mime] = _clip(_scrub_text(payload, secrets_to_scrub))
+        text = data.get("text/plain")
+        return {
+            "type": msg_type,
+            "text": text,
+            "data": data,
+        }
+
+    if msg_type == "error":
+        ename = _scrub_text(str(content.get("ename", "Error")), secrets_to_scrub)
+        evalue = _scrub_text(str(content.get("evalue", "")), secrets_to_scrub)
+        tb = [
+            _scrub_text(str(line), secrets_to_scrub) for line in (content.get("traceback") or [])
+        ]
+        summary = f"{ename}: {evalue}" if evalue else ename
+        return {
+            "type": "error",
+            "ename": ename,
+            "evalue": evalue,
+            "text": summary,
+            "traceback": tb,
+        }
+    return None
+
+
+def _colab_connection(spec: dict[str, Any] | None) -> dict[str, str]:
+    if spec is None:
+        return {"type": "duckdb", "path": ":memory:"}
+    if (
+        type(spec) is not dict or spec.keys() - {"type", "path", "name"}
+        or spec.get("type") not in ("duckdb", "sqlite")
+    ):
+        raise ValueError(_SQL_ERROR)
+    path = spec.get("path", ":memory:")
+    if type(path) is not str or not path or (path != ":memory:" and re.search(r"[:?#@\x00]", path)):
+        raise ValueError(_SQL_ERROR)
+    # The connection name is local metadata. Do not forward it to the kernel.
+    return {"type": spec["type"], "path": path}
+
+
+class _ColabKernelBridge:
+    def __init__(
+        self, connection: socket.socket, snapshot_codec: str = "", *, exploration: bool = False,
+        chart_formatter: str = "",
+    ) -> None:
+        self.connection = connection
+        self.events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self.access_token = ""
+        self.runtime_name = ""
+        self.proxy_url = ""
+        self.proxy_token = ""
+        self.proxy_expire_ts: float | None = None
+        self.kernel_id = ""
+        self.session_id = uuid.uuid4().hex
+        self.ws: _WebSocketClient | None = None
+        self.stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._active_run: str | None = None
+        self._active_msg_id: str | None = None
+        self._active_done = threading.Event()
+        self._active_reply: dict[str, Any] | None = None
+        self._active_idle = False
+        self._active_outcome = "succeeded"
+        self._active_saw_error = False
+        self._pending_rpc: dict[str, dict[str, Any]] = {}
+        self._last_rss: int | None = None
+        self.snapshot_codec = snapshot_codec
+        self.chart_formatter = chart_formatter
+        self.exploration = exploration
+        self.personal = False
+        self.branch = False
+        self._kernel_creation_done = threading.Event()
+        self._cleanup_lock = threading.Lock()
+        self._exploration_kernels: set[_ColabKernelBridge] = set()
+        self._unconfirmed_exploration_creation = False
+        self.explorations: dict[str, _ColabKernelBridge] = {}
+        self.active_exploration: tuple[str, _ColabKernelBridge] | None = None
+        self.exploration_enabled = bool(snapshot_codec) and os.environ.get("TURBOBOOK_COLAB_EXPLORE") == "1"
+
+    def _secrets(self) -> list[str]:
+        return [s for s in (self.access_token, self.proxy_token) if s]
+
+    def _writer_loop(self) -> None:
+        try:
+            while True:
+                item = self.events.get()
+                if item is None:
+                    return
+                frame = json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n"
+                self.connection.sendall(frame)
+        except OSError:
+            return
+
+    def _refresh_runtime_connection(self) -> None:
+        connection = api_get_runtime(
+            {"runtime_name": self.runtime_name, "token": self.access_token or None}, include_token=True
+        )
+        # Only the personal CLI connection has passed the two-kernel test.
+        self.personal = connection["personal"]
+        if "TURBOBOOK_COLAB_EXPLORE" not in os.environ:
+            self.exploration_enabled = bool(self.snapshot_codec) and connection["personal"]
+        conn = connection["runtime"].get("connectionInfo") or {}
+        url = str(conn.get("url") or "").rstrip("/")
+        ptok = str(conn.get("token") or "")
+        if not url or not ptok:
+            raise RuntimeError("Colab runtime connectionInfo missing url or token")
+        self.proxy_url = url
+        self.proxy_token = ptok
+        self.proxy_expire_ts = _parse_iso_timestamp(conn.get("expireTime"))
+
+    def _create_kernel(self) -> None:
+        resp = _http_json(
+            "POST",
+            f"{self.proxy_url}/api/kernels",
+            headers=_proxy_headers(self.proxy_token),
+            body={"name": "python3"},
+            timeout=KERNEL_CREATE_TIMEOUT,
+            secrets_to_scrub=self._secrets(),
+        )
+        kid = resp.get("id") if isinstance(resp, dict) else None
+        if not isinstance(kid, str) or not kid:
+            raise _HttpRequestError("Colab Jupyter proxy did not return a kernel ID")
+        self.kernel_id = kid
+
+    def _open_kernel_and_ws(self, *, restart: bool = False) -> None:
+        if self.kernel_id and restart:
+            try:
+                _http_json(
+                    "POST",
+                    f"{self.proxy_url}/api/kernels/{self.kernel_id}/restart",
+                    headers=_proxy_headers(self.proxy_token),
+                    timeout=20.0,
+                    secrets_to_scrub=self._secrets(),
+                )
+            except Exception:
+                self.kernel_id = ""
+
+        if not self.kernel_id:
+            self._create_kernel()
+
+        parsed = urllib.parse.urlsplit(self.proxy_url)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        base_path = parsed.path.rstrip("/")
+        qs = urllib.parse.urlencode(
+            {
+                "session_id": self.session_id,
+                "colab-runtime-proxy-token": self.proxy_token,
+                "colab-client-agent": "turbobook",
+            }
+        )
+        ws_url = f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{self.kernel_id}/channels?{qs}"
+        try:
+            self.ws = _WebSocketClient(
+                ws_url, headers=_proxy_headers(self.proxy_token), timeout=KERNEL_CHANNEL_TIMEOUT
+            )
+        except Exception:
+            if not restart and not self.exploration and not self.branch:
+                # Existing kernel_id may have expired on the remote VM; allocate a fresh one.
+                self._create_kernel()
+                ws_url = f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{self.kernel_id}/channels?{qs}"
+                self.ws = _WebSocketClient(
+                    ws_url, headers=_proxy_headers(self.proxy_token), timeout=KERNEL_CHANNEL_TIMEOUT
+                )
+            else:
+                raise
+
+    def _send_jupyter(
+        self,
+        channel: str,
+        msg_type: str,
+        content: dict[str, Any],
+        *,
+        parent_header: dict[str, Any] | None = None,
+    ) -> str:
+        msg_id = uuid.uuid4().hex
+        msg = {
+            "channel": channel,
+            "header": {
+                "msg_id": msg_id,
+                "username": "turbobook",
+                "session": self.session_id,
+                "msg_type": msg_type,
+                "version": "5.3",
+                "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+            "parent_header": parent_header or {},
+            "metadata": {},
+            "content": content,
+        }
+        assert self.ws is not None
+        self.ws.send_text(json.dumps(msg))
+        return msg_id
+
+    def _ws_reader_loop(self) -> None:
+        try:
+            while not self.stop_event.is_set() and self.ws is not None:
+                raw = self.ws.recv_text()
+                if raw is None:
+                    if not self.stop_event.is_set() and self._active_run is not None:
+                        self._active_outcome = "failed"
+                    break
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                self._dispatch_jupyter_msg(msg)
+        except Exception as err:
+            if not self.stop_event.is_set():
+                if self._active_run is not None:
+                    self._active_outcome = "failed"
+                if not self.exploration:
+                    self.events.put(
+                        {
+                            "event": "startup_error",
+                            "message": _scrub_text(f"Colab kernel disconnected: {err}", self._secrets()),
+                        }
+                    )
+        finally:
+            self._active_done.set()
+            with self._lock:
+                for entry in self._pending_rpc.values():
+                    entry["done"].set()
+
+    def _dispatch_jupyter_msg(self, msg: dict[str, Any]) -> None:
+        header = msg.get("header") or {}
+        parent = msg.get("parent_header") or {}
+        msg_type = header.get("msg_type", "")
+        parent_id = parent.get("msg_id", "")
+        content = msg.get("content") or {}
+
+        with self._lock:
+            rpc = self._pending_rpc.get(parent_id)
+            active_run = self._active_run if parent_id == self._active_msg_id else None
+
+        if rpc is not None:
+            if msg_type == "stream":
+                text = str(content.get("text", ""))
+                rpc["stream_size"] = rpc.get("stream_size", 0) + len(text)
+                if rpc["stream_size"] <= MAX_TEXT_BYTES:
+                    rpc.setdefault("stdout", []).append(text)
+            elif msg_type == "complete_reply":
+                rpc["reply"] = content
+                rpc["done"].set()
+            elif msg_type == "execute_reply":
+                rpc["reply"] = content
+            elif msg_type == "status" and content.get("execution_state") == "idle":
+                rpc["idle"] = True
+            if rpc.get("idle") and rpc["reply"] is not None:
+                rpc["done"].set()
+            return
+
+        if active_run is None:
+            return
+
+        if msg_type == "input_request":
+            self.events.put(
+                {
+                    "event": "stdin_request",
+                    "run": active_run,
+                    "prompt": str(content.get("prompt", "")),
+                    "password": bool(content.get("password", False)),
+                }
+            )
+            return
+
+        # Shell and IOPub are independent. Either completion message can arrive first.
+        if msg_type in ("execute_reply", "status"):
+            if msg_type == "execute_reply":
+                self._active_reply = content
+            elif content.get("execution_state") == "idle":
+                self._active_idle = True
+            if self._active_reply is None or not self._active_idle:
+                return
+            reply = self._active_reply
+            status = reply.get("status")
+            if status == "ok":
+                self._active_outcome = "succeeded"
+            elif status in ("abort", "aborted") or reply.get("ename") == "KeyboardInterrupt":
+                self._active_outcome = "interrupted"
+            else:
+                self._active_outcome = "failed"
+                if not self._active_saw_error and reply.get("ename"):
+                    mapped_err = _jupyter_output_to_turbobook("error", reply, self._secrets())
+                    if mapped_err is not None:
+                        self.events.put({"event": "output", "run": active_run, "output": mapped_err})
+            self._active_done.set()
+            return
+
+        if msg_type == "error":
+            self._active_saw_error = True
+            if content.get("ename") == "KeyboardInterrupt":
+                self._active_outcome = "interrupted"
+
+        mapped = _jupyter_output_to_turbobook(msg_type, content, self._secrets())
+        if mapped is not None:
+            self.events.put({"event": "output", "run": active_run, "output": mapped})
+
+    def _refresh_loop(self) -> None:
+        while not self.stop_event.wait(30.0):
+            if (
+                self.runtime_name
+                and self.proxy_expire_ts is not None
+                and (self.proxy_expire_ts - time.time()) <= PROXY_REFRESH_MARGIN_SECS
+            ):
+                try:
+                    self._refresh_runtime_connection()
+                except Exception:
+                    pass
+
+    def _silent_exec(self, code: str, timeout: float = 10.0, *, checked: bool = False) -> str:
+        done = threading.Event()
+        slot: dict[str, Any] = {"done": done, "stdout": [], "reply": None}
+        msg_id = uuid.uuid4().hex
+        with self._lock:
+            self._pending_rpc[msg_id] = slot
+        try:
+            msg = {
+                "channel": "shell",
+                "header": {
+                    "msg_id": msg_id,
+                    "username": "turbobook",
+                    "session": self.session_id,
+                    "msg_type": "execute_request",
+                    "version": "5.3",
+                    "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {
+                    "code": code,
+                    # Checked calls need the printed response. Do not record their source as a cell.
+                    "silent": not checked,
+                    "store_history": False,
+                    "user_expressions": {},
+                    "allow_stdin": False,
+                    "stop_on_error": True,
+                },
+            }
+            assert self.ws is not None
+            self.ws.send_text(json.dumps(msg))
+            completed = done.wait(timeout=timeout)
+            if checked and (
+                not completed
+                or slot["reply"] is None
+                or slot["reply"].get("status") != "ok"
+            ):
+                raise RuntimeError("Colab could not complete the runtime operation.")
+            return "".join(slot["stdout"])
+        finally:
+            with self._lock:
+                self._pending_rpc.pop(msg_id, None)
+
+    def _chart_setup(self) -> str:
+        # Set up display as part of kernel initialization. Saved cell source stays verbatim.
+        if not self.chart_formatter:
+            return ""
+        setup = self.chart_formatter + "\nregister_chart_formatter(shell)"
+        return f"if 'get_ipython' in globals(): exec({setup!r}, {{'shell': get_ipython()}})"
+
+    def connect(self, cfg: dict[str, Any]) -> None:
+        self.access_token = str(cfg.get("access_token") or "")
+        self.runtime_name = str(cfg.get("runtime_name") or "")
+        self.proxy_url = str(cfg.get("proxy_url") or "").rstrip("/")
+        self.proxy_token = str(cfg.get("proxy_token") or "")
+        self.kernel_id = str(cfg.get("kernel_id") or "")
+        restart = bool(cfg.get("restart", False))
+        self.proxy_expire_ts = _parse_iso_timestamp(cfg.get("expire_time"))
+
+        if not self.proxy_url or not self.proxy_token:
+            if not self.runtime_name:
+                raise RuntimeError("Colab connect requires runtime_name or proxy_url/proxy_token")
+            self._refresh_runtime_connection()
+
+        if cfg.get("branch") is True:
+            if not self.personal:
+                raise RuntimeError("Branches require an attached personal Colab runtime.")
+            # Only own and delete kernels we created for this branch.
+            self.kernel_id = ""
+            self.branch = True
+        self._open_kernel_and_ws(restart=restart)
+        threading.Thread(target=self._ws_reader_loop, daemon=True).start()
+        threading.Thread(target=self._refresh_loop, daemon=True).start()
+
+        info: dict[str, Any] = {}
+        try:
+            out = self._silent_exec(_REMOTE_INFO_CODE + "\n" + self._chart_setup(), timeout=8.0)
+            for line in out.splitlines():
+                if line.startswith("__TB_INFO__"):
+                    info = json.loads(line[len("__TB_INFO__") :])
+                    break
+        except Exception:
+            pass
+
+        self._last_rss = info.get("rss_bytes")
+        self.events.put(
+            {
+                "event": "ready",
+                "version": 2,
+                "pid": info.get("pid") or os.getpid(),
+                "python_version": info.get("python_version") or "3.12 (Colab)",
+                "rss_bytes": self._last_rss,
+                "kernel_id": self.kernel_id,
+            }
+        )
+
+    def _handle_execute(self, run: str, source: str) -> None:
+        self._active_done.clear()
+        self._active_reply = None
+        self._active_idle = False
+        self._active_outcome = "succeeded"
+        self._active_saw_error = False
+        msg_id = uuid.uuid4().hex
+        with self._lock:
+            self._active_run = run
+            self._active_msg_id = msg_id
+        try:
+            msg = {
+                "channel": "shell",
+                "header": {
+                    "msg_id": msg_id,
+                    "username": "turbobook",
+                    "session": self.session_id,
+                    "msg_type": "execute_request",
+                    "version": "5.3",
+                    "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {
+                    "code": source,
+                    "silent": False,
+                    "store_history": not self.exploration,
+                    "user_expressions": {},
+                    "allow_stdin": not self.exploration,
+                    "stop_on_error": True,
+                },
+            }
+            assert self.ws is not None
+            self.ws.send_text(json.dumps(msg))
+            if not self._active_done.wait(EXPERIMENT_TIMEOUT if self.exploration else None):
+                self._handle_interrupt()
+                raise TimeoutError("The Colab experiment timed out.")
+        except Exception as err:
+            self._active_outcome = "failed"
+            self.events.put(
+                {
+                    "event": "output",
+                    "run": run,
+                    "output": {
+                        "type": "error",
+                        "ename": type(err).__name__,
+                        "evalue": _scrub_text(str(err), self._secrets()),
+                        "text": _scrub_text(f"{type(err).__name__}: {err}", self._secrets()),
+                        "traceback": [],
+                    },
+                }
+            )
+        finally:
+            with self._lock:
+                self._active_run = None
+                self._active_msg_id = None
+            self.events.put(
+                {
+                    "event": "finished",
+                    "run": run,
+                    "outcome": self._active_outcome,
+                    "rss_bytes": None if self.exploration else self._last_rss,
+                }
+            )
+
+    def _explore_eval(self, body: str, *, timeout: float = 10.0) -> dict[str, Any]:
+        code = f"exec({body!r}, {{'notebook_ns': globals()}})"
+        stdout = self._silent_exec(code, timeout=timeout, checked=True)
+        for line in reversed(stdout.splitlines()):
+            if line.startswith("__TB_EXPLORE__"):
+                return json.loads(line[len("__TB_EXPLORE__") :])
+        raise RuntimeError("The Colab runtime did not return its exploration result.")
+
+    def _new_exploration(self) -> "_ColabKernelBridge":
+        if self._unconfirmed_exploration_creation:
+            raise RuntimeError(
+                "Colab did not confirm the previous Explore kernel. "
+                "Check the runtime before reconnecting and starting another."
+            )
+        self._release_stopped_explorations()
+        # Only create a kernel within the already connected runtime. Never create a VM here.
+        child = _ColabKernelBridge(
+            self.connection, self.snapshot_codec, exploration=True, chart_formatter=self.chart_formatter
+        )
+        child.events = self.events
+        child.access_token = self.access_token
+        child.proxy_token = self.proxy_token
+        child.proxy_url = self.proxy_url
+        with self._lock:
+            if self.stop_event.is_set():
+                raise RuntimeError("The Colab connection closed.")
+            if len(self._exploration_kernels) >= MAX_EXPLORATIONS:
+                raise ValueError("Close an exploration before starting another.")
+            self._exploration_kernels.add(child)
+        try:
+            try:
+                child._create_kernel()
+                if child.kernel_id == self.kernel_id:
+                    child.kernel_id = ""
+                    raise RuntimeError("Colab did not create a separate Explore kernel.")
+            except _HttpRequestError as error:
+                if error.status is None or error.status >= 500 or error.status == 408:
+                    self._unconfirmed_exploration_creation = True
+                    raise RuntimeError(f"Colab did not confirm Explore kernel startup: {error}") from None
+                raise RuntimeError(f"Colab rejected the Explore kernel request: {error}") from None
+            finally:
+                child._kernel_creation_done.set()
+            if self.stop_event.is_set():
+                raise RuntimeError("The Colab connection closed.")
+            try:
+                child._open_kernel_and_ws()
+            except (OSError, RuntimeError, ValueError) as error:
+                detail = _scrub_text(str(error), child._secrets())
+                raise RuntimeError(f"Colab could not connect to the Explore kernel: {detail}") from None
+            if self.stop_event.is_set():
+                raise RuntimeError("The Colab connection closed.")
+            threading.Thread(target=child._ws_reader_loop, daemon=True).start()
+            if setup := child._chart_setup():
+                child._silent_exec(setup, timeout=5.0)
+        except Exception:
+            self._cleanup_exploration(child)
+            raise
+        return child
+
+    def _delete_exploration_kernel(self, kernel_id: str) -> None:
+        url = f"{self.proxy_url}/api/kernels"
+        headers = _proxy_headers(self.proxy_token)
+        secrets = self._secrets()
+        try:
+            _http_json(
+                "DELETE", f"{url}/{kernel_id}", headers=headers,
+                timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT,
+                secrets_to_scrub=secrets,
+            )
+        except RuntimeError:
+            # The server can finish deletion before the response reaches this worker.
+            kernels = _http_json(
+                "GET", url, headers=headers, timeout=KERNEL_CHECK_TIMEOUT, secrets_to_scrub=secrets,
+            )
+            if not isinstance(kernels, list):
+                raise
+            ids = set()
+            for kernel in kernels:
+                if not isinstance(kernel, dict) or not isinstance(kernel.get("id"), str) or not kernel["id"]:
+                    raise
+                ids.add(kernel["id"])
+            if kernel_id in ids or (not self.branch and self.kernel_id not in ids):
+                raise
+
+    def _remove_exploration(self, child: "_ColabKernelBridge") -> None:
+        child.stop_event.set()
+        child._kernel_creation_done.wait()
+        with child._cleanup_lock:
+            try:
+                with self._lock:
+                    tracked = child in self._exploration_kernels
+                if not tracked:
+                    return
+                if child.kernel_id:
+                    self._delete_exploration_kernel(child.kernel_id)
+                with self._lock:
+                    self._exploration_kernels.remove(child)
+            finally:
+                if child.ws is not None:
+                    child.ws.close()
+
+    def _cleanup_exploration(self, child: "_ColabKernelBridge") -> None:
+        try:
+            self._remove_exploration(child)
+        except (OSError, RuntimeError, ValueError) as error:
+            logging.getLogger(__name__).warning(
+                "Could not delete a Colab exploration kernel: %s",
+                _scrub_text(str(error), [*self._secrets(), *child._secrets()]),
+            )
+
+    def _release_stopped_explorations(self) -> None:
+        with self._lock:
+            stopped = {child for child in self._exploration_kernels if child.stop_event.is_set()}
+        if not stopped:
+            return
+        try:
+            with ThreadPoolExecutor(max_workers=len(stopped)) as pool:
+                removals = [pool.submit(self._remove_exploration, child) for child in stopped]
+                for removal in removals:
+                    removal.result()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise RuntimeError(f"Colab could not release the previous Explore kernel: {error}") from None
+        finally:
+            with self._lock:
+                released = stopped.difference(self._exploration_kernels)
+            self.explorations = {
+                key: child for key, child in self.explorations.items() if child not in released
+            }
+
+    def _import_exploration(
+        self, child: "_ColabKernelBridge", names: list[str]
+    ) -> dict[str, Any]:
+        # Both kernels can access the runtime's filesystem. Only the receipt leaves that runtime.
+        path = f"/tmp/.turbobook-input-{uuid.uuid4().hex}"
+        try:
+            selected = self._explore_eval(
+                self.snapshot_codec
+                + f"""
+import os
+selected, skipped = make_snapshot(notebook_ns, {names!r})
+fd = os.open({path!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "wb") as output:
+    output.write(_json_bytes(selected))
+print("__TB_EXPLORE__" + json.dumps({{"skipped": skipped}}))
+"""
+            )
+            received = child._explore_eval(
+                self.snapshot_codec
+                + f"""
+import os
+with open({path!r}, "rb") as snapshot:
+    values = json.loads(snapshot.read(MAX_SNAPSHOT_BYTES + 1))
+os.unlink({path!r})
+print("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))
+"""
+            )
+        except (OSError, RuntimeError, ValueError):
+            try:
+                self._explore_eval(
+                    f"from pathlib import Path\nPath({path!r}).unlink(missing_ok=True)\n"
+                    'print("__TB_EXPLORE__{}")'
+                )
+            except (OSError, RuntimeError, ValueError):
+                pass
+            raise
+        received["skipped"].extend(selected["skipped"])
+        return received
+
+    def _exploration_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        if not self.snapshot_codec:
+            raise RuntimeError("This worker does not support runtime inspection.")
+        op = action.get("op")
+        if op == "inspect_runtime":
+            return self._explore_eval(
+                self.snapshot_codec
+                + '\nprint("__TB_EXPLORE__" + json.dumps(inspect_runtime(notebook_ns)))'
+            )
+        if op == "inspect_variable":
+            name = action["name"]
+            if type(name) is not str or not 0 < len(name) <= 128:
+                raise ValueError("Specify a valid variable name.")
+            return self._explore_eval(
+                self.snapshot_codec
+                + f'\nprint("__TB_EXPLORE__" + json.dumps(inspect_variable(notebook_ns, {name!r})))'
+            )
+        if not self.exploration_enabled:
+            raise RuntimeError("Colab Explore is disabled pending verification on your runtime.")
+        identifier = action["id"]
+        if type(identifier) is not str or not 0 < len(identifier) <= 128:
+            raise ValueError("An exploration ID must contain 1 to 128 characters.")
+        if op == "create_exploration":
+            if action.get("sandbox", False):
+                raise ValueError("Colab Explore shares the attached runtime's files and network.")
+            if identifier in self.explorations:
+                raise ValueError("This exploration already exists.")
+            self.explorations[identifier] = self._new_exploration()
+            return {"id": identifier, "isolation": "colab_kernel"}
+        if op == "close_exploration":
+            child = self.explorations.get(identifier)
+            if child is not None:
+                self._remove_exploration(child)
+                del self.explorations[identifier]
+            return {"id": identifier}
+        if op == "import_variables":
+            child = self.explorations.get(identifier)
+            if child is None:
+                raise ValueError("This exploration is not open.")
+            names = action["names"]
+            if type(names) is not list or not 0 < len(names) <= 32 or any(
+                type(name) is not str or len(name) > 128 for name in names
+            ):
+                raise ValueError("Select 1 to 32 variable names.")
+            return {"id": identifier, **self._import_exploration(child, names)}
+        raise ValueError("Unknown exploration operation.")
+
+    def _handle_exploration(self, request_id: str, action: dict[str, Any]) -> None:
+        event = {"event": "exploration", "request_id": request_id, "result": None}
+        try:
+            event["result"] = self._exploration_action(action)
+        except (OSError, ValueError, RuntimeError) as error:
+            event["error"] = _scrub_text(str(error), self._secrets())[:1024]
+        except (KeyError, TypeError):
+            event["error"] = "Invalid exploration request."
+        self.events.put(event)
+
+    def _handle_experiment(self, run: str, identifier: str, source: str, names: list[str]) -> None:
+        child = None
+        try:
+            if not self.exploration_enabled:
+                raise RuntimeError("Colab Explore is disabled pending verification on your runtime.")
+            child = self._new_exploration() if identifier == "" else self.explorations.get(identifier)
+            if child is None:
+                raise ValueError("This exploration is not open.")
+            if names:
+                if identifier:
+                    raise ValueError("Import variables before running a named exploration.")
+                result = self._import_exploration(child, names)
+                if result["skipped"]:
+                    raise ValueError("Cannot import all selected variables.")
+            self.active_exploration = (run, child)
+            child._handle_execute(run, source)
+        except (OSError, ValueError, RuntimeError) as error:
+            self.events.put(
+                {
+                    "event": "output",
+                    "run": run,
+                    "output": {"type": "error", "text": _scrub_text(str(error), self._secrets())},
+                }
+            )
+            self.events.put({"event": "finished", "run": run, "outcome": "failed"})
+        finally:
+            self.active_exploration = None
+            if not identifier and child is not None:
+                self._cleanup_exploration(child)
+
+    def _interrupt_run(self, run: str) -> None:
+        active = self.active_exploration
+        if active is not None and run == active[0]:
+            active[1]._handle_interrupt()
+        elif run == self._active_run:
+            self._handle_interrupt()
+
+    def _handle_interrupt(self) -> None:
+        if not self.proxy_url or not self.kernel_id:
+            return
+        try:
+            _http_json(
+                "POST",
+                f"{self.proxy_url}/api/kernels/{self.kernel_id}/interrupt",
+                headers=_proxy_headers(self.proxy_token),
+                timeout=10.0,
+                secrets_to_scrub=self._secrets(),
+            )
+        except Exception:
+            pass
+
+    def _handle_stdin_reply(self, text: str | None) -> None:
+        if self.ws is None:
+            return
+        try:
+            self._send_jupyter("stdin", "input_reply", {"value": "" if text is None else text})
+        except Exception:
+            pass
+
+    def _handle_inspect_vars(self, request_id: str) -> None:
+        variables: list[dict[str, Any]] = []
+        try:
+            out = self._silent_exec(_REMOTE_VARS_CODE, timeout=6.0)
+            for line in out.splitlines():
+                if line.startswith("__TB_VARS__"):
+                    variables = json.loads(line[len("__TB_VARS__") :])
+                    break
+        except Exception:
+            variables = []
+        self.events.put({"event": "variables", "request_id": request_id, "variables": variables})
+
+    def _handle_complete(self, request_id: str, code: str, line: int, col: int) -> None:
+        lines = code.splitlines(keepends=True)
+        cursor_pos = sum(len(lines[i]) for i in range(min(line, len(lines)))) + col
+        cursor_pos = min(cursor_pos, len(code))
+        done = threading.Event()
+        slot: dict[str, Any] = {"done": done, "reply": None}
+        msg_id = uuid.uuid4().hex
+        with self._lock:
+            self._pending_rpc[msg_id] = slot
+        items: list[dict[str, Any]] = []
+        try:
+            msg = {
+                "channel": "shell",
+                "header": {
+                    "msg_id": msg_id,
+                    "username": "turbobook",
+                    "session": self.session_id,
+                    "msg_type": "complete_request",
+                    "version": "5.3",
+                    "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {"code": code, "cursor_pos": cursor_pos},
+            }
+            assert self.ws is not None
+            self.ws.send_text(json.dumps(msg))
+            done.wait(timeout=3.0)
+            reply = slot.get("reply") or {}
+            matches = reply.get("matches") or []
+            meta_types = {
+                entry.get("text"): entry.get("type", "")
+                for entry in (reply.get("metadata") or {}).get("_jupyter_types_experimental", [])
+                if isinstance(entry, dict)
+            }
+            for label in matches[:80]:
+                if isinstance(label, str):
+                    items.append(
+                        {
+                            "label": label,
+                            "kind": meta_types.get(label, "variable"),
+                            "source": "runtime",
+                        }
+                    )
+        except Exception:
+            items = []
+        finally:
+            with self._lock:
+                self._pending_rpc.pop(msg_id, None)
+        self.events.put({"event": "completions", "request_id": request_id, "items": items})
+
+    def _handle_checkpoint(self, request: dict[str, Any]) -> None:
+        if not self.personal or not self.snapshot_codec:
+            self.events.put({
+                "event": "checkpoint", "request_id": request["request_id"], "result": None,
+                "error": "Checkpoints require an attached personal Colab runtime.",
+            })
+            return
+        # Only the embedded program runs on the host. Remote responses are parsed as JSON.
+        codec: dict[str, Any] = {"__name__": "_turbobook_checkpoints"}
+        exec(compile(self.snapshot_codec, "<checkpoints>", "exec"), codec)
+
+        def rpc(message: dict[str, Any]) -> dict[str, Any]:
+            return self._explore_eval(self.snapshot_codec + f"""
+request = {message!r}
+reply = checkpoint_event(request, lambda: checkpoint_command(notebook_ns, request, "colab"))
+sys.stdout.write("__TB_EXPLORE__" + json.dumps(reply) + "\\n")
+""", timeout=EXPERIMENT_TIMEOUT)
+
+        self.events.put(codec["checkpoint_event"](
+            request, lambda: codec["relay_checkpoint"](request, rpc, sandbox=False)
+        ))
+
+    def _handle_execute_sql(
+        self, run: str, sql: str, connection: dict[str, Any] | None, into: str | None
+    ) -> None:
+        try:
+            connection = _colab_connection(connection)
+        except ValueError:
+            self.events.put({
+                "event": "output", "run": run, "output": {"type": "error", "text": _SQL_ERROR},
+            })
+            self.events.put({"event": "finished", "run": run, "outcome": "failed"})
+            return
+        payload = json.dumps({"sql": sql, "connection": connection, "into": into})
+        code = f"""
+import json as _tb_j, sqlite3 as _tb_sq, sys as _tb_sys
+from contextlib import closing as _tb_closing
+from IPython.display import display as _tb_disp
+_tb_req = _tb_j.loads({payload!r})
+_tb_conn_spec = _tb_req["connection"]
+_tb_kind = _tb_conn_spec["type"]
+if _tb_kind == "sqlite":
+    with _tb_closing(_tb_sq.connect(_tb_conn_spec["path"])) as _tb_c:
+        _tb_cur = _tb_c.execute(_tb_req["sql"])
+        _tb_cols = [{{"name": d[0], "dtype": "text"}} for d in (_tb_cur.description or [])]
+        _tb_rows = [list(r) for r in (_tb_cur.fetchall() if _tb_cur.description else [])]
+        _tb_c.commit()
+else:
+    import duckdb as _tb_d
+    with _tb_closing(_tb_d.connect(_tb_conn_spec["path"])) as _tb_c:
+        _tb_types = tuple(getattr(_tb_sys.modules.get(lib), cls, None)
+                          for lib, cls in (("pandas", "DataFrame"), ("polars", "DataFrame"),
+                                           ("pyarrow", "Table")))
+        for name, value in list(notebook_ns.items()):
+            if (name.isidentifier() and not name.startswith("_")
+                    and any(type(value) is cls for cls in _tb_types)):
+                _tb_c.register(name, value)
+        _tb_rel = _tb_c.execute(_tb_req["sql"])
+        _tb_cols = [{{"name": d[0], "dtype": str(d[1])}} for d in (_tb_rel.description or [])]
+        _tb_rows = [list(r) for r in (_tb_rel.fetchall() if _tb_rel.description else [])]
+_tb_into = _tb_req.get("into")
+if _tb_into and _tb_into.isidentifier():
+    try:
+        import pandas as _tb_pd
+        notebook_ns[_tb_into] = _tb_pd.DataFrame(_tb_rows, columns=[c["name"] for c in _tb_cols])
+    except ImportError:
+        notebook_ns[_tb_into] = [dict(zip([c["name"] for c in _tb_cols], r)) for r in _tb_rows]
+_tb_tbl = {{
+    "columns": _tb_cols[:32],
+    "rows": _tb_rows[:100],
+    "total_rows": len(_tb_rows),
+    "total_columns": len(_tb_cols),
+    "omitted_rows": max(0, len(_tb_rows) - 100),
+    "omitted_columns": max(0, len(_tb_cols) - 32),
+    "truncated_values": 0,
+}}
+_tb_disp({{"application/vnd.turbobook.table+json": _tb_j.dumps(_tb_tbl), "text/plain": f"Table ({{len(_tb_rows)}} rows x {{len(_tb_cols)}} cols)"}}, raw=True)
+""".strip()
+        self._handle_execute(run, f"exec({code!r}, {{'notebook_ns': globals()}})")
+
+    def serve(self) -> None:
+        writer = threading.Thread(target=self._writer_loop, daemon=True)
+        writer.start()
+        exec_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        reader = self.connection.makefile("rb")
+        try:
+            first_line = reader.readline()
+            if not first_line:
+                return
+            first_msg = json.loads(first_line.decode("utf-8"))
+            if first_msg.get("command") != "connect":
+                self.events.put(
+                    {
+                        "event": "startup_error",
+                        "message": "Expected initial connect command for Colab worker",
+                    }
+                )
+                return
+            try:
+                self.connect(first_msg)
+            except Exception as err:
+                self.events.put(
+                    {
+                        "event": "startup_error",
+                        "message": _scrub_text(str(err), self._secrets()),
+                    }
+                )
+                return
+
+            def _exec_loop() -> None:
+                while True:
+                    cmd = exec_queue.get()
+                    if cmd is None or self.stop_event.is_set():
+                        return
+                    kind = cmd.get("command")
+                    if kind == "execute":
+                        self._handle_execute(str(cmd["run"]), str(cmd.get("source", "")))
+                    elif kind == "execute_sql":
+                        self._handle_execute_sql(
+                            str(cmd["run"]),
+                            str(cmd.get("sql", "")),
+                            cmd.get("connection"),
+                            cmd.get("into"),
+                        )
+                    elif kind.startswith("checkpoint_"):
+                        self._handle_checkpoint(cmd)
+                    elif kind == "exploration_request":
+                        self._handle_exploration(cmd["request_id"], cmd["action"])
+                    elif kind == "execute_experiment":
+                        self._handle_experiment(
+                            cmd["run"], cmd["exploration"], cmd["source"], cmd["names"]
+                        )
+
+            exec_thread = threading.Thread(target=_exec_loop, daemon=True)
+            exec_thread.start()
+
+            while True:
+                line = reader.readline()
+                if not line:
+                    break
+                cmd = json.loads(line.decode("utf-8"))
+                kind = cmd.get("command")
+                if kind in (
+                    "execute", "execute_sql", "exploration_request", "execute_experiment",
+                    "checkpoint_capture", "checkpoint_restore", "checkpoint_delete", "checkpoint_download",
+                ):
+                    exec_queue.put(cmd)
+                elif kind == "interrupt":
+                    threading.Thread(
+                        target=self._interrupt_run, args=(cmd["run"],), daemon=True
+                    ).start()
+                elif kind == "stdin_reply":
+                    self._handle_stdin_reply(cmd.get("text"))
+                elif kind == "inspect_vars":
+                    threading.Thread(
+                        target=self._handle_inspect_vars,
+                        args=(str(cmd["request_id"]),),
+                        daemon=True,
+                    ).start()
+                elif kind == "complete":
+                    threading.Thread(
+                        target=self._handle_complete,
+                        args=(
+                            str(cmd["request_id"]),
+                            str(cmd.get("code", "")),
+                            int(cmd.get("line", 0)),
+                            int(cmd.get("col", 0)),
+                        ),
+                        daemon=True,
+                    ).start()
+                elif kind == "introspect_schema":
+                    schema_error = None
+                    try:
+                        _colab_connection(cmd.get("connection"))
+                    except ValueError:
+                        schema_error = _SQL_ERROR
+                    self.events.put(
+                        {
+                            "event": "schema",
+                            "request_id": str(cmd["request_id"]),
+                            "tables": [],
+                            "error": schema_error,
+                        }
+                    )
+                elif kind == "widget_update":
+                    pass
+        finally:
+            reader.close()
+            self.stop_event.set()
+            exec_queue.put(None)
+            with self._lock:
+                children = tuple(self._exploration_kernels)
+            # Wait for an outstanding request and a bounded delete and verification on shutdown.
+            in_flight = (
+                KERNEL_CREATE_TIMEOUT
+                if any(not child._kernel_creation_done.is_set() for child in children)
+                else KERNEL_DELETE_TIMEOUT + KERNEL_CHECK_TIMEOUT
+            )
+            deadline = time.monotonic() + in_flight + 2 * KERNEL_CHECK_TIMEOUT + 0.5
+            cleaners = [
+                threading.Thread(target=self._cleanup_exploration, args=(child,), daemon=True)
+                for child in children
+            ]
+            for cleaner in cleaners:
+                cleaner.start()
+            for cleaner in cleaners:
+                cleaner.join(timeout=max(0.0, deadline - time.monotonic()))
+            if any(cleaner.is_alive() for cleaner in cleaners):
+                logging.getLogger(__name__).warning("Colab exploration kernel cleanup timed out.")
+            if self.ws is not None:
+                self.ws.close()
+            if self.branch and self.kernel_id:
+                try:
+                    self._delete_exploration_kernel(self.kernel_id)
+                except (RuntimeError, OSError, ValueError):
+                    logging.getLogger(__name__).warning("Colab branch kernel cleanup failed.")
+            self.events.put(None)
+            writer.join(timeout=min(2.0, max(0.0, deadline - time.monotonic())))
+
+
+def main() -> NoReturn:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--api":
+        raise SystemExit(run_api_mode())
+    if len(sys.argv) < 2:
+        raise SystemExit("Usage: colab_worker.py [--api | <socket_fd>]")
+    with socket.socket(fileno=int(sys.argv[1])) as connection:
+        snapshot_codec = sys.argv[2] if len(sys.argv) >= 3 else ""
+        chart_formatter = sys.argv[3] if len(sys.argv) >= 4 else ""
+        _ColabKernelBridge(connection, snapshot_codec, chart_formatter=chart_formatter).serve()
+    raise SystemExit(0)
+
+
+if __name__ == "__main__":
+    main()

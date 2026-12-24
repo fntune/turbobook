@@ -20,6 +20,7 @@ const MAX_HEIGHT: f32 = VISIBLE_LINES as f32 * LINE_HEIGHT;
 pub(crate) enum Pane {
     Cell,
     Activity,
+    Inspector,
 }
 
 pub(crate) struct Transcript {
@@ -28,10 +29,14 @@ pub(crate) struct Transcript {
     partial: String,
     pending_cr: bool,
     live: bool,
-    panes: [Option<Entity<TranscriptPane>>; 2],
+    panes: [Option<Entity<TranscriptPane>>; 3],
 }
 
 impl Transcript {
+    pub(crate) fn visible_height(lines: usize) -> gpui_kit::Pixels {
+        px(lines.min(VISIBLE_LINES) as f32 * LINE_HEIGHT)
+    }
+
     #[cfg(test)]
     pub(crate) fn new(live: bool) -> Self {
         Self::with_channel(StreamChannel::Stdout, live)
@@ -44,7 +49,7 @@ impl Transcript {
             partial: String::new(),
             pending_cr: false,
             live,
-            panes: [None, None],
+            panes: [None, None, None],
         }
     }
 
@@ -148,6 +153,17 @@ pub(crate) struct TranscriptPane {
 }
 
 impl TranscriptPane {
+    pub(crate) fn navigate(&self, key: &str, delta: gpui_kit::Pixels, cx: &mut Context<Self>) {
+        if key == "end" {
+            self.scroll.scroll_to_end();
+        } else if key == "home" {
+            self.scroll.scroll_to(gpui_kit::ListOffset::default());
+        } else {
+            self.scroll.scroll_by(delta);
+        }
+        cx.notify();
+    }
+
     fn line(
         &self,
         index: usize,

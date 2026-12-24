@@ -1,15 +1,17 @@
 use super::*;
 use crate::{agent_runtime::TurnRecord, agent_ui::LiveTurn};
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewMotion, TextViewState, TextViewStyle};
 use gpui_kit::{
     FollowMode, ListSizingBehavior, Pixels, Role, ScrollHandle, StyleRefinement,
     TestSupportExt as _, base::Scrollbar, list, point,
 };
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 // A build-only reference for measuring eager and virtualized rows in the same panel.
 const EAGER_REFERENCE: bool = option_env!("TURBOBOOK_BENCH_EAGER").is_some();
 const MARKDOWN_CACHE_ROWS: usize = 64;
+const INLINE_PARSE_BYTES: usize = 2048;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct CodeBlock {
@@ -233,8 +235,134 @@ impl CachedSegment {
     }
 }
 
+// The default rich text timer samples fades every 33 ms. Request the intervening
+// display frames only while a visible reply has new, parsed text to reveal.
+const REPLY_FADE: Duration = Duration::from_millis(180);
+
+#[derive(Default)]
+struct ReplyFade {
+    changed: Cell<Option<Instant>>,
+    pending: Cell<bool>,
+}
+
+impl ReplyFade {
+    fn request(&self, now: Instant, reduced: bool) -> bool {
+        if reduced
+            || self
+                .changed
+                .get()
+                .is_none_or(|start| now.duration_since(start) >= REPLY_FADE)
+        {
+            self.changed.set(None);
+            return false;
+        }
+        !self.pending.replace(true)
+    }
+
+    fn animate(self: &Rc<Self>, view: &Entity<TextViewState>, window: &Window, cx: &App) {
+        if !self.request(Instant::now(), cx.reduce_motion()) {
+            return;
+        }
+        let fade = Rc::downgrade(self);
+        let id = view.entity_id();
+        window.on_next_frame(move |_, cx| {
+            if let Some(fade) = fade.upgrade() {
+                fade.pending.set(false);
+                cx.notify(id);
+            }
+        });
+    }
+}
+
+struct StreamingReply {
+    turn: String,
+    row: usize,
+    revision: Option<u64>,
+    source: String,
+    view: Entity<TextViewState>,
+    fade: Rc<ReplyFade>,
+    _parsed: Subscription,
+}
+
+pub(super) enum TextChange {
+    Append(String),
+    Replace(String),
+    Unchanged,
+}
+
+impl StreamingReply {
+    fn text_change(&self, revision: Option<u64>, text: &str) -> TextChange {
+        // Within a live turn revision, changes to the source are append-only.
+        let suffix = if revision.is_some() && self.revision == revision {
+            Some(&text[self.source.len()..])
+        } else {
+            text.strip_prefix(&self.source)
+        };
+        match suffix {
+            Some("") => TextChange::Unchanged,
+            Some(delta) => TextChange::Append(delta.to_owned()),
+            None => TextChange::Replace(text.to_owned()),
+        }
+    }
+
+    fn update_text(
+        &mut self,
+        revision: Option<u64>,
+        change: TextChange,
+        _window: &Window,
+        cx: &mut Context<Notebook>,
+    ) {
+        #[cfg(feature = "agent-benchmark")]
+        let was_empty = self.source.is_empty();
+        self.revision = revision;
+        match change {
+            TextChange::Append(delta) => {
+                self.source.push_str(&delta);
+                self.view.update(cx, |view, cx| view.push_str(&delta, cx));
+            }
+            TextChange::Replace(text) => {
+                self.source = text;
+                self.view
+                    .update(cx, |view, cx| view.set_text(&self.source, cx));
+            }
+            TextChange::Unchanged => {}
+        }
+        #[cfg(feature = "agent-benchmark")]
+        if was_empty && !self.source.is_empty() {
+            Notebook::observe_stream(_window, cx);
+        }
+    }
+
+    #[cfg(feature = "agent-benchmark")]
+    fn record_text(&self, parsed_len: usize) {
+        eprintln!(
+            "tb-text {:.9} {} {}",
+            objc2_quartz_core::CACurrentMediaTime(),
+            self.source.len(),
+            parsed_len
+        );
+    }
+}
+
+fn reply_view(view: &Entity<TextViewState>, colors: Colors, streaming: bool) -> AnyElement {
+    let motion = if streaming {
+        TextViewMotion::default()
+            .with_stream_fade(REPLY_FADE)
+            .with_stream_fade_easing(gpui_kit::base::Easing::EaseOut)
+    } else {
+        TextViewMotion::default()
+    };
+    let mut reply = TextView::new(view).selectable(true).motion(motion);
+    if colors.panel.a < 1. {
+        let code_block = StyleRefinement::default().bg(colors.panel);
+        reply = reply.style(TextViewStyle::default().code_block(code_block));
+    }
+    reply.into_any_element()
+}
+
 struct Markdown {
     text: Entity<TextViewState>,
+    preview: Option<Entity<TextViewState>>,
     segments: Vec<CachedSegment>,
     source: SharedString,
     revision: Option<u64>,
@@ -262,15 +390,22 @@ impl Markdown {
     }
 }
 
+pub(super) enum Section {
+    Activity,
+    Experiments,
+}
+
 pub(super) struct Conversation {
     scroll: ListState,
     pub(super) focus: FocusHandle,
     last: Option<TurnStamp>,
+    streaming: Option<StreamingReply>,
     markdown: HashMap<String, Markdown>,
     markdown_use: u64,
     markdown_gen: u64,
     eager: ScrollHandle,
     expanded_activity: HashSet<String>,
+    pub(super) experiments: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -280,6 +415,16 @@ pub(super) struct ReadingPosition {
 }
 
 impl Conversation {
+    pub(super) fn scroll_to_reveal(&self, distance: Pixels) {
+        if EAGER_REFERENCE {
+            let offset = self.eager.offset();
+            let y = (offset.y - distance).clamp(-self.eager.max_offset().y, px(0.));
+            self.eager.set_offset(point(offset.x, y));
+        } else {
+            self.scroll.scroll_by(distance);
+        }
+    }
+
     pub(super) fn position(&self) -> ReadingPosition {
         ReadingPosition {
             anchor: self.scroll.logical_scroll_top(),
@@ -302,23 +447,58 @@ impl Conversation {
             scroll,
             focus: cx.focus_handle(),
             last: None,
+            streaming: None,
             markdown: HashMap::new(),
             markdown_use: 0,
             markdown_gen: 0,
             eager: ScrollHandle::new(),
             expanded_activity: HashSet::new(),
+            experiments: HashSet::new(),
         }
+    }
+
+    pub(super) fn latest_button(&self, cx: &Context<Notebook>) -> Option<Button> {
+        if EAGER_REFERENCE
+            || self.scroll.is_following_tail()
+            || self.scroll.is_scrolled_to_end() == Some(true)
+        {
+            return None;
+        }
+        let scroll = self.scroll.clone();
+        Some(
+            action(
+                "agent-latest",
+                "↓ Latest",
+                move |n, _, cx| {
+                    scroll.set_follow_mode(FollowMode::Tail);
+                    if let Some(detail) = &n.agents.detail {
+                        detail.update(cx, |_, cx| cx.notify());
+                    }
+                },
+                cx,
+            )
+            .secondary()
+            .accessibility_label("Jump to the latest reply"),
+        )
     }
 
     pub(super) fn activity_open(&self, turn: &str) -> bool {
         self.expanded_activity.contains(turn)
     }
 
-    pub(super) fn toggle_activity(&mut self, turn: &str, row: usize) {
-        if !self.expanded_activity.remove(turn) {
-            self.expanded_activity.insert(turn.into());
+    pub(super) fn toggle(&mut self, section: Section, turn: &str, row: usize) {
+        let expanded = match section {
+            Section::Activity => &mut self.expanded_activity,
+            Section::Experiments => &mut self.experiments,
+        };
+        if !expanded.remove(turn) {
+            expanded.insert(turn.into());
         }
+        let position = self.position();
         self.invalidate(row);
+        if !position.following && row < position.anchor.item_ix {
+            self.restore_position(position);
+        }
     }
 
     pub(super) fn sync(&mut self, turns: &Turns<'_>) {
@@ -326,6 +506,17 @@ impl Conversation {
         let new_count = turns.len();
         let old_last = old_count.checked_sub(1);
         let tail = new_count.checked_sub(1).and_then(|index| turns.get(index));
+        if old_count == new_count
+            && match (&tail, &self.last) {
+                (Some(turn), Some(last)) => {
+                    turn.id() == last.id && turn.revision() == last.live_revision
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return;
+        }
         // Only the previous last row can change identity. A durable turn that
         // replaces its live row retains the same ID and pixel offset.
         let old_tail_at_same_index = old_last
@@ -359,10 +550,97 @@ impl Conversation {
         }
     }
 
-    fn invalidate(&self, index: usize) {
+    pub(super) fn invalidate(&self, index: usize) {
         if index < self.scroll.item_count() {
             self.scroll.remeasure_items(index..index + 1);
         }
+    }
+
+    // End the project read before updating the text entity. Copy only the
+    // appended bytes, including when several network chunks arrive per frame.
+    pub(super) fn text_change(&self, turn: &str, revision: Option<u64>, text: &str) -> TextChange {
+        let Some(reply) = self.streaming.as_ref().filter(|r| r.turn == turn) else {
+            return TextChange::Append(text.to_owned());
+        };
+        reply.text_change(revision, text)
+    }
+
+    // Feed an existing reply directly. Its parser notifies the view once the
+    // new document is ready, so the old document needs no intervening layout.
+    pub(super) fn update_stream_text(
+        &mut self,
+        project: &Entity<Project>,
+        target: &ThreadId,
+        window: &Window,
+        cx: &mut Context<Notebook>,
+    ) -> bool {
+        let Some(turn) = project.read(cx).live.get(target) else {
+            return false;
+        };
+        let Some(reply) = self.streaming.as_mut().filter(|reply| {
+            turn.status == TurnStatus::Running && turn.id.as_deref() == Some(reply.turn.as_str())
+        }) else {
+            return false;
+        };
+        let revision = Some(turn.revision);
+        let change = reply.text_change(revision, &turn.text);
+        #[cfg(feature = "agent-benchmark")]
+        let previous_parsed_len = reply.view.read(cx).rendered_text().source().len();
+        reply.update_text(revision, change, window, cx);
+        #[cfg(feature = "agent-benchmark")]
+        reply.record_text(previous_parsed_len);
+        true
+    }
+
+    pub(super) fn stream_reply(
+        &mut self,
+        row: usize,
+        turn: &str,
+        revision: Option<u64>,
+        change: TextChange,
+        window: &Window,
+        cx: &mut Context<Notebook>,
+    ) -> AnyElement {
+        if self.streaming.as_ref().is_none_or(|r| r.turn != turn) {
+            let view = cx.new(|cx| TextViewState::markdown("", cx));
+            let mut previous = view.read(cx).rendered_text();
+            let parsed = cx.observe(&view, move |book, view, cx| {
+                let Some(conversation) = book
+                    .agents
+                    .selected
+                    .as_ref()
+                    .and_then(|target| book.agents.conversations.get(target))
+                else {
+                    return;
+                };
+                let Some(reply) = conversation.streaming.as_ref().filter(|r| r.view == view) else {
+                    return;
+                };
+                let current = view.read(cx).rendered_text();
+                if !std::ptr::eq(previous.source(), current.source()) {
+                    previous = current;
+                    reply.fade.changed.set(Some(Instant::now()));
+                    // The text entity already requests the repaint.
+                    conversation.invalidate(reply.row);
+                }
+            });
+            self.streaming = Some(StreamingReply {
+                turn: turn.into(),
+                row,
+                revision,
+                source: String::new(),
+                view,
+                fade: Rc::default(),
+                _parsed: parsed,
+            });
+        }
+        let reply = self.streaming.as_mut().expect("initialized stream");
+        reply.row = row;
+        reply.update_text(revision, change, window, cx);
+        reply.fade.animate(&reply.view, window, cx);
+        #[cfg(feature = "agent-benchmark")]
+        reply.record_text(reply.view.read(cx).rendered_text().source().len());
+        reply_view(&reply.view, Colors::from(cx), true)
     }
 
     pub(super) fn prepare_markdown(
@@ -374,6 +652,11 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Notebook>,
     ) -> AnyElement {
+        let previous = self
+            .streaming
+            .take_if(|r| r.turn == turn)
+            .filter(|r| r.source == source.as_ref())
+            .map(|r| r.view);
         {
             if !EAGER_REFERENCE
                 && self.markdown.len() >= MARKDOWN_CACHE_ROWS
@@ -394,11 +677,14 @@ impl Conversation {
                 .any(|segment| matches!(segment, ReplySegment::Code { .. }));
 
             let make_view = |content: &str, cx: &mut Context<Notebook>| {
-                let text = content.to_owned();
                 cx.new(|cx| {
-                    // GPUI Kit parses an append off the UI thread, including an append to an empty document.
+                    // Lay out short history entries once at their final height.
+                    // Keep expensive documents on GPUI's background parser.
+                    if content.len() <= INLINE_PARSE_BYTES {
+                        return TextViewState::markdown(content, cx);
+                    }
                     let mut view = TextViewState::markdown("", cx);
-                    view.push_str(&text, cx);
+                    view.push_str(content, cx);
                     view
                 })
             };
@@ -407,15 +693,18 @@ impl Conversation {
                                 expected_len: usize,
                                 turn_id: &str,
                                 cx: &mut Context<Notebook>| {
+                if view.read(cx).rendered_text().source().len() == expected_len {
+                    return None;
+                }
                 let id = turn_id.to_owned();
                 let mut finished = false;
-                cx.observe(view, move |notebook, text, cx| {
+                Some(cx.observe(view, move |notebook, text, cx| {
                     if finished || text.read(cx).rendered_text().source().len() != expected_len {
                         return;
                     }
                     finished = true;
                     notebook.finish_conversation_markdown(&id, generation, cx);
-                })
+                }))
             };
 
             let (text, segments, subscriptions) = if has_code_blocks {
@@ -426,7 +715,7 @@ impl Conversation {
                         ReplySegment::Markdown(md) => {
                             let expected_len = md.len();
                             let view = make_view(&md, cx);
-                            subscriptions.push(observe_view(&view, expected_len, turn, cx));
+                            subscriptions.extend(observe_view(&view, expected_len, turn, cx));
                             cached_segments.push(CachedSegment::Markdown {
                                 view,
                                 source_len: expected_len,
@@ -435,7 +724,7 @@ impl Conversation {
                         ReplySegment::Code { block, fenced } => {
                             let expected_len = fenced.len();
                             let view = make_view(&fenced, cx);
-                            subscriptions.push(observe_view(&view, expected_len, turn, cx));
+                            subscriptions.extend(observe_view(&view, expected_len, turn, cx));
                             cached_segments.push(CachedSegment::Code {
                                 block,
                                 view,
@@ -447,15 +736,18 @@ impl Conversation {
                 let primary = cached_segments[0].view().clone();
                 (primary, cached_segments, subscriptions)
             } else {
-                let view = make_view(source.as_ref(), cx);
+                let view = previous
+                    .clone()
+                    .unwrap_or_else(|| make_view(source.as_ref(), cx));
                 let sub = observe_view(&view, source.len(), turn, cx);
-                (view, Vec::new(), vec![sub])
+                (view, Vec::new(), sub.into_iter().collect())
             };
 
             self.markdown.insert(
                 turn.into(),
                 Markdown {
                     text,
+                    preview: previous.clone(),
                     segments,
                     source: source.clone(),
                     revision,
@@ -466,7 +758,8 @@ impl Conversation {
                 },
             );
         }
-        div().child(source).into_any_element()
+        self.cached_markdown(row, turn, revision, &source, Colors::from(cx), cx)
+            .expect("newly cached reply")
     }
 
     pub(super) fn cached_markdown(
@@ -478,8 +771,8 @@ impl Conversation {
         colors: Colors,
         cx: &Context<Notebook>,
     ) -> Option<AnyElement> {
-        self.markdown_use += 1;
         let cached = self.markdown.get_mut(turn)?;
+        self.markdown_use += 1;
         if cached.revision != revision {
             if cached.source.as_ref() != source {
                 return None;
@@ -488,18 +781,14 @@ impl Conversation {
         }
         cached.last_used = self.markdown_use;
         cached.row = row;
+        let render_view = |view: &Entity<TextViewState>| reply_view(view, colors, false);
         if !cached.is_ready(cx) {
-            return Some(div().child(cached.source.clone()).into_any_element());
+            return Some(match &cached.preview {
+                Some(view) => render_view(view),
+                None => div().child(cached.source.clone()).into_any_element(),
+            });
         }
-        let code_tint = colors.panel;
-        let render_view = |view: &Entity<TextViewState>| {
-            let mut reply = TextView::new(view).selectable(true);
-            if code_tint.a < 1. {
-                let code_block = StyleRefinement::default().bg(code_tint);
-                reply = reply.style(TextViewStyle::default().code_block(code_block));
-            }
-            reply.into_any_element()
-        };
+        cached.preview = None;
         if cached.segments.is_empty() {
             return Some(render_view(&cached.text));
         }
@@ -679,6 +968,7 @@ impl Notebook {
         project: &Entity<Project>,
         window: &mut Window,
         cx: &mut Context<Self>,
+        min_height: Pixels,
     ) -> AnyElement {
         let conversation = self
             .agents
@@ -725,9 +1015,10 @@ impl Notebook {
         let colors = Colors::from(cx);
         div()
             .id("agent-transcript")
+            .test_support()
             .relative()
             .flex_1()
-            .min_h_0()
+            .min_h(min_height)
             .w_full()
             .overflow_hidden()
             .border_l_1()
@@ -804,6 +1095,23 @@ mod tests {
     use gpui_kit::{TestAppContext, WindowHandle, size};
     use serde_json::json;
 
+    #[test]
+    fn stream_requests_one_frame_until_text_settles_and_honors_reduced_motion() {
+        let fade = ReplyFade::default();
+        let now = Instant::now();
+        assert!(!fade.request(now, false));
+        fade.changed.set(Some(now));
+        assert!(fade.request(now, false));
+        assert!(!fade.request(now, false));
+        fade.pending.set(false);
+        assert!(fade.request(now + Duration::from_millis(8), false));
+        fade.pending.set(false);
+        assert!(!fade.request(now + REPLY_FADE, false));
+        fade.changed.set(Some(now + REPLY_FADE));
+        assert!(!fade.request(now + REPLY_FADE, true));
+        assert!(!fade.request(now + REPLY_FADE, false));
+    }
+
     fn saved_turn(index: usize) -> TurnRecord {
         serde_json::from_value(json!({
             "id": format!("turn-{index}"),
@@ -837,6 +1145,7 @@ mod tests {
                         title: "Test thread".into(),
                         title_custom: false,
                         agent: AdapterConfig {
+                            cli: None,
                             executable: "/test-adapter".into(),
                             arguments: vec![],
                         },
@@ -969,9 +1278,230 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn notebook_scroll_reuses_the_agent_view_between_chunks(cx: &mut TestAppContext) {
+        use gpui_kit::{PlatformInput, ScrollDelta, ScrollEvent, TouchPhase};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (window, target) = window_with_turns(px(1280.), vec![saved_turn(0)], cx);
+        let project = window
+            .update(cx, |book, window, cx| {
+                let mut state = crate::notebook::tests::state(1, "epoch = 6");
+                let cell = state.cells.pop().unwrap();
+                state
+                    .cells
+                    .extend((0..20).map(|index| turbobook::protocol::Cell {
+                        id: format!("cell-{index}"),
+                        ..cell.clone()
+                    }));
+                book.receive(state, window, cx);
+                book.agents.project.clone().unwrap()
+            })
+            .unwrap();
+        let append = |text, cx: &mut TestAppContext| {
+            project.update(cx, |project, cx| {
+                project
+                    .live
+                    .entry(target.clone())
+                    .or_insert_with(|| LiveTurn::fixture("live", "Which epoch?"))
+                    .text
+                    .push_str(text);
+                cx.emit(ProjectEvent::ReplyAppended(target.clone()));
+            });
+        };
+        append("**Epoch 6**", cx);
+        cx.run_until_parked();
+
+        let (before, position, renders) = window
+            .update(cx, |book, _, _| {
+                (
+                    book.scroll.logical_scroll_top(),
+                    book.scroll.viewport_bounds().center(),
+                    book.agents.conversations[&target].markdown_use,
+                )
+            })
+            .unwrap();
+        assert!(renders > 0);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-180.))),
+                    touch_phase: TouchPhase::Moved,
+                    ..ScrollEvent::default()
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, _| {
+                assert_ne!(book.scroll.logical_scroll_top(), before);
+                assert_eq!(book.agents.conversations[&target].markdown_use, renders);
+            })
+            .unwrap();
+
+        let detail_notified = Rc::new(Cell::new(false));
+        let (reply_view, _detail_observer) = window
+            .update(cx, |book, _, cx| {
+                let reply = book.agents.conversations[&target]
+                    .streaming
+                    .as_ref()
+                    .unwrap();
+                let notified = detail_notified.clone();
+                let observer = cx.observe(book.agents.detail.as_ref().unwrap(), move |_, _, _| {
+                    notified.set(true);
+                });
+                (reply.view.clone(), observer)
+            })
+            .unwrap();
+        append(" is complete.", cx);
+        window
+            .update(cx, |book, _, cx| {
+                let conversation = &book.agents.conversations[&target];
+                let reply = conversation.streaming.as_ref().unwrap();
+                assert_eq!(reply.source, "**Epoch 6** is complete.");
+                assert_eq!(reply_view.read(cx).rendered_text().source(), "**Epoch 6**");
+                assert_eq!(conversation.markdown_use, renders);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!detail_notified.get());
+        window
+            .update(cx, |book, _, cx| {
+                let conversation = &book.agents.conversations[&target];
+                assert!(conversation.markdown_use > renders);
+                let reply = conversation.streaming.as_ref().unwrap();
+                assert_eq!(reply.view, reply_view);
+                let rendered = reply.view.read(cx).rendered_text();
+                assert_eq!(rendered.source(), "**Epoch 6** is complete.");
+                assert_eq!(rendered.as_str().trim_end(), "Epoch 6 is complete.");
+            })
+            .unwrap();
+
+        window
+            .update(cx, |book, window, cx| book.close_pane(window, cx))
+            .unwrap();
+        append(" Loss fell.", cx);
+        cx.run_until_parked();
+        reply_view.read_with(cx, |reply, _| {
+            assert_eq!(reply.rendered_text().source(), "**Epoch 6** is complete.");
+        });
+        window
+            .update(cx, |book, window, cx| book.open_pane(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        reply_view.read_with(cx, |reply, _| {
+            assert_eq!(
+                reply.rendered_text().source(),
+                "**Epoch 6** is complete. Loss fell."
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stream_formats_in_place_and_waits_for_complete_code(cx: &mut TestAppContext) {
+        use gpui_kit::base::test_support::snapshots;
+        cx.update(gpui_kit::init);
+        let (window, target) = thread_window(1, cx);
+        cx.run_until_parked();
+        let project = window
+            .update(cx, |book, _, _| book.agents.project.clone().unwrap())
+            .unwrap();
+        let mut previous = None;
+        for text in [
+            "**Epoch 6**",
+            "**Epoch 7**",
+            "**Epoch 7**\n\n```python\nloss.min()\n```",
+        ] {
+            project.update(cx, |p, cx| {
+                let live = p
+                    .live
+                    .entry(target.clone())
+                    .or_insert_with(|| LiveTurn::fixture("new", "Which epoch?"));
+                live.text = text.into();
+                p.turn_changed(&target, true, cx);
+            });
+            cx.run_until_parked();
+            window
+                .update(cx, |book, win, cx| {
+                    let live = book.agents.conversations[&target]
+                        .streaming
+                        .as_ref()
+                        .unwrap();
+                    let rendered = live.view.read(cx).rendered_text();
+                    assert_eq!(rendered.source(), text);
+                    assert!(rendered.as_str().starts_with("Epoch"));
+                    if let Some(id) = previous {
+                        assert_eq!(id, live.view.entity_id());
+                    }
+                    previous = Some(live.view.entity_id());
+                    let controls = snapshots(win);
+                    assert!(!controls.iter().any(|e| e.label() == Some("Insert Below")));
+                    assert!(controls.iter().any(|e| e.label() == Some("Stop")));
+                })
+                .unwrap();
+        }
+        project.update(cx, |p, cx| {
+            p.live.get_mut(&target).unwrap().status = TurnStatus::Complete;
+            p.turn_changed(&target, true, cx);
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |book, win, _| {
+                assert!(book.agents.conversations[&target].streaming.is_none());
+                assert!(
+                    snapshots(win)
+                        .iter()
+                        .any(|e| e.label() == Some("Insert Below"))
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn live_growth_and_saved_replacement_keep_the_reader_position(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (window, target) = thread_window(100, cx);
+        let mut turns: Vec<_> = (0..100).map(saved_turn).collect();
+        turns[89].links.push(NotebookLink {
+            notebook: None,
+            session: "test".into(),
+            cell: None,
+            revision: None,
+            edit: None,
+            run: Some("experiment".into()),
+        });
+        let (window, target) = window_with_turns(px(850.), turns, cx);
+        window
+            .update(cx, |book, window, cx| {
+                book.receive(crate::notebook::tests::state(1, ""), window, cx);
+                let id = "experiment".to_owned();
+                book.runs.insert(
+                    id.clone(),
+                    RunView {
+                        kind: ActorKind::Cli,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Run { id: id.clone() },
+                            count: 0,
+                        },
+                        run: Run {
+                            id,
+                            cell: None,
+                            revision: None,
+                            actor: "agent:test".into(),
+                            source: "loss.min()\n".repeat(12),
+                            started: true,
+                            outputs: vec![],
+                            outcome: Some(turbobook::protocol::Outcome::Succeeded),
+                            duration_ms: Some(251),
+                        },
+                    },
+                );
+            })
+            .unwrap();
         cx.run_until_parked();
         let anchor = ListOffset {
             item_ix: 90,
@@ -1005,6 +1535,12 @@ mod tests {
         assert_anchor(cx);
         window
             .update(cx, |notebook, _, cx| {
+                notebook
+                    .agents
+                    .conversations
+                    .get_mut(&target)
+                    .unwrap()
+                    .toggle(Section::Experiments, "turn-89", 89);
                 let project = notebook.agents.project.clone().unwrap();
                 project.update(cx, |project, cx| {
                     let live = project.live.get_mut(&target).unwrap();
@@ -1078,7 +1614,7 @@ mod tests {
                 n.agents.bound_path = Some(path.clone());
                 n.agents.project.clone().unwrap().update(cx, |p, cx| {
                     p.threads[0].turns[89].links.push(NotebookLink {
-                        notebook: path,
+                        notebook: Some(path),
                         session: "test".into(),
                         cell: Some("cell".into()),
                         revision: Some(3),
@@ -1192,6 +1728,7 @@ mod tests {
                     target: target.clone(),
                     position: Some(conversation.position()),
                     receipt: None,
+                    experiment: None,
                 };
                 (n.agents.project.clone().unwrap(), origin)
             })
@@ -1207,7 +1744,7 @@ mod tests {
             n.set_agent_project(Some(project), w, cx);
             n.agents.navigation = Some((
                 NotebookLink {
-                    notebook: path,
+                    notebook: Some(path),
                     session: "test".into(),
                     cell: Some("cell".into()),
                     revision: Some(3),
@@ -1236,7 +1773,7 @@ mod tests {
                 assert!(conversation.focus.is_focused(w));
                 assert_eq!(conversation.scroll.logical_scroll_top(), anchor);
                 let link = NotebookLink {
-                    notebook: n.path.clone().unwrap(),
+                    notebook: n.path.clone(),
                     session: "test".into(),
                     cell: Some("cell".into()),
                     revision: Some(3),
@@ -1349,6 +1886,8 @@ mod tests {
         turn.response =
             "Try this:\n```python\nanswer = 42\n```\nAnd query:\n```sql\nSELECT 1\n```".into();
         let (window, _target) = window_with_turns(px(950.), vec![turn], cx);
+        // Keep both action strips visible with the mode controls in the composer.
+        cx.simulate_window_resize(window.into(), size(px(950.), px(760.)));
         window
             .update(cx, |notebook, window, cx| {
                 notebook.receive(crate::notebook::tests::state(1, "x = 0"), window, cx);

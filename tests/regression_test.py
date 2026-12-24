@@ -205,7 +205,7 @@ def test_save_as_preserves_recovery_for_a_destination_without_a_saved_file(cli: 
 def test_paused_queue_offers_the_latest_cell_revision(cli: App) -> None:
     cli.start()
     cell = cli.call("cell", "add", "--stdin", source="1")
-    cli.call("eval", "--stdin", "--detach", "--request-id", "block", source="""
+    cli.call("cell", "add", "--run", "--stdin", "--detach", "--request-id", "block", source="""
 from pathlib import Path
 import time
 release = Path('release')
@@ -297,7 +297,7 @@ def test_persisted_result_names_the_submitter_after_reopen(cli: App) -> None:
 def test_external_file_change_preserves_unknown_run_id(cli: App) -> None:
     cli.notebook.write_text(json.dumps({"version": 1, "metadata": {}, "cells": []}))
     session = cli.start()["id"]
-    run = cli.call("eval", "--stdin", "--detach", "--request-id", "uncertain",
+    run = cli.call("cell", "add", "--run", "--stdin", "--detach", "--request-id", "uncertain",
                    source="from pathlib import Path\nimport time\nPath('started').touch()\ntime.sleep(30)")
     cli.wait_for(lambda: (cli.root / "started").exists())
     kill_session(cli, session)
@@ -310,7 +310,7 @@ def test_external_file_change_preserves_unknown_run_id(cli: App) -> None:
 
 def test_worker_loss_stays_unknown_if_the_idle_session_also_crashes(cli: App) -> None:
     session = cli.start()["id"]
-    run = cli.call("eval", "--stdin", "--detach", "--request-id", "lost-worker",
+    run = cli.call("cell", "add", "--run", "--stdin", "--detach", "--request-id", "lost-worker",
                    source="import os\nos._exit(3)")
     cli.wait_for(lambda: cli.status()["pause"])
     assert run["id"] in cli.status()["unknown_runs"]

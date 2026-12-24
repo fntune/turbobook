@@ -1,0 +1,518 @@
+"""Run exploration code in a separate interpreter with selected inputs."""
+
+import contextlib
+import os
+import queue
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from functools import cached_property
+from pathlib import Path
+from typing import Any, BinaryIO
+
+
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_EXPLORATIONS = 4
+EXPERIMENT_TIMEOUT = 120.0
+SANDBOX_IMAGE = "turbobook/runtime:python3.12"
+
+_CONTAINER_BOOTSTRAP = """
+import json, os, socket, subprocess, sys, threading
+launch = json.loads(sys.stdin.buffer.readline(512 * 1024))
+bridge, endpoint = socket.socketpair()
+worker = subprocess.Popen(
+    [sys.executable, "-u", "-c", launch[0], str(endpoint.fileno()),
+     launch[1], launch[2], launch[3]],
+    pass_fds=(endpoint.fileno(),), stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+endpoint.close()
+def receive():
+    try:
+        while chunk := sys.stdin.buffer.read1(64 * 1024):
+            bridge.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        bridge.shutdown(socket.SHUT_WR)
+threading.Thread(target=receive, daemon=True).start()
+try:
+    while chunk := bridge.recv(64 * 1024):
+        sys.stdout.buffer.write(chunk)
+        sys.stdout.buffer.flush()
+finally:
+    worker.kill()
+    worker.wait()
+"""
+
+
+class _Peer:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        connection: socket.socket,
+        directory: tempfile.TemporaryDirectory[str] | None = None,
+        cleanup_container: tuple[str, str] | None = None,
+    ) -> None:
+        self.process = process
+        self.connection = connection
+        self.reader = connection.makefile("rb")
+        self.directory = directory
+        self.cleanup_container = cleanup_container
+        self.write_lock = threading.Lock()
+        self.close_lock = threading.Lock()
+        self.closed = False
+
+    def read(self, deadline: float) -> dict[str, Any]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("The Explore operation timed out.")
+        self.connection.settimeout(remaining)
+        frame = self.reader.readline(MAX_FRAME_BYTES + 1)
+        if not frame or len(frame) > MAX_FRAME_BYTES or not frame.endswith(b"\n"):
+            raise ConnectionError("The Explore runtime disconnected.")
+        return json.loads(frame)
+
+    def send(self, message: dict[str, Any]) -> None:
+        frame = _json_bytes(message) + b"\n"
+        if len(frame) > MAX_FRAME_BYTES:
+            raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
+        with self.write_lock:
+            self.connection.sendall(frame)
+
+    def close(self) -> None:
+        with self.close_lock:
+            if self.closed:
+                return
+            self.closed = True
+        if self.directory is not None:
+            # Signal the process group before closing the socket. On macOS, signaling it
+            # while the child exits in its disconnect handler can return EPERM.
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # The group can already be exiting. Popen checks for an exited child.
+                self.process.kill()
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+        self.reader.close()
+        self.connection.close()
+        if self.cleanup_container is not None:
+            docker, container = self.cleanup_container
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                subprocess.run(
+                    [docker, "rm", "--force", container],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                    check=False,
+                )
+        if self.directory is None:
+            self.process.kill()
+        self.process.wait()
+        if self.directory is not None:
+            with contextlib.suppress(OSError):
+                self.directory.cleanup()
+
+
+def _build_font_index() -> tuple[str, bytes] | None:
+    """Build a clean, version-specific font list outside the notebook and experiment."""
+    # On macOS Matplotlib runs system_profiler for each new config directory.
+    # Only the helper uses directory discovery alone. The experiment keeps its PATH.
+    with tempfile.TemporaryDirectory(prefix="turbobook-fonts-") as directory:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-c", "import matplotlib.font_manager"],
+                cwd=directory,
+                env={
+                    "HOME": directory, "TMPDIR": directory, "MPLCONFIGDIR": directory,
+                    "MPLBACKEND": "Agg", "PATH": os.devnull,
+                },
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode:
+            return None
+        for path in Path(directory).glob("fontlist-v*.json"):
+            with path.open("rb") as stream:
+                content = stream.read(MAX_FRAME_BYTES + 1)
+            if 0 < len(content) <= MAX_FRAME_BYTES:
+                return path.name, content
+    return None
+
+
+def _local_peer(
+    launch: tuple[str, str, str], font_index: tuple[str, bytes] | None,
+) -> _Peer:
+    worker, codec, runner = launch
+    directory = tempfile.TemporaryDirectory(prefix="turbobook-explore-")
+    connection, endpoint = socket.socketpair()
+    try:
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key in ("PATH", "LANG") or key.startswith("LC_")
+        }
+        env.update(
+            HOME=directory.name,
+            TMPDIR=directory.name,
+            MPLCONFIGDIR=directory.name,
+            MPLBACKEND="Agg",
+            OPENBLAS_NUM_THREADS="1",
+        )
+        if font_index is not None:
+            name, content = font_index
+            (Path(directory.name) / name).write_bytes(content)
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c", worker, str(endpoint.fileno()), codec, runner, "--experiment"],
+            env=env,
+            cwd=directory.name,
+            pass_fds=(endpoint.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (OSError, ValueError):
+        connection.close()
+        directory.cleanup()
+        raise
+    finally:
+        endpoint.close()
+    return _Peer(process, connection, directory=directory)
+
+
+def _pipe_to_socket(stream: BinaryIO, endpoint: socket.socket) -> None:
+    try:
+        with stream:
+            while chunk := os.read(stream.fileno(), 64 * 1024):
+                endpoint.sendall(chunk)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            endpoint.shutdown(socket.SHUT_WR)
+
+
+def _socket_to_pipe(endpoint: socket.socket, stream: BinaryIO) -> None:
+    try:
+        with stream:
+            while chunk := endpoint.recv(64 * 1024):
+                stream.write(chunk)
+                stream.flush()
+    except OSError:
+        pass
+
+
+def _container_peer(launch: tuple[str, str, str], *, experiment: bool) -> _Peer:
+    docker = shutil.which("docker") or next(
+        (path for path in ("/usr/local/bin/docker", "/opt/homebrew/bin/docker") if os.access(path, os.X_OK)),
+        None,
+    )
+    if not docker:
+        raise RuntimeError("Install Docker or OrbStack to start a sandbox.")
+    image = os.environ.get("TURBOBOOK_SANDBOX_IMAGE", SANDBOX_IMAGE)
+    container = f"turbobook-{uuid.uuid4().hex}"
+    connection, endpoint = socket.socketpair()
+    try:
+        process = subprocess.Popen(
+            [
+                docker, "run", "--rm", "-i", "--name", container,
+                "--label", "org.fntune.turbobook=sandbox",
+                "--label", f"org.fntune.turbobook.worker={os.getpid()}",
+                "--pull", "never", "--network", "none", "--read-only",
+                "--user", "65534:65534", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                "--pids-limit", "64", "--memory", "2g", "--cpus", "2",
+                "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,mode=1777,size=256m",
+                "--workdir", "/tmp", "--env", "HOME=/tmp",
+                "--env", "MPLCONFIGDIR=/tmp/mpl", "--env", "OPENBLAS_NUM_THREADS=1",
+                "--entrypoint", "python", "--", image, "-u", "-c", _CONTAINER_BOOTSTRAP,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        connection.close()
+        endpoint.close()
+        raise
+    peer = _Peer(process, connection, cleanup_container=(docker, container))
+    assert process.stdin is not None and process.stdout is not None
+    try:
+        mode = "--experiment" if experiment else "--sandbox-worker"
+        process.stdin.write(_json_bytes([*launch, mode]) + b"\n")
+        process.stdin.flush()
+        threading.Thread(target=_pipe_to_socket, args=(process.stdout, endpoint), daemon=True).start()
+        threading.Thread(target=_socket_to_pipe, args=(endpoint, process.stdin), daemon=True).start()
+    except OSError:
+        endpoint.close()
+        peer.close()
+        raise
+    return peer
+
+
+def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]) -> None:
+    """Proxy a main worker running in an isolated Docker container."""
+    try:
+        peer = _container_peer(launch, experiment=False)
+    except (OSError, RuntimeError) as error:
+        connection.sendall(_json_bytes({"event": "startup_error", "message": str(error)}) + b"\n")
+        return
+
+    replies: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
+    send_lock = threading.Lock()
+
+    def send(frame: bytes) -> None:
+        with send_lock:
+            connection.sendall(frame)
+
+    def rpc(message: dict[str, Any]) -> dict[str, Any]:
+        peer.send(message)
+        try:
+            reply = replies.get(timeout=EXPERIMENT_TIMEOUT)
+        except queue.Empty as error:
+            raise TimeoutError("The sandbox checkpoint timed out.") from error
+        if reply["request_id"] != message["request_id"]:
+            raise ConnectionError("Unexpected sandbox checkpoint reply.")
+        return reply
+
+    def commands() -> None:
+        try:
+            with connection.makefile("rb") as reader:
+                while frame := reader.readline(MAX_FRAME_BYTES + 1):
+                    if len(frame) > MAX_FRAME_BYTES:
+                        break
+                    if b'"checkpoint_' in frame:
+                        message = json.loads(frame)
+                        if message["command"].startswith("checkpoint_"):
+                            event = checkpoint_event(
+                                message, lambda: relay_checkpoint(message, rpc, sandbox=True)
+                            )
+                            send(_json_bytes(event) + b"\n")
+                            continue
+                    peer.connection.sendall(frame)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                peer.connection.shutdown(socket.SHUT_RDWR)
+
+    threading.Thread(target=commands, daemon=True).start()
+    try:
+        try:
+            ready = peer.read(time.monotonic() + 14)
+        except (OSError, ValueError):
+            ready = {
+                "event": "startup_error",
+                "message": f"Start Docker and prepare the {SANDBOX_IMAGE} image before connecting.",
+            }
+        connection.sendall(_json_bytes(ready) + b"\n")
+        if ready["event"] != "ready":
+            return
+        peer.connection.settimeout(None)
+        while frame := peer.reader.readline(MAX_FRAME_BYTES + 1):
+            if len(frame) > MAX_FRAME_BYTES:
+                break
+            if b'"checkpoint"' in frame:
+                message = json.loads(frame)
+                if message["event"] == "checkpoint":
+                    replies.put(message)
+                    continue
+            send(frame)
+    except OSError:
+        pass
+    finally:
+        peer.close()
+
+
+class Explorer:
+    """Own the experiments for one notebook interpreter."""
+
+    def __init__(
+        self,
+        namespace: dict[str, Any],
+        emit: Callable[[dict[str, Any]], None],
+        launch: tuple[str, str, str],
+        *,
+        inside_sandbox: bool,
+    ) -> None:
+        self.namespace = namespace
+        self.emit = emit
+        self.launch = launch
+        self.inside_sandbox = inside_sandbox
+        self.peers: dict[str, _Peer] = {}
+        self.starting: _Peer | None = None
+        self.active: tuple[str, _Peer] | None = None
+
+    @cached_property
+    def _font_index(self) -> tuple[str, bytes] | None:
+        # Never reuse a file written by a previous experiment.
+        return _build_font_index() if sys.platform == "darwin" else None
+
+    def _create(self, sandbox: bool) -> _Peer:
+        new_container = sandbox and not self.inside_sandbox
+        try:
+            peer = (
+                _container_peer(self.launch, experiment=True)
+                if new_container else _local_peer(self.launch, self._font_index)
+            )
+        except OSError as error:
+            raise RuntimeError("Could not start the Explore runtime.") from error
+        self.starting = peer
+        try:
+            if peer.read(time.monotonic() + 10)["event"] != "ready":
+                raise RuntimeError("The Explore runtime did not start.")
+        except (OSError, ValueError, RuntimeError):
+            peer.close()
+            if new_container:
+                raise RuntimeError(
+                    f"Start Docker and prepare the {SANDBOX_IMAGE} image before exploring."
+                ) from None
+            raise
+        finally:
+            self.starting = None
+        return peer
+
+    def _import(self, peer: _Peer, names: list[str]) -> dict[str, Any]:
+        values, skipped = make_snapshot(self.namespace, names)
+        peer.send({"command": "install_snapshot", "values": values})
+        result = peer.read(time.monotonic() + 12)
+        if result.get("event") != "snapshot_installed":
+            raise RuntimeError("The Explore runtime did not confirm its inputs.")
+        result["skipped"].extend(skipped)
+        return {key: result[key] for key in ("imported", "skipped")}
+
+    def _action(self, action: dict[str, Any]) -> dict[str, Any]:
+        op = action.get("op")
+        if op == "inspect_runtime":
+            return inspect_runtime(self.namespace)
+        if op == "inspect_variable":
+            return inspect_variable(self.namespace, action["name"])
+        identifier = action["id"]
+        if type(identifier) is not str or not 0 < len(identifier) <= 128:
+            raise ValueError("An exploration ID must contain 1 to 128 characters.")
+        if op == "create_exploration":
+            sandbox = action.get("sandbox", False)
+            if type(sandbox) is not bool:
+                raise ValueError("Specify sandbox as true or false.")
+            if identifier in self.peers:
+                raise ValueError("This exploration already exists.")
+            if len(self.peers) >= MAX_EXPLORATIONS:
+                raise ValueError("Close an exploration before starting another.")
+            self.peers[identifier] = self._create(sandbox)
+            if self.inside_sandbox:
+                isolation = "sandbox_process"
+            else:
+                isolation = "sandbox" if sandbox else "process"
+            return {"id": identifier, "isolation": isolation}
+        if op == "close_exploration":
+            peer = self.peers.pop(identifier, None)
+            if peer is not None:
+                peer.close()
+            return {"id": identifier}
+        if op == "import_variables":
+            peer = self.peers.get(identifier)
+            if peer is None:
+                raise ValueError("This exploration is not open.")
+            try:
+                result = self._import(peer, action["names"])
+            except (OSError, RuntimeError):
+                self.peers.pop(identifier).close()
+                raise
+            return {"id": identifier, **result}
+        raise ValueError("Unknown exploration operation.")
+
+    def request(self, request_id: str, action: dict[str, Any]) -> None:
+        event = {"event": "exploration", "request_id": request_id, "result": None}
+        try:
+            event["result"] = self._action(action)
+        except (OSError, ValueError, RuntimeError) as error:
+            event["error"] = str(error)[:1024]
+        except (KeyError, TypeError):
+            event["error"] = "Invalid exploration request."
+        self.emit(event)
+
+    def execute(
+        self,
+        run: str,
+        identifier: str,
+        source: str,
+        names: list[str],
+        interrupted: Callable[[], bool],
+    ) -> None:
+        peer = None
+        try:
+            peer = self._create(sandbox=False) if identifier == "" else self.peers.get(identifier)
+            if peer is None:
+                raise ValueError("This exploration is not open.")
+            if names:
+                if identifier:
+                    raise ValueError("Import variables before running a named exploration.")
+                result = self._import(peer, names)
+                if result["skipped"]:
+                    skipped = ", ".join(item["name"] for item in result["skipped"])
+                    raise ValueError(f"Cannot import the selected variables: {skipped}.")
+            self.active = (run, peer)
+            if interrupted():
+                self.emit({"event": "finished", "run": run, "outcome": "interrupted"})
+                return
+            peer.send({"command": "execute", "run": run, "source": source})
+            deadline = time.monotonic() + EXPERIMENT_TIMEOUT
+            while True:
+                event = peer.read(deadline)
+                if event.get("run") != run:
+                    continue
+                if event["event"] == "output":
+                    self.emit(event)
+                elif event["event"] == "finished":
+                    # A scratch process cannot replace the live runtime's memory measurements.
+                    event.pop("rss_bytes", None)
+                    self.emit(event)
+                    return
+        except (OSError, ValueError, RuntimeError) as error:
+            self.emit(
+                {
+                    "event": "output", "run": run,
+                    "output": {"type": "error", "text": str(error)[:1024]},
+                }
+            )
+            self.emit({"event": "finished", "run": run, "outcome": "failed"})
+            if identifier and peer is not None:
+                self.peers.pop(identifier).close()
+        finally:
+            self.active = None
+            if not identifier and peer is not None:
+                peer.close()
+
+    def interrupt(self, run: str) -> bool:
+        active = self.active
+        if active is None or active[0] != run:
+            return False
+        with contextlib.suppress(OSError):
+            active[1].send({"command": "interrupt", "run": run})
+        return True
+
+    def close(self) -> None:
+        peers = set(self.peers.values())
+        if self.starting is not None:
+            peers.add(self.starting)
+        if self.active is not None:
+            peers.add(self.active[1])
+        for peer in peers:
+            peer.close()

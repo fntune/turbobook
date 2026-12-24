@@ -1,8 +1,10 @@
+mod connections;
 use crate::{
     CloseNotebook,
     preferences::{
-        AdapterConfig, DEFAULT_FONT_SIZE, EditingMode, FontSize, MAX_FONT_SIZE, MIN_FONT_SIZE,
-        Material, Preferences, ThemePreference, WorkspaceOpacity, current_lsp_backend,
+        AdapterConfig, AgentSide, DEFAULT_FONT_SIZE, EditingMode, FontSize, MAX_FONT_SIZE,
+        MIN_FONT_SIZE, Material, Preferences, ThemePreference, WorkspaceOpacity,
+        current_lsp_backend,
     },
 };
 use gpui_kit::{
@@ -13,7 +15,8 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, ThemeMode,
         TitleBar,
-        button::Button,
+        button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Input, InputState},
         slider::{Slider, SliderEvent, SliderState},
     },
@@ -27,10 +30,10 @@ use turbobook::lsp::LspBackend;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PaneTab {
     #[default]
+    Threads,
     Activity,
     Vars,
     Data,
-    Threads,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,10 +117,22 @@ impl Shell {
         let clamped = crate::workspace_state::clamp_right_width(self.right_width);
         if Self::navigator_pinned(window) {
             px(clamped)
+        } else if !Self::pane_pinned(window) {
+            (window.viewport_size().width * 0.60)
+                .clamp(px(crate::workspace_state::MIN_RIGHT_WIDTH), px(clamped))
         } else {
             (window.viewport_size().width * 0.34).clamp(px(255.), px(clamped))
         }
     }
+}
+
+pub(crate) const PANE_HEADER_HEIGHT: f32 = 36.;
+pub(crate) const PANE_INSET: f32 = 12.;
+
+pub(crate) fn agent_text_size(base: f32, cx: &App) -> gpui_kit::Pixels {
+    let default = f32::from(DEFAULT_FONT_SIZE);
+    let zoom = (f32::from(FontSize::current(cx).points()) - default) / default;
+    px(base * (1. + 0.6 * zoom))
 }
 
 struct ReduceTransparency(bool);
@@ -315,30 +330,42 @@ impl Colors {
     fn material(material: Material, cx: &App) -> Self {
         let dark = cx.theme().is_dark();
         let color = |light, night| Hsla::from(rgb(if dark { night } else { light }));
-        // Deep obsidian dark (#0a0a0c chrome / #111113 canvas)
-        // and pure light (#f3f3f5 chrome / #ffffff canvas).
-        let paper = color(0xffffff, 0x111113);
-        let chrome = color(0xf3f3f5, 0x0a0a0c);
-        let foreground = color(0x1f1f22, 0xebebeb);
+        let paper = color(0xfafafc, 0x16191f);
+        let chrome = color(0xe7edf5, 0x0c1017);
+        let foreground = color(0x1c2028, 0xf2f4fa);
         let reduce = reduced(cx);
         let workspace = material == Material::Workspace && !reduce;
-        let tint = if workspace {
-            f32::from(
-                OpacityPreview::value(cx)
-                    .unwrap_or_else(|| WorkspaceOpacity::current(cx))
-                    .percent(),
-            ) / 100.
+        let explicit = workspace
+            .then(|| {
+                OpacityPreview::value(cx).or_else(|| {
+                    cx.try_global::<Preferences>()
+                        .and_then(|p| p.workspace_opacity)
+                })
+            })
+            .flatten();
+        let tint = f32::from(
+            explicit
+                .unwrap_or_else(|| WorkspaceOpacity::for_mode(dark))
+                .percent(),
+        ) / 100.;
+        // A manual opacity applies to the entire window, including both sidebars.
+        let frame_alpha = if reduce {
+            1.
+        } else if explicit.is_some() {
+            tint
+        } else if dark {
+            0.71
         } else {
-            f32::from(WorkspaceOpacity::for_mode(dark).percent()) / 100.
+            0.78
         };
         Self {
             dark,
             surface: paper.opacity(if workspace { tint } else { 1. }),
-            frame: chrome.opacity(if reduce { 1. } else { tint }),
+            frame: chrome.opacity(frame_alpha),
             // Floating panes and dialogs cover other text in the same window.
-            overlay: color(0xffffff, 0x1c1c1f).opacity(if workspace { 0.96 } else { 1. }),
+            overlay: color(0xffffff, 0x242830).opacity(if workspace { 0.993 } else { 1. }),
             foreground,
-            muted: color(0x6e6e73, 0x969696),
+            muted: color(0x5c6470, 0xaab3c2),
             panel: if workspace {
                 let boost = (1.0 - tint).clamp(0.0, 1.0) * 0.14;
                 foreground.opacity((if dark { 0.07 } else { 0.06 }) + boost)
@@ -346,10 +373,10 @@ impl Colors {
                 color(0xf1f1f3, 0x1e1e21)
             },
             border: foreground.opacity(if dark { 0.10 } else { 0.11 }),
-            accent: color(0x2563eb, 0x4da3f5),
+            accent: color(0x0066d7, 0x64aeff),
             success: color(0x15803d, 0x6ee7b7),
             warning: color(0xb45309, 0xffb900),
-            danger: color(0xdc2626, 0xf87171),
+            danger: color(0xb91c1c, 0xf87171),
         }
     }
 }
@@ -398,10 +425,20 @@ fn apply_theme(cx: &mut App) {
         theme.background = colors.overlay;
         theme.foreground = colors.foreground;
         theme.muted_foreground = colors.muted;
-        theme.accent = colors.accent;
+        theme.accent = colors.accent.opacity(if colors.dark { 0.20 } else { 0.12 });
         theme.ring = colors.accent.opacity(0.55);
-        theme.radius = px(0.);
-        theme.radius_lg = px(0.);
+        theme.radius = px(7.);
+        theme.radius_lg = px(12.);
+        theme.primary = rgb(if colors.dark { 0x0866cf } else { 0x0064d7 }).into();
+        theme.primary_foreground = rgb(0xffffff).into();
+        theme.switch_thumb = theme.primary_foreground;
+        theme.switch = colors.ink(if colors.dark { 0.26 } else { 0.38 });
+        theme.primary_hover = rgb(0x005abc).into();
+        theme.primary_active = rgb(0x004fa7).into();
+        theme.button_primary = theme.primary;
+        theme.button_primary_hover = theme.primary_hover;
+        theme.button_primary_active = theme.primary_active;
+        theme.button_primary_foreground = theme.primary_foreground;
         theme.mono_font_size = font_size;
         theme.table = nested;
         theme.table_even = colors.ink(if colors.dark { 0.025 } else { 0.022 });
@@ -422,6 +459,10 @@ pub(crate) fn open_settings(cx: &mut App) {
 
 pub(crate) fn open_agent_settings(cx: &mut App) {
     show_settings(Some(SettingsPage::LocalAgent), cx);
+}
+
+pub(crate) fn open_colab_settings(cx: &mut App) {
+    show_settings(Some(SettingsPage::Colab), cx);
 }
 
 fn show_settings(page: Option<SettingsPage>, cx: &mut App) {
@@ -467,9 +508,51 @@ enum SettingsPage {
     Appearance,
     Editor,
     LocalAgent,
+    Colab,
+    Privacy,
+}
+
+#[derive(Default)]
+enum RuntimeList {
+    #[default]
+    Unchecked,
+    Checking,
+    Failed(String),
+    Ready {
+        checked: chrono::DateTime<chrono::Local>,
+        rows: Vec<turbobook::colab::ColabRuntime>,
+    },
+}
+
+impl RuntimeList {
+    fn from_response(result: anyhow::Result<Vec<turbobook::colab::ColabRuntime>>) -> Self {
+        match result {
+            Ok(rows) => Self::Ready {
+                checked: chrono::Local::now(),
+                rows,
+            },
+            Err(error) => Self::Failed(format!("{error:#}")),
+        }
+    }
+
+    fn caption(&self) -> String {
+        match self {
+            Self::Unchecked => "Active runtimes · Not checked".into(),
+            Self::Checking => "Checking active runtimes…".into(),
+            Self::Failed(reason) => {
+                format!("Could not check active runtimes. {reason} Select Refresh to retry.")
+            }
+            Self::Ready { checked, rows } => format!(
+                "Active runtimes ({}) · Checked {}",
+                rows.len(),
+                checked.format("%d %b %H:%M:%S")
+            ),
+        }
+    }
 }
 
 struct Settings {
+    connections: connections::Connections,
     focus: gpui_kit::FocusHandle,
     page: SettingsPage,
     opacity: Entity<SliderState>,
@@ -478,6 +561,12 @@ struct Settings {
     executable: Entity<InputState>,
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
     advanced: bool,
+    colab_auth: Option<turbobook::colab::ColabAuthStatus>,
+    colab_runtimes: RuntimeList,
+    colab_refresh: Option<gpui_kit::Task<()>>,
+    colab_busy: bool,
+    analytics: Option<turbobook::analytics::Status>,
+    privacy_refresh: Option<gpui_kit::Task<()>>,
     notice: Option<String>,
 }
 
@@ -505,12 +594,19 @@ impl Settings {
             opacity,
             saved_opacity,
             opacity_pressed: false,
+            connections: connections::Connections::new(prefs.remote, window, cx),
             executable: cx.new(|cx| InputState::new(window, cx).default_value(path)),
             arguments: args
                 .into_iter()
                 .map(|arg| Self::argument(arg, window, cx))
                 .collect(),
             advanced: false,
+            colab_auth: None,
+            colab_runtimes: RuntimeList::Unchecked,
+            colab_refresh: None,
+            colab_busy: false,
+            analytics: None,
+            privacy_refresh: None,
             notice: None,
         }
     }
@@ -639,6 +735,7 @@ impl Settings {
         let mut prefs = Preferences::current(cx);
         let result = self.adapter(cx).and_then(|adapter| {
             prefs.adapter = adapter;
+            prefs.default_cli = None;
             prefs.save(cx)
         });
         self.notice = Some(match result {
@@ -652,14 +749,514 @@ impl Settings {
         if self.page != page {
             self.page = page;
             self.notice = None;
+            self.privacy_refresh = None;
+            if page == SettingsPage::Privacy {
+                self.update_analytics(turbobook::analytics::status());
+                // The CLI can change consent while the Privacy tab is visible.
+                let executor = cx.background_executor().clone();
+                self.privacy_refresh = Some(cx.spawn(async move |weak, cx| {
+                    loop {
+                        executor.timer(std::time::Duration::from_secs(1)).await;
+                        if weak
+                            .update(cx, |this, cx| {
+                                if this.update_analytics(turbobook::analytics::status()) {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }));
+            }
             cx.notify();
         }
+    }
+
+    fn update_analytics(&mut self, result: anyhow::Result<turbobook::analytics::Status>) -> bool {
+        let (status, notice) = match result {
+            Ok(status) => (Some(status), None),
+            Err(error) => (
+                None,
+                Some(format!("Could not access the analytics setting. {error}")),
+            ),
+        };
+        if self.analytics == status && self.notice == notice {
+            return false;
+        }
+        self.analytics = status;
+        self.notice = notice;
+        true
+    }
+
+    fn privacy(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let enabled = self.analytics.is_some_and(|status| status.enabled);
+        let explain = match self.analytics {
+            None => "You can clear saved consent and try again.",
+            Some(status) if status.do_not_track => {
+                "DO_NOT_TRACK is set. This process cannot send events."
+            }
+            Some(status) if !status.available => "This build has no analytics destination.",
+            Some(status) if status.active => {
+                "On for new sessions. Turn off to stop future requests."
+            }
+            Some(_) => "Off for new sessions.",
+        };
+        let reset = self.analytics.is_none();
+        let label = if reset {
+            "Clear consent"
+        } else if enabled {
+            "Turn off"
+        } else {
+            "Turn on"
+        };
+        let blocked = self
+            .analytics
+            .is_some_and(|s| !s.enabled && (!s.available || s.do_not_track));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .rounded(px(10.)).border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_sm().child("Share usage with PostHog"))
+                    .child(
+                        Button::new("analytics-consent")
+                            .small()
+                            .label(label)
+                            .disabled(blocked)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.update_analytics(turbobook::analytics::set_enabled(!reset && !enabled));
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().text_xs().child(explain))
+            .child(div().text_xs().text_color(colors.muted).child(
+                "Count sessions and successful notebook cell runs in the Mac app and terminal. PostHog receives a new random ID for each session, the product, version, build type and event time.",
+            ))
+            .child(div().text_xs().text_color(colors.muted).child(
+                "Turbobook excludes notebook content, file names, prompts and credentials. PostHog receives your network address when you connect.",
+            ))
+    }
+
+    fn refresh_colab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.colab_busy = true;
+        self.colab_runtimes = RuntimeList::Checking;
+        cx.notify();
+        let bg = cx.background_executor().spawn(async move {
+            match turbobook::colab::auth_status(None) {
+                Ok(status) if status.authenticated => (
+                    Some(status),
+                    RuntimeList::from_response(turbobook::colab::list_runtimes(None)),
+                ),
+                Ok(status) => {
+                    let reason = status
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Sign in to Google Colab first.".into());
+                    (Some(status), RuntimeList::Failed(reason))
+                }
+                Err(error) => (None, RuntimeList::Failed(format!("{error:#}"))),
+            }
+        });
+        // Replacing the task cancels an older response after credentials change.
+        self.colab_refresh = Some(cx.spawn_in(window, async move |weak, cx| {
+            let (auth, runtimes) = bg.await;
+            let _ = weak.update_in(cx, |this, _, cx| {
+                this.colab_busy = false;
+                this.colab_auth = auth;
+                this.colab_runtimes = runtimes;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn import_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Google Desktop OAuth JSON".into()),
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = pick.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match turbobook::colab::import_oauth_client_json(&path) {
+                    Ok(dest) => {
+                        this.notice = Some(format!("Imported OAuth client to {}", dest.display()));
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Invalid OAuth JSON: {err:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sign_in_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.colab_busy = true;
+        self.notice = Some("Opening Google sign-in in browser…".into());
+        cx.notify();
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::auth_oauth_login(None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.colab_busy = false;
+                match result {
+                    Ok(_) => {
+                        this.notice = Some("Signed in to Google Colab.".into());
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("OAuth sign-in failed: {err:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sign_out_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::auth_logout(None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let _ = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.notice = Some("Cleared stored Turbobook OAuth token.".into());
+                this.refresh_colab(window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn terminate_settings_runtime(
+        &mut self,
+        runtime_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bg = cx
+            .background_executor()
+            .spawn(async move { turbobook::colab::delete_runtime(None, &runtime_name) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| match result {
+                Ok(deleted) => {
+                    this.notice = Some(format!("Terminated {deleted}"));
+                    this.refresh_colab(window, cx);
+                }
+                Err(err) => {
+                    this.notice = Some(format!("Terminate failed: {err:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn colab_settings(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let prefs = Preferences::current(cx);
+        let mono = cx.theme().mono_font_family.clone();
+        let authenticated = self.colab_auth.as_ref().is_some_and(|a| a.authenticated);
+        let source_label = self
+            .colab_auth
+            .as_ref()
+            .and_then(|a| a.source.clone())
+            .unwrap_or_else(|| {
+                if self.colab_auth.is_none() {
+                    "Click Refresh to check credentials".into()
+                } else {
+                    "Not signed in".into()
+                }
+            });
+        let custom_oauth_ready = self
+            .colab_auth
+            .as_ref()
+            .is_some_and(|a| a.custom_oauth_configured);
+        let is_tb_oauth =
+            self.colab_auth.as_ref().and_then(|a| a.source.as_deref()) == Some("turbobook-oauth");
+
+        let cred_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(7.)).rounded_full().bg(if authenticated {
+                                colors.success
+                            } else {
+                                colors.warning
+                            }))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .child(source_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("colab-refresh")
+                            .small()
+                            .ghost()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .disabled(self.colab_busy)
+                            .label(if self.colab_busy { "…" } else { "Refresh" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.refresh_colab(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .child(
+                        Button::new("colab-copy-gcloud")
+                            .small()
+                            .ghost()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .label("Copy gcloud auth cmd")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                                    turbobook::colab::GCLOUD_AUTH_COMMAND.to_owned(),
+                                ));
+                                this.notice = Some("Copied gcloud login command.".into());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("colab-import-oauth")
+                            .small()
+                            .ghost()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .label("Import OAuth JSON…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.import_colab_oauth(window, cx);
+                            })),
+                    )
+                    .when(custom_oauth_ready, |row| {
+                        row.child(
+                            Button::new("colab-oauth-login")
+                                .small()
+                                .disabled(self.colab_busy)
+                                .label("Sign in (OAuth)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sign_in_colab_oauth(window, cx);
+                                })),
+                        )
+                    })
+                    .when(is_tb_oauth, |row| {
+                        row.child(
+                            Button::new("colab-oauth-logout")
+                                .small()
+                                .ghost()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(colors.stroke())
+                                .label("Sign out")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.sign_out_colab_oauth(window, cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let mut accel_bar = div()
+            .id("colab-accelerators")
+            .role(gpui_kit::Role::Group)
+            .aria_label("Default Colab accelerator")
+            .flex()
+            .flex_wrap()
+            .gap(px(2.))
+            .p(px(2.))
+            .bg(colors.ink(0.04))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke());
+        for accel in ["CPU", "T4", "L4", "A100", "H100", "TPU"] {
+            let selected = prefs.default_colab_accelerator.eq_ignore_ascii_case(accel);
+            accel_bar = accel_bar.child(
+                Button::new(gpui_kit::ElementId::from(format!("colab-accel-{accel}")))
+                    .small()
+                    .ghost()
+                    .toggled(selected)
+                    .selected(selected)
+                    .accessibility_label(format!("Colab accelerator {accel}"))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(if selected {
+                        colors.foreground
+                    } else {
+                        colors.muted
+                    })
+                    .when(selected, |d| d.bg(colors.plate_fill(true)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if selected {
+                            return;
+                        }
+                        let mut next = Preferences::current(cx);
+                        next.default_colab_accelerator = accel.to_owned();
+                        if let Err(err) = next.save(cx) {
+                            this.notice = Some(err.to_string());
+                        }
+                        cx.notify();
+                    }))
+                    .child(accel),
+            );
+        }
+
+        let high_mem = prefs.colab_high_mem;
+        let runtime_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .child("Default accelerator"),
+            )
+            .child(accel_bar)
+            .child(
+                Checkbox::new("colab-high-mem-toggle")
+                    .small()
+                    .label("High-RAM runtime shape")
+                    .checked(high_mem)
+                    .on_change(cx.listener(|this, checked, _, cx| {
+                        let mut next = Preferences::current(cx);
+                        next.colab_high_mem = *checked;
+                        if let Err(err) = next.save(cx) {
+                            this.notice = Some(err.to_string());
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        let caption = self.colab_runtimes.caption();
+        let mut active_card = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(colors.foreground)
+                    .id("colab-list-summary")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(caption.clone())
+                    .child(caption),
+            );
+        if let RuntimeList::Ready { rows, .. } = &self.colab_runtimes {
+            for (idx, rt) in rows.iter().enumerate() {
+                let rt_name = rt.name.clone();
+                active_card = active_card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .py(px(3.))
+                        .border_t_1()
+                        .border_color(colors.hairline())
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_size(px(11.))
+                                .text_color(colors.foreground)
+                                .child(format!("{} · {}", rt.label(), rt.short_id())),
+                        )
+                        .child(
+                            Button::new(("colab-term", idx))
+                                .small()
+                                .ghost()
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(colors.danger.opacity(0.5))
+                                .label("Terminate")
+                                .accessibility_label(format!("Terminate {}", rt.short_id()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.terminate_settings_runtime(rt_name.clone(), window, cx);
+                                })),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(cred_card)
+            .child(runtime_card)
+            .child(active_card)
     }
 
     fn tab(&self, page: SettingsPage, title: &'static str, cx: &mut Context<Self>) -> Button {
         Button::new(title)
             .label(title)
             .small()
+            .ghost()
+            .when(self.page == page, |b| {
+                b.bg(Colors::from(cx).plate_fill(true))
+            })
             .selected(self.page == page)
             .toggled(self.page == page)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -695,7 +1292,7 @@ impl Settings {
                     ),
             )
             .child(div().text_sm().text_color(colors.muted).child(
-                "Choose the coding agent that runs on this Mac and works with your notebook.",
+                "Custom ACP programs run with your account permissions. Only choose a program you trust.",
             ))
             .child(
                 div().child(
@@ -781,6 +1378,7 @@ impl Settings {
             .flex_col()
             .h(px(46.))
             .w_full()
+            .rounded(px(10.))
             .border_1()
             .border_color(if selected {
                 current.accent.opacity(0.65)
@@ -791,6 +1389,7 @@ impl Settings {
             .child(
                 div()
                     .h(px(11.))
+                    .rounded_t(px(9.))
                     .w_full()
                     .bg(preview.frame)
                     .border_b_1()
@@ -803,6 +1402,7 @@ impl Settings {
                     .child(
                         div()
                             .flex_1()
+                            .rounded_bl(px(9.))
                             .bg(preview.surface)
                             .px_2()
                             .py_1()
@@ -812,6 +1412,7 @@ impl Settings {
                     .child(
                         div()
                             .w(px(34.))
+                            .rounded_br(px(9.))
                             .bg(preview.frame)
                             .border_l_1()
                             .border_color(preview.stroke()),
@@ -896,6 +1497,7 @@ impl Settings {
                 div()
                     // Disabling during a press must discard the track's pending drag.
                     .id(("opacity-slider", usize::from(disabled)))
+                    .rounded(px(10.))
                     .border_1()
                     .border_color(transparent_black())
                     .when(!disabled, |control| {
@@ -953,6 +1555,60 @@ impl Settings {
             )
     }
 
+    fn pane_control(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
+        let current = Preferences::current(cx).agent_side;
+        let sides = [(AgentSide::Left, "Left"), (AgentSide::Right, "Right")];
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.card_fill(false))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child("Agent pane"),
+            )
+            .child(
+                sides.into_iter().fold(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(9.))
+                        .bg(colors.ink(0.05)),
+                    |bar, (side, title)| {
+                        bar.child(
+                            Button::new(title)
+                                .small()
+                                .ghost()
+                                .label(title)
+                                .selected(side == current)
+                                .toggled(side == current)
+                                .when(side == current, |b| b.bg(colors.plate_fill(true)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut prefs = Preferences::current(cx);
+                                    if prefs.agent_side == side {
+                                        return;
+                                    }
+                                    prefs.agent_side = side;
+                                    this.notice = prefs.save(cx).err().map(|error| {
+                                        format!("Could not save the agent pane position. {error}")
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                    },
+                ),
+            )
+    }
+
     fn theme_control(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let current = ThemePreference::current(cx);
         let themes = [
@@ -967,6 +1623,7 @@ impl Settings {
             .gap_3()
             .px_3()
             .py_2()
+            .rounded(px(10.))
             .border_1()
             .border_color(colors.stroke())
             .bg(colors.card_fill(false))
@@ -989,21 +1646,30 @@ impl Settings {
                             .child("System follows macOS appearance."),
                     ),
             )
-            .child(themes.into_iter().fold(
-                div().flex().gap_1().p_1().bg(colors.ink(0.05)),
-                |bar, (theme, title)| {
-                    bar.child(
-                        Button::new(title)
-                            .small()
-                            .label(title)
-                            .selected(theme == current)
-                            .toggled(theme == current)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_theme(theme, cx);
-                            })),
-                    )
-                },
-            ))
+            .child(
+                themes.into_iter().fold(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(9.))
+                        .bg(colors.ink(0.05)),
+                    |bar, (theme, title)| {
+                        bar.child(
+                            Button::new(title)
+                                .small()
+                                .label(title)
+                                .ghost()
+                                .when(theme == current, |b| b.bg(colors.plate_fill(true)))
+                                .selected(theme == current)
+                                .toggled(theme == current)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_theme(theme, cx);
+                                })),
+                        )
+                    },
+                ),
+            )
     }
 
     fn editing(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
@@ -1024,7 +1690,7 @@ impl Settings {
                     .gap_2()
                     .px_3()
                     .py_3()
-                    .border_1()
+                    .rounded(px(10.)).border_1()
                     .border_color(colors.stroke())
                     .bg(colors.card_fill(false))
                     .child(
@@ -1041,7 +1707,7 @@ impl Settings {
                                     .child("Cell editing"),
                             )
                             .child(modes.into_iter().fold(
-                                div().flex().gap_1().p_1().bg(colors.ink(0.05)),
+                                div().flex().gap_1().p_1().rounded(px(9.)).bg(colors.ink(0.05)),
                                 |bar, (mode, title)| {
                                     bar.child(
                                         Button::new(title)
@@ -1067,7 +1733,7 @@ impl Settings {
                     .gap_2()
                     .px_3()
                     .py_3()
-                    .border_1()
+                    .rounded(px(10.)).border_1()
                     .border_color(colors.stroke())
                     .bg(colors.card_fill(false))
                     .child(
@@ -1158,6 +1824,7 @@ impl Settings {
             .gap_2()
             .px_3()
             .py_3()
+            .rounded(px(10.))
             .border_1()
             .border_color(colors.stroke())
             .bg(colors.card_fill(false))
@@ -1181,24 +1848,34 @@ impl Settings {
                             .child(current.as_str()),
                     ),
             )
-            .child(backends.into_iter().fold(
-                div().flex().flex_wrap().gap_1().p_1().bg(colors.ink(0.05)),
-                |bar, (backend, title)| {
-                    bar.child(
-                        Button::new(gpui_kit::SharedString::from(format!(
-                            "lsp-{}",
-                            backend.as_str()
-                        )))
-                        .small()
-                        .label(title)
-                        .selected(backend == current)
-                        .toggled(backend == current)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.set_lsp_backend(backend, cx)),
-                        ),
-                    )
-                },
-            ))
+            .child(
+                backends.into_iter().fold(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .p_1()
+                        .rounded(px(9.))
+                        .bg(colors.ink(0.05)),
+                    |bar, (backend, title)| {
+                        bar.child(
+                            Button::new(gpui_kit::SharedString::from(format!(
+                                "lsp-{}",
+                                backend.as_str()
+                            )))
+                            .small()
+                            .label(title)
+                            .selected(backend == current)
+                            .toggled(backend == current)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_lsp_backend(backend, cx)
+                                }),
+                            ),
+                        )
+                    },
+                ),
+            )
     }
 }
 
@@ -1257,12 +1934,16 @@ impl Render for Settings {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_1()
                             .p_1()
+                            .rounded(px(9.))
                             .bg(colors.ink(0.05))
                             .child(self.tab(SettingsPage::Appearance, "Appearance", cx))
                             .child(self.tab(SettingsPage::Editor, "Editor", cx))
-                            .child(self.tab(SettingsPage::LocalAgent, "Local Agent", cx)),
+                            .child(self.tab(SettingsPage::LocalAgent, "Connections", cx))
+                            .child(self.tab(SettingsPage::Colab, "Colab", cx))
+                            .child(self.tab(SettingsPage::Privacy, "Privacy", cx)),
                     )
                     .child(match self.page {
                         SettingsPage::Appearance => div()
@@ -1276,6 +1957,7 @@ impl Render for Settings {
                                     .gap_2()
                                     .px_3()
                                     .py_2()
+                                    .rounded(px(10.))
                                     .border_1()
                                     .border_color(colors.stroke())
                                     .bg(colors.card_fill(false))
@@ -1314,13 +1996,18 @@ impl Render for Settings {
                                             .child("Reduce Transparency is on in macOS.")
                                     })),
                             )
-                            .child(self.theme_control(colors, cx)),
+                            .child(self.theme_control(colors, cx))
+                            .child(self.pane_control(colors, cx)),
                         SettingsPage::Editor => self.editing(colors, cx),
-                        SettingsPage::LocalAgent => self.local_agent(colors, cx),
+                        SettingsPage::LocalAgent => self.connections_view(colors, cx),
+                        SettingsPage::Colab => self.colab_settings(colors, cx),
+                        SettingsPage::Privacy => self.privacy(colors, cx),
                     })
                     .children(
                         self.notice
-                            .clone()
+                            .as_ref()
+                            .filter(|_| self.page != SettingsPage::LocalAgent)
+                            .cloned()
                             .map(|text| div().text_xs().text_color(colors.muted).child(text)),
                     ),
             )
@@ -1385,6 +2072,7 @@ mod tests {
         let default: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(default.material, Material::Workspace);
         assert_eq!(default.workspace_opacity, None);
+        assert_eq!(default.agent_side, AgentSide::Right);
         let frame: Preferences = serde_json::from_str(r#"{"material":"frame"}"#).unwrap();
         assert_eq!(frame.material, Material::Frame);
         for value in ["-1", "101", "1.5"] {
@@ -1570,7 +2258,7 @@ mod tests {
             window.click("Sidebar & toolbar only", cx);
         })
         .unwrap();
-        assert_eq!(paints(cx, notebook, &regions), [0.90, 0.90, 1., 0.90]);
+        assert_eq!(paints(cx, notebook, &regions), [0.78, 0.78, 1., 0.78]);
         cx.update_window(settings, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("slider-bar-container").is_none());
@@ -1603,7 +2291,9 @@ mod tests {
             for name in [
                 "Appearance",
                 "Editor",
-                "Local Agent",
+                "Connections",
+                "Colab",
+                "Privacy",
                 "Sidebar & toolbar only",
                 "Entire window",
             ] {
@@ -1629,7 +2319,7 @@ mod tests {
         cx.update(|cx| cx.set_global(ReduceTransparency(true)));
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            for name in ["System", "Light", "Dark", "Appearance"] {
+            for name in ["System", "Light", "Dark", "Left", "Right", "Appearance"] {
                 window.press("tab", cx);
                 assert_eq!(window.find(name).focused(), Some(true), "{name}");
             }
@@ -1704,6 +2394,13 @@ mod tests {
             assert!(!cx.theme().is_dark());
         });
 
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Left", cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert!(AgentSide::on_left(cx)));
+
         // Switch to Editor tab and adjust Font Size.
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
@@ -1726,6 +2423,7 @@ mod tests {
 
         let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.theme, ThemePreference::Light);
+        assert_eq!(saved.agent_side, AgentSide::Left);
         assert_eq!(saved.font_size.unwrap().points(), DEFAULT_FONT_SIZE + 2);
 
         // Validate FontSize deserialization bounds.
@@ -1812,5 +2510,116 @@ mod tests {
 
         let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.lsp_backend, LspBackend::Off);
+    }
+
+    #[gpui_kit::test]
+    fn visible_privacy_tab_refreshes_stale_consent(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(dir.path().join("settings.json"), cx).unwrap();
+            init_material(cx);
+        });
+        let handle = cx.open_window(size(px(500.), px(445.)), |window, cx| {
+            Settings::new(SettingsPage::Appearance, window, cx)
+        });
+        let current = turbobook::analytics::status().unwrap();
+        handle
+            .update(cx, |settings, _, cx| {
+                settings.select_page(SettingsPage::Privacy, cx);
+                // Simulate the previous value without writing the user's consent file.
+                settings.analytics = Some(turbobook::analytics::Status {
+                    enabled: !current.enabled,
+                    ..current
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        handle
+            .update(cx, |settings, _, cx| {
+                assert_eq!(settings.analytics, Some(current));
+                settings.select_page(SettingsPage::Appearance, cx);
+                assert!(settings.privacy_refresh.is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn privacy_tab_exposes_the_usage_choice_without_changing_it(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(dir.path().join("settings.json"), cx).unwrap();
+            init_material(cx);
+            open_settings(cx);
+            cx.windows()[0]
+        });
+        let before = turbobook::analytics::status().unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("Privacy", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("analytics-consent").is_some());
+            window.click("Appearance", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("analytics-consent").is_none());
+        })
+        .unwrap();
+        assert_eq!(turbobook::analytics::status().unwrap(), before);
+    }
+
+    #[test]
+    fn colab_only_reports_zero_after_a_successful_empty_response() {
+        let ready = RuntimeList::from_response(Ok(vec![]));
+        assert!(
+            ready
+                .caption()
+                .starts_with("Active runtimes (0) · Checked ")
+        );
+        let failed = RuntimeList::from_response(Err(anyhow::anyhow!("Connection lost")));
+        assert!(failed.caption().contains("Connection lost"));
+        for state in [RuntimeList::Unchecked, RuntimeList::Checking, failed] {
+            assert!(!state.caption().contains("(0)"));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn colab_settings_tab_persists_default_accelerator_and_high_mem(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(path.clone(), cx).unwrap();
+            init_material(cx);
+            open_colab_settings(cx);
+            cx.windows()[0]
+        });
+        assert_eq!(
+            cx.update(|cx| Preferences::current(cx).default_colab_accelerator),
+            "T4"
+        );
+        assert!(!cx.update(|cx| Preferences::current(cx).colab_high_mem));
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("colab-accel-A100", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("colab-high-mem-toggle", cx);
+        })
+        .unwrap();
+
+        let saved: Preferences = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.default_colab_accelerator, "A100");
+        assert!(saved.colab_high_mem);
     }
 }

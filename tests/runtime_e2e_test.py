@@ -99,7 +99,9 @@ def test_shell_escape_and_magics_e2e(cli: App) -> None:
 def test_interactive_input_stdin_prompt_and_reply_e2e(cli: App) -> None:
     session_id = cli.start()["id"]
     run = cli.call(
-        "eval",
+        "cell",
+        "add",
+        "--run",
         "--stdin",
         "--detach",
         "--request-id",
@@ -235,7 +237,9 @@ password_env = "DO_NOT_LEAK_PG_ENV"
 
     # Bound `into` variable is live in the Python namespace (Pandas/Polars DataFrame or _TableResult)
     py_check = cli.call(
-        "eval",
+        "cell",
+        "add",
+        "--run",
         "--stdin",
         "--request-id",
         "sql-into-check",
@@ -303,7 +307,9 @@ def test_tb_slider_widget_output_and_update_e2e(cli: App) -> None:
     assert cli.status()["vars_generation"] > before_gen
 
     read_back = cli.call(
-        "eval",
+        "cell",
+        "add",
+        "--run",
         "--stdin",
         "--request-id",
         "widget-read",

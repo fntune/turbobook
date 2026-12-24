@@ -4,7 +4,7 @@ use crate::{
     journal::{self, CellResult, Entry, Journal},
     protocol::*,
     storage::{self, Notebook, Recovery, StoredCell},
-    worker::{Worker, WorkerEvent},
+    worker::{NotebookRuntime, Worker, WorkerEvent},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -22,30 +22,52 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod blocks;
+mod branches;
+use blocks::{StructureAction, UndoGuard};
+mod executions;
+mod experiments;
+mod reviews;
 mod stream;
+use reviews::AgentState;
 
 const MAX_COMPLETED_RUNS: usize = 512;
 const MAX_COMPLETED_RUN_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REQUEST_KEYS: usize = 2048;
 const MAX_STRUCTURE_UNDO: usize = 50;
+// Loading the child and saving a marked run both wait for checkpoint I/O.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(360);
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const SCHEMA_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct StructureSnapshot {
+    content_bytes: usize,
+    worker_generation: u64,
+    undo: Option<UndoGuard>,
     cells: Vec<StoredCell>,
     revisions: HashMap<String, u64>,
     results: HashMap<String, u64>,
     kept: HashMap<String, String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct SqlRunSpec {
     connection: Option<String>,
     into: Option<String>,
 }
 
+impl SqlRunSpec {
+    fn from_cell(cell: &StoredCell) -> Option<Self> {
+        (cell.kind == CellKind::Sql).then(|| Self {
+            connection: cell.sql_connection(),
+            into: cell.sql_into(),
+        })
+    }
+}
+
 enum WorkerRpcKind {
+    Exploration { creation: Option<String> },
     Variables,
     Complete,
     IntrospectSchema { connection: String },
@@ -63,8 +85,13 @@ enum DeferredWorkerRpc {
 
 struct PendingWorkerRpc {
     kind: WorkerRpcKind,
-    respond: SyncSender<Reply>,
+    recipient: WorkerRpcRecipient,
     deadline: Instant,
+}
+
+enum WorkerRpcRecipient {
+    Client(SyncSender<Reply>),
+    Review(String),
 }
 
 struct BoundedMap<V> {
@@ -199,7 +226,9 @@ struct LegacyEvent {
 }
 
 struct Session {
+    branch: branches::Branch,
     config: Config,
+    analytics: Option<crate::analytics::Session>,
     python_verified: bool,
     notebook: Notebook,
     edits: History,
@@ -216,6 +245,8 @@ struct Session {
     worker_generation: u64,
     commands: Sender<Message>,
     active: Option<String>,
+    active_execution: Option<executions::Receipt>,
+    active_experiment: Option<experiments::NotebookIdentity>,
     runs: HashMap<String, Run>,
     run_actor_kinds: HashMap<String, ActorKind>,
     run_started_at: HashMap<String, Instant>,
@@ -223,7 +254,6 @@ struct Session {
     order: Vec<String>,
     pending: VecDeque<String>,
     pause: Option<Pause>,
-    approved_source: Option<String>,
     requests: BoundedMap<(Request, String)>,
     batch_requests: BoundedMap<(Request, Vec<String>)>,
     kept: HashMap<String, String>,
@@ -247,7 +277,11 @@ struct Session {
     kernel_rss_bytes: Option<u64>,
     python_version: Option<String>,
     vars_generation: u64,
+    backend: crate::colab::KernelBackend,
+    pending_colab_restart: bool,
+    drive: Option<crate::drive::DriveSyncMeta>,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
+    guided: AgentState,
     #[cfg(test)]
     schema_cache_dir: Option<PathBuf>,
     #[cfg(test)]
@@ -283,13 +317,20 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
             return Err(err);
         }
     };
+    if !session.branch.child() {
+        session.analytics = crate::analytics::Session::start();
+    }
     session.run(commands);
-    let _registry = client::registry_lock(&session.config.root)?;
+    let registry = client::registry_lock(&session.config.root)?;
     if let Some(path) = &session.config.path {
         let binding = client::binding(&session.config.root, path);
         if storage::read_optional::<String>(&binding)?.as_deref() == Some(&session.config.id) {
             storage::remove(&binding)?;
         }
+    }
+    drop(registry);
+    if let Some(analytics) = session.analytics.take() {
+        analytics.flush();
     }
     Ok(())
 }
@@ -309,12 +350,34 @@ fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<(
     }
     let actor = matches!(request.request, Request::Attach | Request::AttachAs { .. })
         .then(|| request.actor.clone());
+    let timeout = match match &request.request {
+        Request::AtNotebook { request, .. } => request.as_ref(),
+        request => request,
+    } {
+        Request::SwitchBackend {
+            target: crate::colab::KernelTarget::ColabNew { .. },
+        } => Duration::from_secs(150),
+        Request::SwitchBackend { .. }
+        | Request::ColabUpload { .. }
+        | Request::ColabDownload { .. }
+        | Request::DriveSync { .. } => Duration::from_secs(90),
+        Request::Ping
+        | Request::Branch { .. }
+        | Request::Variables
+        | Request::ResolveReview { .. } => CHECKPOINT_TIMEOUT,
+        Request::Explore { .. } => reviews::EXPLORE_REQUEST_TIMEOUT,
+        // Colab may still be returning the kernel ID needed for worker shutdown.
+        Request::Stop { .. } | Request::RestartKernel { .. } | Request::RestartAndRunAll => {
+            Duration::from_secs(50)
+        }
+        _ => Duration::from_secs(20),
+    };
     let (respond, reply) = mpsc::sync_channel(1);
     let (signal, sent) = mpsc::channel();
     incoming
         .send(Message::Request(request, respond, sent))
         .map_err(|_| anyhow::anyhow!("session is closed"))?;
-    let reply = reply.recv_timeout(Duration::from_secs(20))?;
+    let reply = reply.recv_timeout(timeout)?;
     let accepted = !matches!(&reply, Reply::Error { .. });
     let sent = client::send(reader.get_mut(), &reply);
     let _ = signal.send(());
@@ -374,6 +437,7 @@ impl Session {
             storage::remove(&recovery_path)?;
             recovery = None;
         }
+        let branch = branches::Branch::load(&config, &notebook, &revisions, recovery.is_some())?;
         let mut unknown_runs = recovery
             .as_ref()
             .map(|entry| entry.unknown_runs.clone())
@@ -383,13 +447,19 @@ impl Session {
         {
             unknown_runs.push(run);
         }
-        if file_hash.is_some()
+        if !branch.child()
+            && file_hash.is_some()
             && let Some(path) = &config.path
         {
             let _ = storage::add_recent(path);
         }
+        let drive = config
+            .path
+            .as_deref()
+            .and_then(|path| crate::drive::status_for_path(path, false));
         Ok(Self {
             config,
+            analytics: None,
             python_verified: false,
             notebook,
             edits: edits.into(),
@@ -406,6 +476,8 @@ impl Session {
             worker_generation: 0,
             commands,
             active: None,
+            active_execution: None,
+            active_experiment: None,
             runs: HashMap::new(),
             run_actor_kinds: HashMap::new(),
             run_started_at: HashMap::new(),
@@ -413,7 +485,6 @@ impl Session {
             order: vec![],
             pending: VecDeque::new(),
             pause: None,
-            approved_source: None,
             requests: BoundedMap::new(MAX_REQUEST_KEYS),
             batch_requests: BoundedMap::new(MAX_REQUEST_KEYS),
             kept: HashMap::new(),
@@ -437,7 +508,12 @@ impl Session {
             kernel_rss_bytes: None,
             python_version: None,
             vars_generation: 0,
+            backend: branch.backend.clone(),
+            branch,
+            pending_colab_restart: false,
+            drive,
             pending_worker_rpcs: HashMap::new(),
+            guided: AgentState::default(),
             #[cfg(test)]
             schema_cache_dir: None,
             #[cfg(test)]
@@ -458,6 +534,10 @@ impl Session {
                     Some(current) => current.min(pending.deadline),
                     None => pending.deadline,
                 });
+            }
+            if self.branch.waiting {
+                let retry = Instant::now() + Duration::from_millis(50);
+                next_deadline = Some(next_deadline.map_or(retry, |d| d.min(retry)));
             }
             let next = match next_deadline {
                 Some(deadline) => {
@@ -502,6 +582,9 @@ impl Session {
                 Ok(Message::Unsubscribe(id)) => self.replay.remove(&id),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.expire_worker_rpcs();
+                    if self.branch.waiting {
+                        self.advance();
+                    }
                     if self.config.lifetime == Lifetime::Editor
                         && !self.was_attached
                         && Instant::now() >= attach_deadline
@@ -530,7 +613,7 @@ impl Session {
             });
             return;
         }
-        if let Some(deferred) = self.try_defer_worker_rpc(&request.request) {
+        if let Some(deferred) = self.try_defer_worker_rpc(&request.request, &request.actor) {
             match deferred {
                 Ok(DeferredWorkerRpc::Immediate(reply)) => {
                     let _ = response.send(*reply);
@@ -545,7 +628,7 @@ impl Session {
                         request_id,
                         PendingWorkerRpc {
                             kind,
-                            respond: response,
+                            recipient: WorkerRpcRecipient::Client(response),
                             deadline: Instant::now() + timeout,
                         },
                     );
@@ -620,6 +703,9 @@ impl Session {
         &self,
         connection: &str,
     ) -> Result<Option<crate::connections::SchemaCache>> {
+        if self.branch.child() || self.backend != crate::colab::KernelBackend::Local {
+            return Ok(None);
+        }
         #[cfg(test)]
         if let Some(dir) = self.schema_cache_dir.as_deref() {
             let path = crate::connections::SchemaCache::cache_path_in(dir, connection);
@@ -629,6 +715,9 @@ impl Session {
     }
 
     fn save_schema_cache(&self, cache: &crate::connections::SchemaCache) {
+        if self.branch.child() || self.backend != crate::colab::KernelBackend::Local {
+            return;
+        }
         #[cfg(test)]
         if let Some(dir) = self.schema_cache_dir.as_deref() {
             let path = crate::connections::SchemaCache::cache_path_in(dir, &cache.connection);
@@ -641,6 +730,7 @@ impl Session {
     fn try_defer_worker_rpc(
         &mut self,
         request: &Request,
+        actor: &str,
     ) -> Option<std::result::Result<DeferredWorkerRpc, Fault>> {
         let inner = match request {
             Request::AtNotebook {
@@ -651,6 +741,7 @@ impl Session {
                 if !matches!(
                     **request,
                     Request::Variables
+                        | Request::Explore { .. }
                         | Request::Complete { .. }
                         | Request::IntrospectSchema { .. }
                 ) {
@@ -671,13 +762,21 @@ impl Session {
                 }
                 request.as_ref()
             }
-            Request::Variables | Request::Complete { .. } | Request::IntrospectSchema { .. } => {
-                request
-            }
+            Request::Explore { .. }
+            | Request::Variables
+            | Request::Complete { .. }
+            | Request::IntrospectSchema { .. } => request,
             _ => return None,
         };
         match inner {
+            Request::Explore { action } => Some(self.explore(action, actor)),
             Request::Variables => {
+                if self.branch.child()
+                    && let Err(error) = self.ensure_worker()
+                {
+                    self.branch.report(&error);
+                    return Some(Err(error.into()));
+                }
                 let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
                     return Some(Ok(DeferredWorkerRpc::Fallthrough));
                 };
@@ -727,7 +826,7 @@ impl Session {
                         cached,
                     )))));
                 }
-                let spec = match config.resolve_runtime_spec() {
+                let spec = match config.worker_spec(self.backend.is_colab()) {
                     Ok(spec) => spec,
                     Err(err) => return Some(Err(Fault::invalid(format!("{err:#}")))),
                 };
@@ -768,19 +867,37 @@ impl Session {
             .collect();
         for id in expired {
             if let Some(pending) = self.pending_worker_rpcs.remove(&id) {
-                Self::send_empty_worker_rpc(pending);
+                self.send_empty_worker_rpc(pending);
             }
         }
     }
 
     fn fail_pending_worker_rpcs(&mut self) {
-        for (_, pending) in self.pending_worker_rpcs.drain() {
-            Self::send_empty_worker_rpc(pending);
+        for pending in std::mem::take(&mut self.pending_worker_rpcs).into_values() {
+            self.send_empty_worker_rpc(pending);
         }
     }
 
-    fn send_empty_worker_rpc(pending: PendingWorkerRpc) {
+    fn send_empty_worker_rpc(&mut self, pending: PendingWorkerRpc) {
         let reply = match pending.kind {
+            WorkerRpcKind::Exploration { creation } => {
+                let message = if self.backend.is_colab() && creation.is_some() {
+                    "Colab Explore kernel startup timed out or the runtime disconnected."
+                } else {
+                    "The experiment did not respond. Check the runtime connection."
+                };
+                if let Some(id) = creation
+                    && self.guided.owners.remove(&id).is_some()
+                {
+                    // Cleanup is queued behind the worker's pending creation request.
+                    let _ = self.request_exploration_close(&id);
+                }
+                Reply::Error {
+                    code: "unavailable".into(),
+                    cause: Some(ErrorCause::Disconnected),
+                    message: message.into(),
+                }
+            }
             WorkerRpcKind::Variables => Reply::Variables(Vec::new()),
             WorkerRpcKind::Complete => Reply::Completions(Vec::new()),
             WorkerRpcKind::IntrospectSchema { connection } => Reply::Error {
@@ -791,10 +908,22 @@ impl Session {
                 cause: Some(ErrorCause::Disconnected),
             },
         };
-        let _ = pending.respond.send(reply);
+        self.complete_worker_rpc(pending.recipient, reply);
+    }
+
+    fn complete_worker_rpc(&mut self, recipient: WorkerRpcRecipient, reply: Reply) {
+        match recipient {
+            WorkerRpcRecipient::Client(respond) => {
+                let _ = respond.send(reply);
+            }
+            WorkerRpcRecipient::Review(id) => self.finish_review_data(&id, reply),
+        }
     }
 
     fn shutdown(&mut self) {
+        if let Err(error) = self.branch.slot(&self.config, false) {
+            self.branch.report(error);
+        }
         self.fail_pending_worker_rpcs();
         self.replay.close();
         drop(self.worker.take());
@@ -803,9 +932,14 @@ impl Session {
         self.stdin_prompt = None;
         if self.discard {
             let _ = self.journal.clear(&self.recovery_path);
+            if self.config.path.is_none()
+                && let Some(path) = self.untitled_backing_path_for(&self.notebook)
+            {
+                let _ = storage::remove(&path);
+            }
             self.discard = false;
         }
-        let socket = self.config.root.join(format!("{}.sock", self.config.id));
+        let socket = client::session_socket(&self.config.root, &self.config.id);
         let _ = storage::remove(&socket);
     }
 
@@ -831,9 +965,9 @@ impl Session {
         // Deduplicate before checking source revisions because a successful edit advances them.
         let key = match &request {
             Request::Add { run, .. } | Request::Edit { run, .. } => run.clone(),
-            Request::Run { request_id, .. } | Request::Eval { request_id, .. } => {
-                Some(request_id.clone())
-            }
+            Request::Run { request_id, .. }
+            | Request::EvalWithImports { request_id, .. }
+            | Request::Eval { request_id, .. } => Some(request_id.clone()),
             _ => None,
         };
         let original = key.as_ref().map(|_| request.clone());
@@ -871,7 +1005,12 @@ impl Session {
                     | Request::Delete { .. }
                     | Request::Run { .. }
                     | Request::Eval { .. }
+                    | Request::EvalWithImports { .. }
+                    | Request::SubmitReview { .. }
+                    | Request::ResolveReview { .. }
                     | Request::RestartKernel { .. }
+                    | Request::SwitchBackend { .. }
+                    | Request::DriveSync { .. }
                     | Request::ClearOutputs { .. }
                     | Request::RunRange { .. }
                     | Request::MoveCell { .. }
@@ -881,6 +1020,7 @@ impl Session {
                     | Request::MergeCells { .. }
                     | Request::SetCellCollapsed { .. }
                     | Request::SetSqlMeta { .. }
+                    | Request::CellBlock { .. }
                     | Request::UndoStructure
                     | Request::RedoStructure
                     | Request::RestartAndRunAll
@@ -957,7 +1097,28 @@ impl Session {
     }
 
     fn apply(&mut self, request: Request, actor: &str, edit_key: Option<RequestKey>) -> Response {
+        self.guard_inherited(&request)?;
         let reply = match request {
+            Request::Branch { action } => return self.branch_action(action, actor),
+            Request::Explore { .. } => {
+                return Err(Fault::invalid("exploration requires a worker connection"));
+            }
+            Request::SubmitReview { item } => return self.submit_review(item, actor),
+            Request::ReviewStatus { id } => Reply::Review(self.guided.review(&id)?.clone()),
+            Request::ReviewedData { id } => return self.guided.reviewed_data(&id, actor),
+            Request::PendingReviews => Reply::Reviews(self.guided.pending()),
+            Request::ResolveReview { id, decision } => {
+                return self.resolve_review(&id, decision, actor);
+            }
+            Request::EndAgentTurn { turn, cancel } => {
+                return self.end_agent_turn(&turn, cancel, actor);
+            }
+            Request::EvalWithImports { names, source, .. } => {
+                reviews::check_names(&names)?;
+                let run = self.enqueue(None, None, source, actor);
+                self.guided.imports.insert(run.id.clone(), names);
+                Reply::Run(run)
+            }
             Request::AtNotebook {
                 path,
                 expected_session,
@@ -979,6 +1140,7 @@ impl Session {
                 if !matches!(
                     *request,
                     Request::ApplyEdit { .. }
+                        | Request::Branch { .. }
                         | Request::NotebookCells { .. }
                         | Request::RunInline { .. }
                         | Request::RunMetadata { .. }
@@ -986,6 +1148,11 @@ impl Session {
                         | Request::RunDetails { .. }
                         | Request::GetEdit { .. }
                         | Request::RestartKernel { .. }
+                        | Request::SwitchBackend { .. }
+                        | Request::ColabUpload { .. }
+                        | Request::ColabDownload { .. }
+                        | Request::DriveSync { .. }
+                        | Request::Snapshot
                         | Request::ClearOutputs { .. }
                         | Request::RunRange { .. }
                         | Request::MoveCell { .. }
@@ -1094,7 +1261,20 @@ impl Session {
             ),
             Request::SubmitCell { submission } => self.submit_cell(submission, actor)?,
             Request::Ping => Reply::Ok,
+            Request::HoldSession => {
+                if self.config.lifetime != Lifetime::Headless {
+                    let previous = self.config.lifetime;
+                    self.config.lifetime = Lifetime::Headless;
+                    if let Err(error) = self.persist_config() {
+                        self.config.lifetime = previous;
+                        return Err(error.into());
+                    }
+                    self.emit("session_lifetime_changed", None, Some(actor), None);
+                }
+                Reply::Ok
+            }
             Request::Snapshot => Reply::Snapshot(self.snapshot()),
+            Request::BranchSnapshot { outputs } => Reply::Snapshot(self.branch_snapshot(outputs)?),
             Request::GetCell { id } => {
                 let cell = self
                     .notebook
@@ -1148,6 +1328,30 @@ impl Session {
                 Reply::Runs(self.order.iter().map(|id| self.runs[id].clone()).collect())
             }
             Request::GetRun { id } => Reply::Run(self.get_run(&id)?.clone()),
+            Request::ExperimentEvidence {
+                notebook,
+                references,
+            } => self.experiment_evidence(&notebook, references, actor)?,
+            Request::ExecutionHistory { cell, before } => {
+                let (executions, next_before) = match self.execution_history()? {
+                    Some(history) => history.page(cell.as_deref(), before.as_deref())?,
+                    None => (Vec::new(), None),
+                };
+                Reply::ExecutionHistory {
+                    executions,
+                    next_before,
+                }
+            }
+            Request::GetExecution { id } => {
+                if !executions::valid_id(&id) {
+                    return Err(Fault::invalid("invalid execution ID"));
+                }
+                let execution = match self.execution_history()? {
+                    Some(history) => history.read(&id)?,
+                    None => None,
+                };
+                Reply::Execution(execution.ok_or_else(|| Fault::missing("execution not found"))?)
+            }
             Request::RunPreview { id } => self.run_preview(&id)?,
             Request::RunMetadata { .. } | Request::EvalMetadata { .. } => {
                 unreachable!("run metadata uses the same submission as a run")
@@ -1237,7 +1441,7 @@ impl Session {
                     self.revisions.remove(&view.id);
                     return Err(error.into());
                 }
-                self.push_structure_undo(before);
+                self.push_structure_undo(before, actor);
                 if run.is_some() {
                     Reply::Run(self.enqueue(Some(view.id), Some(view.revision), view.source, actor))
                 } else {
@@ -1299,7 +1503,7 @@ impl Session {
                 }
                 self.results.remove(&cell);
                 self.kept.retain(|_, kept_cell| kept_cell != &cell);
-                self.push_structure_undo(before);
+                self.push_structure_undo(before, actor);
                 Reply::Ok
             }
             Request::Run { cell, revision, .. } => {
@@ -1312,6 +1516,16 @@ impl Session {
             }
             Request::Eval { source, .. } => Reply::Run(self.enqueue(None, None, source, actor)),
             Request::RestartKernel { python } => self.restart_kernel(python, actor)?,
+            Request::SwitchBackend { target } => self.switch_backend(target, actor)?,
+            Request::ColabUpload {
+                local_path,
+                remote_path,
+            } => self.colab_upload(local_path, remote_path)?,
+            Request::ColabDownload {
+                remote_path,
+                local_path,
+            } => self.colab_download(remote_path, local_path)?,
+            Request::DriveSync { force, pull } => self.drive_sync(force, pull, actor)?,
             Request::ClearOutputs { cell } => self.clear_outputs(cell, actor)?,
             Request::RunRange {
                 scope,
@@ -1350,8 +1564,9 @@ impl Session {
                 connection,
                 into,
             } => self.set_sql_meta(id, connection, into, actor)?,
-            Request::UndoStructure => self.undo_structure(actor)?,
-            Request::RedoStructure => self.redo_structure(actor)?,
+            Request::CellBlock { cells, operation } => self.cell_block(cells, operation, actor)?,
+            Request::UndoStructure => self.restore_structure(actor, StructureAction::Undo)?,
+            Request::RedoStructure => self.restore_structure(actor, StructureAction::Redo)?,
             Request::RestartAndRunAll => self.restart_and_run_all(actor)?,
             Request::Variables => Reply::Variables(Vec::new()),
             Request::Connections => {
@@ -1399,17 +1614,7 @@ impl Session {
                     return Err(Fault::invalid("only completed scratch runs can be kept"));
                 }
                 let before = self.capture_structure();
-                let mut cell = self.insert(run.source, self.notebook.cells.len());
-                cell.outputs = run.outputs;
-                cell.result_revision = Some(cell.revision);
-                let stored = self.notebook.cells.last_mut().expect("added cell");
-                stored.outputs = cell.outputs.clone();
-                let submitter = Actor {
-                    id: run.actor,
-                    kind: self.run_actor_kinds[&id],
-                };
-                stored.record_result(cell.revision, &submitter);
-                cell.result_actor = Some(submitter);
+                let cell = self.insert(run.source, self.notebook.cells.len());
                 let index = self.notebook.cells.len() - 1;
                 if let Err(error) = self.change(
                     CellMutation::KeepScratch,
@@ -1423,7 +1628,7 @@ impl Session {
                     self.revisions.remove(&cell.id);
                     return Err(error.into());
                 }
-                self.push_structure_undo(before);
+                self.push_structure_undo(before, actor);
                 self.kept.insert(id, cell.id.clone());
                 Reply::Cell(cell)
             }
@@ -1661,8 +1866,14 @@ impl Session {
             self.config.python = resolved;
             self.python_version = Some(version);
             self.python_verified = true;
+            self.backend = crate::colab::KernelBackend::Local;
+            self.pending_colab_restart = false;
             self.persist_config()?;
+        } else if self.backend.is_colab() {
+            self.pending_colab_restart = true;
         }
+        self.branch.last = None;
+        self.guided = AgentState::default();
         self.worker_generation += 1;
         drop(self.worker.take());
         self.fail_pending_worker_rpcs();
@@ -1680,13 +1891,152 @@ impl Session {
             self.emit("run_canceled", Some(&pending_id), Some(actor), None);
         }
         self.pause = None;
-        self.approved_source = None;
         self.execution_count = 0;
         self.results.clear();
         self.prune_runs(None);
         self.emit("kernel_restarted", None, Some(actor), None);
         self.replay.invalidate();
         Ok(Reply::Ok)
+    }
+
+    fn switch_backend(&mut self, target: crate::colab::KernelTarget, actor: &str) -> Response {
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let mut allocation = None;
+        let next_backend = match target {
+            crate::colab::KernelTarget::Sandbox => crate::colab::KernelBackend::Sandbox,
+            crate::colab::KernelTarget::Local { python } => {
+                if let Some(path) = python {
+                    let (version, resolved) =
+                        client::resolve_python_with_version(Some(&path), &self.config.cwd)?;
+                    self.config.explicit_python = Some(resolved.clone());
+                    self.config.python = resolved;
+                    self.python_version = Some(version);
+                    self.python_verified = true;
+                    self.persist_config()?;
+                }
+                crate::colab::KernelBackend::Local
+            }
+            crate::colab::KernelTarget::ColabExisting { runtime_name } => {
+                let rt = crate::colab::get_runtime(py_hint, &runtime_name)?;
+                rt.to_backend()
+            }
+            crate::colab::KernelTarget::ColabNew {
+                variant,
+                accelerator,
+                shape,
+            } => {
+                let spec = crate::colab::ColabRuntimeSpec {
+                    variant,
+                    accelerator,
+                    shape,
+                };
+                let (rt, requested) =
+                    crate::colab::allocate_runtime(py_hint, &spec, self.backend.runtime_name())?;
+                allocation = Some(requested);
+                rt.to_backend()
+            }
+        };
+        let next_worker = if matches!(next_backend, crate::colab::KernelBackend::Local) {
+            None
+        } else {
+            Some(self.launch_worker(&next_backend, false).map_err(|error| {
+                if let Some(allocation) = allocation {
+                    let py_hint = (!self.config.python.as_os_str().is_empty())
+                        .then_some(self.config.python.as_path());
+                    allocation.startup_failed(py_hint, error)
+                } else {
+                    error
+                }
+            })?)
+        };
+
+        self.branch.last = None;
+        self.guided = AgentState::default();
+        self.worker_generation += 1;
+        drop(self.worker.take());
+        self.fail_pending_worker_rpcs();
+        self.kernel_pid = None;
+        self.kernel_rss_bytes = None;
+        self.stdin_prompt = None;
+        self.pending_colab_restart = false;
+        self.backend = next_backend;
+        if let Some(worker) = next_worker {
+            self.install_worker(worker);
+        }
+
+        self.vars_generation += 1;
+        if let Some(active) = self.active.clone() {
+            self.finish_run(&active, Outcome::Interrupted, PauseReason::RunFailed, false);
+        }
+        while let Some(pending_id) = self.pending.pop_front() {
+            if let Some(run) = self.runs.get_mut(&pending_id) {
+                run.outcome = Some(Outcome::Canceled);
+            }
+            self.emit("run_canceled", Some(&pending_id), Some(actor), None);
+        }
+        self.pause = None;
+        self.execution_count = 0;
+        self.results.clear();
+        self.prune_runs(None);
+        self.emit("backend_switched", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::Snapshot(self.snapshot()))
+    }
+
+    fn colab_upload(&self, local_path: PathBuf, remote_path: String) -> Response {
+        let runtime_name = self
+            .backend
+            .runtime_name()
+            .ok_or_else(|| Fault::conflict("session is not attached to a Google Colab runtime"))?;
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let report = crate::colab::upload_file(py_hint, runtime_name, &local_path, &remote_path)?;
+        Ok(Reply::ColabTransfer(report))
+    }
+
+    fn colab_download(&self, remote_path: String, local_path: PathBuf) -> Response {
+        let runtime_name = self
+            .backend
+            .runtime_name()
+            .ok_or_else(|| Fault::conflict("session is not attached to a Google Colab runtime"))?;
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let report = crate::colab::download_file(py_hint, runtime_name, &remote_path, &local_path)?;
+        Ok(Reply::ColabTransfer(report))
+    }
+
+    fn drive_sync(&mut self, force: bool, pull: bool, actor: &str) -> Response {
+        let path =
+            self.config.path.clone().ok_or_else(|| {
+                Fault::conflict("save the notebook before syncing with Google Drive")
+            })?;
+        if !pull && self.revision != self.saved {
+            self.save(self.revision, None, false, false, actor)?;
+        }
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
+        let outcome = crate::drive::sync_notebook(py_hint, &path, force, pull)?;
+        if pull && !outcome.conflict {
+            let (notebook, hash) = storage::read_notebook(&path)?;
+            self.revisions = notebook
+                .cells
+                .iter()
+                .map(|cell| (cell.id.clone(), cell.source_revision()))
+                .collect();
+            self.notebook = notebook;
+            self.file_hash = Some(hash);
+            self.revision += 1;
+            self.saved = self.revision;
+            self.results.clear();
+            self.loaded_output_generation = self.sequence + 1;
+            self.cell_output_generations.clear();
+            let _ = self.checkpoint();
+        }
+        self.drive = Some(outcome.drive.clone());
+        self.emit("drive_synced", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::DriveSynced(outcome))
     }
 
     fn clear_outputs(&mut self, cell: Option<String>, actor: &str) -> Response {
@@ -1812,6 +2162,21 @@ impl Session {
                 pos..self.notebook.cells.len()
             }
         };
+        self.queue_range(
+            range.start.max(self.branch.inherited).min(range.end)..range.end,
+            request_id,
+            original,
+            actor,
+        )
+    }
+
+    fn queue_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        request_id: String,
+        original: Request,
+        actor: &str,
+    ) -> Response {
         let targets: Vec<_> = self.notebook.cells[range]
             .iter()
             .filter(|cell| cell.kind.is_executable())
@@ -1835,7 +2200,27 @@ impl Session {
     }
 
     fn capture_structure(&self) -> StructureSnapshot {
+        let content_bytes = self
+            .notebook
+            .cells
+            .iter()
+            .map(|cell| {
+                cell.source.len()
+                    + cell
+                        .outputs
+                        .iter()
+                        .map(|out| {
+                            out.text.as_ref().map_or(0, String::len)
+                                + out.data.values().map(String::len).sum::<usize>()
+                                + out.traceback.iter().map(String::len).sum::<usize>()
+                        })
+                        .sum::<usize>()
+            })
+            .sum();
         StructureSnapshot {
+            content_bytes,
+            worker_generation: self.worker_generation,
+            undo: None,
             cells: self.notebook.cells.clone(),
             revisions: self.revisions.clone(),
             results: self.results.clone(),
@@ -1843,11 +2228,24 @@ impl Session {
         }
     }
 
-    fn push_structure_undo(&mut self, snapshot: StructureSnapshot) {
-        self.undo_stack.push_back(snapshot);
-        while self.undo_stack.len() > MAX_STRUCTURE_UNDO {
-            self.undo_stack.pop_front();
+    // Each snapshot owns the saved results. Retain at least the last action,
+    // even if a single chart-heavy notebook exceeds the history budget.
+    fn retain_structure(stack: &mut VecDeque<StructureSnapshot>, snapshot: StructureSnapshot) {
+        const HISTORY_CONTENT_BYTES: usize = 256 * 1024 * 1024;
+        stack.push_back(snapshot);
+        let mut bytes = stack.iter().map(|s| s.content_bytes).sum::<usize>();
+        while stack.len() > 1 && (stack.len() > MAX_STRUCTURE_UNDO || bytes > HISTORY_CONTENT_BYTES)
+        {
+            bytes -= stack
+                .pop_front()
+                .expect("nonempty undo history")
+                .content_bytes;
         }
+    }
+
+    fn push_structure_undo(&mut self, mut snapshot: StructureSnapshot, actor: &str) {
+        snapshot.undo = Some(self.structure_guard(actor));
+        Self::retain_structure(&mut self.undo_stack, snapshot);
         self.redo_stack.clear();
     }
 
@@ -1870,6 +2268,9 @@ impl Session {
                 index
             }
         };
+        if dest < self.branch.inherited {
+            return Err(Fault::conflict("Inherited cells are read-only."));
+        }
         if dest == pos {
             return Ok(Reply::Ok);
         }
@@ -1886,7 +2287,7 @@ impl Session {
             self.revision -= 1;
             return Err(error.into());
         }
-        self.push_structure_undo(before);
+        self.push_structure_undo(before, actor);
         self.record_event(
             "cell_moved",
             None,
@@ -1928,7 +2329,7 @@ impl Session {
             self.revisions.remove(&view.id);
             return Err(error.into());
         }
-        self.push_structure_undo(before);
+        self.push_structure_undo(before, actor);
         Ok(Reply::Cell(view))
     }
 
@@ -1967,7 +2368,7 @@ impl Session {
             self.revision -= 1;
             return Err(error.into());
         }
-        self.push_structure_undo(before);
+        self.push_structure_undo(before, actor);
         if kind == CellKind::Markdown {
             self.results.remove(&cell);
             self.cell_output_generations.insert(cell, self.sequence + 1);
@@ -2043,7 +2444,7 @@ impl Session {
             self.revision -= 1;
             return Err(error.into());
         }
-        self.push_structure_undo(before);
+        self.push_structure_undo(before, actor);
         self.loaded_output_generation = self.sequence + 1;
         self.cell_output_generations.clear();
         let lower_view = self.cell_view(&self.notebook.cells[index + 1]);
@@ -2092,7 +2493,7 @@ impl Session {
             return Err(error.into());
         }
         self.kept.retain(|_, kept_cell| kept_cell != &next_id);
-        self.push_structure_undo(before);
+        self.push_structure_undo(before, actor);
         self.loaded_output_generation = self.sequence + 1;
         self.cell_output_generations.clear();
         let merged_view = self.cell_view(&self.notebook.cells[index]);
@@ -2164,12 +2565,16 @@ impl Session {
         if self.notebook.cells[index].meta == old_meta {
             return Ok(Reply::Cell(self.cell_view(&self.notebook.cells[index])));
         }
+        let old_revision = self.revisions[&id];
+        self.notebook.cells[index].set_source_revision(old_revision + 1);
+        self.revisions.insert(id.clone(), old_revision + 1);
         self.revision += 1;
         if let Err(error) = self.persist(Entry::SetMeta {
             id: id.clone(),
             meta: self.notebook.cells[index].meta.clone(),
         }) {
             self.notebook.cells[index].meta = old_meta;
+            self.revisions.insert(id, old_revision);
             self.revision -= 1;
             return Err(error.into());
         }
@@ -2185,75 +2590,10 @@ impl Session {
         Ok(Reply::Cell(self.cell_view(&self.notebook.cells[index])))
     }
 
-    fn undo_structure(&mut self, actor: &str) -> Response {
-        let Some(previous) = self.undo_stack.pop_back() else {
-            return Err(Fault::conflict("nothing to undo"));
-        };
-        let current = self.capture_structure();
-        self.notebook.cells = previous.cells;
-        self.revisions = previous.revisions;
-        self.results = previous.results;
-        self.kept = previous.kept;
-        self.revision += 1;
-        if let Err(error) = self.checkpoint() {
-            let reverted = self.capture_structure();
-            self.notebook.cells = current.cells;
-            self.revisions = current.revisions;
-            self.results = current.results;
-            self.kept = current.kept;
-            self.revision -= 1;
-            self.undo_stack.push_back(reverted);
-            return Err(error.into());
-        }
-        self.redo_stack.push_back(current);
-        while self.redo_stack.len() > MAX_STRUCTURE_UNDO {
-            self.redo_stack.pop_front();
-        }
-        self.loaded_output_generation = self.sequence + 1;
-        self.cell_output_generations.clear();
-        self.emit("structure_undone", None, Some(actor), None);
-        self.replay.invalidate();
-        Ok(Reply::Snapshot(self.snapshot()))
-    }
-
-    fn redo_structure(&mut self, actor: &str) -> Response {
-        let Some(next) = self.redo_stack.pop_back() else {
-            return Err(Fault::conflict("nothing to redo"));
-        };
-        let current = self.capture_structure();
-        self.notebook.cells = next.cells;
-        self.revisions = next.revisions;
-        self.results = next.results;
-        self.kept = next.kept;
-        self.revision += 1;
-        if let Err(error) = self.checkpoint() {
-            let reverted = self.capture_structure();
-            self.notebook.cells = current.cells;
-            self.revisions = current.revisions;
-            self.results = current.results;
-            self.kept = current.kept;
-            self.revision -= 1;
-            self.redo_stack.push_back(reverted);
-            return Err(error.into());
-        }
-        self.undo_stack.push_back(current);
-        while self.undo_stack.len() > MAX_STRUCTURE_UNDO {
-            self.undo_stack.pop_front();
-        }
-        self.loaded_output_generation = self.sequence + 1;
-        self.cell_output_generations.clear();
-        self.emit("structure_redone", None, Some(actor), None);
-        self.replay.invalidate();
-        Ok(Reply::Snapshot(self.snapshot()))
-    }
-
     fn restart_and_run_all(&mut self, actor: &str) -> Response {
         self.restart_kernel(None, actor)?;
         let targets: Vec<_> = self
-            .notebook
-            .cells
-            .iter()
-            .filter(|cell| cell.kind.is_executable())
+            .editable_code()
             .map(|cell| {
                 (
                     cell.id.clone(),
@@ -2317,6 +2657,9 @@ impl Session {
             .iter()
             .position(|cell| cell.id == id)
             .ok_or_else(|| Fault::missing("cell not found"))?;
+        if index < self.branch.inherited {
+            return Err(Fault::conflict("Inherited cells are read-only."));
+        }
         let current = self.revisions[id];
         if current != revision {
             return Err(Fault::changed(
@@ -2359,16 +2702,14 @@ impl Session {
     ) -> Run {
         let id = new_id();
         if let Some(cell_id) = &cell
-            && let Some(stored) = self.notebook.cells.iter().find(|c| &c.id == cell_id)
-            && stored.kind == CellKind::Sql
+            && let Some(sql) = self
+                .notebook
+                .cells
+                .iter()
+                .find(|c| &c.id == cell_id)
+                .and_then(SqlRunSpec::from_cell)
         {
-            self.run_sql.insert(
-                id.clone(),
-                SqlRunSpec {
-                    connection: stored.sql_connection(),
-                    into: stored.sql_into(),
-                },
-            );
+            self.run_sql.insert(id.clone(), sql);
         }
         let run = Run {
             id: id.clone(),
@@ -2403,6 +2744,7 @@ impl Session {
             .position(|pending| pending == id)
             .ok_or_else(|| Fault::conflict("run is not waiting"))?;
         self.pending.remove(position);
+        self.guided.experiments.remove(id);
         self.runs.get_mut(id).expect("pending run exists").outcome = Some(Outcome::Canceled);
         if self
             .pause
@@ -2449,7 +2791,10 @@ impl Session {
         match choice {
             Resolution::Cancel => return self.cancel(&pause.run, actor),
             Resolution::Submitted => {
-                self.approved_source = Some(pause.run.clone());
+                return Err(Fault::changed(
+                    ErrorCause::CellChanged,
+                    "queued source is stale. Run the current revision or cancel",
+                ));
             }
             Resolution::Current => {
                 let run = self.runs.get_mut(&pause.run).expect("paused run");
@@ -2467,14 +2812,8 @@ impl Session {
                 if !cell.kind.is_executable() {
                     return Err(Fault::invalid("markdown cells cannot be executed"));
                 }
-                if cell.kind == CellKind::Sql {
-                    self.run_sql.insert(
-                        pause.run.clone(),
-                        SqlRunSpec {
-                            connection: cell.sql_connection(),
-                            into: cell.sql_into(),
-                        },
-                    );
+                if let Some(sql) = SqlRunSpec::from_cell(cell) {
+                    self.run_sql.insert(pause.run.clone(), sql);
                 } else {
                     self.run_sql.remove(&pause.run);
                 }
@@ -2483,26 +2822,50 @@ impl Session {
             }
         }
         self.pause = None;
-        let event = if choice == Resolution::Current {
-            "current_source_selected"
-        } else {
-            "submitted_source_selected"
-        };
-        self.emit(event, Some(&pause.run), Some(actor), None);
+        self.emit(
+            "current_source_selected",
+            Some(&pause.run),
+            Some(actor),
+            None,
+        );
         Ok(())
     }
 
     fn advance(&mut self) {
-        if self.stop || self.active.is_some() || self.pause.is_some() {
+        if self.stop || self.active.is_some() {
             return;
         }
-        let Some(id) = self.pending.front().cloned() else {
+        let Some(id) = self
+            .pending
+            .front()
+            .filter(|_| self.pause.is_none())
+            .cloned()
+        else {
+            if self.branch.waiting
+                && let Err(error) = self.branch.slot(&self.config, false)
+            {
+                self.branch.report(error);
+            }
             return;
         };
         let run = &self.runs[&id];
         if let Some(cell) = &run.cell {
             let current = self.revisions.get(cell).copied();
-            if run.revision != current && self.approved_source.as_deref() != Some(&id) {
+            let stored = self
+                .notebook
+                .cells
+                .iter()
+                .find(|candidate| &candidate.id == cell);
+            let matches = stored.is_some_and(|stored| {
+                run.revision == current
+                    && stored.source == run.source
+                    && stored.kind.is_executable()
+                    && SqlRunSpec::from_cell(stored).as_ref() == self.run_sql.get(&id)
+            });
+            if !matches {
+                if let Err(error) = self.branch.slot(&self.config, false) {
+                    self.branch.report(error);
+                }
                 self.pause = Some(Pause {
                     id: new_id(),
                     run: id.clone(),
@@ -2514,16 +2877,29 @@ impl Session {
                 return;
             }
         }
-        self.approved_source = None;
+        match self.branch.slot(&self.config, true) {
+            Ok(false) => return,
+            Ok(true) => (),
+            Err(error) => {
+                self.pending.pop_front();
+                self.active = Some(id.clone());
+                self.add_output(&id, error_output(&format!("Branch queue: {error:#}")));
+                self.finish(&id, Outcome::Failed, PauseReason::RunFailed);
+                return;
+            }
+        }
         self.pending.pop_front();
         self.active = Some(id.clone());
         let start = self
-            .persist(Entry::Start { run: id.clone() })
+            .save_live_cell(&id)
+            .and_then(|_| self.persist(Entry::Start { run: id.clone() }))
             .and_then(|_| self.start_run(&id));
         match start {
             Ok(()) => {
                 self.runs.get_mut(&id).expect("active run").started = true;
-                self.execution_count += 1;
+                if self.runs[&id].cell.is_some() {
+                    self.execution_count += 1;
+                }
                 self.run_started_at.insert(id.clone(), Instant::now());
                 self.emit("run_started", Some(&id), None, None);
             }
@@ -2534,7 +2910,166 @@ impl Session {
         }
     }
 
+    fn history_state(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        return Ok(self.config.root.clone());
+        #[cfg(not(test))]
+        storage::state_dir()
+    }
+
+    fn execution_history(&self) -> Result<Option<executions::History>> {
+        executions::History::open(&self.notebook, &self.history_state()?)
+    }
+
+    fn experiment_evidence(
+        &self,
+        notebook: &Path,
+        references: Vec<ExperimentRef>,
+        actor: &str,
+    ) -> Response {
+        if actor.starts_with("agent:") || self.config.path.as_deref() != Some(notebook) {
+            return Err(Fault::conflict(
+                "Experiment history belongs to this notebook.",
+            ));
+        }
+        if !(1..=EXPERIMENT_EVIDENCE_BATCH).contains(&references.len())
+            || references.iter().any(|reference| !reference.is_valid())
+        {
+            return Err(Fault::invalid("Invalid experiment references."));
+        }
+        let Some(notebook) =
+            experiments::NotebookIdentity::new(notebook, &self.notebook, self.file_hash.as_deref())
+        else {
+            return Ok(Reply::ExperimentEvidence(Vec::new()));
+        };
+        let history = experiments::History::new(&self.history_state()?, &notebook);
+        let mut evidence = Vec::new();
+        for reference in references {
+            match history.read(&reference) {
+                Ok(Some(receipt)) => evidence.push(receipt),
+                Ok(None) => {}
+                Err(error) => eprintln!("Turbobook experiment history {}: {error:#}", reference.id),
+            }
+        }
+        Ok(Reply::ExperimentEvidence(evidence))
+    }
+
+    fn untitled_backing_path_for(&self, notebook: &Notebook) -> Option<PathBuf> {
+        let id = executions::history_id(notebook)?;
+        Some(
+            self.recovery_path
+                .with_file_name(format!("untitled-{id}.tb")),
+        )
+    }
+
+    fn save_live_cell(&mut self, id: &str) -> Result<()> {
+        if self.runs[id].cell.is_some() {
+            let actor = self.runs[id].actor.clone();
+            self.ensure_notebook_saved(&actor).map_err(|error| {
+                anyhow::anyhow!("save notebook before running: {}", error.message)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn ensure_notebook_saved(&mut self, actor: &str) -> Result<(), Fault> {
+        if let Some(path) = self.config.path.as_ref() {
+            if self.saved == self.revision
+                && self.file_hash.is_some()
+                && executions::history_id(&self.notebook).is_some()
+            {
+                let bytes = fs::read(path).context("read the saved notebook")?;
+                if self.file_hash.as_deref() != Some(storage::digest(&bytes).as_str()) {
+                    return Err(Fault::changed(
+                        ErrorCause::FileChanged,
+                        "notebook changed on disk. Reopen it before continuing",
+                    ));
+                }
+            } else {
+                self.save(self.revision, None, false, false, actor)?;
+            }
+        } else {
+            let mut notebook = self.notebook.clone();
+            executions::assign_id(&mut notebook);
+            let path = self
+                .untitled_backing_path_for(&notebook)
+                .expect("assigned history ID");
+            storage::write_notebook(&path, &mut notebook).context("save the private notebook")?;
+            // Untitled notebooks stay unsaved in the UI so Save As can name them.
+            self.checkpoint_required |= executions::history_id(&self.notebook).is_none();
+            self.notebook = notebook;
+        }
+        Ok(())
+    }
+
+    fn record_live_start(&mut self, id: &str) -> Result<()> {
+        let run = &self.runs[id];
+        let cell_id = run
+            .cell
+            .as_ref()
+            .context("cannot record execution without a cell")?;
+        let cell = self
+            .notebook
+            .cells
+            .iter()
+            .find(|cell| &cell.id == cell_id)
+            .context("cannot record execution of a missing cell")?;
+        let history = self
+            .execution_history()?
+            .context("saved notebook has no execution history")?;
+        let receipt = history.start(ExecutionRecord {
+            runtime: Some(ExecutionRuntime {
+                session: self.config.id.clone(),
+                generation: self.worker_generation,
+                backend: self.backend.clone(),
+                python_version: self.python_version.clone(),
+            }),
+            summary: ExecutionSummary {
+                id: id.into(),
+                cell: cell_id.clone(),
+                revision: run.revision.context("live run lacks a cell revision")?,
+                actor: Actor {
+                    id: run.actor.clone(),
+                    kind: self.run_actor_kinds[id],
+                },
+                started_at_unix_ms: chrono::Utc::now().timestamp_millis(),
+                outcome: Outcome::Unknown,
+                duration_ms: None,
+                output_count: 0,
+            },
+            kind: cell.kind,
+            source: run.source.clone(),
+            output_previews: Vec::new(),
+            sql_connection: cell.sql_connection(),
+            sql_into: cell.sql_into(),
+        })?;
+        self.active_execution = Some(receipt);
+        Ok(())
+    }
+
     fn ensure_worker(&mut self) -> Result<()> {
+        if self.worker.is_none() {
+            let worker = self
+                .launch_worker(&self.backend.clone(), self.pending_colab_restart)
+                .and_then(|worker| {
+                    self.branch.restore(&worker)?;
+                    Ok(worker)
+                });
+            self.branch.restore_status(worker.is_ok())?;
+            let worker = worker?;
+            self.branch.last = None;
+            self.worker_generation += 1;
+            self.pending_colab_restart = false;
+            self.install_worker(worker);
+        }
+        Ok(())
+    }
+
+    fn launch_worker(
+        &mut self,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+    ) -> Result<Worker> {
         if !self.python_verified {
             let (version, resolved) = client::resolve_python_with_version(
                 self.config.explicit_python.as_deref(),
@@ -2545,52 +3080,81 @@ impl Session {
             self.python_verified = true;
             let _ = self.persist_config();
         }
-        if self.worker.is_none() {
-            self.worker_generation += 1;
-            let generation = self.worker_generation;
-            let (tx, rx) = mpsc::channel();
-            let commands = self.commands.clone();
-            thread::spawn(move || {
-                for event in rx {
-                    if commands.send(Message::Worker(generation, event)).is_err() {
-                        break;
-                    }
+        let (tx, rx) = mpsc::channel();
+        let worker = Worker::launch(
+            &self.config.python,
+            &self.config.cwd,
+            backend,
+            restart,
+            self.branch.child(),
+            tx,
+        )?;
+        let generation = self.worker_generation + 1;
+        let commands = self.commands.clone();
+        thread::spawn(move || {
+            for event in rx {
+                if commands.send(Message::Worker(generation, event)).is_err() {
+                    break;
                 }
-            });
-            let worker = Worker::start(&self.config.python, &self.config.cwd, tx)?;
-            let info = worker.info().clone();
-            self.kernel_pid = Some(info.pid);
-            self.kernel_rss_bytes = info.rss_bytes;
-            if let Some(version) = info.python_version {
-                self.python_version = Some(version);
             }
-            self.worker = Some(worker);
+        });
+        Ok(worker)
+    }
+
+    fn install_worker(&mut self, worker: Worker) {
+        let info = worker.info();
+        self.kernel_pid = Some(info.pid);
+        self.kernel_rss_bytes = info.rss_bytes;
+        if let Some(version) = &info.python_version {
+            self.python_version = Some(version.clone());
         }
-        Ok(())
+        if let (crate::colab::KernelBackend::Colab { kernel_id, .. }, Some(remote_kernel_id)) =
+            (&mut self.backend, &info.kernel_id)
+        {
+            *kernel_id = Some(remote_kernel_id.clone());
+        }
+        self.worker = Some(worker);
     }
 
     fn start_run(&mut self, id: &str) -> Result<()> {
+        let exploration = self.take_experiment(id);
         self.ensure_worker()?;
-        let source = self.runs[id].source.clone();
-        if let Some(sql) = self.run_sql.get(id).cloned() {
+        if self.runs[id].cell.is_none() {
+            let worker = self.worker.as_mut().context("No experiment worker")?;
+            let source = &self.runs[id].source;
+            if let Some(exploration) = exploration {
+                return worker.execute_experiment(id, &exploration, source);
+            }
+            let names = self.guided.imports.remove(id).unwrap_or_default();
+            return worker.execute_one_shot(id, source, &names);
+        }
+        let sql = if let Some(sql) = self.run_sql.get(id) {
             ensure!(
                 self.worker.as_ref().expect("worker exists").info().extended,
                 "SQL cell execution requires an updated Python worker runtime"
             );
             let config = self.resolve_sql_connection(sql.connection.as_deref())?;
-            let spec = config.resolve_runtime_spec()?;
-            self.worker.as_mut().expect("worker exists").execute_sql(
-                id,
-                &source,
-                Some(&spec),
-                sql.into.as_deref(),
-            )
+            Some((
+                config.worker_spec(self.backend.is_colab())?,
+                sql.into.clone(),
+            ))
         } else {
-            self.worker
-                .as_mut()
-                .expect("worker exists")
-                .execute(id, &source)
+            None
+        };
+        self.record_live_start(id)?;
+        let source = &self.runs[id].source;
+        let worker = self.worker.as_mut().expect("worker exists");
+        if let Some((spec, into)) = &sql {
+            worker.execute_sql(id, source, Some(spec), into.as_deref())
+        } else {
+            worker.execute(id, source)
         }
+    }
+
+    fn take_experiment(&mut self, id: &str) -> Option<String> {
+        let experiment = self.guided.experiments.remove(id)?;
+        self.active_experiment = experiment.notebook;
+        Some(experiment.exploration)
     }
 
     fn on_worker(&mut self, generation: u64, event: WorkerEvent) {
@@ -2610,7 +3174,9 @@ impl Session {
                     self.kernel_rss_bytes = Some(rss);
                 }
                 self.stdin_prompt = None;
-                self.vars_generation += 1;
+                if self.runs[&run].cell.is_some() {
+                    self.vars_generation += 1;
+                }
                 self.finish(&run, outcome, PauseReason::RunFailed)
             }
             WorkerEvent::StdinRequest {
@@ -2625,17 +3191,54 @@ impl Session {
                 });
                 self.emit("stdin_requested", Some(&run), None, None);
             }
+            WorkerEvent::Exploration {
+                request_id,
+                result,
+                error,
+            } => {
+                self.guided.colab_kernel_requests.remove(&request_id);
+                if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
+                    let creation = match pending.kind {
+                        WorkerRpcKind::Exploration { creation } => creation,
+                        _ => None,
+                    };
+                    let reply = match error {
+                        Some(message) => {
+                            if let Some(id) = creation {
+                                self.guided.owners.remove(&id);
+                            }
+                            Reply::Error {
+                                code: "exploration".into(),
+                                message,
+                                cause: None,
+                            }
+                        }
+                        None if creation
+                            .is_some_and(|id| !self.guided.owners.contains_key(&id)) =>
+                        {
+                            Reply::Error {
+                                code: "canceled".into(),
+                                message: "The Explore kernel closed before startup finished."
+                                    .into(),
+                                cause: None,
+                            }
+                        }
+                        None => Reply::Exploration(result),
+                    };
+                    self.complete_worker_rpc(pending.recipient, reply);
+                }
+            }
             WorkerEvent::Variables {
                 request_id,
                 variables,
             } => {
                 if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
-                    let _ = pending.respond.send(Reply::Variables(variables));
+                    self.complete_worker_rpc(pending.recipient, Reply::Variables(variables));
                 }
             }
             WorkerEvent::Completions { request_id, items } => {
                 if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
-                    let _ = pending.respond.send(Reply::Completions(items));
+                    self.complete_worker_rpc(pending.recipient, Reply::Completions(items));
                 }
             }
             WorkerEvent::Schema {
@@ -2665,10 +3268,12 @@ impl Session {
                             cause: None,
                         },
                     };
-                    let _ = pending.respond.send(reply);
+                    self.complete_worker_rpc(pending.recipient, reply);
                 }
             }
             WorkerEvent::Disconnected(message) => {
+                self.branch.last = None;
+                self.guided = AgentState::default();
                 self.worker = None;
                 self.kernel_pid = None;
                 self.kernel_rss_bytes = None;
@@ -2714,16 +3319,40 @@ impl Session {
             .run_started_at
             .remove(id)
             .map(|started| started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        let experiment = self.active_experiment.take();
+        let experiment_state = experiment.as_ref().map(|_| self.history_state());
         let run = self.runs.get_mut(id).expect("active run");
         run.outcome = Some(outcome);
         run.duration_ms = duration_ms;
+        let record_error = self
+            .active_execution
+            .take()
+            .and_then(|execution| execution.finish(outcome, duration_ms, &run.outputs).err());
+        let experiment_error = experiment
+            .zip(experiment_state)
+            .and_then(|(notebook, state)| {
+                state
+                    .and_then(|state| {
+                        experiments::History::new(&state, &notebook).save(&self.config.id, run)
+                    })
+                    .err()
+            });
+        if outcome == Outcome::Succeeded
+            && run.started
+            && run.cell.is_some()
+            && let Some(analytics) = &self.analytics
+        {
+            analytics.cell_succeeded();
+        }
         self.active = None;
         let updated_cell = self
             .notebook
             .cells
             .iter_mut()
             .enumerate()
-            .find(|(_, cell)| Some(&cell.id) == run.cell.as_ref() && cell.kind.is_executable());
+            .find(|(_, cell)| {
+                run.started && Some(&cell.id) == run.cell.as_ref() && cell.kind.is_executable()
+            });
         let cell_index = updated_cell.map(|(index, cell)| {
             cell.outputs.clone_from(&run.outputs);
             cell.meta.insert(
@@ -2764,6 +3393,24 @@ impl Session {
         }) {
             self.checkpoint_required = true;
             self.add_output(id, error_output(&format!("recovery: {error:#}")));
+        }
+        if let Some(error) = record_error {
+            self.add_output(id, error_output(&format!("execution history: {error:#}")));
+        }
+        if let Some(error) = experiment_error {
+            self.add_output(id, error_output(&format!("experiment history: {error:#}")));
+        }
+        if let Err(error) = self.branch_finished(id, outcome) {
+            self.branch.report(&error.message);
+            self.emit(
+                "checkpoint_failed",
+                Some(id),
+                None,
+                Some(error_output(&error.message)),
+            );
+        }
+        if let Err(error) = self.branch.slot(&self.config, false) {
+            self.branch.report(error);
         }
         let should_pause =
             allow_pause && (matches!(reason, PauseReason::WorkerLost) || !self.pending.is_empty());
@@ -2865,6 +3512,11 @@ impl Session {
             .or_else(|| self.config.path.clone())
             .context("specify a notebook path")?;
         let changed_path = self.config.path.as_ref() != Some(&path);
+        if changed_path && self.branch.private_path(&path) {
+            return Err(Fault::conflict(
+                "Choose a destination outside private branch storage.",
+            ));
+        }
         let destination_recovery = recovery_path(&self.config, Some(&path))?;
         let _registry = changed_path
             .then(|| client::registry_lock(&self.config.root))
@@ -2902,7 +3554,13 @@ impl Session {
                 "file changed on disk",
             ));
         }
+        let private_backing = if self.config.path.is_none() {
+            self.untitled_backing_path_for(&self.notebook)
+        } else {
+            None
+        };
         let mut updated = self.notebook.clone();
+        executions::assign_id(&mut updated);
         if strip_outputs {
             for cell in &mut updated.cells {
                 cell.clear_result();
@@ -2914,12 +3572,21 @@ impl Session {
         record.path = Some(path.clone());
         record.base_hash = hash;
         record.next_hash = Some(written_hash.clone());
-        record.notebook = if strip_outputs {
-            self.notebook.clone()
-        } else {
-            updated.clone()
-        };
+        record.notebook = updated.clone();
+        if strip_outputs {
+            record.notebook.cells.clone_from(&self.notebook.cells);
+        }
         // Commit the private history before making its corresponding notebook bytes visible.
+        if !changed_path
+            && executions::history_id(&self.notebook).is_none()
+            && let Some(source_hash) = self.file_hash.as_deref()
+            && let Some(identity) = experiments::NotebookIdentity::new(&path, &updated, None)
+            && let Err(error) = self.history_state().and_then(|state| {
+                experiments::History::new(&state, &identity).record_first_save(source_hash)
+            })
+        {
+            eprintln!("Turbobook experiment history first save: {error:#}");
+        }
         if !self.edits.records.is_empty() {
             storage::write_json(
                 &history::saved_path(&path, &written_hash)?,
@@ -2950,7 +3617,7 @@ impl Session {
         self.journal = staged;
         let old_path = self.config.path.replace(path.clone());
         if strip_outputs {
-            for key in ["created", "modified"] {
+            for key in ["created", "modified", storage::EXECUTION_HISTORY_KEY] {
                 if let Some(val) = updated.metadata.get(key) {
                     self.notebook.metadata.insert(key.into(), val.clone());
                 }
@@ -2968,6 +3635,12 @@ impl Session {
         self.file_hash = Some(written_hash);
         self.saved = self.revision;
         if changed_path {
+            if let Err(error) = self.branch.moved(&path) {
+                self.branch.report(error);
+            }
+            if let Some(path) = private_backing {
+                let _ = storage::remove(&path);
+            }
             if let Some(old_path) = old_path {
                 let _ = storage::remove(&client::binding(&self.config.root, &old_path));
             }
@@ -2983,7 +3656,10 @@ impl Session {
                 Some(error_output(&format!("{error:#}"))),
             );
         }
-        let _ = storage::add_recent(&path);
+        if !self.branch.child() {
+            let _ = storage::add_recent(&path);
+        }
+        self.drive = crate::drive::status_for_path(&path, false);
         self.emit("notebook_saved", None, Some(actor), None);
         Ok(Reply::Saved {
             revision,
@@ -3290,13 +3966,9 @@ impl Session {
                 self.cell_output_generations.remove(cell);
                 CellChange::Delete { id: cell.into() }
             }
-            CellMutation::KeepScratch => {
-                self.results.insert(cell.into(), self.revisions[cell]);
-                self.cell_output_generations
-                    .insert(cell.into(), self.sequence + 1);
+            CellMutation::Add | CellMutation::Edit | CellMutation::KeepScratch => {
                 self.cell_upsert(index)
             }
-            CellMutation::Add | CellMutation::Edit => self.cell_upsert(index),
         };
         self.record_event(
             kind.event(),
@@ -3419,6 +4091,290 @@ mod tests {
         let mut session = Session::load(config, tx).expect("load dummy session");
         session.recovery_path = root.join("recovery.json");
         session
+    }
+
+    #[test]
+    fn explore_history_reopens_the_original_notebook_across_runtime_sessions() {
+        use crate::guided::{Action, Decision, Mode, Policy, Submission};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("training.ipynb");
+        let mut notebook = Notebook::default();
+        executions::assign_id(&mut notebook);
+        storage::write_notebook(&path, &mut notebook).unwrap();
+        let before = fs::read(&path).unwrap();
+        let open = |root: &Path, notebook_path: &Path| {
+            let (tx, _rx) = mpsc::channel();
+            dummy_session_with(root, Some(notebook_path.to_owned()), tx)
+        };
+
+        let actor = "agent:training@codex";
+        let exploration = new_id();
+        let output = Output {
+            kind: "display_data".into(),
+            data: [
+                (
+                    "application/vnd.turbobook.chart+json".into(),
+                    "chart".into(),
+                ),
+                ("image/png".into(), "png".into()),
+            ]
+            .into(),
+            ..Output::default()
+        };
+        let mut colab = open(dir.path(), &path);
+        colab.backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "training".into(),
+            variant: String::new(),
+            accelerator: "T4".into(),
+            shape: String::new(),
+            label: String::new(),
+            kernel_id: None,
+        };
+        colab
+            .guided
+            .owners
+            .insert(exploration.clone(), actor.into());
+        let Reply::Review(review) = colab
+            .submit_review(
+                Submission {
+                    turn: "training".into(),
+                    request_id: "plot".into(),
+                    policy: Policy {
+                        mode: Mode::Explore,
+                        explore_turbo: false,
+                        live_turbo: false,
+                    },
+                    anchor: None,
+                    action: Action::Experiment {
+                        exploration: exploration.clone(),
+                        source: "plt.show()".into(),
+                    },
+                },
+                actor,
+            )
+            .unwrap()
+        else {
+            panic!("expected Explore review");
+        };
+        let Reply::Review(approved) = colab
+            .resolve_review(&review.id, Decision::Allow, "cli")
+            .unwrap()
+        else {
+            panic!("expected approved Explore review");
+        };
+        let reference = ExperimentRef {
+            id: approved.runs[0].clone(),
+            actor: actor.into(),
+            session: colab.config.id.clone(),
+        };
+        let read = |session: &mut Session, notebook: &Path, references: Vec<ExperimentRef>| {
+            session.request(
+                Request::ExperimentEvidence {
+                    notebook: notebook.to_owned(),
+                    references,
+                },
+                "cli",
+            )
+        };
+        assert_eq!(
+            read(&mut colab, &path, vec![reference.clone()]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+        colab.active = colab.pending.pop_front();
+        assert_eq!(colab.take_experiment(&reference.id), Some(exploration));
+        let run = colab.runs.get_mut(&reference.id).unwrap();
+        run.started = true;
+        run.outputs.push(output);
+        colab
+            .run_started_at
+            .insert(reference.id.clone(), Instant::now());
+        colab.finish(&reference.id, Outcome::Succeeded, PauseReason::RunFailed);
+        let expected = Reply::ExperimentEvidence(vec![ExperimentEvidence {
+            session: reference.session.clone(),
+            run: colab.runs[&reference.id].clone(),
+        }]);
+        assert_eq!(
+            read(&mut colab, &path, vec![reference.clone()]).unwrap(),
+            expected
+        );
+        drop(colab);
+
+        let key = storage::digest(path.as_os_str().as_encoded_bytes());
+        let receipt = dir
+            .path()
+            .join("experiments")
+            .join(key)
+            .join(format!("{}.json", reference.id));
+        assert_eq!(
+            receipt.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let mut local = open(dir.path(), &path);
+        local.config.id = new_id();
+        assert!(!local.backend.is_colab());
+        let wrong_actor = ExperimentRef {
+            actor: "agent:other@codex".into(),
+            ..reference.clone()
+        };
+        let wrong_session = ExperimentRef {
+            session: new_id(),
+            ..reference.clone()
+        };
+        assert_eq!(
+            read(
+                &mut local,
+                &path,
+                vec![wrong_actor, reference.clone(), wrong_session]
+            )
+            .unwrap(),
+            expected
+        );
+        assert!(local.worker.is_none());
+        assert!(local.runs.is_empty());
+        assert!(local.notebook.cells.is_empty());
+        assert_eq!(local.revision, 1);
+
+        let copied = dir.path().join("copy.ipynb");
+        fs::copy(&path, &copied).unwrap();
+        let mut other = open(dir.path(), &copied);
+        assert!(read(&mut other, &path, vec![reference.clone()]).is_err());
+        assert_eq!(
+            read(&mut other, &copied, vec![reference.clone()]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+        let separate = tempfile::tempdir().unwrap();
+        let mut other_profile = open(separate.path(), &path);
+        assert_eq!(
+            read(&mut other_profile, &path, vec![reference.clone()]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+        assert!(!separate.path().join("experiments").exists());
+
+        let mut replacement = Notebook::default();
+        executions::assign_id(&mut replacement);
+        storage::write_notebook(&path, &mut replacement).unwrap();
+        let mut replaced = open(dir.path(), &path);
+        assert_eq!(
+            read(&mut replaced, &path, vec![reference.clone()]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+        fs::write(&receipt, b"invalid JSON").unwrap();
+        assert_eq!(
+            read(&mut local, &path, vec![reference.clone()]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+        fs::remove_file(&receipt).unwrap();
+        assert_eq!(
+            read(&mut local, &path, vec![reference]).unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+    }
+
+    #[test]
+    fn first_notebook_save_keeps_explore_receipts_from_the_verified_source_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("training.ipynb");
+        storage::write_notebook(&path, &mut Notebook::default()).unwrap();
+        let open = || {
+            let (tx, _rx) = mpsc::channel();
+            dummy_session_with(dir.path(), Some(path.clone()), tx)
+        };
+        let mut session = open();
+        assert!(executions::history_id(&session.notebook).is_none());
+        let reference = ExperimentRef {
+            id: new_id(),
+            session: session.config.id.clone(),
+            actor: "agent:training@codex".into(),
+        };
+        let run = Run {
+            id: reference.id.clone(),
+            cell: None,
+            revision: None,
+            source: "1 + 1".into(),
+            actor: reference.actor.clone(),
+            started: true,
+            outcome: Some(Outcome::Succeeded),
+            outputs: Vec::new(),
+            duration_ms: Some(5),
+        };
+        let identity = experiments::NotebookIdentity::new(
+            &path,
+            &session.notebook,
+            session.file_hash.as_deref(),
+        )
+        .unwrap();
+        session
+            .save(session.revision, None, false, false, "cli")
+            .unwrap();
+        assert!(executions::history_id(&session.notebook).is_some());
+        // The Explore run may finish after Save assigned the execution history ID.
+        experiments::History::new(dir.path(), &identity)
+            .save(&reference.session, &run)
+            .unwrap();
+        drop(session);
+
+        let command = Request::ExperimentEvidence {
+            notebook: path.clone(),
+            references: vec![reference.clone()],
+        };
+        let mut reopened = open();
+        reopened.config.id = new_id();
+        assert_eq!(
+            reopened.request(command.clone(), "cli").unwrap(),
+            Reply::ExperimentEvidence(vec![ExperimentEvidence {
+                session: reference.session,
+                run,
+            }])
+        );
+
+        let mut replacement = Notebook::default();
+        executions::assign_id(&mut replacement);
+        storage::write_notebook(&path, &mut replacement).unwrap();
+        assert_eq!(
+            open().request(command, "cli").unwrap(),
+            Reply::ExperimentEvidence(vec![])
+        );
+    }
+
+    #[test]
+    fn analytics_counts_only_successful_notebook_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let (analytics, events) = crate::analytics::test_event_queue();
+        session.analytics = Some(analytics);
+        let cell = session.insert_kind(CellKind::Code, "1".into(), 0);
+
+        for (notebook_cell, outcome) in [
+            (true, Outcome::Succeeded),
+            (true, Outcome::Failed),
+            (true, Outcome::Canceled),
+            (false, Outcome::Succeeded),
+            (true, Outcome::Succeeded),
+        ] {
+            let run = session.enqueue(
+                notebook_cell.then(|| cell.id.clone()),
+                notebook_cell.then_some(cell.revision),
+                cell.source.clone(),
+                "cli",
+            );
+            session.active = session.pending.pop_front();
+            session.runs.get_mut(&run.id).expect("queued run").started = true;
+            session.finish(&run.id, outcome, PauseReason::RunFailed);
+        }
+
+        drop(session);
+        assert_eq!(
+            Value::Array(events.collect()),
+            serde_json::json!([
+                "turbobook_session_started",
+                "turbobook_cell_succeeded",
+                "turbobook_cell_succeeded",
+            ])
+        );
     }
 
     fn insert_completed_run(session: &mut Session, id: &str, payload: &str) {
@@ -3631,6 +4587,38 @@ mod tests {
     }
 
     #[test]
+    fn changing_sql_execution_options_invalidates_a_queued_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let cell = session.insert_kind(CellKind::Sql, "SELECT 1".into(), 0);
+        let run = session.enqueue(
+            Some(cell.id.clone()),
+            Some(cell.revision),
+            cell.source,
+            "cli",
+        );
+        session
+            .request(
+                Request::SetSqlMeta {
+                    id: cell.id,
+                    connection: Some("new-connection".into()),
+                    into: Some("result".into()),
+                },
+                "cli",
+            )
+            .unwrap();
+
+        session.advance();
+
+        let pause = session.current_pause().expect("queue needs review");
+        assert_eq!(pause.run, run.id);
+        assert_eq!(pause.reason, PauseReason::SourceChanged);
+        assert_eq!(pause.current_revision, Some(cell.revision + 1));
+        assert!(session.active.is_none());
+        assert!(!session.runs[&run.id].started);
+    }
+
+    #[test]
     fn set_cell_collapsed_and_sql_meta_update_snapshot_and_storage() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = dummy_session(dir.path());
@@ -3717,6 +4705,111 @@ mod tests {
         };
         assert_eq!(cleared.sql_connection, None);
         assert_eq!(cleared.sql_into, None);
+    }
+
+    #[test]
+    fn block_edits_reject_stale_ranges_and_undo_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        for (i, s) in ["one", "two", "three"].into_iter().enumerate() {
+            session.insert_kind(CellKind::Code, s.into(), i);
+        }
+        let all = session.structure_key();
+        let selected = all[..2].to_vec();
+        let edit = |cells: Vec<(String, u64)>, operation| Request::CellBlock { cells, operation };
+        assert!(
+            session
+                .request(
+                    edit(vec![all[0].clone(), all[2].clone()], BlockAction::Delete),
+                    "mac"
+                )
+                .is_err()
+        );
+        assert_eq!(session.structure_key(), all);
+        session
+            .request(
+                edit(selected.clone(), BlockAction::Move { down: true }),
+                "mac",
+            )
+            .unwrap();
+        assert_eq!(&session.structure_key()[1..], &selected);
+        let undo = edit(vec![], BlockAction::Undo);
+        assert!(session.request(undo.clone(), "other").is_err());
+        session.request(undo.clone(), "mac").unwrap();
+        assert_eq!(session.structure_key(), all);
+        session
+            .request(edit(selected.clone(), BlockAction::Delete), "mac")
+            .unwrap();
+        assert_eq!(session.structure_key(), all[2..]);
+        session.request(undo.clone(), "mac").unwrap();
+        assert_eq!(session.structure_key(), all);
+        session
+            .request(
+                edit(
+                    selected.clone(),
+                    BlockAction::Paste {
+                        above: false,
+                        cells: vec![
+                            (CellKind::Markdown, "note".into()),
+                            (CellKind::Code, "new".into()),
+                        ],
+                    },
+                ),
+                "mac",
+            )
+            .unwrap();
+        assert_eq!(session.notebook.cells[2].source, "note");
+        assert_eq!(session.notebook.cells[3].source, "new");
+        session.request(undo, "mac").unwrap();
+        assert_eq!(session.structure_key(), all);
+        session
+            .request(
+                edit(selected.clone(), BlockAction::Convert { to: CellKind::Sql }),
+                "mac",
+            )
+            .unwrap();
+        assert!(
+            session
+                .request(edit(selected, BlockAction::Delete), "mac")
+                .is_err()
+        );
+        assert_eq!(session.notebook.cells.len(), 3);
+    }
+
+    #[test]
+    fn selected_runs_preserve_order_skip_markdown_and_deduplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        for (i, kind) in [
+            CellKind::Code,
+            CellKind::Markdown,
+            CellKind::Code,
+            CellKind::Code,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            session.insert_kind(kind, format!("x = {i}"), i);
+        }
+        let selection = Request::CellBlock {
+            cells: session.structure_key()[..3].to_vec(),
+            operation: BlockAction::Run {
+                request_id: "block-test".into(),
+            },
+        };
+        let first = session.request(selection.clone(), "mac").unwrap();
+        assert_eq!(first, session.request(selection, "mac").unwrap());
+        let Reply::Runs(runs) = first else {
+            panic!("expected queued runs")
+        };
+        assert_eq!(
+            runs.iter().map(|r| r.source.as_str()).collect::<Vec<_>>(),
+            ["x = 0", "x = 2"]
+        );
+        assert!(
+            runs.iter()
+                .all(|r| r.cell.is_some() && r.revision == Some(1))
+        );
     }
 
     #[test]
@@ -4048,17 +5141,31 @@ mod tests {
             }
         };
 
-        // Seed a stale variable in the initial worker.
+        // Seed a stale live variable, then remove its cell from the notebook.
+        let Reply::Run(seed) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "stale_marker = True".into(),
+                    index: None,
+                    run: Some("seed".into()),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected run");
+        };
+        drive_until_idle(&mut session, &rx);
         session
             .request(
-                Request::Eval {
-                    source: "stale_marker = True".into(),
-                    request_id: "seed".into(),
+                Request::Delete {
+                    cell: seed.cell.unwrap(),
+                    revision: seed.revision.unwrap(),
                 },
                 "cli",
             )
             .unwrap();
-        drive_until_idle(&mut session, &rx);
         let old_pid = session.kernel_pid;
         assert!(old_pid.is_some());
         assert!(session.python_version.is_some());
@@ -4212,9 +5319,11 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         // 3. StdinRequest -> Snapshot.stdin_prompt -> StdinReply -> Finished with updated RSS
         let Reply::Run(run) = session
             .request(
-                Request::Eval {
+                Request::Add {
+                    kind: CellKind::Code,
                     source: "getpass()".into(),
-                    request_id: "ask-1".into(),
+                    index: None,
+                    run: Some("ask-1".into()),
                 },
                 "cli",
             )

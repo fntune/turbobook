@@ -92,6 +92,8 @@ pub struct Cell {
     pub sql_connection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_view: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -106,6 +108,67 @@ pub struct Run {
     pub outputs: Vec<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct ExperimentRef {
+    pub id: String,
+    pub session: String,
+    pub actor: String,
+}
+
+impl ExperimentRef {
+    pub fn is_valid(&self) -> bool {
+        [&self.id, &self.session]
+            .into_iter()
+            .all(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            && self.actor.starts_with("agent:")
+            && self.actor.len() <= 256
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExperimentEvidence {
+    pub session: String,
+    pub run: Run,
+}
+
+pub const EXPERIMENT_EVIDENCE_BATCH: usize = 3;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutionSummary {
+    pub id: String,
+    pub cell: String,
+    pub revision: u64,
+    pub actor: Actor,
+    pub started_at_unix_ms: i64,
+    pub outcome: Outcome,
+    pub duration_ms: Option<u64>,
+    pub output_count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutionRuntime {
+    pub session: String,
+    pub generation: u64,
+    pub backend: crate::colab::KernelBackend,
+    pub python_version: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutionRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<ExecutionRuntime>,
+    #[serde(flatten)]
+    pub summary: ExecutionSummary,
+    pub kind: CellKind,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_previews: Vec<OutputPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sql_into: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -250,6 +313,10 @@ pub struct Snapshot {
     pub python_version: Option<String>,
     #[serde(default)]
     pub vars_generation: u64,
+    #[serde(default)]
+    pub backend: crate::colab::KernelBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::DriveSyncMeta>,
 }
 
 impl Snapshot {
@@ -369,6 +436,8 @@ pub struct CellState {
     pub sql_connection: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sql_into: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_view: Option<String>,
 }
 
 impl CellState {
@@ -388,6 +457,7 @@ impl CellState {
             output_collapsed: self.output_collapsed,
             sql_connection: self.sql_connection,
             sql_into: self.sql_into,
+            cell_view: self.cell_view,
         }
     }
 }
@@ -478,6 +548,10 @@ pub struct SessionState {
     pub python_version: Option<String>,
     #[serde(default)]
     pub vars_generation: u64,
+    #[serde(default)]
+    pub backend: crate::colab::KernelBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::DriveSyncMeta>,
 }
 
 impl SessionState {
@@ -504,6 +578,8 @@ impl SessionState {
             kernel_rss_bytes: self.kernel_rss_bytes,
             python_version: self.python_version,
             vars_generation: self.vars_generation,
+            backend: self.backend,
+            drive: self.drive,
         }
     }
 }
@@ -612,8 +688,61 @@ pub(crate) const OUTPUT_CHUNK_BYTES: usize = 64 * 1024;
 pub(crate) const PROJECTION_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BlockAction {
+    Run {
+        request_id: String,
+    },
+    Delete,
+    Move {
+        down: bool,
+    },
+    Paste {
+        above: bool,
+        cells: Vec<(CellKind, String)>,
+    },
+    Convert {
+        to: CellKind,
+    },
+    Undo,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
+    Branch {
+        action: crate::branches::BranchRequest,
+    },
+    CellBlock {
+        cells: Vec<(String, u64)>,
+        operation: BlockAction,
+    },
+    Explore {
+        action: crate::guided::ExploreOp,
+    },
+    EvalWithImports {
+        names: Vec<String>,
+        source: String,
+        request_id: String,
+    },
+    SubmitReview {
+        item: crate::guided::Submission,
+    },
+    PendingReviews,
+    ReviewStatus {
+        id: String,
+    },
+    ReviewedData {
+        id: String,
+    },
+    ResolveReview {
+        id: String,
+        decision: crate::guided::Decision,
+    },
+    EndAgentTurn {
+        turn: String,
+        cancel: bool,
+    },
     AtNotebook {
         path: PathBuf,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,7 +768,11 @@ pub enum Request {
         operation: EditOperation,
     },
     Ping,
+    HoldSession,
     Snapshot,
+    BranchSnapshot {
+        outputs: bool,
+    },
     GetCell {
         id: String,
     },
@@ -653,6 +786,17 @@ pub enum Request {
     Runs,
     RunIndex,
     GetRun {
+        id: String,
+    },
+    ExperimentEvidence {
+        notebook: PathBuf,
+        references: Vec<ExperimentRef>,
+    },
+    ExecutionHistory {
+        cell: Option<String>,
+        before: Option<String>,
+    },
+    GetExecution {
         id: String,
     },
     RunPreview {
@@ -705,6 +849,23 @@ pub enum Request {
     RestartKernel {
         #[serde(default)]
         python: Option<PathBuf>,
+    },
+    SwitchBackend {
+        target: crate::colab::KernelTarget,
+    },
+    ColabUpload {
+        local_path: PathBuf,
+        remote_path: String,
+    },
+    ColabDownload {
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    DriveSync {
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        pull: bool,
     },
     ClearOutputs {
         cell: Option<String>,
@@ -849,7 +1010,17 @@ pub struct Event {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Reply {
+    Branch(Box<crate::branches::BranchState>),
+    BlockAccepted {
+        cursor: Cursor,
+        selection: Vec<String>,
+    },
+    Exploration(serde_json::Value),
+    ReviewDataPending,
+    Reviews(Vec<crate::guided::Review>),
+    Review(crate::guided::Review),
     RunDetails {
         run: RunState,
         pause: Option<Pause>,
@@ -877,6 +1048,12 @@ pub enum Reply {
     NotebookPreviews(Vec<CellPreview>),
     Run(Run),
     Runs(Vec<Run>),
+    ExperimentEvidence(Vec<ExperimentEvidence>),
+    ExecutionHistory {
+        executions: Vec<ExecutionSummary>,
+        next_before: Option<String>,
+    },
+    Execution(ExecutionRecord),
     RunIndex(Vec<RunEntry>),
     RunState {
         run: RunStatus,
@@ -898,6 +1075,8 @@ pub enum Reply {
     Connections(Vec<ConnectionSummary>),
     Schema(crate::connections::SchemaCache),
     Completions(Vec<CompletionItem>),
+    ColabTransfer(crate::colab::ColabTransferReport),
+    DriveSynced(crate::drive::DriveSyncOutcome),
     Ok,
     Error {
         code: String,

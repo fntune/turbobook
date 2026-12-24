@@ -26,6 +26,7 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         }],
         active: None,
         pending: Vec::new(),
@@ -41,6 +42,8 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         kernel_rss_bytes: None,
         python_version: None,
         vars_generation: 0,
+        backend: Default::default(),
+        drive: None,
     }
 }
 
@@ -96,6 +99,82 @@ fn stream_output_keeps_channel_order_across_replies(cx: &mut TestAppContext) {
         assert_ne!(first.entity_id(), last.entity_id());
         assert!(matches!(value.as_ref(), PresentedOutput::Text(text) if text == "result"));
     });
+}
+
+#[gpui_kit::test]
+fn cell_copy_action_requires_text_and_preserves_plot_copy(cx: &mut TestAppContext) {
+    use gpui_kit::{ElementId, SharedString, base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::Output;
+
+    cx.update(gpui_kit::init);
+    let owner = OutputOwner::Cell {
+        id: "cell".into(),
+        generation: 1,
+    };
+    let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(640.)), |window, cx| {
+        book.update(cx, |book, cx| {
+            book.receive(state(1, "display(fig)"), window, cx);
+            book.enter_now("cell", false, false, window, cx);
+            book.cell_outputs.insert(
+                "cell".into(),
+                OutputRange {
+                    owner: owner.clone(),
+                    count: 0,
+                },
+            );
+        });
+        Root::new(book.clone(), window, cx)
+    });
+
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+    let plot = PresentedOutput::prepare(Output {
+        data: [("image/png".into(), png.into())].into(),
+        ..Output::default()
+    });
+    let copy_id = (
+        ElementId::from("copy-cell-output"),
+        SharedString::from("cell"),
+    );
+    let outputs = [
+        (plot, None),
+        (
+            PresentedOutput::Stream(StreamChannel::Stdout, "model converged\n".into()),
+            Some("model converged\n"),
+        ),
+        (
+            PresentedOutput::Text("loss = 0.071".into()),
+            Some("model converged\n\nloss = 0.071"),
+        ),
+    ];
+    for (output, expected) in outputs {
+        cx.update_window(window.into(), |_, window, cx| {
+            book.update(cx, |book, cx| {
+                let pending = Arc::new(());
+                book.cell_outputs.get_mut("cell").unwrap().count += 1;
+                book.outputs.entry(owner.clone()).or_default().pending = Some(pending.clone());
+                book.complete_output(&owner, &pending, Ok(vec![output]), window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("plot-copy", 0_usize)).label(),
+                Some("Copy PNG")
+            );
+            if expected.is_some() {
+                assert_eq!(
+                    window.find(copy_id.clone()).label(),
+                    Some("Copy output text")
+                );
+                window.click(copy_id.clone(), cx);
+            } else {
+                assert!(window.try_find(copy_id.clone()).is_none());
+            }
+        })
+        .unwrap();
+        if let Some(expected) = expected {
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -218,6 +297,7 @@ fn only_visible_live_transcripts_refresh_ahead_of_render(cx: &mut TestAppContext
             assert!(notebook.visible_stream_range("run", window).is_none());
             notebook.shell.selected_run = Some("run".into());
             notebook.activity = true;
+            notebook.shell.tab = PaneTab::Activity;
             notebook.shell.pane_open = true;
             assert_eq!(notebook.visible_stream_range("run", window), Some(&range));
             notebook.shell.tab = PaneTab::Threads;
@@ -283,6 +363,68 @@ fn clean_cells_adopt_new_source_and_preserve_the_caret(cx: &mut TestAppContext) 
         })
         .unwrap();
 }
+fn many_cells(count: usize) -> Snapshot {
+    let mut notebook = state(1, "epoch = 6");
+    let cell = notebook.cells.pop().unwrap();
+    notebook.cells = (0..count)
+        .map(|i| Cell {
+            id: format!("row-{i}"),
+            ..cell.clone()
+        })
+        .collect();
+    notebook
+}
+
+#[gpui_kit::test]
+fn vim_cell_navigation_reveals_the_target_and_enters_insert(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(540.)), |window, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(100), window, cx);
+        book.enter_now("row-0", false, false, window, cx);
+        book
+    });
+    cx.run_until_parked();
+    for (keys, row) in [
+        ("ctrl-d shift-g", 99),
+        ("g g", 0),
+        ("j j j j j j", 6),
+        ("k", 5),
+        ("end", 99),
+        ("home", 0),
+    ] {
+        cx.simulate_keystrokes(*window, keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, _| {
+                assert_eq!(book.active, format!("row-{row}"), "after {keys}");
+                assert!(book.row_visible(row), "after {keys}");
+            })
+            .unwrap();
+    }
+    for (keys, mode) in [
+        ("i", Mode::Insert),
+        ("escape", Mode::Normal),
+        ("v l", Mode::Visual),
+        ("escape", Mode::Normal),
+    ] {
+        cx.simulate_keystrokes(*window, keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |book, win, cx| {
+                assert_eq!(book.active_mode(), mode);
+                assert!(
+                    book.fields["row-0"]
+                        .input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(win)
+                );
+            })
+            .unwrap();
+    }
+}
+
 #[gpui_kit::test]
 fn vim_search_handles_keys_before_notebook_shortcuts(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
@@ -350,7 +492,7 @@ fn standard_editing_uses_native_keys_and_scopes_run_shortcuts(cx: &mut TestAppCo
         notebook
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes(*window, "end i escape h");
+    cx.simulate_keystrokes(*window, "end i escape h enter h");
     for shortcut in ["shift-enter", "cmd-enter"] {
         window.update(cx, |book, _, _| book.message = None).unwrap();
         cx.simulate_keystrokes(*window, shortcut);
@@ -432,6 +574,49 @@ fn result_and_python_technical_details_copy_to_clipboard(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn ime_geometry_ignores_a_row_start_from_before_an_edit(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(800.), px(520.)), |window, cx| {
+        let mut notebook = Notebook::unconnected(None, cx);
+        notebook.receive(state(1, "abcdef\nx"), window, cx);
+        notebook.enter_now("cell", true, false, window, cx);
+        notebook
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.fields["cell"].input.update(cx, |input, cx| {
+                let bounds = input.text_bounds().unwrap();
+                let previous = input.bounds_for_range(7..7, bounds, window, cx).unwrap();
+
+                input.replace_text_in_range(Some(1..6), "", window, cx);
+                assert_eq!(input.text(), "a\nx");
+                let fallback = input.bounds_for_range(2..2, bounds, window, cx).unwrap();
+                assert_eq!(
+                    fallback.top() + input.line_height().unwrap(),
+                    previous.top()
+                );
+
+                input.set_selected_range(2..2, cx);
+                assert!(input.bounds_for_range(2..2, bounds, window, cx).is_none());
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |notebook, window, cx| {
+            notebook.fields["cell"].input.update(cx, |input, cx| {
+                let bounds = input.text_bounds().unwrap();
+                let caret = input.bounds_for_range(2..2, bounds, window, cx).unwrap();
+                assert_eq!(caret.top(), bounds.top() + input.line_height().unwrap());
+            });
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
 fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
     use turbobook::protocol::{CellState, Cursor, Output};
 
@@ -455,6 +640,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                 output_collapsed: false,
                 sql_connection: None,
                 sql_into: None,
+                cell_view: None,
             })
             .collect();
         notebook.receive(fixture, window, cx);
@@ -504,6 +690,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                             ..Output::default()
                         },
                     )))],
+                    has_copyable_result: true,
                     received: 1,
                     requested: 1,
                     error: None,
@@ -536,6 +723,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         },
                     }),
                     run: None,
@@ -740,6 +928,8 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             kernel_rss_bytes: None,
                             python_version: None,
                             vars_generation: 0,
+                            backend: Default::default(),
+                            drive: None,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -839,6 +1029,7 @@ fn hidden_window_applies_results_at_the_same_source_revision(cx: &mut TestAppCon
                         output_collapsed: false,
                         sql_connection: None,
                         sql_into: None,
+                        cell_view: None,
                     },
                 }),
                 run: None,
@@ -928,6 +1119,21 @@ fn scratch_output_updates_state_without_redrawing_closed_activity(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn first_save_uses_the_project_and_save_as_uses_the_document_folder(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let project = tempfile::tempdir().unwrap();
+    let notebook = cx.new(|cx| Notebook::unconnected(None, cx));
+    notebook.update(cx, |book, cx| {
+        assert_eq!(book.local_save_directory(cx), std::env::home_dir().unwrap());
+        book.set_initial_project_root(project.path().to_owned());
+        assert_eq!(book.local_save_directory(cx), project.path());
+        let nested = project.path().join("analysis");
+        book.path = Some(nested.join("loss.tb"));
+        assert_eq!(book.local_save_directory(cx), nested);
+    });
+}
+
+#[gpui_kit::test]
 fn activity_measures_only_nearby_runs(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let window = cx.open_window(gpui_kit::size(px(800.), px(600.)), |window, cx| {
@@ -938,6 +1144,7 @@ fn activity_measures_only_nearby_runs(cx: &mut TestAppContext) {
         }
         notebook.activity_scroll.reset(notebook.activity_rows.len());
         notebook.activity = true;
+        notebook.shell.tab = PaneTab::Activity;
         notebook.shell.pane_open = true;
         notebook
     });
@@ -946,7 +1153,10 @@ fn activity_measures_only_nearby_runs(cx: &mut TestAppContext) {
         .update(cx, |notebook, _, _| {
             assert_eq!(notebook.scratch_count, 400);
             assert_eq!(notebook.activity_rows[0], "scratch-399");
-            assert!(notebook.activity_scroll.bounds_for_item(0).is_some());
+            let viewport = notebook.activity_scroll.viewport_bounds();
+            let first = notebook.activity_scroll.bounds_for_item(0).unwrap();
+            assert!(viewport.size.height >= first.size.height);
+            assert!(first.top() >= viewport.top() && first.bottom() <= viewport.bottom());
             assert!(notebook.activity_scroll.bounds_for_item(25).is_none());
             assert!(notebook.activity_scroll.bounds_for_item(399).is_none());
         })
@@ -1222,6 +1432,8 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 kernel_rss_bytes: None,
                 python_version: None,
                 vars_generation: 0,
+                backend: Default::default(),
+                drive: None,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -1305,6 +1517,7 @@ fn markdown_cells_preview_edit_toggle_and_advance_on_shift_enter(cx: &mut TestAp
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.active = "md".into();
@@ -1414,6 +1627,7 @@ fn markdown_cells_preview_edit_toggle_and_advance_on_shift_enter(cx: &mut TestAp
                             output_collapsed: false,
                             sql_connection: None,
                             sql_into: None,
+                            cell_view: None,
                         },
                     }),
                     run: None,
@@ -1457,6 +1671,7 @@ fn soft_wrap_and_long_cells_grow_beyond_thirteen_lines(cx: &mut TestAppContext) 
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.ensure_field("multi", window, cx);
@@ -1505,6 +1720,7 @@ fn cell_nav_shortcuts_handle_a_b_dd_move_duplicate_and_kind_toggle(cx: &mut Test
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);
@@ -1611,6 +1827,7 @@ fn non_focus_stealing_sync_and_inactive_enter_preserve_focus(cx: &mut TestAppCon
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", true, false, window, cx);
@@ -1641,6 +1858,7 @@ fn non_focus_stealing_sync_and_inactive_enter_preserve_focus(cx: &mut TestAppCon
                 output_collapsed: false,
                 sql_connection: None,
                 sql_into: None,
+                cell_view: None,
             });
             notebook.receive(updated, window, cx);
             assert!(
@@ -1683,6 +1901,7 @@ fn vim_and_standard_undo_survive_mode_switch_cell_switch_and_sync(cx: &mut TestA
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);
@@ -1804,6 +2023,7 @@ fn execution_count_duration_stderr_error_and_kernel_pill_render(cx: &mut TestApp
                             ..Output::default()
                         }))),
                     ],
+                    has_copyable_result: true,
                     received: 2,
                     requested: 2,
                     error: None,
@@ -1848,6 +2068,7 @@ fn markdown_focus_and_edit_state_stay_consistent_across_switches_recovery_and_in
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         snapshot.recovered_drafts.push(Draft {
             cell: Some("md".into()),
@@ -1985,6 +2206,7 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
             output_collapsed: false,
             sql_connection: None,
             sql_into: None,
+            cell_view: None,
         });
         notebook.receive(snapshot, window, cx);
         notebook.enter_now("cell", false, false, window, cx);
@@ -2070,8 +2292,8 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
 
     // Export formatters produce valid .ipynb, .py, .md, and zero-radius .html.
     let cells = vec![
-        (CellKind::Markdown, "# Demo\nHello <world>".into()),
-        (CellKind::Code, "x = 42\nprint(x)".into()),
+        StoredCell::new_with_kind(CellKind::Markdown, "# Demo\nHello <world>".into()),
+        StoredCell::new("x = 42\nprint(x)".into()),
     ];
     let py = export_cells_py(&cells);
     assert!(py.contains("# %% [markdown]\n# # Demo\n"));
@@ -2084,9 +2306,413 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
     assert!(html.contains("border-radius:0"));
     assert!(html.contains("&lt;world&gt;"));
 
-    let ipynb_bytes = export_cells_ipynb(&cells).unwrap();
+    let ipynb_bytes = turbobook::ipynb::build_ipynb_bytes(&ExportNotebook {
+        cells,
+        ..Default::default()
+    })
+    .unwrap();
     let ipynb_val: serde_json::Value = serde_json::from_slice(&ipynb_bytes).unwrap();
     assert_eq!(ipynb_val["nbformat"], 4);
     assert_eq!(ipynb_val["cells"][0]["cell_type"], "markdown");
     assert_eq!(ipynb_val["cells"][1]["cell_type"], "code");
+}
+#[gpui_kit::test]
+fn wheel_over_a_tall_editor_moves_the_notebook_and_fold_preserves_source(cx: &mut TestAppContext) {
+    use gpui_kit::{VisualTestContext, point};
+    cx.update(gpui_kit::init);
+    let source = "loss = 0.34\n".repeat(120);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, &source), win, cx);
+        book.enter_now("cell", false, false, win, cx);
+        book
+    });
+    cx.run_until_parked();
+    let (pos, height) = window
+        .update(cx, |book, _, cx| {
+            let input = book.fields["cell"].input.read(cx);
+            let inside = input.input_bounds().origin + point(px(128.), px(104.));
+            let height = book.scroll.bounds_for_item(0).unwrap().size.height;
+            assert!(height >= input.line_height().unwrap() * 121.);
+            (inside, height)
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    for _ in 0..4 {
+        visual.simulate_event(gpui_kit::ScrollEvent {
+            position: pos,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-72.))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+    }
+    window
+        .update(cx, |book, _, cx| {
+            assert!(book.scroll.logical_scroll_top().offset_in_item >= px(280.));
+            let input = book.fields["cell"].input.read(cx);
+            assert_eq!(input.scroll_offset().y, px(0.));
+            assert_eq!(book.scroll.bounds_for_item(0).unwrap().size.height, height);
+            assert!(input.visible_row_range().unwrap().start > 0);
+            let viewport = book.scroll.viewport_bounds();
+            let viewport_rows = viewport.size.height / input.line_height().unwrap();
+            assert!(input.laid_out_visual_rows().unwrap() <= viewport_rows.ceil() as usize + 10);
+            assert_eq!(input.display_map().display_row_count(), 121);
+            assert_eq!(input.cursor(), 0);
+            let caret = input.prepaint_caret_geometry().unwrap();
+            assert!(caret.cursor_bounds().bottom() < viewport.top());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "ctrl-d z c");
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert!(book.scroll.bounds_for_item(0).unwrap().size.height < px(100.));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "z o");
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, cx| {
+            assert_eq!(book.scroll.bounds_for_item(0).unwrap().size.height, height);
+            assert_eq!(book.fields["cell"].input.read(cx).value().as_ref(), source);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn scrolling_over_a_table_follows_focus_and_returns_at_both_edges(cx: &mut TestAppContext) {
+    use turbobook::protocol::Output;
+
+    let table = serde_json::json!({
+        "total_rows": 100, "total_columns": 1, "truncated_values": 0,
+        "columns": [{"name": "step", "dtype": "int"}],
+        "rows": (0..100).map(|i| [i]).collect::<Vec<_>>()
+    });
+    let output = PresentedOutput::prepare(Output {
+        data: [(
+            "application/vnd.turbobook.table+json".into(),
+            table.to_string(),
+        )]
+        .into(),
+        ..Output::default()
+    });
+    check_output_scrolling(output, cx);
+}
+
+#[gpui_kit::test]
+fn scrolling_over_a_log_follows_focus_and_returns_at_both_edges(cx: &mut TestAppContext) {
+    check_output_scrolling(
+        PresentedOutput::Stream(StreamChannel::Stdout, "epoch\n".repeat(100).into()),
+        cx,
+    );
+}
+
+fn check_output_scrolling(output: PresentedOutput, cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snapshot = many_cells(20);
+        let id = snapshot.cells[0].id.clone();
+        snapshot.cells[0].result_revision = Some(1);
+        book.receive(snapshot, win, cx);
+        let owner = OutputOwner::Cell {
+            id: id.clone(),
+            generation: 1,
+        };
+        book.outputs
+            .entry(owner.clone())
+            .or_default()
+            .append(vec![output], &owner, cx);
+        book.cell_outputs
+            .insert(id, OutputRange { owner, count: 1 });
+        book
+    });
+    cx.run_until_parked();
+    let scroll = window.update(cx, |book, _, _| book.scroll.clone()).unwrap();
+    let bounds = scroll.bounds_for_item(0).unwrap();
+    assert!(bounds.size.height > px(300.));
+    let position = point(bounds.left() + px(110.), bounds.bottom() - px(150.));
+    let mut visual = VisualTestContext::from_window(*window, cx);
+    let mut wheel = |y, click| {
+        if click {
+            visual.simulate_click(position, Modifiers::none());
+            visual.run_until_parked();
+        }
+        visual.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+            ..Default::default()
+        });
+        visual.run_until_parked();
+        scroll.logical_scroll_top().offset_in_item
+    };
+    assert_eq!(wheel(-40., false), px(40.));
+    assert_eq!(wheel(-40., true), px(40.));
+    // A virtual list measures further rows as they come into view.
+    // Keep the pointer inside the output through the first external step.
+    for (step, start) in [(-80., 40.), (80., 120.)] {
+        let inside = (0..40)
+            .take_while(|_| wheel(step, false) == px(start))
+            .count();
+        assert!((15..40).contains(&inside), "inner scroll steps: {inside}");
+        assert_eq!(scroll.logical_scroll_top().offset_in_item, px(start - step));
+    }
+}
+
+#[gpui_kit::test]
+fn large_notebook_bounds_preview_editors_and_preserves_the_active_draft(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(920.), px(640.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(10_000), win, cx);
+        book.enter_now("row-0", true, false, win, cx);
+        book
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "x");
+    cx.run_until_parked();
+    for row in (0..12).map(|i| 500 * i).chain([9999, 0]) {
+        window
+            .update(cx, |book, _, cx| {
+                book.scroll.scroll_to(ListOffset {
+                    item_ix: row,
+                    offset_in_item: px(0.),
+                });
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, win, cx| {
+                assert!(book.row_visible(row), "target {row} must be visible");
+                assert!(book.scroll.max_offset_for_scrollbar().y > px(1_000_000.));
+                assert!(book.fields.len() <= PREVIEW_FIELDS + 2);
+                assert!(book.fields.values().filter(|f| f.editor.is_some()).count() <= 2);
+                let input = book.fields["row-0"].input.read(cx);
+                assert!(input.focus_handle(cx).is_focused(win));
+                assert_eq!(input.value().as_ref(), "xepoch = 6");
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn opening_the_agent_pane_reflows_existing_source(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(1160.), px(760.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, &"validation_loss ".repeat(80)), win, cx);
+        book.shell.pane_open = false;
+        book
+    });
+    cx.run_until_parked();
+    let mut heights = Vec::new();
+    for open in [false, true, false] {
+        window
+            .update(cx, |book, _, cx| {
+                book.shell.pane_open = open;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, cx| {
+                let field = &book.fields["cell"];
+                let input = field.input.read(cx);
+                assert_eq!(field.lines, input.display_map().display_row_count());
+                let h = book.scroll.bounds_for_item(0).unwrap().size.height;
+                assert!(h >= input.line_height().unwrap() * field.lines as f32);
+                heights.push(h);
+            })
+            .unwrap();
+    }
+    assert!(heights[1] > heights[0]);
+    assert_eq!(heights[2], heights[0]);
+}
+
+#[gpui_kit::test]
+fn vim_motion_follows_the_caret_across_a_tall_cell(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, &"loss = 0.34\n".repeat(120)), win, cx);
+        book.enter_now("cell", false, false, win, cx);
+        book
+    });
+    cx.run_until_parked();
+    for keys in ["shift-g", "g g"] {
+        cx.simulate_keystrokes(*window, keys);
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, cx| {
+                let field = book.fields["cell"].input.read(cx);
+                let caret = field.prepaint_caret_geometry().unwrap();
+                let y = caret.cursor_bounds().top() + caret.scroll_offset().y;
+                let viewport = book.scroll.viewport_bounds();
+                assert!(
+                    y >= viewport.top() && y + caret.line_height() <= viewport.bottom(),
+                    "{keys} y={y:?}, view={viewport:?}"
+                );
+                assert_eq!(field.scroll_offset().y, px(0.));
+                assert_eq!(field.cursor() == 0, keys == "g g");
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn range_run_stops_if_a_selected_editor_has_unsubmitted_edits(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(540.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "escape shift-down");
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(book.selection(), 0..=1);
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("print('new')", w, cx);
+            });
+            book.run_selected(Destination::Next, w, cx);
+            assert!(
+                book.message
+                    .as_deref()
+                    .unwrap()
+                    .contains("Cell 1 has an unsaved edit")
+            );
+            assert!(!book.publishing);
+            assert_eq!(book.controls.advance, 0);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn notebook_modes_ranges_and_inspector_preserve_cursor(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(1000.), px(540.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(10000), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes(*window, "i escape escape shift-down shift-down y y");
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.focus.is_focused(w));
+            assert_eq!(book.selection(), 0..=2);
+            assert_eq!(cx.global::<SharedCellClipboard>().0.len(), 3);
+            assert_eq!(book.active, "row-2");
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "escape space");
+    window
+        .update(cx, |book, _, _| {
+            assert_eq!(book.selection(), 2..=2);
+            let inspector = &book.controls.overlay.as_ref().unwrap().content;
+            assert!(matches!(inspector, Inspector::Output(id) if id == "row-2"));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "escape shift-g i");
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(book.active, "row-9999");
+            assert_eq!(book.active_mode(), Mode::Insert);
+            assert!(book.active_cell_focus_handle(cx).is_focused(w));
+            book.controls.latest = Some("row-0".into());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(*window, "cmd-alt-enter escape");
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.controls.overlay.is_none());
+            assert_eq!(book.active, "row-9999");
+            assert!(book.active_cell_focus_handle(cx).is_focused(w));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn resizing_a_visible_preceding_cell_keeps_the_editor_at_the_same_y(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(640.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snapshot = many_cells(100);
+        snapshot.cells[6].source = "loss = 0.34\n".repeat(6);
+        book.receive(snapshot, w, cx);
+        book.enter_now("row-7", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, cx| {
+            book.scroll.scroll_to(ListOffset {
+                item_ix: 5,
+                offset_in_item: px(12.),
+            });
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let y = window
+        .update(cx, |book, _, _| {
+            book.scroll.bounds_for_item(7).unwrap().top()
+        })
+        .unwrap();
+    for _ in 0..2 {
+        window
+            .update(cx, |book, _, cx| {
+                book.toggle_cell_collapsed("row-6", cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, w, cx| {
+                assert!(book.active_cell_focus_handle(cx).is_focused(w));
+                assert_eq!(book.scroll.bounds_for_item(7).unwrap().top(), y);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn live_ipynb_preserves_edited_sql_and_connection(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |win, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snapshot = state(1, "select 1");
+        let sql = &mut snapshot.cells[0];
+        sql.kind = CellKind::Sql;
+        sql.sql_connection = Some("warehouse".into());
+        sql.sql_into = Some("sales".into());
+        book.receive(snapshot, win, cx);
+        book.enter_now("cell", false, false, win, cx);
+        book
+    });
+    let cells = window
+        .update(cx, |book, win, cx| {
+            book.fields["cell"]
+                .input
+                .update(cx, |input, cx| input.set_value("select 2", win, cx));
+            book.collect_live_cells(cx)
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("live.ipynb");
+    write_export_file(&path, ExportFormat::Ipynb, "Demo", None, cells).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let cell = &doc["cells"][0];
+    assert_eq!(cell["source"][0], "select 2");
+    assert_eq!(
+        cell["metadata"]["turbobook"],
+        serde_json::json!({
+            "type": "sql", "connection": "warehouse", "into": "sales"
+        })
+    );
 }

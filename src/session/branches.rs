@@ -1,0 +1,906 @@
+//! Private branch state belongs to the server. The shared document contains only cells.
+use super::*;
+use crate::{
+    branches::{BranchInfo, BranchRequest, BranchState, CheckpointInfo, Comparison},
+    colab::KernelBackend,
+    worker::CheckpointCommand,
+};
+use serde::{Deserialize, Serialize};
+use std::{fs::File, os::unix::ffi::OsStrExt};
+
+mod checkpoints;
+mod compare;
+mod queue;
+use compare::peer_snapshot;
+
+const DEFAULT_BUDGET: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Point {
+    info: CheckpointInfo,
+    manifest: String,
+    context_hash: String,
+    parent_hash: String,
+    backend: KernelBackend,
+    python: PathBuf,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Node {
+    info: BranchInfo,
+    marks: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    local_copy: Option<String>,
+}
+
+impl Node {
+    fn new(info: BranchInfo) -> Self {
+        Self {
+            info,
+            marks: BTreeMap::new(),
+            local_copy: None,
+        }
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Family {
+    nodes: Vec<Node>,
+    points: Vec<Point>,
+}
+
+impl Family {
+    fn node(&self, id: &str) -> Result<&Node> {
+        self.nodes
+            .iter()
+            .find(|n| n.info.id == id)
+            .context("Branch no longer exists.")
+    }
+    fn node_mut(&mut self, id: &str) -> Result<&mut Node> {
+        self.nodes
+            .iter_mut()
+            .find(|n| n.info.id == id)
+            .context("Branch no longer exists.")
+    }
+    fn point(&self, id: &str) -> Result<&Point> {
+        self.points
+            .iter()
+            .find(|p| p.info.id == id)
+            .context("Checkpoint no longer exists.")
+    }
+    fn inputs(&self, id: &str) -> Result<&Point> {
+        let initial = self
+            .node(id)?
+            .info
+            .checkpoint
+            .as_deref()
+            .context("The original notebook has no starting checkpoint.")?;
+        self.points
+            .iter()
+            .rev()
+            .find(|p| p.info.branch == id)
+            .map_or_else(|| self.point(initial), Ok)
+    }
+    fn removable(&self, id: &str) -> Result<()> {
+        ensure!(
+            !self
+                .nodes
+                .iter()
+                .any(|n| n.info.parent.as_deref() == Some(id)),
+            "Remove nested branches first."
+        );
+        ensure!(
+            !self.points.iter().any(|p| p.info.branch == id),
+            "Delete the branch's checkpoints first."
+        );
+        Ok(())
+    }
+
+    fn bytes(&self) -> u64 {
+        self.points
+            .iter()
+            .map(|p| p.info.size_bytes * (1 + u64::from(p.info.downloaded)))
+            .sum()
+    }
+}
+
+struct Preview {
+    token: String,
+    actor: String,
+    parent_version: NotebookVersion,
+    child: String,
+    child_version: NotebookVersion,
+    cells: Vec<String>,
+}
+
+#[derive(PartialEq, Eq)]
+enum NotebookVersion {
+    Open {
+        session: String,
+        revision: u64,
+        variables: u64,
+    },
+    Closed(String),
+}
+
+pub(super) struct Branch {
+    dir: PathBuf,
+    id: String,
+    pub(super) inherited: usize,
+    pub(super) backend: KernelBackend,
+    pub(super) enabled: bool,
+    pub(super) waiting: bool,
+    pub(super) last: Option<String>,
+    notice: Option<String>,
+    preview: Option<Preview>,
+    lease: Option<File>,
+}
+
+fn key(path: &Path) -> String {
+    storage::digest(path.as_os_str().as_bytes())[..32].to_string()
+}
+
+fn label(backend: &KernelBackend) -> String {
+    backend
+        .display_label()
+        .unwrap_or_else(|| "Local Python".into())
+}
+
+fn digest_inputs(cells: &[Cell], version: &NotebookVersion) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    // The same saved cells can be open in a different runtime with no live inputs.
+    let runtime = match version {
+        NotebookVersion::Open {
+            session, variables, ..
+        } => Some((session, variables)),
+        NotebookVersion::Closed(_) => None,
+    };
+    serde_json::to_writer(&mut hash, &runtime)?;
+    for cell in cells {
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                &cell.id,
+                cell.revision,
+                cell.kind,
+                &cell.source,
+                &cell.sql_connection,
+                &cell.sql_into,
+                cell.result_revision,
+                cell.exec_count,
+                cell.exec_ms,
+            ),
+        )?;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl Branch {
+    pub(super) fn load(
+        config: &Config,
+        notebook: &Notebook,
+        revisions: &HashMap<String, u64>,
+        recovery_pending: bool,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        let root = config.root.join("branches");
+        #[cfg(not(test))]
+        let root = {
+            let state = storage::state_dir()?;
+            fs::create_dir_all(&state)?;
+            state.canonicalize()?.join("branches")
+        };
+        let private = config
+            .path
+            .as_deref()
+            .and_then(|path| path.strip_prefix(&root).ok());
+        let (dir, id) = if let Some(relative) = private {
+            let parts: Vec<_> = relative.iter().filter_map(|s| s.to_str()).collect();
+            ensure!(
+                parts.len() == 4
+                    && parts[3] == "notebook.tb"
+                    && parts[..3].iter().all(|v| executions::valid_id(v)),
+                "Invalid private branch location."
+            );
+            (root.join(parts[0]).join(parts[1]), parts[2].to_string())
+        } else {
+            let id = config
+                .path
+                .as_deref()
+                .map(key)
+                .unwrap_or_else(|| config.id.clone());
+            let alias: Option<PathBuf> = storage::read_optional(&root.join(format!("{id}.json")))?;
+            let dir = alias.unwrap_or_else(|| root.join(key(&config.cwd)).join(&id));
+            let parts = dir
+                .strip_prefix(&root)
+                .context("Invalid branch store.")?
+                .components()
+                .collect::<Vec<_>>();
+            ensure!(
+                parts.len() == 2
+                    && parts
+                        .iter()
+                        .all(|part| part.as_os_str().to_str().is_some_and(executions::valid_id)),
+                "Invalid branch store."
+            );
+            let family = dir
+                .file_name()
+                .and_then(|v| v.to_str())
+                .context("Invalid branch family.")?
+                .to_owned();
+            (dir, family)
+        };
+        let enabled = dir.join("family.json").try_exists()?;
+        let mut branch = Self {
+            dir,
+            id,
+            inherited: 0,
+            backend: KernelBackend::Local,
+            enabled,
+            waiting: false,
+            last: None,
+            notice: None,
+            preview: None,
+            lease: None,
+        };
+        if !enabled && private.is_none() {
+            return Ok(branch);
+        }
+        let family = branch.read()?;
+        let node = family.node(&branch.id)?;
+        if private.is_none() && node.info.path != config.path {
+            // Save As transferred the family to a different document.
+            branch.id = new_id();
+            branch.dir = root.join(key(&config.cwd)).join(&branch.id);
+            branch.enabled = false;
+            return Ok(branch);
+        }
+        if private.is_some() {
+            ensure!(
+                node.info.path == config.path && node.info.parent.is_some(),
+                "This notebook does not belong to this branch."
+            );
+            branch.inherited = node.info.inherited;
+            let original = family.point(
+                node.info
+                    .checkpoint
+                    .as_deref()
+                    .context("Missing branch origin.")?,
+            )?;
+            let context = branch.context(original)?;
+            ensure!(
+                branch.inherited == context.cells.len()
+                    && notebook.cells.len() >= branch.inherited
+                    && notebook.cells.starts_with(&context.cells),
+                "Inherited cells changed outside Turbobook. Restore the private branch file."
+            );
+            let point = family.inputs(&branch.id)?;
+            branch.backend = if node.local_copy.as_ref() == Some(&point.info.id) {
+                ensure!(
+                    point.info.downloaded,
+                    "Download this checkpoint before using local Python."
+                );
+                KernelBackend::Local
+            } else {
+                point.backend.clone()
+            };
+            branch.notice = Some(format!(
+                "Restore inputs from run {}. Later cells need another run. Files, network and GPU resources can be shared.",
+                point.info.run
+            ));
+        }
+        // A deleted cell can return through undo until the session ends, or through recovery.
+        if !recovery_pending && node.marks.keys().any(|id| !revisions.contains_key(id)) {
+            let _lock = branch.transaction()?;
+            let mut family = branch.read()?;
+            family
+                .node_mut(&branch.id)?
+                .marks
+                .retain(|id, _| revisions.contains_key(id));
+            branch.write(&family)?;
+        }
+        Ok(branch)
+    }
+
+    pub(super) fn child(&self) -> bool {
+        self.inherited > 0
+    }
+    fn project(&self) -> &Path {
+        self.dir.parent().expect("branch project")
+    }
+    fn data(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+    fn frozen(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.tb"))
+    }
+    fn context(&self, point: &Point) -> Result<Notebook> {
+        let (context, hash) = storage::read_notebook(&self.frozen(&point.info.id))?;
+        ensure!(
+            hash == point.context_hash,
+            "Checkpoint notebook checksum mismatch."
+        );
+        Ok(context)
+    }
+    fn read(&self) -> Result<Family> {
+        storage::read_optional(&self.dir.join("family.json"))?
+            .context("Branch history is unavailable.")
+    }
+    fn write(&self, family: &Family) -> Result<()> {
+        storage::write_json(&self.dir.join("family.json"), family)
+    }
+    fn transaction(&self) -> Result<File> {
+        storage::lock(&self.dir.join("family.lock"))
+    }
+    fn budget(&self) -> Result<u64> {
+        Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
+    }
+    fn usage(&self, current: Option<&Family>) -> Result<u64> {
+        let mut bytes = 0;
+        for entry in fs::read_dir(self.project())? {
+            let path = entry?.path();
+            if !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(executions::valid_id)
+            {
+                continue;
+            }
+            if path == self.dir
+                && let Some(family) = current
+            {
+                bytes += family.bytes();
+            } else if let Some(family) =
+                storage::read_optional::<Family>(&path.join("family.json"))?
+            {
+                bytes += family.bytes();
+            }
+        }
+        Ok(bytes)
+    }
+    pub(super) fn moved(&self, path: &Path) -> Result<()> {
+        if !self.enabled || self.child() {
+            return Ok(());
+        }
+        let _lock = self.transaction()?;
+        let mut family = self.read()?;
+        let node = family.node_mut(&self.id)?;
+        node.info.path = Some(path.to_owned());
+        node.info.name = path
+            .file_name()
+            .context("Missing notebook name.")?
+            .to_string_lossy()
+            .into_owned();
+        let root = self.project().parent().expect("branch root");
+        storage::write_json(&root.join(format!("{}.json", key(path))), &self.dir)?;
+        self.write(&family)
+    }
+    pub(super) fn private_path(&self, path: &Path) -> bool {
+        path.starts_with(self.project().parent().expect("branch root"))
+    }
+
+    pub(super) fn restore_status(&self, available: bool) -> Result<()> {
+        if self.child() {
+            let _lock = self.transaction()?;
+            let mut family = self.read()?;
+            let info = &mut family.node_mut(&self.id)?.info;
+            if info.available != available {
+                info.available = available;
+                self.write(&family)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore(&self, worker: &Worker) -> Result<()> {
+        if !self.child() {
+            return Ok(());
+        }
+        let family = self.read()?;
+        let point = family.inputs(&self.id)?;
+        worker.checkpoint(
+            &self.data(),
+            &point.info.id,
+            CheckpointCommand::Restore { manifest_sha256: &point.manifest },
+        )
+            .context("Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.")?;
+        Ok(())
+    }
+    pub(super) fn report(&mut self, error: impl std::fmt::Display) {
+        self.notice = Some(format!("{error:#}"));
+    }
+}
+
+fn original(config: &Config, id: &str, backend: &KernelBackend) -> BranchInfo {
+    BranchInfo {
+        id: id.into(),
+        name: config
+            .path
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into()),
+        path: config.path.clone(),
+        parent: None,
+        checkpoint: None,
+        inherited: 0,
+        session: Some(config.id.clone()),
+        available: true,
+        last_run: None,
+        compute: label(backend),
+    }
+}
+
+impl Session {
+    fn init_family(&mut self) -> Result<()> {
+        if self.branch.enabled {
+            return Ok(());
+        }
+        let dir = &self.branch.dir;
+        let root = self.branch.project().parent().expect("branch root");
+        fs::create_dir_all(root.parent().expect("state directory"))?;
+        for folder in [root, self.branch.project(), dir, &self.branch.data()] {
+            storage::private_dir(folder)?;
+        }
+        let _lock = self.branch.transaction()?;
+        ensure!(
+            !dir.join("family.json").try_exists()?,
+            "Another session created this branch family. Reopen the notebook."
+        );
+        let mut family = Family::default();
+        family.nodes.push(Node::new(original(
+            &self.config,
+            &self.branch.id,
+            &self.backend,
+        )));
+        if let Some(path) = &self.config.path {
+            storage::write_json(&root.join(format!("{}.json", key(path))), &self.branch.dir)?;
+        }
+        self.branch.write(&family)?;
+        self.branch.enabled = true;
+        Ok(())
+    }
+
+    fn branch_state(&self, managed: bool) -> Result<BranchState> {
+        let mut state = BranchState {
+            current: self.branch.id.clone(),
+            notice: self.branch.notice.clone(),
+            budget_bytes: DEFAULT_BUDGET,
+            ..BranchState::default()
+        };
+        let family = self
+            .branch
+            .enabled
+            .then(|| self.branch.read())
+            .transpose()?;
+        if !managed && self.branch.project().try_exists()? {
+            state.budget_bytes = self.branch.budget()?;
+            state.used_bytes = self.branch.usage(family.as_ref())?;
+        }
+        if let Some(family) = family {
+            let marks = &family.node(&self.branch.id)?.marks;
+            // Keep deleted cells' marks private while structural undo can restore them.
+            if !marks.is_empty() {
+                state.marks = self
+                    .editable_code()
+                    .filter_map(|cell| marks.get_key_value(&cell.id))
+                    .map(|(id, names)| (id.clone(), names.clone()))
+                    .collect();
+            }
+            let queue = self.branch.queue()?;
+            state.running = queue.first().map(|t| t.branch.clone());
+            state.queue = queue.into_iter().skip(1).map(|t| t.branch).collect();
+            for node in &family.nodes {
+                let mut info = node.info.clone();
+                if managed && info.id != self.branch.id {
+                    continue;
+                }
+                if info.id == self.branch.id {
+                    info.session = Some(self.config.id.clone());
+                    info.compute = label(&self.backend);
+                } else if let Some(path) = &info.path {
+                    info.session = storage::read_optional::<String>(&client::binding(
+                        &self.config.root,
+                        path,
+                    ))?
+                    .filter(|id| {
+                        executions::valid_id(id)
+                            && client::session_socket(&self.config.root, id).exists()
+                    });
+                }
+                if info.parent.is_some() {
+                    info.available &= self.available(family.inputs(&info.id)?);
+                }
+                state.branches.push(info);
+            }
+            state.checkpoints = family
+                .points
+                .into_iter()
+                .filter(|p| !managed || p.info.branch == self.branch.id)
+                .map(|p| {
+                    let available = self.available(&p);
+                    CheckpointInfo {
+                        available,
+                        ..p.info
+                    }
+                })
+                .collect();
+        } else {
+            state
+                .branches
+                .push(original(&self.config, &self.branch.id, &self.backend));
+        }
+        if managed {
+            state.running = state.running.filter(|id| id == &self.branch.id);
+            state.queue.clear();
+            state.notice = None;
+            for info in &mut state.branches {
+                info.path = None;
+                info.session = None;
+                info.parent = None;
+            }
+        }
+        Ok(state)
+    }
+
+    fn available(&self, point: &Point) -> bool {
+        self.branch.frozen(&point.info.id).is_file()
+            && (point.backend.is_colab()
+                || self
+                    .branch
+                    .data()
+                    .join(&point.info.id)
+                    .join("manifest.json")
+                    .is_file())
+    }
+
+    pub(super) fn require_direct_child(&self, id: &str) -> Result<(), Fault> {
+        if self.branch.read()?.node(id)?.info.parent.as_ref() != Some(&self.branch.id) {
+            return Err(Fault::conflict("Select a direct child of this notebook."));
+        }
+        Ok(())
+    }
+
+    pub(super) fn branch_action(&mut self, action: BranchRequest, actor: &str) -> Response {
+        use BranchRequest::*;
+        let managed = actor.starts_with("agent:");
+        if matches!(action, ListCheckpoints | ListBranches) {
+            return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
+        }
+        if managed {
+            return Err(Fault::conflict(
+                "Branch operations require a user decision.",
+            ));
+        }
+        if self.recovery.is_some() {
+            return Err(Fault::conflict("Resolve notebook recovery first."));
+        }
+        let mut opened = None;
+        let mut comparison = None;
+        let mut kept = Vec::new();
+        match action {
+            ListCheckpoints | ListBranches => unreachable!(),
+            CreateCheckpoint { names } => {
+                self.idle()?;
+                self.capture_inputs(&names)?;
+            }
+            MarkCheckpoint { cell, names } => {
+                self.idle()?;
+                if !self.editable_code().any(|c| c.id == cell) {
+                    return Err(Fault::invalid("Select an editable Python or SQL cell."));
+                }
+                if !names.is_empty() {
+                    reviews::check_names(&names)?;
+                }
+                self.init_family()?;
+                let _lock = self.branch.transaction()?;
+                let mut family = self.branch.read()?;
+                let marks = &mut family.node_mut(&self.branch.id)?.marks;
+                if names.is_empty() {
+                    marks.remove(&cell);
+                } else {
+                    marks.insert(cell, names);
+                }
+                self.branch.write(&family)?;
+            }
+            SetBudget { bytes } => {
+                self.init_family()?;
+                let _lock = storage::lock(&self.branch.project().join("budget.lock"))?;
+                if bytes == 0 || bytes < self.branch.usage(None)? {
+                    return Err(Fault::invalid(
+                        "The storage limit must cover the existing checkpoints.",
+                    ));
+                }
+                storage::write_json(&self.branch.project().join("budget.json"), &bytes)?;
+            }
+            PinCheckpoint { checkpoint, pinned } => {
+                let _lock = self.branch.transaction()?;
+                let mut family = self.branch.read()?;
+                let point = family
+                    .points
+                    .iter_mut()
+                    .find(|p| p.info.id == checkpoint && p.info.branch == self.branch.id)
+                    .ok_or_else(|| {
+                        Fault::missing("Open the notebook that owns this checkpoint.")
+                    })?;
+                point.info.pinned = pinned;
+                self.branch.write(&family)?;
+            }
+            DownloadCheckpoint { checkpoint } => self.manage_point(&checkpoint, true)?,
+            DeleteCheckpoint { checkpoint } => self.manage_point(&checkpoint, false)?,
+            CreateBranch { checkpoint, name } => {
+                let id = self.fork(&checkpoint, name)?;
+                opened = Some(self.open_child(&id)?);
+            }
+            OpenBranch { branch } => opened = Some(self.open_child(&branch)?),
+            CompareBranches { branch } => comparison = Some(self.compare(&branch, None, actor)?),
+            PreviewKeep { branch, cells } => {
+                comparison = Some(self.compare(&branch, Some(cells), actor)?)
+            }
+            KeepCells { token } => kept = self.keep_reviewed(&token, actor)?,
+            RestoreDownloaded { branch } => {
+                {
+                    let _registry = client::registry_lock(&self.config.root)?;
+                    let _lock = self.branch.transaction()?;
+                    let mut family = self.branch.read()?;
+                    let node = family.node(&branch)?;
+                    let point = family.inputs(&branch)?;
+                    if node.info.parent.as_ref() != Some(&self.branch.id) || !point.info.downloaded
+                    {
+                        return Err(Fault::conflict(
+                            "Choose a direct child with downloaded inputs.",
+                        ));
+                    }
+                    if client::lookup(
+                        &self.config.root,
+                        node.info.path.as_ref().context("Missing branch path.")?,
+                    )?
+                    .is_some()
+                    {
+                        return Err(Fault::conflict(
+                            "Close the branch before restoring locally.",
+                        ));
+                    }
+                    let checkpoint = point.info.id.clone();
+                    let node = family.node_mut(&branch)?;
+                    node.local_copy = Some(checkpoint);
+                    node.info.compute = label(&KernelBackend::Local);
+                    self.branch.write(&family)?;
+                }
+                opened = Some(self.open_child(&branch)?);
+            }
+            CloseBranch { branch } => self.close_child(&branch, false)?,
+            DeleteBranch { branch, confirm } => {
+                if !confirm {
+                    return Err(Fault::conflict("Confirm branch deletion first."));
+                }
+                self.close_child(&branch, true)?;
+            }
+        }
+        let mut state = self.branch_state(false)?;
+        state.opened = opened;
+        state.comparison = comparison;
+        state.kept = kept;
+        Ok(Reply::Branch(Box::new(state)))
+    }
+
+    pub(super) fn editable_code(&self) -> impl Iterator<Item = &StoredCell> {
+        self.notebook
+            .cells
+            .iter()
+            .skip(self.branch.inherited)
+            .filter(|cell| cell.kind.is_executable())
+    }
+
+    fn idle(&self) -> Result<(), Fault> {
+        if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
+            return Err(Fault::conflict("Wait for execution to finish first."));
+        }
+        Ok(())
+    }
+
+    fn source_views(&self) -> Vec<Cell> {
+        self.notebook
+            .cells
+            .iter()
+            .map(|c| {
+                let result = self.results.get(&c.id).copied();
+                c.source_view(
+                    self.revisions[&c.id],
+                    result,
+                    result.is_none() && !c.outputs.is_empty(),
+                )
+            })
+            .collect()
+    }
+}
+
+impl Session {
+    fn fork(&self, checkpoint: &str, name: String) -> Result<String> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
+            "Use a branch name of 1 to 128 bytes."
+        );
+        let _lock = self.branch.transaction()?;
+        let mut family = self.branch.read()?;
+        let point = family.point(checkpoint)?;
+        ensure!(
+            point.info.branch == self.branch.id,
+            "Open the notebook that owns this checkpoint first."
+        );
+        ensure!(
+            self.available(point),
+            "The checkpoint is unavailable. Restore the saved data first."
+        );
+        let mut notebook = self.branch.context(point)?;
+        let inherited = notebook.cells.len();
+        let id = new_id();
+        notebook.metadata.insert(
+            storage::EXECUTION_HISTORY_KEY.into(),
+            Value::String(id.clone()),
+        );
+        notebook.cells.push(StoredCell::new(String::new()));
+        let folder = self.branch.dir.join(&id);
+        storage::private_dir(&folder)?;
+        let path = folder.join("notebook.tb");
+        let info = BranchInfo {
+            id: id.clone(),
+            name: name.into(),
+            parent: Some(self.branch.id.clone()),
+            checkpoint: Some(checkpoint.into()),
+            inherited,
+            path: Some(path.clone()),
+            session: None,
+            available: true,
+            last_run: None,
+            compute: label(&point.backend),
+        };
+        family.nodes.push(Node::new(info));
+        if let Err(error) =
+            storage::write_notebook(&path, &mut notebook).and_then(|_| self.branch.write(&family))
+        {
+            fs::remove_dir_all(folder).context("Clean up unpublished branch")?;
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    fn open_child(&self, id: &str) -> Result<BranchInfo> {
+        let family = self.branch.read()?;
+        let mut info = family.node(id)?.info.clone();
+        ensure!(info.id != self.branch.id, "This notebook is already open.");
+        let path = info
+            .path
+            .as_deref()
+            .context("The original notebook is untitled.")?;
+        let python = if info.parent.is_some() {
+            Some(family.inputs(id)?.python.as_path())
+        } else {
+            None
+        };
+        let client = client::Client::open(Some(path), Lifetime::Headless, python)?;
+        info.session = Some(client.id().into());
+        client.call(Request::Ping)?.checked()?;
+        if info.parent.is_some() {
+            // Keep the notebook readable if compute disappeared. Every execution retries restore.
+            info.available = client
+                .call(Request::Variables)
+                .and_then(Reply::checked)
+                .is_ok();
+        }
+        Ok(info)
+    }
+
+    fn close_child(&self, id: &str, delete: bool) -> Result<()> {
+        let family = self.branch.read()?;
+        let info = &family.node(id)?.info;
+        ensure!(
+            info.parent.as_ref() == Some(&self.branch.id),
+            "Only the immediate parent can close this branch."
+        );
+        if delete {
+            family.removable(id)?;
+        }
+        let path = info.path.as_ref().context("Missing private branch file.")?;
+        if let Some(client) = client::Client::for_notebook(path)? {
+            let Reply::Snapshot(snapshot) = peer_snapshot(&client, false)? else {
+                anyhow::bail!("Unexpected branch reply.")
+            };
+            ensure!(
+                snapshot.active.is_none()
+                    && snapshot.pending.is_empty()
+                    && snapshot.drafts.is_empty()
+                    && snapshot.recovered_drafts.is_empty()
+                    && !snapshot.recovery_available,
+                "Finish the run and save or discard drafts first."
+            );
+            if snapshot.dirty() {
+                client
+                    .call(Request::Save {
+                        revision: snapshot.revision,
+                        path: None,
+                        overwrite: false,
+                        strip_outputs: false,
+                    })?
+                    .checked()?;
+            }
+            client.call(Request::Stop { force: false })?.checked()?;
+        }
+        if delete {
+            let _registry = client::registry_lock(&self.config.root)?;
+            let _lock = self.branch.transaction()?;
+            let mut family = self.branch.read()?;
+            let info = &family.node(id)?.info;
+            ensure!(
+                info.parent.as_ref() == Some(&self.branch.id) && executions::valid_id(id),
+                "Invalid branch."
+            );
+            family.removable(id)?;
+            ensure!(
+                client::lookup(&self.config.root, path)?.is_none(),
+                "The branch was reopened. Close it first."
+            );
+            family.nodes.retain(|n| n.info.id != id);
+            self.branch.write(&family)?;
+            fs::remove_dir_all(self.branch.dir.join(id))?;
+            let history = self.history_state()?.join("executions").join(id);
+            match fs::remove_dir_all(history) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Session {
+    pub(super) fn guard_inherited(&self, request: &Request) -> Result<(), Fault> {
+        if !self.branch.child() {
+            return Ok(());
+        }
+        let inherited = |id: &str| {
+            self.notebook.cells[..self.branch.inherited]
+                .iter()
+                .any(|cell| cell.id == id)
+        };
+        let denied = match request {
+            Request::Add {
+                index: Some(index), ..
+            } => *index < self.branch.inherited,
+            Request::SplitCell { id, .. }
+            | Request::MergeCells { id, .. }
+            | Request::SetSqlMeta { id, .. }
+            | Request::SetCellCollapsed { id, .. }
+            | Request::ClearOutputs { cell: Some(id) }
+            | Request::Draft {
+                draft: Some(Draft { cell: Some(id), .. }),
+            } => inherited(id),
+            Request::ClearOutputs { cell: None } => {
+                return Err(Fault::conflict(
+                    "Clear outputs on an editable cell in this branch.",
+                ));
+            }
+            Request::Save {
+                path,
+                strip_outputs,
+                ..
+            } => *strip_outputs || (path.is_some() && path != &self.config.path),
+            Request::SwitchBackend { .. }
+            | Request::RestartKernel { python: Some(_) }
+            | Request::DriveSync { .. } => {
+                return Err(Fault::conflict(
+                    "This branch uses the compute and inputs from its checkpoint.",
+                ));
+            }
+            _ => false,
+        };
+        if denied {
+            return Err(Fault::conflict(
+                "Inherited cells and the private notebook path are read-only.",
+            ));
+        }
+        Ok(())
+    }
+}

@@ -17,7 +17,7 @@ use turbobook::protocol::{CellKind, RunScope};
 
 use crate::{
     appearance::Colors,
-    notebook::{ExportFormat, Notebook},
+    notebook::{BranchCommand, ExportFormat, Notebook},
     preferences::{EditingMode, Preferences, ThemePreference},
     workspace::{is_ipynb_path, same_notebook_path},
 };
@@ -47,6 +47,17 @@ pub(crate) enum PaletteAction {
     RestartAndRunAll,
     ClearOutputs,
     SwitchInterpreter,
+    ConnectColabDefault,
+    SwitchLocalPython,
+    OpenFromDrive,
+    OpenColabUrl,
+    PushToDrive,
+    SyncWithDrive,
+    MountColabDrive,
+    UploadToColab,
+    DownloadFromColab,
+    ColabSettings,
+    Branch(BranchCommand),
     SplitCell,
     MergeCellBelow,
     UndoStructure,
@@ -177,6 +188,16 @@ pub(crate) fn filter_items(items: &[PaletteItem], query: &str) -> Vec<usize> {
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
+fn branch_item(command: BranchCommand) -> PaletteItem {
+    PaletteItem {
+        label: command.label().into(),
+        detail: None,
+        shortcut: None,
+        tag: Some("Branches"),
+        action: PaletteAction::Branch(command),
+    }
+}
+
 pub(crate) fn command_catalog() -> Vec<PaletteItem> {
     vec![
         PaletteItem {
@@ -291,6 +312,81 @@ pub(crate) fn command_catalog() -> Vec<PaletteItem> {
             tag: Some("Kernel"),
             action: PaletteAction::SwitchInterpreter,
         },
+        PaletteItem {
+            label: "Connect Google Colab Runtime".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::ConnectColabDefault,
+        },
+        PaletteItem {
+            label: "Switch to Local Python".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::SwitchLocalPython,
+        },
+        PaletteItem {
+            label: "Open from Google Drive…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Drive"),
+            action: PaletteAction::OpenFromDrive,
+        },
+        PaletteItem {
+            label: "Open Google Colab URL…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Drive"),
+            action: PaletteAction::OpenColabUrl,
+        },
+        PaletteItem {
+            label: "Push Notebook to Google Drive…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Drive"),
+            action: PaletteAction::PushToDrive,
+        },
+        PaletteItem {
+            label: "Sync with Google Drive".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Drive"),
+            action: PaletteAction::SyncWithDrive,
+        },
+        PaletteItem {
+            label: "Mount Google Drive Cell (Colab)".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::MountColabDrive,
+        },
+        PaletteItem {
+            label: "Upload File to Colab…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::UploadToColab,
+        },
+        PaletteItem {
+            label: "Download File from Colab…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::DownloadFromColab,
+        },
+        PaletteItem {
+            label: "Colab Settings…".into(),
+            detail: None,
+            shortcut: None,
+            tag: Some("Colab"),
+            action: PaletteAction::ColabSettings,
+        },
+        branch_item(BranchCommand::Library),
+        branch_item(BranchCommand::Mark),
+        branch_item(BranchCommand::Save),
+        branch_item(BranchCommand::Fork),
+        branch_item(BranchCommand::Compare),
         PaletteItem {
             label: "Split Cell at Cursor".into(),
             detail: None,
@@ -645,6 +741,23 @@ impl Notebook {
             PaletteAction::RestartAndRunAll => self.restart_and_run_all(window, cx),
             PaletteAction::ClearOutputs => self.clear_outputs(None, window, cx),
             PaletteAction::SwitchInterpreter => self.switch_interpreter(window, cx),
+            PaletteAction::ConnectColabDefault => self.connect_colab_default(window, cx),
+            PaletteAction::SwitchLocalPython => self.switch_backend(
+                turbobook::colab::KernelTarget::Local { python: None },
+                window,
+                cx,
+            ),
+            PaletteAction::OpenFromDrive => self.open_drive_modal(false, window, cx),
+            PaletteAction::OpenColabUrl => self.open_drive_modal(true, window, cx),
+            PaletteAction::PushToDrive => self.push_notebook_to_drive(window, cx),
+            PaletteAction::SyncWithDrive => self.sync_notebook_with_drive(false, false, window, cx),
+            PaletteAction::MountColabDrive => self.insert_mount_drive_cell(window, cx),
+            PaletteAction::UploadToColab => self.upload_file_to_colab(window, cx),
+            PaletteAction::DownloadFromColab => self.open_colab_download_modal(window, cx),
+            PaletteAction::ColabSettings => cx.defer(crate::appearance::open_colab_settings),
+            PaletteAction::Branch(command) => {
+                self.branch_command(command, self.active.clone(), window, cx)
+            }
             PaletteAction::SplitCell => self.split_active_cell(window, cx),
             PaletteAction::MergeCellBelow => self.merge_active_cell_below(window, cx),
             PaletteAction::UndoStructure => self.undo_structure(window, cx),
@@ -820,6 +933,7 @@ impl Notebook {
                                         .flex_shrink_0()
                                         .px(px(5.))
                                         .py(px(1.))
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .bg(colors.ink(0.04))
@@ -850,6 +964,7 @@ impl Notebook {
             .w(px(PALETTE_WIDTH))
             .max_w_full()
             .bg(colors.overlay)
+            .rounded(px(9.))
             .border_1()
             .border_color(colors.border)
             .shadow_lg()
@@ -924,6 +1039,7 @@ impl Notebook {
                             .flex_shrink_0()
                             .px(px(5.))
                             .py(px(1.))
+                            .rounded(px(9.))
                             .border_1()
                             .border_color(colors.stroke())
                             .bg(colors.ink(0.04))
@@ -1053,6 +1169,7 @@ mod tests {
                     output_collapsed: false,
                     sql_connection: None,
                     sql_into: None,
+                    cell_view: None,
                 });
                 book.receive(snapshot, window, cx);
                 book.enter_now("cell", false, false, window, cx);

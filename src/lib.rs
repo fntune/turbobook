@@ -1,9 +1,17 @@
+pub mod agent_runtime;
+pub mod analytics;
+pub mod branches;
 pub mod client;
+pub mod colab;
+pub mod colab_forms;
 pub mod connections;
+pub mod drive;
 pub mod editor;
 pub mod export;
 pub mod feedback;
+pub mod guided;
 mod history;
+pub mod hosting;
 pub mod ipynb;
 mod journal;
 pub mod lsp;

@@ -16,10 +16,21 @@ use std::{
     process::{Child, Command, Stdio},
     sync::mpsc::Sender,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SCRIPT: &str = include_str!("../runtime/turbobook_runtime/worker.py");
+const SNAPSHOT_CODEC: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/exploration_state.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/checkpoints.py"),
+);
+const CHARTS: &str = include_str!("../runtime/turbobook_runtime/charts.py");
+const EXPLORE: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/exploration.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/charts.py"),
+);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -28,6 +39,7 @@ pub struct WorkerInfo {
     pub python_version: Option<String>,
     pub rss_bytes: Option<u64>,
     pub extended: bool,
+    pub kernel_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -59,6 +71,11 @@ pub enum WorkerEvent {
         tables: Vec<TableSchema>,
         error: Option<String>,
     },
+    Exploration {
+        request_id: String,
+        result: Value,
+        error: Option<String>,
+    },
     Disconnected(String),
 }
 
@@ -73,6 +90,8 @@ enum Incoming {
         python_version: Option<String>,
         #[serde(default)]
         rss_bytes: Option<u64>,
+        #[serde(default)]
+        kernel_id: Option<String>,
     },
     StartupError {
         message: String,
@@ -109,6 +128,17 @@ enum Incoming {
         #[serde(default)]
         tables: Vec<TableSchema>,
         #[serde(default)]
+        error: Option<String>,
+    },
+    Exploration {
+        request_id: String,
+        result: Value,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    Checkpoint {
+        request_id: String,
+        result: Value,
         error: Option<String>,
     },
     #[serde(other)]
@@ -152,25 +182,267 @@ enum Outgoing<'a> {
         widget_id: &'a str,
         value: &'a Value,
     },
+    ExplorationRequest {
+        request_id: &'a str,
+        action: &'a Value,
+    },
+    ExecuteExperiment {
+        run: &'a str,
+        exploration: &'a str,
+        source: &'a str,
+        names: &'a [String],
+    },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub(crate) enum CheckpointCommand<'a> {
+    #[serde(rename = "checkpoint_capture")]
+    Capture {
+        names: &'a [String],
+        budget_bytes: u64,
+    },
+    #[serde(rename = "checkpoint_restore")]
+    Restore { manifest_sha256: &'a str },
+    #[serde(rename = "checkpoint_delete")]
+    Delete { manifest_sha256: &'a str },
+    #[serde(rename = "checkpoint_download")]
+    Download { manifest_sha256: &'a str },
+}
+
+#[derive(Serialize)]
+struct CheckpointRequest<'a> {
+    request_id: &'a str,
+    checkpoint_id: &'a str,
+    root: &'a Path,
+    #[serde(flatten)]
+    command: CheckpointCommand<'a>,
 }
 
 pub struct Worker {
+    checkpoints: std::sync::mpsc::Receiver<(String, Value, Option<String>)>,
     child: Child,
     socket: UnixStream,
     reader: Option<JoinHandle<()>>,
     last_run: Option<String>,
     info: WorkerInfo,
+    shutdown_timeout: Duration,
+}
+
+struct WorkerLaunch<'a> {
+    script: &'a str,
+    python_flags: &'a [&'a str],
+    arguments: &'a [&'a str],
+    initial_frame: Option<&'a Value>,
+    timeout: Duration,
+}
+
+/// Execution and selected state on one compute host. Dropping the runtime releases its resources.
+pub(crate) trait NotebookRuntime: Sized {
+    fn launch(
+        python: &Path,
+        cwd: &Path,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+        branch: bool,
+        tx: Sender<WorkerEvent>,
+    ) -> Result<Self>;
+    fn execute(&mut self, run: &str, source: &str) -> Result<()>;
+    fn execute_sql(
+        &mut self,
+        run: &str,
+        sql: &str,
+        connection: Option<&Value>,
+        into: Option<&str>,
+    ) -> Result<()>;
+    fn interrupt(&self) -> Result<()>;
+    fn inspect_vars(&self, request_id: &str) -> Result<()>;
+    fn checkpoint(
+        &self,
+        root: &Path,
+        checkpoint_id: &str,
+        command: CheckpointCommand<'_>,
+    ) -> Result<Value>;
+}
+
+impl NotebookRuntime for Worker {
+    fn launch(
+        python: &Path,
+        cwd: &Path,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+        branch: bool,
+        tx: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        match backend {
+            crate::colab::KernelBackend::Sandbox => Worker::start_sandbox(python, cwd, tx),
+            crate::colab::KernelBackend::Local => Worker::start(python, cwd, tx),
+            crate::colab::KernelBackend::Colab {
+                runtime_name,
+                kernel_id,
+                ..
+            } => {
+                let connect = serde_json::json!({
+                    "command": "connect",
+                    "runtime_name": runtime_name,
+                    "kernel_id": kernel_id,
+                    "restart": restart,
+                    "branch": branch,
+                });
+                Worker::start_colab(python, cwd, &connect, tx)
+            }
+        }
+    }
+
+    fn execute(&mut self, run: &str, source: &str) -> Result<()> {
+        self.send(&Outgoing::Execute { run, source })?;
+        self.last_run = Some(run.to_owned());
+        Ok(())
+    }
+
+    fn execute_sql(
+        &mut self,
+        run: &str,
+        sql: &str,
+        connection: Option<&Value>,
+        into: Option<&str>,
+    ) -> Result<()> {
+        self.send(&Outgoing::ExecuteSql {
+            run,
+            sql,
+            connection,
+            into,
+        })?;
+        self.last_run = Some(run.to_owned());
+        Ok(())
+    }
+
+    fn interrupt(&self) -> Result<()> {
+        let run = self
+            .last_run
+            .as_deref()
+            .context("no run has been sent to Python")?;
+        self.send(&Outgoing::Interrupt { run })
+    }
+
+    fn inspect_vars(&self, request_id: &str) -> Result<()> {
+        self.send(&Outgoing::InspectVars { request_id })
+    }
+
+    fn checkpoint(
+        &self,
+        root: &Path,
+        checkpoint_id: &str,
+        command: CheckpointCommand<'_>,
+    ) -> Result<Value> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        self.send(&CheckpointRequest {
+            request_id: &id,
+            checkpoint_id,
+            root,
+            command,
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let (request_id, result, error) = self
+                .checkpoints
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .context("checkpoint interrupted or worker unavailable")?;
+            if request_id != id {
+                continue;
+            }
+            if let Some(error) = error {
+                bail!("{error}");
+            }
+            anyhow::ensure!(
+                result["checkpoint_id"] == checkpoint_id,
+                "checkpoint reply ID mismatch"
+            );
+            return Ok(result);
+        }
+    }
 }
 
 impl Worker {
     pub fn start(python: &Path, cwd: &Path, sink: Sender<WorkerEvent>) -> Result<Self> {
-        Self::start_with_script(python, cwd, SCRIPT, sink)
+        Self::start_internal(
+            python,
+            cwd,
+            WorkerLaunch {
+                script: SCRIPT,
+                python_flags: &[],
+                arguments: &[SNAPSHOT_CODEC, EXPLORE],
+                initial_frame: None,
+                timeout: Duration::from_secs(8),
+            },
+            sink,
+        )
     }
 
+    /// Run Python in a disposable Docker container with no host mounts or network.
+    pub fn start_sandbox(python: &Path, cwd: &Path, sink: Sender<WorkerEvent>) -> Result<Self> {
+        Self::start_internal(
+            python,
+            cwd,
+            WorkerLaunch {
+                script: SCRIPT,
+                python_flags: &[],
+                arguments: &[SNAPSHOT_CODEC, EXPLORE, "--container"],
+                initial_frame: None,
+                timeout: Duration::from_secs(18),
+            },
+            sink,
+        )
+    }
+
+    /// Start the remote Google Colab bridge worker, sending the connect command over the private
+    /// `socketpair` (never CLI argv) and waiting up to 35s for the remote Jupyter kernel handshake.
+    pub fn start_colab(
+        python: &Path,
+        cwd: &Path,
+        connect: &Value,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        let installed = crate::colab::installed_cli_python();
+        Self::start_internal(
+            installed.as_deref().unwrap_or(python),
+            cwd,
+            WorkerLaunch {
+                script: crate::colab::COLAB_SCRIPT,
+                python_flags: &["-I"],
+                arguments: &[SNAPSHOT_CODEC, CHARTS],
+                initial_frame: Some(connect),
+                timeout: Duration::from_secs(35),
+            },
+            sink,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_with_script(
         python: &Path,
         cwd: &Path,
         script: &str,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        Self::start_internal(
+            python,
+            cwd,
+            WorkerLaunch {
+                script,
+                python_flags: &[],
+                arguments: &[],
+                initial_frame: None,
+                timeout: Duration::from_secs(8),
+            },
+            sink,
+        )
+    }
+
+    fn start_internal(
+        python: &Path,
+        cwd: &Path,
+        launch: WorkerLaunch<'_>,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
         let (socket, child_socket) = UnixStream::pair().context("create Python worker socket")?;
@@ -178,7 +450,9 @@ impl Worker {
         let mut command = Command::new(python);
         command
             .current_dir(cwd)
-            .args(["-u", "-c", script, &fd.to_string()])
+            .args(launch.python_flags)
+            .args(["-u", "-c", launch.script, &fd.to_string()])
+            .args(launch.arguments)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -197,23 +471,43 @@ impl Worker {
             .with_context(|| format!("launch Python at {}", python.display()))?;
         drop(child_socket);
         let child_pid = child.id();
+        let (checkpoint_tx, checkpoints) = std::sync::mpsc::channel();
         let mut worker = Self {
+            checkpoints,
             child,
             socket,
             reader: None,
             last_run: None,
+            shutdown_timeout: if launch.initial_frame.is_some() {
+                // The Colab worker may need the delayed kernel ID to release it.
+                Duration::from_secs(40)
+            } else if !launch.arguments.is_empty() {
+                Duration::from_secs(4)
+            } else {
+                Duration::ZERO
+            },
             info: WorkerInfo {
                 pid: child_pid,
                 python_version: None,
                 rss_bytes: None,
                 extended: false,
+                kernel_id: None,
             },
         };
 
+        if let Some(frame_value) = launch.initial_frame {
+            worker
+                .socket
+                .set_write_timeout(Some(Duration::from_secs(5)))?;
+            let mut frame = serde_json::to_vec(frame_value)?;
+            frame.push(b'\n');
+            (&worker.socket)
+                .write_all(&frame)
+                .context("send initial connect command to Colab worker")?;
+        }
+
         let mut reader = BufReader::new(worker.socket.try_clone()?);
-        worker
-            .socket
-            .set_read_timeout(Some(Duration::from_secs(8)))?;
+        worker.socket.set_read_timeout(Some(launch.timeout))?;
         match read_message(&mut reader)
             .with_context(|| format!("wait for Python at {} to start", python.display()))?
         {
@@ -222,6 +516,7 @@ impl Worker {
                 pid,
                 python_version,
                 rss_bytes,
+                kernel_id,
             } => {
                 worker.info = WorkerInfo {
                     pid: pid.unwrap_or(child_pid),
@@ -231,6 +526,7 @@ impl Worker {
                         || rss_bytes.is_some(),
                     python_version,
                     rss_bytes,
+                    kernel_id,
                 };
             }
             Incoming::Ready { version, .. } => {
@@ -289,12 +585,32 @@ impl Worker {
                                 tables,
                                 error,
                             },
-                            Ok(Incoming::Unknown) => continue,
-                            Ok(Incoming::Ready { .. } | Incoming::StartupError { .. }) => {
-                                WorkerEvent::Disconnected(
-                                    "unexpected Python startup message".into(),
-                                )
+                            Ok(Incoming::Exploration {
+                                request_id,
+                                result,
+                                error,
+                            }) => WorkerEvent::Exploration {
+                                request_id,
+                                result,
+                                error,
+                            },
+                            Ok(Incoming::Checkpoint {
+                                request_id,
+                                result,
+                                error,
+                            }) => {
+                                if checkpoint_tx.send((request_id, result, error)).is_err() {
+                                    break;
+                                }
+                                continue;
                             }
+                            Ok(Incoming::Unknown) => continue,
+                            Ok(Incoming::StartupError { message }) => {
+                                WorkerEvent::Disconnected(message)
+                            }
+                            Ok(Incoming::Ready { .. }) => WorkerEvent::Disconnected(
+                                "unexpected Python startup message".into(),
+                            ),
                             Err(error) => WorkerEvent::Disconnected(format!("{error:#}")),
                         };
                         let disconnected = matches!(event, WorkerEvent::Disconnected(_));
@@ -311,39 +627,33 @@ impl Worker {
         &self.info
     }
 
-    pub fn execute(&mut self, run: &str, source: &str) -> Result<()> {
-        self.send(&Outgoing::Execute { run, source })?;
-        self.last_run = Some(run.to_owned());
-        Ok(())
+    pub fn exploration_request(&self, request_id: &str, action: &Value) -> Result<()> {
+        self.send(&Outgoing::ExplorationRequest { request_id, action })
     }
 
-    pub fn execute_sql(
+    pub fn execute_experiment(&mut self, run: &str, exploration: &str, source: &str) -> Result<()> {
+        self.send_experiment(run, exploration, source, &[])
+    }
+
+    pub fn execute_one_shot(&mut self, run: &str, source: &str, names: &[String]) -> Result<()> {
+        self.send_experiment(run, "", source, names)
+    }
+
+    fn send_experiment(
         &mut self,
         run: &str,
-        sql: &str,
-        connection: Option<&Value>,
-        into: Option<&str>,
+        exploration: &str,
+        source: &str,
+        names: &[String],
     ) -> Result<()> {
-        self.send(&Outgoing::ExecuteSql {
+        self.send(&Outgoing::ExecuteExperiment {
             run,
-            sql,
-            connection,
-            into,
+            exploration,
+            source,
+            names,
         })?;
         self.last_run = Some(run.to_owned());
         Ok(())
-    }
-
-    pub fn interrupt(&self) -> Result<()> {
-        let run = self
-            .last_run
-            .as_deref()
-            .context("no run has been sent to Python")?;
-        self.send(&Outgoing::Interrupt { run })
-    }
-
-    pub fn inspect_vars(&self, request_id: &str) -> Result<()> {
-        self.send(&Outgoing::InspectVars { request_id })
     }
 
     pub fn complete(&self, request_id: &str, code: &str, line: usize, col: usize) -> Result<()> {
@@ -377,7 +687,7 @@ impl Worker {
         self.send(&Outgoing::WidgetUpdate { widget_id, value })
     }
 
-    fn send(&self, request: &Outgoing<'_>) -> Result<()> {
+    fn send(&self, request: &impl Serialize) -> Result<()> {
         let mut frame = serde_json::to_vec(request)?;
         frame.push(b'\n');
         if frame.len() as u64 > MAX_FRAME {
@@ -403,10 +713,23 @@ fn read_message(reader: &mut impl BufRead) -> Result<Incoming> {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // The child leads its own group and stays unreaped until after this signal.
-        unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
         let _ = self.socket.shutdown(Shutdown::Both);
-        let _ = self.child.wait();
+        let mut exited = false;
+        if !self.shutdown_timeout.is_zero() {
+            let deadline = Instant::now() + self.shutdown_timeout;
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !exited {
+            // The child leads its own group and stays unreaped until after this signal.
+            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }

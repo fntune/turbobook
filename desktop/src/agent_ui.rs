@@ -1,8 +1,8 @@
 //! Project-wide agent state shared by notebook windows.
 use crate::{
     agent_runtime::{
-        AgentRuntime, AgentThread, Attachment, NotebookLink, RunningTurn, ThreadStore, TurnContext,
-        TurnEvent, TurnStatus, user_error,
+        AgentRuntime, AgentThread, Attachment, ConversationFork, NotebookLink, RunningTurn,
+        ThreadStore, TurnContext, TurnEvent, TurnStatus, user_error,
     },
     preferences::AdapterConfig,
 };
@@ -14,9 +14,14 @@ use std::{
     sync::Arc,
 };
 
+use turbobook::hosting::SshConnection;
+
 fn program_name(executable: &str) -> &'static str {
     match executable {
+        "agy" => "Antigravity",
         "claude" | "claude-code-acp" => "Claude Code",
+        "fx" => "fx",
+        "grok" => "Grok Build",
         "codex" | "codex-acp" => "Codex",
         "gemini" | "gemini-cli" => "Gemini CLI",
         "opencode" => "OpenCode",
@@ -67,6 +72,7 @@ pub(crate) enum ProjectEvent {
         id: String,
         error: Option<String>,
     },
+    ReplyAppended(ThreadId),
     Turn {
         target: ThreadId,
         summary_changed: bool,
@@ -85,6 +91,7 @@ pub(crate) struct Permission {
 pub(crate) struct LiveTurn {
     pub id: Option<String>,
     pub context: TurnContext,
+    // Appends leave this revision intact until another part of the turn changes.
     pub revision: u64,
     pub prompt: String,
     pub text: String,
@@ -120,18 +127,21 @@ impl LiveTurn {
 }
 
 #[derive(Default)]
-struct Projects(HashMap<PathBuf, WeakEntity<Project>>);
+struct Projects(HashMap<(PathBuf, Option<SshConnection>), WeakEntity<Project>>);
 impl Global for Projects {}
 
 #[derive(Default)]
 pub(crate) struct Project {
     pub root: PathBuf,
+    remote: Option<SshConnection>,
+    remote_fx: Option<PathBuf>,
+    pub available_agents: Vec<AdapterConfig>,
+    refreshing_remote: bool,
     windows: HashSet<WindowId>,
     store: Option<ThreadStore>,
     runtime: Option<Arc<AgentRuntime>>,
     pub threads: Vec<AgentThread>,
     thread_indices: HashMap<String, usize>,
-    cell_threads: HashMap<PathBuf, HashMap<String, Vec<String>>>,
     pub catalog_revision: u64,
     pub attachments: HashMap<String, Vec<Attachment>>,
     pub live: HashMap<ThreadId, LiveTurn>,
@@ -196,35 +206,106 @@ impl Project {
     }
 
     pub fn open(root: PathBuf, cx: &mut gpui_kit::App) -> Entity<Self> {
+        Self::open_location(root, None, cx)
+    }
+
+    pub fn open_remote(
+        root: PathBuf,
+        connection: SshConnection,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<Self> {
+        Self::open_location(root, Some(connection), cx)
+    }
+
+    pub fn use_remote_fx(connection: &SshConnection, executable: &Path, cx: &mut gpui_kit::App) {
+        let Some(projects) = cx.try_global::<Projects>() else {
+            return;
+        };
+        let targets: Vec<_> = projects
+            .0
+            .iter()
+            .filter_map(|((_, host), project)| {
+                (host.as_ref() == Some(connection))
+                    .then(|| project.upgrade())
+                    .flatten()
+            })
+            .collect();
+        for project in targets {
+            project.update(cx, |project, cx| {
+                if project.remote_fx.as_deref() != Some(executable) {
+                    project.remote_fx = Some(executable.to_owned());
+                    cx.emit(ProjectEvent::Catalog);
+                }
+            });
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn is_hosted(&self) -> bool {
+        self.store.as_ref().is_some_and(ThreadStore::is_hosted)
+    }
+
+    pub fn remote_fx(&self) -> Option<&Path> {
+        self.remote_fx.as_deref()
+    }
+
+    fn open_location(
+        root: PathBuf,
+        remote: Option<SshConnection>,
+        cx: &mut gpui_kit::App,
+    ) -> Entity<Self> {
+        let key = (root.clone(), remote.clone());
         if let Some(p) = cx
             .try_global::<Projects>()
-            .and_then(|all| all.0.get(&root))
+            .and_then(|all| all.0.get(&key))
             .and_then(WeakEntity::upgrade)
         {
             return p;
         }
         let project = cx.new(|cx| {
             let root_copy = root.clone();
+            let location = remote.clone();
             let load = cx.background_spawn(async move {
-                let store = ThreadStore::open(&root_copy)?;
+                let (store, executable, fx, agents) = if let Some(connection) = location {
+                    let status = connection.test()?;
+                    let store = ThreadStore::open_remote(&root_copy, &connection)?;
+                    (store, connection.executable, status.fx, status.agents)
+                } else {
+                    let executable = helper()?;
+                    let store = ThreadStore::open_hosted(&root_copy, &executable)?;
+                    (
+                        store,
+                        executable,
+                        None,
+                        turbobook::agent_runtime::CliAgent::installed(),
+                    )
+                };
                 let threads = store.list()?;
-                let runtime = helper().map(|bin| Arc::new(AgentRuntime::new(store.clone(), bin)));
-                anyhow::Ok((store, threads, runtime))
+                let runtime = Arc::new(AgentRuntime::new(store.clone(), executable));
+                anyhow::Ok((store, threads, runtime, fx, agents))
             });
             cx.spawn(async move |weak, cx| {
                 let result = load.await;
                 let _ = weak.update(cx, |p: &mut Self, cx| {
                     match result {
-                        Ok((store, threads, runtime)) => {
+                        Ok((store, threads, runtime, fx, agents)) => {
                             p.store = Some(store);
                             p.threads = threads;
+                            p.remote_fx = fx;
+                            p.available_agents = agents;
                             p.index_threads();
-                            match runtime {
-                                Ok(r) => p.runtime = Some(r),
-                                Err(e) => p.error = Some(user_error(&e, "The notebook helper is unavailable. Reopen or reinstall Turbobook.")),
-                            }
+                            p.runtime = Some(runtime);
+                            p.rejoin_host_turns(cx);
                         }
-                        Err(e) => p.error = Some(user_error(&e, "Could not open the project’s thread history.")),
+                        Err(e) => {
+                            p.error = Some(user_error(
+                                &e,
+                                "Could not open the project’s thread history.",
+                            ))
+                        }
                     }
                     p.catalog_revision += 1;
                     cx.emit(ProjectEvent::Ready);
@@ -232,7 +313,8 @@ impl Project {
             })
             .detach();
             Self {
-                root: root.clone(),
+                root,
+                remote,
                 ..Self::default()
             }
         });
@@ -244,8 +326,74 @@ impl Project {
             .retain(|_, p| p.upgrade().is_some());
         cx.global_mut::<Projects>()
             .0
-            .insert(root, project.downgrade());
+            .insert(key, project.downgrade());
         project
+    }
+
+    pub fn refresh_remote(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = self
+            .store
+            .clone()
+            .filter(|_| self.is_remote() && !self.refreshing_remote)
+        else {
+            return;
+        };
+        self.refreshing_remote = true;
+        let job = cx.background_spawn(async move { store.list() });
+        cx.spawn(async move |weak, cx| {
+            let result = job.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.refreshing_remote = false;
+                match result {
+                    Ok(threads) => {
+                        this.threads = threads;
+                        this.index_threads();
+                        this.rejoin_host_turns(cx);
+                        this.catalog_revision += 1;
+                    }
+                    Err(error) => {
+                        this.error = Some(user_error(
+                            &error,
+                            "Could not refresh the SSH agent's threads.",
+                        ))
+                    }
+                }
+                cx.emit(ProjectEvent::Catalog);
+            });
+        })
+        .detach();
+    }
+
+    fn rejoin_host_turns(&mut self, cx: &mut Context<Self>) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        let running: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|thread| {
+                let last = thread
+                    .turns
+                    .last()
+                    .filter(|last| last.status == TurnStatus::Running)?;
+                let turn = uuid::Uuid::parse_str(&last.id).ok()?;
+                let target = ThreadId(thread.id.clone());
+                (!self
+                    .live
+                    .get(&target)
+                    .is_some_and(|turn| turn.status == TurnStatus::Running))
+                .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
+            })
+            .collect();
+        for (target, turn, prompt, context) in running {
+            self.live.insert(
+                target.clone(),
+                LiveTurn::new(turn.to_string(), prompt, context),
+            );
+            let runtime = runtime.clone();
+            let job = cx.background_spawn(async move { runtime.rejoin(turn) });
+            self.watch_turn(target, turn, false, job, cx);
+        }
     }
 
     #[cfg(test)]
@@ -268,28 +416,9 @@ impl Project {
 
     fn index_threads(&mut self) {
         self.thread_indices.clear();
-        self.cell_threads.clear();
         for (index, thread) in self.threads.iter().enumerate() {
             self.thread_indices.insert(thread.id.clone(), index);
-            if let Some(context) = thread.origin()
-                && let (Some(path), Some(cell)) = (&context.notebook, &context.cell)
-            {
-                self.cell_threads
-                    .entry(path.clone())
-                    .or_default()
-                    .entry(cell.clone())
-                    .or_default()
-                    .push(thread.id.clone());
-            }
         }
-    }
-
-    pub fn cell_threads(&self, path: &Path, cell: &str) -> &[String] {
-        self.cell_threads
-            .get(path)
-            .and_then(|cells| cells.get(cell))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
     }
 
     pub fn thread(&self, id: &str) -> Option<&AgentThread> {
@@ -327,6 +456,19 @@ impl Project {
     }
 
     pub fn create(&mut self, config: AdapterConfig, window: WindowId, cx: &mut Context<Self>) {
+        self.create_thread(window, move |store| store.create("New thread", config), cx);
+    }
+
+    pub fn fork(&mut self, request: ConversationFork, window: WindowId, cx: &mut Context<Self>) {
+        self.create_thread(window, move |store| store.fork(request), cx);
+    }
+
+    fn create_thread(
+        &mut self,
+        window: WindowId,
+        create: impl FnOnce(ThreadStore) -> Result<AgentThread> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(store) = self.store.clone() else {
             self.error = Some("Wait for the project history to open.".into());
             cx.emit(ProjectEvent::Catalog);
@@ -336,7 +478,7 @@ impl Project {
             return;
         }
         self.creating = true;
-        let job = cx.background_spawn(async move { store.create("New thread", config) });
+        let job = cx.background_spawn(async move { create(store) });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
@@ -467,9 +609,20 @@ impl Project {
         let job = cx.background_spawn(async move {
             runtime.start(turn_id, config, thread, prompt, context, fresh)
         });
-        // A submitted turn stays attached until its adapter finishes, even if its window closes.
         self.error = None;
         self.turn_changed(&target, true, cx);
+        self.watch_turn(target, turn_id, inline, job, cx);
+        Ok(id)
+    }
+
+    fn watch_turn(
+        &self,
+        target: ThreadId,
+        turn_id: uuid::Uuid,
+        inline: bool,
+        job: gpui_kit::Task<Result<RunningTurn>>,
+        cx: &mut Context<Self>,
+    ) {
         let owner = cx.entity();
         cx.spawn(async move |weak, cx| {
             let _owner = owner;
@@ -519,7 +672,10 @@ impl Project {
                             return true;
                         };
                         let pending = t.permissions.len();
+                        let previous_len = t.text.len();
+                        let mut text_only = true;
                         for event in batch {
+                            text_only &= matches!(event, TurnEvent::Text(_));
                             match event {
                                 TurnEvent::Text(text) => t.text.push_str(&text),
                                 TurnEvent::Activity(text) => t.activity.push(text),
@@ -532,6 +688,12 @@ impl Project {
                                     title,
                                     choices: options,
                                 }),
+                                TurnEvent::PermissionClosed(request) => {
+                                    t.permissions.retain(|permission| permission.id != request);
+                                }
+                                TurnEvent::ControlFailed(error) => {
+                                    p.error = Some(error);
+                                }
                                 TurnEvent::Link(link) => t.links.push(link),
                                 TurnEvent::HistoryWarning(warning) => {
                                     p.error = Some(warning.message().into());
@@ -542,8 +704,14 @@ impl Project {
                                 }
                             }
                         }
-                        let summary_changed = pending != t.permissions.len();
-                        p.turn_changed(&target, summary_changed, cx);
+                        if text_only {
+                            if t.text.len() != previous_len {
+                                cx.emit(ProjectEvent::ReplyAppended(target.clone()));
+                            }
+                        } else {
+                            let summary_changed = pending != t.permissions.len();
+                            p.turn_changed(&target, summary_changed, cx);
+                        }
                         false
                     })
                     .unwrap_or(true)
@@ -560,7 +728,6 @@ impl Project {
             });
         })
         .detach();
-        Ok(id)
     }
 
     fn finish(&mut self, target: &ThreadId, status: TurnStatus, cx: &mut Context<Self>) {
@@ -646,12 +813,14 @@ impl Project {
         option: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let hosted = self.is_hosted();
         if let Some(t) = self.live.get_mut(target)
             && t.permissions.iter().any(|p| p.id == request)
             && let Some(h) = &t.handle
         {
             match h.answer(request, option) {
-                Ok(()) => t.permissions.retain(|p| p.id != request),
+                Ok(()) if !hosted => t.permissions.retain(|p| p.id != request),
+                Ok(()) => {}
                 Err(e) => {
                     self.error = Some(user_error(&e, "Could not send your choice to the agent."))
                 }
@@ -676,6 +845,7 @@ mod tests {
             .create(
                 "Thread",
                 AdapterConfig {
+                    cli: None,
                     executable: "/usr/bin/false".into(),
                     arguments: vec![],
                 },
@@ -729,6 +899,7 @@ mod tests {
         let root = directory.path().canonicalize().unwrap();
         let store = ThreadStore::at(&root, &root.join("state")).unwrap();
         let config = AdapterConfig {
+            cli: None,
             executable: "/usr/bin/false".into(),
             arguments: vec![],
         };

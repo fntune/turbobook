@@ -36,6 +36,7 @@ pub(crate) enum PresentedOutput {
         traceback: SharedString,
     },
     Table(Arc<Preview>),
+    Chart(Arc<crate::chart::Chart>, Png),
     Plot(Plot),
     Svg {
         source: SharedString,
@@ -53,6 +54,13 @@ pub(crate) struct Plot {
     pub png_bytes: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Clone)]
+pub(crate) struct Png {
+    bytes: Arc<Vec<u8>>,
+    width: u32,
+    height: u32,
 }
 
 #[derive(Deserialize)]
@@ -76,9 +84,137 @@ pub(crate) struct Preview {
 pub(crate) struct PreviewColumn {
     pub name: String,
     pub dtype: String,
+    #[serde(skip)]
+    keys: ColumnKeys,
+}
+
+#[derive(Default)]
+enum ColumnKeys {
+    #[default]
+    Empty,
+    Integers(Vec<Option<i128>>),
+    Numbers(Vec<Option<(f64, SharedString)>>),
+    Text(Vec<Option<SharedString>>),
+}
+
+pub(crate) fn compact_number(v: f64) -> String {
+    if v != 0. && !(0.000001..1e6).contains(&v.abs()) {
+        format!("{v:.4e}")
+    } else {
+        format!("{v:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
+impl PreviewColumn {
+    pub fn display(&self, row: usize, raw: &SharedString) -> SharedString {
+        if let ColumnKeys::Numbers(keys) = &self.keys
+            && let Some((_, text)) = &keys[row]
+        {
+            return text.clone();
+        }
+        raw.clone()
+    }
+
+    pub fn numeric(&self) -> bool {
+        matches!(self.keys, ColumnKeys::Numbers(_) | ColumnKeys::Integers(_))
+    }
+
+    // Classify once across all rows. A pairwise numeric fallback is not transitive
+    // for mixed data, and converting integer IDs through f64 loses low bits.
+    fn index(&mut self, column: usize, rows: &[Vec<serde_json::Value>]) {
+        let dtype = self.dtype.to_ascii_lowercase();
+        let numeric_type = [
+            "int", "uint", "float", "double", "decimal", "bigint", "numeric",
+        ]
+        .iter()
+        .any(|prefix| dtype.starts_with(prefix));
+        let values = rows.iter().map(|row| &row[column]);
+        let present = values.clone().filter(|v| !v.is_null());
+        if present.clone().next().is_none() {
+            return;
+        }
+        if numeric_type || present.clone().all(serde_json::Value::is_number) {
+            let as_integer = |v: &serde_json::Value| {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    v.as_i64()
+                        .map(i128::from)
+                        .or_else(|| v.as_u64().map(i128::from))
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .map(Some)
+                }
+            };
+            if let Some(keys) = values.clone().map(as_integer).collect::<Option<Vec<_>>>() {
+                self.keys = ColumnKeys::Integers(keys);
+                return;
+            }
+            let as_float = |v: &serde_json::Value| {
+                if v.is_null() {
+                    Some(None)
+                } else {
+                    v.as_f64()
+                        .or_else(|| v.as_str()?.parse().ok())
+                        .filter(|n| n.is_finite())
+                        .map(Some)
+                }
+            };
+            if let Some(keys) = values.map(as_float).collect::<Option<Vec<_>>>() {
+                self.keys = ColumnKeys::Numbers(
+                    keys.into_iter()
+                        .map(|key| key.map(|n| (n, compact_number(n).into())))
+                        .collect(),
+                );
+                return;
+            }
+        }
+        self.keys = ColumnKeys::Text(
+            rows.iter()
+                .map(|row| match &row[column] {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::String(s) => Some(s.to_ascii_lowercase().into()),
+                    other => Some(other.to_string().to_ascii_lowercase().into()),
+                })
+                .collect(),
+        );
+    }
+
+    fn sort(&self, indices: &mut [usize], order: SortOrder) {
+        fn by_key<T>(
+            indices: &mut [usize],
+            order: SortOrder,
+            keys: &[Option<T>],
+            compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+        ) {
+            use std::cmp::Ordering;
+            indices.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+                (Some(a), Some(b)) => match order {
+                    SortOrder::Ascending => compare(a, b),
+                    SortOrder::Descending => compare(b, a),
+                },
+                (None, None) => Ordering::Equal,
+                (None, _) => Ordering::Greater,
+                (_, None) => Ordering::Less,
+            });
+        }
+        match &self.keys {
+            ColumnKeys::Empty => {}
+            ColumnKeys::Integers(keys) => by_key(indices, order, keys, Ord::cmp),
+            ColumnKeys::Numbers(keys) => by_key(indices, order, keys, |a, b| a.0.total_cmp(&b.0)),
+            ColumnKeys::Text(keys) => by_key(indices, order, keys, Ord::cmp),
+        }
+    }
 }
 
 impl PresentedOutput {
+    pub(crate) fn prepare_saved(mut output: Output) -> Self {
+        output.data.remove(WIDGET_MIME);
+        Self::prepare(output)
+    }
+
     pub fn prepare(mut output: Output) -> Self {
         if let Some(widget_json) = output.data.remove(WIDGET_MIME)
             && let Some(spec) = crate::widgets::WidgetSpec::parse(&widget_json)
@@ -86,14 +222,23 @@ impl PresentedOutput {
             return Self::Widget(Arc::new(spec));
         }
         if let Some(json) = output.data.remove(TABLE_MIME)
-            && let Ok(preview) = serde_json::from_str::<RawPreview>(&json)
+            && let Some(preview) = Preview::parse(&json)
         {
-            return Self::Table(Arc::new(preview.into()));
+            return Self::Table(Arc::new(preview));
         }
         if let Some(png) = output.data.remove(PNG_MIME)
-            && let Some(plot) = prepare_plot(&png)
+            && let Some(original) = Png::parse(&png)
         {
-            return Self::Plot(plot);
+            if let Some(chart) = output
+                .data
+                .get(crate::chart::MIME)
+                .and_then(|value| crate::chart::Chart::parse(value))
+            {
+                return Self::Chart(Arc::new(chart), original);
+            }
+            if let Some(plot) = original.decode() {
+                return Self::Plot(plot);
+            }
         }
         if let Some(svg) = output.data.remove(SVG_MIME)
             && !svg.trim().is_empty()
@@ -164,6 +309,13 @@ impl PresentedOutput {
         }
     }
 
+    pub(crate) fn has_copyable_text(&self) -> bool {
+        match self {
+            Self::Table(_) | Self::Json(_) => true,
+            _ => self.copyable_text().is_some_and(|text| !text.is_empty()),
+        }
+    }
+
     pub fn copyable_text(&self) -> Option<String> {
         match self {
             Self::Stream(_, text)
@@ -181,7 +333,7 @@ impl PresentedOutput {
             Self::Table(preview) => Some(preview.to_csv()),
             Self::Json(value) => serde_json::to_string_pretty(value.as_ref()).ok(),
             Self::Widget(spec) => Some(spec.plain_summary()),
-            Self::Plot(_) => None,
+            Self::Chart(..) | Self::Plot(_) => None,
         }
     }
 }
@@ -487,9 +639,16 @@ fn ansi_256_color(code: u8, dark: bool) -> Hsla {
     }
 }
 
-impl From<RawPreview> for Preview {
-    fn from(raw: RawPreview) -> Self {
-        Self {
+impl Preview {
+    pub(crate) fn parse(data: &str) -> Option<Self> {
+        let mut raw = serde_json::from_str::<RawPreview>(data).ok()?;
+        if raw.rows.iter().any(|row| row.len() != raw.columns.len()) {
+            return None;
+        }
+        for (i, column) in raw.columns.iter_mut().enumerate() {
+            column.index(i, &raw.rows);
+        }
+        Some(Self {
             total_rows: raw.total_rows,
             total_columns: raw.total_columns,
             columns: raw.columns,
@@ -506,11 +665,9 @@ impl From<RawPreview> for Preview {
                 })
                 .collect(),
             truncated_values: raw.truncated_values,
-        }
+        })
     }
-}
 
-impl Preview {
     pub fn caption(&self) -> String {
         let rows = self.rows.len();
         let columns = self.columns.len();
@@ -533,6 +690,10 @@ impl Preview {
     }
 
     pub fn to_csv(&self) -> String {
+        self.csv_rows(0..self.rows.len())
+    }
+
+    pub(crate) fn csv_rows(&self, indices: impl IntoIterator<Item = usize>) -> String {
         let mut out = String::new();
         for (i, col) in self.columns.iter().enumerate() {
             if i > 0 {
@@ -541,8 +702,8 @@ impl Preview {
             push_csv_field(&mut out, &col.name);
         }
         out.push('\n');
-        for row in &self.rows {
-            for (i, cell) in row.iter().enumerate() {
+        for index in indices {
+            for (i, cell) in self.rows[index].iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
@@ -564,27 +725,25 @@ impl Preview {
                 if needle.is_empty() {
                     return true;
                 }
-                self.rows[row_ix]
-                    .iter()
-                    .any(|cell| cell.to_ascii_lowercase().contains(&needle))
+                self.columns.iter().enumerate().any(|(col_ix, col)| {
+                    let raw = &self.rows[row_ix][col_ix];
+                    match &col.keys {
+                        ColumnKeys::Text(keys) => {
+                            keys[row_ix].as_ref().unwrap_or(raw).contains(&needle)
+                        }
+                        ColumnKeys::Numbers(keys) => {
+                            raw.contains(&needle)
+                                || keys[row_ix]
+                                    .as_ref()
+                                    .is_some_and(|(_, shown)| shown.contains(&needle))
+                        }
+                        _ => raw.contains(&needle),
+                    }
+                })
             })
             .collect();
         if let Some((col_ix, order)) = sort {
-            indices.sort_by(|&a, &b| {
-                let va = self.rows[a]
-                    .get(col_ix)
-                    .map(SharedString::as_ref)
-                    .unwrap_or("");
-                let vb = self.rows[b]
-                    .get(col_ix)
-                    .map(SharedString::as_ref)
-                    .unwrap_or("");
-                let cmp = compare_table_cells(va, vb);
-                match order {
-                    SortOrder::Ascending => cmp,
-                    SortOrder::Descending => cmp.reverse(),
-                }
-            });
+            self.columns[col_ix].sort(&mut indices, order);
         }
         indices
     }
@@ -605,51 +764,43 @@ fn push_csv_field(out: &mut String, field: &str) {
     }
 }
 
-fn compare_table_cells(a: &str, b: &str) -> std::cmp::Ordering {
-    let a_missing = matches!(a, "" | "null" | "None" | "NaN" | "nan");
-    let b_missing = matches!(b, "" | "null" | "None" | "NaN" | "nan");
-    match (a_missing, b_missing) {
-        (true, true) => return std::cmp::Ordering::Equal,
-        (true, false) => return std::cmp::Ordering::Greater,
-        (false, true) => return std::cmp::Ordering::Less,
-        (false, false) => {}
+impl Png {
+    fn parse(encoded: &str) -> Option<Self> {
+        const MAX_IMAGE_PIXELS: u64 = 2560 * 2560;
+        if encoded.len() > 2_796_204 {
+            return None;
+        }
+        let bytes = STANDARD.decode(encoded).ok()?;
+        let header = bytes.get(..24)?;
+        if !header.starts_with(b"\x89PNG\r\n\x1a\n") || &header[12..16] != b"IHDR" {
+            return None;
+        }
+        let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
+        let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return None;
+        }
+        Some(Self {
+            bytes: Arc::new(bytes),
+            width,
+            height,
+        })
     }
-    if let (Ok(na), Ok(nb)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
-        && !na.is_nan()
-        && !nb.is_nan()
-    {
-        return na.total_cmp(&nb);
-    }
-    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
-}
 
-fn prepare_plot(encoded: &str) -> Option<Plot> {
-    const MAX_IMAGE_PIXELS: u64 = 2560 * 2560;
-    if encoded.len() > 2_796_204 {
-        return None;
+    pub fn decode(self) -> Option<Plot> {
+        let mut pixels = image::load_from_memory_with_format(&self.bytes, ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Some(Plot {
+            image: Arc::new(RenderImage::new([Frame::new(pixels)])),
+            png_bytes: self.bytes,
+            width: self.width,
+            height: self.height,
+        })
     }
-    let bytes = STANDARD.decode(encoded).ok()?;
-    let header = bytes.get(..24)?;
-    if !header.starts_with(b"\x89PNG\r\n\x1a\n") || &header[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
-    let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return None;
-    }
-    let mut pixels = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    for pixel in pixels.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Plot {
-        image: Arc::new(RenderImage::new([Frame::new(pixels)])),
-        png_bytes: Arc::new(bytes),
-        width,
-        height,
-    })
 }
 
 #[cfg(test)]
@@ -783,27 +934,68 @@ mod tests {
     }
 
     #[test]
+    fn table_order_is_consistent_across_numeric_missing_and_mixed_values() {
+        let p = Preview::parse(
+            &serde_json::json!({
+                "total_rows": 4, "total_columns": 4, "truncated_values":0,
+                "columns":[
+                    {"name":"loss","dtype":"Float64"}, {"name":"label","dtype":"object"},
+                    {"name":"counter","dtype":"UInt64"}, {"name":"id","dtype":"str"}
+                ],
+                "rows":[[null,10,"9007199254740993","10"],[-0.01,"Alpha","9007199254740992","2"],
+                        [1.5,2,null,"001"],[-4,null,"20","null"]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(p.columns[0].numeric() && p.columns[2].numeric());
+        assert!(!p.columns[1].numeric() && !p.columns[3].numeric());
+        let asc = |i| p.filtered_sorted_rows("", Some((i, SortOrder::Ascending)));
+        assert_eq!(asc(0), [3, 1, 2, 0]);
+        assert_eq!(
+            p.filtered_sorted_rows("", Some((0, SortOrder::Descending))),
+            [2, 1, 3, 0]
+        );
+        assert_eq!(asc(1), [0, 2, 1, 3]);
+        assert_eq!(asc(2), [3, 1, 0, 2]);
+        assert_eq!(asc(3), [2, 0, 1, 3]);
+        assert_eq!(p.filtered_sorted_rows("aLP", None), [1]);
+    }
+
+    #[test]
+    fn compact_cells_keep_the_original_values_for_export_and_sorting() {
+        let p = Preview::parse(
+            r#"{"total_rows":2,"total_columns":1,"truncated_values":0,
+            "columns":[{"name":"loss","dtype":"Float64"}],
+            "rows":[[0.07124943],[0.07124893]]}"#,
+        )
+        .unwrap();
+        for row in 0..2 {
+            assert_eq!(
+                p.columns[0].display(row, &p.rows[row][0]).as_ref(),
+                "0.071249"
+            );
+        }
+        assert_eq!(
+            p.filtered_sorted_rows("", Some((0, SortOrder::Ascending))),
+            [1, 0]
+        );
+        assert_eq!(p.filtered_sorted_rows("0.071249", None), [0, 1]);
+        assert_eq!(p.filtered_sorted_rows("0.07124893", None), [1]);
+        assert_eq!(p.to_csv().trim_end(), "loss\n0.07124943\n0.07124893");
+    }
+
+    #[test]
     fn table_csv_export_and_numeric_sorting_filter_work() {
-        let preview = Preview {
-            total_rows: 3,
-            total_columns: 2,
-            columns: vec![
-                PreviewColumn {
-                    name: "city".into(),
-                    dtype: "str".into(),
-                },
-                PreviewColumn {
-                    name: "score".into(),
-                    dtype: "int64".into(),
-                },
-            ],
-            rows: vec![
-                vec!["Austin, TX".into(), "100".into()],
-                vec!["Boston \"MA\"".into(), "9".into()],
-                vec!["Chicago".into(), "25".into()],
-            ],
-            truncated_values: 0,
-        };
+        let preview = Preview::parse(
+            &serde_json::json!({
+                "total_rows":3,"total_columns":2,"truncated_values":0,
+                "columns":[{"name":"city","dtype":"str"},{"name":"score","dtype":"int64"}],
+                "rows":[["Austin, TX",100],["Boston \"MA\"",9],["Chicago",25]]
+            })
+            .to_string(),
+        )
+        .unwrap();
         assert_eq!(
             preview.to_csv(),
             "city,score\n\"Austin, TX\",100\n\"Boston \"\"MA\"\"\",9\nChicago,25\n"

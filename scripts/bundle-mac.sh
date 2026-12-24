@@ -30,7 +30,8 @@ if [[ $# -gt 0 ]]; then
     esac
 fi
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd -P)"
+script_dir="$(cd "$(dirname "$0")" && pwd -P)"
+repo_root="$(cd "$script_dir/.." && pwd -P)"
 
 if [[ -n "${OUTPUT_DIR:-}" ]]; then
     case "$OUTPUT_DIR" in
@@ -41,8 +42,6 @@ else
     out="$repo_root/desktop/target/bundle"
 fi
 
-identity="${CODESIGN_IDENTITY:-"-"}"
-keychain="${CODESIGN_KEYCHAIN:-}"
 rust_target="${RUST_TARGET:-}"
 app_version="${APP_VERSION:-}"
 
@@ -69,29 +68,20 @@ bundle="$out_abs/Turbobook.app"
 stage="$(mktemp -d "$out_abs/.bundle.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 
-mkdir -p "$stage/Turbobook.app/Contents/MacOS" "$stage/Turbobook.app/Contents/Helpers"
-install -m 755 "$cli_bin" "$stage/Turbobook.app/Contents/Helpers/turbobook"
-install -m 755 "$desktop_bin" "$stage/Turbobook.app/Contents/MacOS/Turbobook"
-install -m 644 desktop/Info.plist "$stage/Turbobook.app/Contents/Info.plist"
+contents="$stage/Turbobook.app/Contents"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
+install -m 755 "$cli_bin" "$contents/Helpers/turbobook"
+install -m 755 "$desktop_bin" "$contents/MacOS/Turbobook"
+install -m 644 desktop/Info.plist "$contents/Info.plist"
+install -m 644 examples/{demo,checkpoints}.tb "$contents/Resources/"
+bash "$script_dir/install-licenses.sh" mac "$contents/Resources/Licenses"
 
 if [[ -n "$app_version" ]]; then
     clean_version="${app_version#v}"
-    plutil -replace CFBundleShortVersionString -string "$clean_version" \
-        "$stage/Turbobook.app/Contents/Info.plist"
+    plutil -replace CFBundleShortVersionString -string "$clean_version" "$contents/Info.plist"
 fi
 
-codesign_args=(--force --sign "$identity")
-if [[ "$identity" != "-" ]]; then
-    codesign_args+=(--options runtime --timestamp)
-fi
-if [[ -n "$keychain" ]]; then
-    codesign_args+=(--keychain "$keychain")
-fi
-
-codesign "${codesign_args[@]}" "$stage/Turbobook.app/Contents/Helpers/turbobook"
-codesign "${codesign_args[@]}" "$stage/Turbobook.app"
-codesign --verify --strict "$stage/Turbobook.app/Contents/Helpers/turbobook"
-codesign --verify --strict "$stage/Turbobook.app"
+"$script_dir/sign-mac-app.sh" "$stage/Turbobook.app"
 
 if [[ -e "$bundle" ]]; then
     mv "$bundle" "$stage/previous.app"

@@ -1,6 +1,6 @@
 [package]
 name = "turbobook"
-version = "0.2.0"
+version = "0.3.0-beta.20"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -8,9 +8,12 @@ license = "MIT"
 [features]
 default = ["terminal"]
 terminal = ["dep:ratatui"]
+agent-test-support = []
+mac-app-store = ["dep:objc2", "dep:objc2-foundation"]
 
 [dependencies]
 anyhow = "1"
+async-channel = "2"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
@@ -20,8 +23,14 @@ libc = "0.2"
 modalkit = "=0.0.32"
 ratatui = { version = "=0.30.2", features = ["scrolling-regions"], optional = true }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
 unicode-width = "0.2"
-uuid = { version = "1", features = ["v4"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["NSData", "NSError", "NSURL", "NSString", "std"] }

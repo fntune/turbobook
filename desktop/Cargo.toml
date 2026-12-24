@@ -1,6 +1,6 @@
 [package]
 name = "turbobook-mac"
-version = "0.2.0"
+version = "0.3.0-beta.20"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -8,10 +8,16 @@ publish = false
 
 [workspace]
 
+[features]
+scroll-benchmark = []
+mac-app-store = ["turbobook/mac-app-store"]
+agent-benchmark = ["scroll-benchmark", "gpui-pre-macos/frame-timing"]
+
 [dependencies]
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crossterm = "0.29"
 gpui-kit = { version = "=0.9.1", features = ["tree-sitter-python"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -29,13 +35,14 @@ uuid = { version = "1", features = ["v4"] }
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2-foundation = { version = "0.3", default-features = false, features = ["block2", "NSNotification", "NSOperation"] }
-gpui-pre-macos = { version = "=0.3.12", default-features = false, features = ["appkit-transaction-frames"] }
+gpui-pre-macos = { version = "=0.3.12", default-features = false, features = ["appkit-window-display-link"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSView", "NSWindow", "NSWorkspace", "objc2-quartz-core"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CATransaction"] }
 raw-window-handle = "0.6"
 
 [dev-dependencies]
+turbobook = { path = "..", default-features = false, features = ["agent-test-support"] }
 gpui-kit = { version = "=0.9.1", features = ["test-support"] }
 
 [profile.dev]
@@ -45,4 +52,5 @@ debug = 0
 strip = "debuginfo"
 
 [patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
