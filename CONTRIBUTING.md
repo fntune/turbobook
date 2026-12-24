@@ -44,15 +44,16 @@ These mirror the checks CI runs on every pull request.
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --locked
+cargo build --locked --release --bin turbobook
 ```
 
 ### Python worker and end-to-end integration tests
 
-`pytest` reads its test paths (`runtime/tests`, `tests`) from `pyproject.toml`, so run it from the repository root after `cargo build --locked`:
+Run the Python suite at the repository root. Set `TURBOBOOK_TEST_BINARY` to select the executable under test. CI uses the release build for the integration tests so the 12-second limit on commands with 65 MiB of saved output applies to the same build profile that users download. Rust tests still use the debug build.
 
 ```bash
 # Full Python worker + CLI/session/stream/MCP/terminal suite via uv
+export TURBOBOOK_TEST_BINARY="$PWD/target/release/turbobook"
 uv run --no-project \
   --with pytest --with pandas --with polars --with matplotlib --with duckdb --with pyarrow \
   pytest
