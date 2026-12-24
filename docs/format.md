@@ -79,6 +79,8 @@ A Turbobook notebook (`.tb`) is indented two-space JSON with a stable UUID per c
 
 Clearing outputs (`cell clear`, `/clear`, or converting a cell to Markdown) removes `outputs`, `exec_count`, `exec_ms`, `turbobook_result_revision`, and `turbobook_result_actor`.
 
+The session saves the notebook before executing a live cell. The metadata field `turbobook_execution_history` identifies private run history on the host. The notebook file contains this identifier and its current cells. The host keeps past source revisions, results and bounded output previews in its private state directory. To display them, run `turbobook run history` in a session.
+
 Saves are written through atomic temporary-file replacement + `fsync`, preserving file permissions.
 
 ---

@@ -17,7 +17,7 @@ The `enabled` status field shows saved consent. The `available` field shows whet
 | Event | When it counts |
 | --- | --- |
 | `turbobook_session_started` | A notebook session starts. More clients can join the same session without increasing this count. |
-| `turbobook_cell_succeeded` | A notebook cell finishes successfully. Each successful repeat counts. Failed runs, canceled runs and scratch evaluations do not count. |
+| `turbobook_cell_succeeded` | A notebook cell finishes successfully. Each successful repeat counts. Failed runs, canceled runs, Explore experiments and copies made with Add cells are excluded. Temporary Python processes and containers do not start notebook sessions. |
 
 Each session gets a new random ID. The process holds it in memory and sends it as the PostHog event identifier for that session (`distinct_id`). Clients that share a session use the same ID. The counts cannot show the number of people or identify repeat visitors.
 

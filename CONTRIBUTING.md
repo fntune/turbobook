@@ -120,7 +120,7 @@ Push a `v*` tag on a commit in `main` to publish a release. Use `v` followed by 
 
 A tag such as `v0.3.0-beta.1` creates a GitHub prerelease and keeps it out of the latest-release download. The Mac app uses `0.3.0` as the bundle version shown to users. The release tag and Cargo versions keep the full `0.3.0-beta.1` version.
 
-The release requires the same Linux, macOS, and VS Code checks as pull requests. These checks run on the commit that produces the archives. The workflow stops before signing if a check or build fails.
+The release requires the same Linux, macOS, and VS Code checks as pull requests. These checks run on the commit that produces the archives. A native Linux ARM64 runner extracts the CLI tarball, compares its Docker runtime recipe to the source file, and tests the extracted binary with Python 3.12. The workflow stops before signing if a check, build, or Linux ARM64 package test fails.
 
 Run either rehearsal from **Actions → Release → Run workflow**.
 
@@ -129,11 +129,11 @@ Run either rehearsal from **Actions → Release → Run workflow**.
 | `dry_run: true`, `sign_mac: false` | Build the CLI archives and an ad-hoc Mac app archive. You can use any branch. |
 | `dry_run: true`, `sign_mac: true` | Run all checks, then build, sign, notarize, and verify the Mac app on a clean runner. Select `main` or a `v*` tag on `main`. Leave `tag` empty on `main` to use the package version with `-dryrun` in the archive name. |
 
-Download rehearsal results from the workflow run artifacts. Neither rehearsal publishes a GitHub Release.
+Download rehearsal results from the workflow run artifacts. The Linux ARM64 package test runs in both rehearsals. Neither rehearsal publishes a GitHub Release.
 
 The `.github/workflows/release.yml` workflow builds and publishes:
 
-- Rust CLI tarballs (`--locked --release`) for `darwin-arm64`, `linux-x86_64`, and `linux-arm64` (`turbobook-<tag>-<os>-<arch>.tar.gz`)
+- Rust CLI tarballs (`--locked --release`) for `darwin-arm64`, `linux-x86_64`, and `linux-arm64` (`turbobook-<tag>-<os>-<arch>.tar.gz`). Each tarball includes the Docker runtime recipe as `Dockerfile.runtime`.
 - Native macOS app archive for Apple Silicon (`Turbobook-<tag>-darwin-arm64.app.zip`, packaged via `./scripts/bundle-mac.sh` and `ditto`)
 - Combined SHA-256 `checksums.txt` across all release assets
 
@@ -148,6 +148,10 @@ Set the public repository variable `APPLE_TEAM_ID` to the 10-character Developer
 
 After approval, the signing job signs the Mac app and its helper with Developer ID and hardened runtime. Apple must accept the notarization submission. The job attaches the notarization ticket to the app. This step is called stapling. It extracts the final ZIP and checks both signatures, the ticket, and Gatekeeper approval.
 
-A separate GitHub-hosted Mac downloads that ZIP by its artifact ID and repeats those checks. It checks the bundle and CLI versions and runs the bundled demo notebook. The app must also open a live editor for that notebook. A failed check blocks release assembly and publication. Assembly uses the same artifact ID for the signed Mac ZIP.
+A separate GitHub-hosted Mac downloads that ZIP by its artifact ID and repeats those checks. It checks the bundle and CLI versions and runs the bundled demo notebook. The app must also open a live editor for that notebook. This job uses the extracted, signed helper as the binary in the standalone Mac CLI tarball. The unsigned rehearsal uses the ad-hoc app helper.
+
+Assembly downloads the Mac ZIP by the same artifact ID. It compares the CLI in the staged tarball byte for byte with the helper in that ZIP. It also checks the SHA-256 digest of the staged Linux ARM64 archive against the digest from the runner that tested it. These checks must pass before assembly generates the release checksums. The publication job checks those checksums again before it creates the release.
+
+If an asset upload fails and leaves a draft, confirm that the release for the tag is still a draft. Delete only that draft. Keep the tag at the same commit and run **Release** again with the tag selected and `dry_run` set to `false`.
 
 By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

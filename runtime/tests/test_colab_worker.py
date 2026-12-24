@@ -1,15 +1,19 @@
 """Unit & integration tests for runtime/turbobook_runtime/colab_worker.py."""
 
-from __future__ import annotations
-
 import json
 import os
-from pathlib import Path
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from runtime.turbobook_runtime import colab_worker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mock_colab_server import MockColabServer
@@ -47,8 +51,15 @@ class ColabWorkerTests(unittest.TestCase):
         self.assertEqual(auth["data"]["source"], "TURBOBOOK_COLAB_TOKEN")
 
         specs = _call_api("list_specs", {}, self.env_extra)
-        self.assertTrue(specs["ok"])
-        self.assertGreaterEqual(len(specs["data"]["specs"]), 4)
+        self.assertTrue(specs["ok"], specs)
+        self.assertEqual(
+            specs["data"]["specs"],
+            [
+                {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+                {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                {"variant": "VARIANT_TPU", "accelerator": "v5e1", "shape": "SHAPE_STANDARD"},
+            ],
+        )
 
         created = _call_api(
             "create_runtime",
@@ -89,6 +100,16 @@ class ColabWorkerTests(unittest.TestCase):
         deleted = _call_api("delete_runtime", {"runtime_name": rt_name}, self.env_extra)
         self.assertTrue(deleted["ok"])
         self.assertIn(rt_name, self.server.deleted_runtimes)
+
+    def test_api_specs_rejects_an_eligible_spec_without_shape(self) -> None:
+        self.server.specs = [
+            {"key": {"variant": "VARIANT_GPU", "accelerator": "T4"}, "eligible": True},
+        ]
+
+        specs = _call_api("list_specs", {}, self.env_extra)
+
+        self.assertFalse(specs["ok"], specs)
+        self.assertIn("shape", specs["error"])
 
     def test_drive_list_download_conflict_and_create(self) -> None:
         nb_bytes = json.dumps({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}).encode()
@@ -276,6 +297,306 @@ class ColabWorkerTests(unittest.TestCase):
 
         # Disconnecting local bridge must NOT delete the remote Colab runtime!
         self.assertEqual(self.server.deleted_runtimes, [])
+
+    def test_explore_copies_data_to_a_second_kernel_on_the_attached_runtime(self) -> None:
+        runtime = self.server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, worker = socket.socketpair()
+        host.settimeout(15)
+        reader = host.makefile("rb")
+        codec = WORKER.with_name("exploration_state.py").read_text()
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(worker.fileno()), codec],
+            pass_fds=(worker.fileno(),),
+            env={**os.environ, **self.env_extra, "TURBOBOOK_COLAB_EXPLORE": "1"},
+        )
+        worker.close()
+
+        def send(command: str, **fields: object) -> None:
+            host.sendall(json.dumps({"command": command, **fields}).encode() + b"\n")
+
+        def receive() -> dict:
+            return json.loads(reader.readline())
+
+        def explore(op: str, **fields: object) -> dict:
+            send("exploration_request", request_id=op, action={"op": op, **fields})
+            event = receive()
+            self.assertEqual(event["event"], "exploration")
+            self.assertNotIn("error", event, event)
+            return event["result"]
+
+        def output(run: str) -> list[str]:
+            texts = []
+            while True:
+                event = receive()
+                self.assertEqual(event["run"], run)
+                if event["event"] == "finished":
+                    self.assertEqual(event["outcome"], "succeeded", texts)
+                    return texts
+                texts.append(event["output"]["text"])
+
+        try:
+            send("connect", runtime_name=runtime["name"])
+            main_id = receive()["kernel_id"]
+            send("execute", run="live", source="history = [0.3, 0.2, 0.4]")
+            output("live")
+            found = {var["name"] for var in explore("inspect_runtime")["variables"]}
+            self.assertIn("history", found)
+            explore("create_exploration", id="scratch")
+            self.assertEqual(len(self.server.runtimes), 1)
+            self.assertEqual(len(self.server.kernels), 2)
+            copied = explore("import_variables", id="scratch", names=["history"])
+            self.assertEqual(copied["imported"], ["history"])
+            send(
+                "execute_experiment", run="explore", exploration="scratch", names=[],
+                source="history.pop()",
+            )
+            self.assertEqual(output("explore"), ["0.4"])
+            explore("close_exploration", id="scratch")
+            self.assertEqual(list(self.server.kernels), [main_id])
+            send("execute", run="check", source="len(history)")
+            self.assertEqual(output("check"), ["3"])
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+        self.assertEqual(self.server.deleted_runtimes, [])
+
+
+@pytest.mark.parametrize("png", ["Zm9vYmFy\n", ["Zm9v\r\n", "YmFy\n"]])
+def test_colab_normalizes_only_png_line_breaks(png: str | list[str]) -> None:
+    data = {"image/png": png, "text/plain": "figure\ncaption\n"}
+    output = colab_worker._jupyter_output_to_turbobook("display_data", {"data": data}, [])
+    assert output is not None
+    assert output["data"] == {"image/png": "Zm9vYmFy", "text/plain": "figure\ncaption\n"}
+
+
+@pytest.mark.parametrize("remaining", [["live"], ["live", "child"], [], ["live", ""]])
+def test_colab_checks_kernel_removal_after_lost_response(
+    monkeypatch: pytest.MonkeyPatch, remaining: list[str]
+) -> None:
+    def request(method: str, url: str, **_options: object) -> list[dict[str, str]]:
+        if method == "DELETE":
+            assert url == "https://test.invalid/api/kernels/child"
+            raise RuntimeError("No delete response")
+        assert method == "GET" and url == "https://test.invalid/api/kernels"
+        return [{"id": key} for key in remaining]
+
+    monkeypatch.setattr(colab_worker, "_http_json", request)
+    with socket.socket() as connection:
+        parent = colab_worker._ColabKernelBridge(connection, "codec")
+        parent.proxy_url = "https://test.invalid"
+        parent.kernel_id = "live"
+        parent.exploration_enabled = True
+        child = colab_worker._ColabKernelBridge(connection, "codec", exploration=True)
+        child.kernel_id = "child"
+        child._kernel_creation_done.set()
+        parent._exploration_kernels.add(child)
+        parent.explorations["analysis"] = child
+        action = {"op": "close_exploration", "id": "analysis"}
+        if remaining == ["live"]:
+            assert parent._exploration_action(action) == {"id": "analysis"}
+            assert not parent._exploration_kernels and not parent.explorations
+        else:
+            with pytest.raises(RuntimeError, match="No delete response"):
+                parent._exploration_action(action)
+            assert child in parent._exploration_kernels
+
+
+@pytest.mark.parametrize(
+    "stage", ["create_response", "websocket", "import", "websocket_error", "import_error", "live_id"]
+)
+def test_explore_deletes_child_kernel_on_disconnect_or_setup_error(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    experiment_done = threading.Event()
+    shutdown = stage in {"create_response", "websocket", "import"}
+    kernels: set[str] = set()
+    deleted: list[str] = []
+    expected_deletions = [] if stage == "live_id" else ["explore"]
+    proxy_url = "http://127.0.0.1:1"
+
+    def hold_operation() -> None:
+        started.set()
+        assert release.wait(5), "Test did not release the remote operation"
+
+    def http_request(method: str, url: str, **_options: object) -> dict[str, str]:
+        if method == "POST" and url == f"{proxy_url}/api/kernels":
+            if kernels and stage == "live_id":
+                return {"id": "live"}
+            kernel_id = "explore" if kernels else "live"
+            kernels.add(kernel_id)
+            if stage == "create_response" and kernel_id == "explore":
+                hold_operation()
+            return {"id": kernel_id}
+        if method == "DELETE":
+            kernel_id = url.rsplit("/", 1)[-1]
+            deleted.append(kernel_id)
+            kernels.discard(kernel_id)
+            return {}
+        raise AssertionError(f"Unexpected {method} request to {url}")
+
+    def websocket(url: str, **_options: object) -> Mock:
+        if "/api/kernels/explore/" in url:
+            if stage == "websocket":
+                hold_operation()
+            if stage == "websocket_error":
+                raise OSError("WebSocket handshake failed for mock-token")
+        return Mock(recv_text=Mock(return_value=None))
+
+    def import_variables(
+        _bridge: colab_worker._ColabKernelBridge,
+        _child: colab_worker._ColabKernelBridge,
+        _names: list[str],
+    ) -> dict[str, object]:
+        if stage == "import":
+            hold_operation()
+        raise RuntimeError("Variable import failed")
+
+    monkeypatch.setenv("TURBOBOOK_COLAB_EXPLORE", "1")
+    monkeypatch.setattr(colab_worker, "_http_json", http_request)
+    monkeypatch.setattr(colab_worker, "_WebSocketClient", websocket)
+    monkeypatch.setattr(colab_worker._ColabKernelBridge, "_silent_exec", Mock(return_value=""))
+    monkeypatch.setattr(colab_worker._ColabKernelBridge, "_import_exploration", import_variables)
+
+    host, connection = socket.socketpair()
+    with host, connection, host.makefile("rb") as reader:
+        host.settimeout(5)
+        bridge = colab_worker._ColabKernelBridge(connection, snapshot_codec="mock codec")
+        handle_experiment = bridge._handle_experiment
+
+        def track_experiment(run: str, identifier: str, source: str, names: list[str]) -> None:
+            try:
+                handle_experiment(run, identifier, source, names)
+            finally:
+                experiment_done.set()
+
+        monkeypatch.setattr(bridge, "_handle_experiment", track_experiment)
+        worker = threading.Thread(target=bridge.serve, daemon=True)
+        worker.start()
+
+        def send(command: str, **fields: object) -> None:
+            host.sendall(json.dumps({"command": command, **fields}).encode() + b"\n")
+
+        disconnected = False
+        try:
+            send("connect", proxy_url=proxy_url, proxy_token="mock-token")
+            assert json.loads(reader.readline())["kernel_id"] == "live"
+            send(
+                "execute_experiment",
+                run="test",
+                exploration="",
+                source="print('not reached')",
+                names=["value"] if stage in {"import", "import_error"} else [],
+            )
+            if shutdown:
+                assert started.wait(2)
+                host.shutdown(socket.SHUT_RDWR)
+                disconnected = True
+                assert bridge.stop_event.wait(2)
+                if stage == "create_response":
+                    release.set()
+                worker.join(timeout=2)
+                assert not worker.is_alive(), "Worker waited for remote Explore setup"
+            else:
+                output = json.loads(reader.readline())["output"]
+                assert output["type"] == "error"
+                if stage == "websocket_error":
+                    assert "could not connect to the Explore kernel" in output["text"]
+                    assert "mock-token" not in output["text"]
+                assert json.loads(reader.readline())["outcome"] == "failed"
+                assert experiment_done.wait(2)
+            assert deleted == expected_deletions
+            assert kernels == {"live"}
+        finally:
+            release.set()
+            if not disconnected:
+                host.shutdown(socket.SHUT_RDWR)
+            worker.join(timeout=5)
+        assert experiment_done.wait(2)
+        assert not worker.is_alive()
+        assert deleted == expected_deletions
+        assert kernels == {"live"}
+
+
+@pytest.mark.parametrize("status", [None, 504, 403])
+def test_explore_prevents_a_retry_after_unconfirmed_create(
+    monkeypatch: pytest.MonkeyPatch, status: int | None,
+) -> None:
+    request = Mock(side_effect=colab_worker._HttpRequestError("Create response lost", status))
+    monkeypatch.setattr(colab_worker, "_http_json", request)
+    channel = Mock(recv_text=Mock(return_value=None))
+    monkeypatch.setattr(colab_worker, "_WebSocketClient", Mock(return_value=channel))
+
+    with socket.socket() as connection:
+        bridge = colab_worker._ColabKernelBridge(connection, snapshot_codec="codec")
+        bridge.proxy_url = "https://test.invalid"
+        bridge.kernel_id = "live"
+
+        message = "Colab rejected" if status == 403 else "Colab did not confirm"
+        with pytest.raises(RuntimeError, match=message):
+            bridge._new_exploration()
+        assert not bridge._exploration_kernels
+
+        request.side_effect = None
+        request.return_value = {"id": "explore"}
+        if status == 403:
+            child = bridge._new_exploration()
+            bridge._remove_exploration(child)
+            assert [item.args[0] for item in request.call_args_list] == ["POST", "POST", "DELETE"]
+        else:
+            with pytest.raises(RuntimeError, match="previous Explore kernel"):
+                bridge._new_exploration()
+            request.assert_called_once()
+
+
+def test_explore_confirms_previous_cleanup_before_allocating_another_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+    url = "https://test.invalid/api/kernels"
+    old_kernel = f"{url}/old"
+    fail_delete = True
+
+    def request(
+        method: str, target: str, **_options: object,
+    ) -> dict[str, str] | list[dict[str, str]]:
+        calls.append((method, target))
+        if method == "DELETE":
+            if fail_delete:
+                raise RuntimeError("Delete failed")
+            return {}
+        if method == "GET":
+            return [{"id": "live"}, {"id": "old"}]
+        assert method == "POST" and target == url
+        return {"id": "old" if len(calls) == 1 else "new"}
+
+    monkeypatch.setattr(colab_worker, "_http_json", request)
+    channel = Mock(recv_text=Mock(return_value=None))
+    monkeypatch.setattr(colab_worker, "_WebSocketClient", Mock(return_value=channel))
+    with socket.socket() as connection:
+        bridge = colab_worker._ColabKernelBridge(connection, snapshot_codec="codec")
+        bridge.proxy_url = "https://test.invalid"
+        bridge.kernel_id = "live"
+        bridge.exploration_enabled = True
+        bridge._exploration_action({"op": "create_exploration", "id": "old"})
+
+        with pytest.raises(RuntimeError, match="Delete failed"):
+            bridge._exploration_action({"op": "close_exploration", "id": "old"})
+        create = {"op": "create_exploration", "id": "new"}
+        with pytest.raises(RuntimeError, match="could not release the previous Explore kernel"):
+            bridge._exploration_action(create)
+        assert calls == [
+            ("POST", url), ("DELETE", old_kernel), ("GET", url), ("DELETE", old_kernel), ("GET", url),
+        ]
+
+        fail_delete = False
+        assert bridge._exploration_action(create)["id"] == "new"
+        assert calls[-2:] == [("DELETE", old_kernel), ("POST", url)]
+        assert set(bridge.explorations) == {"new"}
+        bridge._exploration_action({"op": "close_exploration", "id": "new"})
+        assert calls[-1] == ("DELETE", f"{url}/new")
 
 
 if __name__ == "__main__":

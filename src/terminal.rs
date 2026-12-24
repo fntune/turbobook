@@ -1065,7 +1065,7 @@ impl Notebook {
                 &current_source,
             ));
             lines.push(Line::styled(
-                "Choose :resolve submitted, :resolve current, or :resolve cancel.",
+                "Choose :resolve current or :resolve cancel.",
                 style_action(),
             ));
             self.emit_lines(screen, lines)?;
@@ -2616,10 +2616,9 @@ impl Notebook {
                     Request::Resume { pause: pause.id }
                 } else {
                     let choice = match argument {
-                        "submitted" => Resolution::Submitted,
                         "current" => Resolution::Current,
                         "cancel" => Resolution::Cancel,
-                        _ => bail!("Use :resolve submitted, :resolve current, or :resolve cancel"),
+                        _ => bail!("Use :resolve current or :resolve cancel"),
                     };
                     Request::Resolve {
                         pause: pause.id,
@@ -2705,7 +2704,7 @@ impl Notebook {
                         Line::raw(
                             ":queue  Waiting runs · :resume  Resume after failure · :history  All runs",
                         ),
-                        Line::raw(":resolve submitted|current|cancel  Choose queued code"),
+                        Line::raw(":resolve current|cancel  Review a changed cell"),
                         Line::raw(
                             ":cancel #N  Cancel a waiting run · :keep #N  Keep a scratch result",
                         ),

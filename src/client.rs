@@ -1,4 +1,8 @@
-use crate::{protocol::*, storage};
+use crate::{
+    hosting::{HostSession, SshConnection, SshTransport},
+    protocol::*,
+    storage,
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::de::DeserializeOwned;
@@ -10,6 +14,7 @@ use std::{
     os::unix::{ffi::OsStrExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +26,8 @@ pub struct Client {
     root: PathBuf,
     id: String,
     actor: String,
+    remote: Option<Arc<SshTransport>>,
+    host_directory: Option<PathBuf>,
 }
 
 pub struct Attachment {
@@ -154,6 +161,50 @@ impl Client {
         Self::open_with_executable(path, lifetime, python, &std::env::current_exe()?)
     }
 
+    /// Open a persistent notebook on the SSH host.
+    pub fn open_remote(
+        connection: &SshConnection,
+        path: Option<&Path>,
+        python: Option<&Path>,
+    ) -> Result<Self> {
+        let remote = Arc::new(SshTransport::new(connection.clone())?);
+        let session = remote.open(path, python)?;
+        Self::with_remote(remote, session)
+    }
+
+    /// Reconnect to the specified session using its host-local identifier.
+    pub fn connect_remote(connection: &SshConnection, id: &str) -> Result<Self> {
+        let remote = Arc::new(SshTransport::new(connection.clone())?);
+        let session = remote.describe(id)?;
+        ensure!(session.id == id, "SSH host returned a different session");
+        Self::with_remote(remote, session)
+    }
+
+    fn with_remote(remote: Arc<SshTransport>, session: HostSession) -> Result<Self> {
+        validate_id(&session.id)?;
+        Ok(Self {
+            root: PathBuf::new(),
+            id: session.id,
+            actor: "cli".into(),
+            remote: Some(remote),
+            host_directory: Some(session.directory),
+        })
+    }
+
+    pub fn remote_connection(&self) -> Option<&SshConnection> {
+        self.remote.as_ref().map(|remote| remote.connection())
+    }
+
+    /// Directory where the notebook worker starts.
+    pub fn directory(&self) -> Result<PathBuf> {
+        if let Some(directory) = &self.host_directory {
+            return Ok(directory.clone());
+        }
+        let config: Config = storage::read_optional(&self.config_path())?
+            .context("missing session configuration")?;
+        Ok(config.cwd)
+    }
+
     /// Start a new session with this executable or join the existing session for the path.
     pub fn open_with_executable(
         path: Option<&Path>,
@@ -195,6 +246,8 @@ impl Client {
             root: root.clone(),
             id,
             actor: "cli".into(),
+            remote: None,
+            host_directory: None,
         };
         let config = Config::new(&client, absolute, lifetime, python)?;
         let listener = std::os::unix::net::UnixListener::bind(client.socket())?;
@@ -273,6 +326,8 @@ impl Client {
                 root,
                 id: id.into(),
                 actor: "cli".into(),
+                remote: None,
+                host_directory: None,
             };
             ensure!(client.stream().is_ok(), "session {id} is unavailable");
             return Ok(client);
@@ -336,6 +391,15 @@ impl Client {
 
     fn attach_with(&self, request: Request) -> Result<Attachment> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        self.attach_named(request, id)
+    }
+
+    // The same editor owns its pending draft when the SSH channel reconnects.
+    pub fn reattach_as(&self, kind: ActorKind) -> Result<Attachment> {
+        self.attach_named(Request::AttachAs { kind }, self.actor.clone())
+    }
+
+    fn attach_named(&self, request: Request, id: String) -> Result<Attachment> {
         let mut stream = self.stream()?;
         send(
             &mut stream,
@@ -578,11 +642,30 @@ impl Client {
         Ok(snapshot)
     }
 
+    /// List runtimes using the session host's Colab credentials.
+    pub fn colab_runtimes(&self, python: Option<&Path>) -> Result<Vec<crate::colab::ColabRuntime>> {
+        if let Some(host) = &self.remote {
+            return host.colab_runtimes(python);
+        }
+        crate::colab::list_runtimes(python)
+    }
+
+    /// Terminate a runtime using the session host's Colab credentials.
+    pub fn stop_colab_runtime(&self, python: Option<&Path>, runtime: &str) -> Result<String> {
+        if let Some(host) = &self.remote {
+            return host.stop_colab(python, runtime);
+        }
+        crate::colab::delete_runtime(python, runtime)
+    }
+
     pub fn colab_upload(
         &self,
         local_path: PathBuf,
         remote_path: String,
     ) -> Result<crate::colab::ColabTransferReport> {
+        if let Some(host) = &self.remote {
+            return host.upload_to_colab(&self.id, &local_path, remote_path);
+        }
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabUpload {
                 local_path,
@@ -600,6 +683,9 @@ impl Client {
         remote_path: String,
         local_path: PathBuf,
     ) -> Result<crate::colab::ColabTransferReport> {
+        if let Some(host) = &self.remote {
+            return host.download_from_colab(&self.id, remote_path, &local_path);
+        }
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabDownload {
                 remote_path,
@@ -621,13 +707,16 @@ impl Client {
         Ok(outcome)
     }
 
-    fn stream(&self) -> Result<UnixStream> {
+    pub(crate) fn stream(&self) -> Result<UnixStream> {
+        if let Some(remote) = &self.remote {
+            return remote.stream(&self.id);
+        }
         UnixStream::connect(self.socket())
             .with_context(|| format!("connect to session {}", self.id))
     }
 
     pub(crate) fn socket(&self) -> PathBuf {
-        self.root.join(format!("{}.sock", self.id))
+        session_socket(&self.root, &self.id)
     }
     fn config_path(&self) -> PathBuf {
         self.root.join(format!("{}.server", self.id))
@@ -928,7 +1017,26 @@ fn python_candidates_with_env(
     out
 }
 
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+fn bundled_python(executable: &Path) -> Option<PathBuf> {
+    let parent = executable.parent()?;
+    let contents = parent.parent()?;
+    if !contents.ends_with("Contents")
+        || !(parent.ends_with("MacOS") || parent.ends_with("Helpers"))
+    {
+        return None;
+    }
+    Some(contents.join("Helpers/python3.13"))
+}
+
 fn python_candidates(cwd: &Path) -> Vec<PathBuf> {
+    // A Store app must start with a working runtime even on a Mac without Python.
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(python) = bundled_python(&executable)
+    {
+        return vec![python];
+    }
     let virtual_env = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from);
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -1091,6 +1199,8 @@ pub fn serve_if_requested() -> Result<bool> {
         root: root()?,
         id: id.into(),
         actor: "cli".into(),
+        remote: None,
+        host_directory: None,
     };
     let config: Config =
         storage::read_optional(&client.config_path())?.context("missing session configuration")?;
@@ -1118,7 +1228,7 @@ fn claim_untitled(client: &Client) -> Result<()> {
         if path.extension().is_none_or(|value| value != "json") || validate_id(id).is_err() {
             continue;
         }
-        if UnixStream::connect(client.root.join(format!("{id}.sock"))).is_ok() {
+        if UnixStream::connect(session_socket(&client.root, id)).is_ok() {
             continue;
         }
         let updated = path.metadata()?.modified()?;
@@ -1143,6 +1253,13 @@ fn validate_id(id: &str) -> Result<()> {
 pub(crate) fn root() -> Result<PathBuf> {
     let root = match std::env::var_os("TURBOBOOK_RUNTIME_DIR") {
         Some(path) => std::path::absolute(path)?,
+        // The sandbox gives the GUI its own home directory. Keep this path short
+        // for sockaddr_un. The helper receives the same directory at spawn.
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        None => std::env::home_dir()
+            .context("missing app container")?
+            .join(".tb"),
+        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
         None => PathBuf::from(format!("/tmp/turbobook-{}", unsafe { libc::getuid() })),
     };
     storage::private_dir(&root)?;
@@ -1173,15 +1290,39 @@ pub(crate) fn lookup(root: &Path, path: &Path) -> Result<Option<Client>> {
         root: root.into(),
         id,
         actor: "cli".into(),
+        remote: None,
+        host_directory: None,
     };
     Ok(client.stream().is_ok().then_some(client))
 }
 
+// macOS reserves 104 bytes for the address including the terminating NUL.
+// Sandbox container paths include the account name and the bundle identifier.
+fn compact_sockets(root: &Path) -> bool {
+    cfg!(target_os = "macos") && root.as_os_str().len() + "/".len() + 32 + ".sock".len() >= 104
+}
+
+pub(crate) fn session_socket(root: &Path, id: &str) -> PathBuf {
+    if compact_sockets(root) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use sha2::{Digest as _, Sha256};
+        // Retain 80 bits in 14 filename bytes. bind() rejects an occupied name.
+        return root.join(URL_SAFE_NO_PAD.encode(&Sha256::digest(id)[..10]));
+    }
+    root.join(format!("{id}.sock"))
+}
+
 fn discover(root: &Path) -> Result<Vec<Client>> {
     let mut clients = vec![];
+    // The server configuration keeps the full session ID even for compact sockets.
+    let extension = if compact_sockets(root) {
+        "server"
+    } else {
+        "sock"
+    };
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "sock")
+        if path.extension().is_some_and(|ext| ext == extension)
             && let Some(id) = path.file_stem().and_then(|name| name.to_str())
             && validate_id(id).is_ok()
         {
@@ -1189,6 +1330,8 @@ fn discover(root: &Path) -> Result<Vec<Client>> {
                 root: root.into(),
                 id: id.into(),
                 actor: "cli".into(),
+                remote: None,
+                host_directory: None,
             };
             if client.stream().is_ok() {
                 clients.push(client);
@@ -1208,30 +1351,42 @@ pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn encode_with_limit(value: &impl Serialize, limit: usize) -> Result<Vec<u8>> {
-    let mut frame = FrameBuffer {
-        bytes: Vec::new(),
-        limit: limit - 1,
+    let mut bytes = Vec::new();
+    write_frame(&mut bytes, value, limit)?;
+    Ok(bytes)
+}
+
+pub(crate) fn encoded_size(value: &impl Serialize, limit: usize) -> Result<usize> {
+    write_frame(io::sink(), value, limit)
+}
+
+fn write_frame(writer: impl Write, value: &impl Serialize, limit: usize) -> Result<usize> {
+    let mut frame = LimitedWriter {
+        writer,
+        remaining: limit,
     };
     serde_json::to_writer(&mut frame, value)?;
-    frame.bytes.push(b'\n');
-    Ok(frame.bytes)
+    frame.write_all(b"\n")?;
+    Ok(limit - frame.remaining)
 }
 
-struct FrameBuffer {
-    bytes: Vec<u8>,
-    limit: usize,
+struct LimitedWriter<W> {
+    writer: W,
+    remaining: usize,
 }
 
-impl Write for FrameBuffer {
+impl<W: Write> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
+        if bytes.len() > self.remaining {
             return Err(io::Error::other("session message is too large"));
         }
-        self.bytes.write(bytes)
+        let count = self.writer.write(bytes)?;
+        self.remaining -= count;
+        Ok(count)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.writer.flush()
     }
 }
 
@@ -1521,6 +1676,39 @@ pub fn wait_for_event(client: &Client, after: u64, timeout: Duration) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_processes_share_the_bundled_interpreter() {
+        let contents = Path::new("/Applications/Turbobook.app/Contents");
+        for binary in ["MacOS/Turbobook", "Helpers/turbobook"] {
+            assert_eq!(
+                bundled_python(&contents.join(binary)),
+                Some(contents.join("Helpers/python3.13"))
+            );
+        }
+        assert_eq!(bundled_python(Path::new("/usr/bin/turbobook")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn long_container_paths_support_session_discovery_and_cleanup() -> Result<()> {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let root = tmp
+            .path()
+            .join("a".repeat(87 - tmp.path().as_os_str().len()));
+        storage::private_dir(&root)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let socket = session_socket(&root, &id);
+        let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+        storage::write_json(&root.join(format!("{id}.server")), &id)?;
+        let clients = discover(&root)?;
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].id(), id);
+        clients[0].cleanup_files()?;
+        assert!(!socket.exists());
+        assert!(discover(&root)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn find_python_candidate_prefers_explicit_and_local_venv_without_spawning() -> Result<()> {

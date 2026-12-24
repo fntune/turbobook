@@ -22,6 +22,8 @@ Set **Turbobook: Executable** to the installed CLI path when both terminal edito
 3. Select **Turbobook Live Notebook** if VS Code asks for a kernel.
 4. Use the run button on an existing cell. If its code changed, select **Refresh** in the notification. The original tab updates. Review the new code before you run it. To refresh the active tab at any time, use **Turbobook: Refresh Live Notebook**.
 
+The VS Code tab is read-only. When you run a cell, the notebook server saves the current notebook before it runs the selected revision. This can also save other edits in the session. If the save fails or the selected revision changes, execution stops.
+
 The view supports one cell per run. It shows up to eight outputs per cell and 64 saved outputs across the notebook. Large results show a short text preview when available. Open the notebook in Turbobook to see complete results. If the Python session ends, use **Turbobook: Open Live Notebook** again to connect to a new session.
 
 The extension uses the [VS Code Notebook API](https://code.visualstudio.com/api/extension-guides/notebook) and the [VS Code FileSystemProvider API](https://code.visualstudio.com/api/references/vscode-api#FileSystemProvider).

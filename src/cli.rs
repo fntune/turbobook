@@ -1,3 +1,4 @@
+mod branches;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -34,8 +35,31 @@ struct Args {
     actor: String,
 }
 
+#[derive(Clone, ValueEnum)]
+enum Example {
+    Demo,
+    Checkpoints,
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Save and manage selected Python and SQL values.
+    Checkpoint {
+        #[command(subcommand)]
+        command: branches::Checkpoint,
+    },
+    /// Create, compare, and manage notebook branches.
+    Branch {
+        #[command(subcommand)]
+        command: branches::Branch,
+    },
+    /// Create a copy of an example notebook without replacing an existing file.
+    Example {
+        #[arg(value_enum)]
+        name: Example,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Change or inspect consent for anonymous product analytics.
     Analytics {
         #[command(subcommand)]
@@ -43,6 +67,9 @@ enum Command {
     },
     /// Serve live notebook tools over MCP standard input and output.
     Mcp {
+        /// Restrict this adapter to the active managed agent turn.
+        #[arg(long)]
+        managed: bool,
         #[arg(long)]
         project: PathBuf,
         #[arg(long)]
@@ -58,8 +85,17 @@ enum Command {
         #[command(subcommand)]
         command: CellCommand,
     },
-    /// Run Python from standard input in the live session.
+    /// Inspect or decide a pending agent request.
+    Review {
+        id: Option<String>,
+        #[arg(long, value_parser = ["allow", "add", "run", "reject"], requires = "id")]
+        decision: Option<String>,
+    },
+    /// Run Python in a disposable environment. No live variables are copied by default.
     Eval {
+        /// Copy these named values into the temporary interpreter.
+        #[arg(long = "import", value_delimiter = ',')]
+        names: Vec<String>,
         #[arg(long, required = true)]
         stdin: bool,
         #[arg(long)]
@@ -161,6 +197,11 @@ enum AnalyticsCommand {
     Status,
 }
 
+const COLAB_GPU_HELP: &str =
+    "New Colab GPU (G4, T4, L4, A100 or H100). V100 requires a compatible REST connection";
+const COLAB_TPU_HELP: &str =
+    "New Colab TPU (v5e1 or v6e1). v28 requires a compatible REST connection";
+
 #[derive(Subcommand)]
 enum ColabCommand {
     /// Inspect Google Colab credentials, sign in via custom OAuth PKCE, or log out.
@@ -184,17 +225,9 @@ enum ColabCommand {
     Runtimes,
     /// Provision a new Google Colab runtime (CPU, GPU, or TPU).
     Start {
-        #[arg(
-            long,
-            conflicts_with = "tpu",
-            help = "GPU accelerator (T4, L4, V100, A100, H100)"
-        )]
+        #[arg(long, conflicts_with = "tpu", help = COLAB_GPU_HELP)]
         gpu: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "gpu",
-            help = "TPU accelerator (v5e1, v6e1, v28)"
-        )]
+        #[arg(long, conflicts_with = "gpu", help = COLAB_TPU_HELP)]
         tpu: Option<String>,
         #[arg(long, help = "Request a High-RAM runtime shape")]
         high_mem: bool,
@@ -300,6 +333,9 @@ enum RecoveryChoice {
 enum SessionCommand {
     Start {
         file: Option<PathBuf>,
+        /// Run Python in the local Docker image without network or host mounts.
+        #[arg(long,conflicts_with_all=["colab","runtime","gpu","tpu","high_mem","python"])]
+        sandbox: bool,
         #[arg(long, help = "Return session metadata and output references")]
         metadata: bool,
         #[arg(
@@ -307,17 +343,9 @@ enum SessionCommand {
             help = "Start the session attached to a new Google Colab runtime"
         )]
         colab: bool,
-        #[arg(
-            long,
-            conflicts_with = "tpu",
-            help = "Attach to a new Colab GPU runtime (T4, L4, A100, H100)"
-        )]
+        #[arg(long, conflicts_with = "tpu", help = COLAB_GPU_HELP)]
         gpu: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "gpu",
-            help = "Attach to a new Colab TPU runtime (v5e1, v6e1, v28)"
-        )]
+        #[arg(long, conflicts_with = "gpu", help = COLAB_TPU_HELP)]
         tpu: Option<String>,
         #[arg(long, help = "Request a High-RAM Google Colab runtime")]
         high_mem: bool,
@@ -510,6 +538,15 @@ enum CellCommand {
 #[derive(Subcommand)]
 enum RunCommand {
     List,
+    /// Read private live execution history or the exact source of one run.
+    History {
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        cell: Option<String>,
+        /// Page backwards using next_before from the previous response.
+        #[arg(long, conflicts_with = "id")]
+        before: Option<String>,
+    },
     Get {
         id: String,
     },
@@ -551,6 +588,7 @@ enum RunCommand {
 
 #[derive(Clone, ValueEnum)]
 enum Choice {
+    #[value(hide = true)]
     Submitted,
     Current,
     Cancel,
@@ -616,11 +654,12 @@ pub fn main() -> i32 {
         }
     };
     if let Command::Mcp {
+        managed,
         project,
         scope_file,
     } = command
     {
-        return match turbobook::mcp::serve(&project, &scope_file) {
+        return match turbobook::mcp::serve(&project, &scope_file, managed) {
             Ok(()) => 0,
             Err(error) => {
                 eprintln!("{error:#}");
@@ -658,6 +697,34 @@ fn execute(
             .map(|client| client.named(actor.clone()))
     };
     match command {
+        Command::Checkpoint { command } => request(
+            &connect()?,
+            Request::Branch {
+                action: command.into(),
+            },
+            false,
+        ),
+        Command::Branch { command } => request(
+            &connect()?,
+            Request::Branch {
+                action: command.into(),
+            },
+            false,
+        ),
+        Command::Example { name, output } => {
+            let (filename, source) = match name {
+                Example::Demo => ("demo.tb", include_bytes!("../examples/demo.tb").as_slice()),
+                Example::Checkpoints => (
+                    "checkpoints.tb",
+                    include_bytes!("../examples/checkpoints.tb").as_slice(),
+                ),
+            };
+            let path = output.unwrap_or_else(|| PathBuf::from(filename));
+            let mut file = std::fs::File::create_new(&path)
+                .with_context(|| format!("Create example {}", path.display()))?;
+            file.write_all(source)?;
+            print("example", json!({"path":path}))
+        }
         Command::Mcp { .. } => unreachable!("MCP owns stdout"),
         Command::Analytics { command } => {
             let status = match command {
@@ -671,6 +738,7 @@ fn execute(
             command:
                 SessionCommand::Start {
                     file,
+                    sandbox,
                     metadata,
                     colab,
                     gpu,
@@ -688,7 +756,9 @@ fn execute(
                 Lifetime::Headless,
                 python.as_deref(),
             )?;
-            let colab_target = if let Some(runtime_name) = runtime {
+            let kernel_target = if sandbox {
+                Some(turbobook::colab::KernelTarget::Sandbox)
+            } else if let Some(runtime_name) = runtime {
                 Some(turbobook::colab::KernelTarget::ColabExisting { runtime_name })
             } else if let Some(accel) = gpu {
                 let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
@@ -714,7 +784,7 @@ fn execute(
             } else {
                 None
             };
-            if let Some(target) = colab_target {
+            if let Some(target) = kernel_target {
                 client.switch_backend(target)?;
             }
             session_status(&client, metadata, false)
@@ -972,22 +1042,53 @@ fn execute(
                 ),
             }
         }
+        Command::Review { id, decision } => {
+            use turbobook::guided::Decision;
+            let req = match (id, decision.as_deref()) {
+                (None, _) => Request::PendingReviews,
+                (Some(id), None) => Request::ReviewStatus { id },
+                (Some(id), Some(value)) => Request::ResolveReview {
+                    id,
+                    decision: match value {
+                        "allow" => Decision::Allow,
+                        "add" => Decision::Add,
+                        "run" => Decision::Run,
+                        "reject" => Decision::Reject,
+                        _ => unreachable!("clap validates review decisions"),
+                    },
+                },
+            };
+            request(&connect()?, req, false)
+        }
         Command::Eval {
             stdin,
             request_id,
             detach,
-        } => request(
-            &connect()?,
-            Request::Eval {
-                source: read_source(stdin)?,
-                request_id,
-            },
-            !detach,
-        ),
+            names,
+        } => {
+            let source = read_source(stdin)?;
+            let req = if names.is_empty() {
+                Request::Eval { source, request_id }
+            } else {
+                Request::EvalWithImports {
+                    names,
+                    source,
+                    request_id,
+                }
+            };
+            request(&connect()?, req, !detach)
+        }
         Command::Run { command } => {
             let client = connect()?;
             match command {
                 RunCommand::List => request(&client, Request::Runs, false),
+                RunCommand::History { id, cell, before } => {
+                    let query = match id {
+                        Some(id) => Request::GetExecution { id },
+                        None => Request::ExecutionHistory { cell, before },
+                    };
+                    request(&client, query, false)
+                }
                 RunCommand::Get { id } => request(&client, Request::GetRun { id }, false),
                 RunCommand::Preview { id } => request(&client, Request::RunPreview { id }, false),
                 RunCommand::Wait { id } => request(&client, Request::GetRun { id }, true),

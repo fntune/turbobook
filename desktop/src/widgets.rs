@@ -4,10 +4,10 @@ use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window,
-    assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _,
+        ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
         slider::{Slider, SliderEvent, SliderState},
@@ -20,7 +20,7 @@ use gpui_kit::{
 use serde_json::Value;
 use turbobook::protocol::Request;
 
-use crate::{appearance::Colors, notebook::Notebook};
+use crate::{appearance::Colors, notebook::Notebook, view::output_button};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum WidgetSpec {
@@ -421,6 +421,11 @@ impl Notebook {
                         .border_1()
                         .border_color(colors.stroke())
                         .dropdown_caret(true)
+                        .accessibility_label(if label.is_empty() {
+                            format!("Select value: {current_label}")
+                        } else {
+                            format!("{label}: {current_label}")
+                        })
                         .label(current_label)
                         .dropdown_menu_with_anchor(
                             gpui_kit::Anchor::TopLeft,
@@ -555,37 +560,42 @@ impl Notebook {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(
-                                        div()
-                                            .id((
+                                        output_button(
+                                            (
                                                 ElementId::from("widget-slider-dec"),
                                                 SharedString::from(widget_id.clone()),
-                                            ))
-                                            .size(px(18.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .border_1()
-                                            .border_color(colors.stroke())
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(colors.muted)
-                                            .hover(|s| {
-                                                s.bg(colors.ink(0.08)).text_color(colors.foreground)
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let next =
-                                                    (current - step_val).clamp(min_val, max_val);
-                                                this.send_widget_update(
-                                                    dec_id.clone(),
-                                                    slider_json_value(next, is_int_flag),
-                                                    window,
-                                                    cx,
-                                                );
-                                                dec_slider.update(cx, |s, cx| {
-                                                    s.set_value(next as f32, window, cx)
-                                                });
-                                            }))
-                                            .child("−"),
+                                            ),
+                                            if label.is_empty() {
+                                                "Decrease value".to_owned()
+                                            } else {
+                                                format!("Decrease {label}")
+                                            },
+                                            colors,
+                                        )
+                                        .size(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let next = (current - step_val).clamp(min_val, max_val);
+                                            this.send_widget_update(
+                                                dec_id.clone(),
+                                                slider_json_value(next, is_int_flag),
+                                                window,
+                                                cx,
+                                            );
+                                            dec_slider.update(cx, |s, cx| {
+                                                s.set_value(next as f32, window, cx)
+                                            });
+                                        }))
+                                        .child("−"),
                                     )
                                     .child(
                                         div()
@@ -596,37 +606,42 @@ impl Notebook {
                                             .child(format_slider_number(current, *is_int)),
                                     )
                                     .child(
-                                        div()
-                                            .id((
+                                        output_button(
+                                            (
                                                 ElementId::from("widget-slider-inc"),
                                                 SharedString::from(widget_id.clone()),
-                                            ))
-                                            .size(px(18.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .border_1()
-                                            .border_color(colors.stroke())
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(colors.muted)
-                                            .hover(|s| {
-                                                s.bg(colors.ink(0.08)).text_color(colors.foreground)
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let next =
-                                                    (current + step_val).clamp(min_val, max_val);
-                                                this.send_widget_update(
-                                                    inc_id.clone(),
-                                                    slider_json_value(next, is_int_flag),
-                                                    window,
-                                                    cx,
-                                                );
-                                                inc_slider.update(cx, |s, cx| {
-                                                    s.set_value(next as f32, window, cx)
-                                                });
-                                            }))
-                                            .child("+"),
+                                            ),
+                                            if label.is_empty() {
+                                                "Increase value".to_owned()
+                                            } else {
+                                                format!("Increase {label}")
+                                            },
+                                            colors,
+                                        )
+                                        .size(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .hover(|s| {
+                                            s.bg(colors.ink(0.08)).text_color(colors.foreground)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let next = (current + step_val).clamp(min_val, max_val);
+                                            this.send_widget_update(
+                                                inc_id.clone(),
+                                                slider_json_value(next, is_int_flag),
+                                                window,
+                                                cx,
+                                            );
+                                            inc_slider.update(cx, |s, cx| {
+                                                s.set_value(next as f32, window, cx)
+                                            });
+                                        }))
+                                        .child("+"),
                                     ),
                             ),
                     )
@@ -649,61 +664,27 @@ impl Notebook {
                     .and_then(Value::as_bool)
                     .unwrap_or(*value);
                 let toggle_id = widget_id.clone();
-                div()
-                    .id((
-                        ElementId::from("widget-checkbox"),
-                        SharedString::from(widget_id.clone()),
-                    ))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px_3()
-                    .py_2()
-                    .border_1()
-                    .border_color(colors.stroke())
-                    .bg(colors.card_fill(false))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(colors.ink(0.04)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.send_widget_update(
-                            toggle_id.clone(),
-                            Value::Bool(!checked),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(
-                        div()
-                            .size(px(14.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .border_1()
-                            .border_color(if checked {
-                                colors.accent
-                            } else {
-                                colors.ink(0.30)
-                            })
-                            .bg(if checked {
-                                colors.accent
-                            } else {
-                                colors.surface
-                            })
-                            .when(checked, |box_el| {
-                                box_el
-                                    .text_color(gpui_kit::rgb(0xffffff))
-                                    .child(Icon::new(IconName::Check).size(px(10.)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.foreground)
-                            .child(label.clone()),
-                    )
-                    .into_any_element()
+                Checkbox::new((
+                    ElementId::from("widget-checkbox"),
+                    SharedString::from(widget_id.clone()),
+                ))
+                .small()
+                .w_full()
+                .items_center()
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.card_fill(false))
+                .label(label.clone())
+                .when(label.is_empty(), |checkbox| {
+                    checkbox.accessibility_label("Checkbox")
+                })
+                .checked(checked)
+                .on_change(cx.listener(move |this, &next, window, cx| {
+                    this.send_widget_update(toggle_id.clone(), Value::Bool(next), window, cx);
+                }))
+                .into_any_element()
             }
             WidgetSpec::Progress {
                 label,
@@ -776,6 +757,54 @@ impl Notebook {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[gpui_kit::test]
+    fn saved_checkbox_exposes_state_and_toggles_from_the_keyboard(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{Entity, Render, Role, base::Root, size, test::TestWindowExt as _};
+
+        struct CheckboxHarness(Entity<Notebook>);
+
+        impl Render for CheckboxHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let spec = WidgetSpec::Checkbox {
+                    widget_id: "saved-check".into(),
+                    label: "Enable".into(),
+                    value: true,
+                };
+                self.0.update(cx, |book, cx| {
+                    book.render_widget_output(&spec, Colors::from(cx), window, cx)
+                })
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+        let window = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+            let view = cx.new(|_| CheckboxHarness(book.clone()));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let id = (
+                ElementId::from("widget-checkbox"),
+                SharedString::from("saved-check"),
+            );
+            let checkbox = window.find(id.clone());
+            assert_eq!(checkbox.role(), Some(Role::CheckBox));
+            assert_eq!(checkbox.label(), Some("Enable"));
+            assert_eq!(checkbox.checked(), Some(true));
+            window.focus_next(cx);
+            window.press("space", cx);
+            assert_eq!(
+                book.read(cx).widgets.values.get("saved-check"),
+                Some(&json!(false))
+            );
+            assert_eq!(window.find(id).checked(), Some(false));
+        })
+        .unwrap();
+    }
 
     #[test]
     fn parses_all_tb_widget_kinds_and_builds_update_payloads() {

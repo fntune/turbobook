@@ -12,7 +12,7 @@ pub(crate) const DEFAULT_LEFT_WIDTH: f32 = 248.;
 pub(crate) const MIN_LEFT_WIDTH: f32 = 180.;
 pub(crate) const MAX_LEFT_WIDTH: f32 = 420.;
 
-pub(crate) const DEFAULT_RIGHT_WIDTH: f32 = 320.;
+pub(crate) const DEFAULT_RIGHT_WIDTH: f32 = 360.;
 pub(crate) const MIN_RIGHT_WIDTH: f32 = 260.;
 pub(crate) const MAX_RIGHT_WIDTH: f32 = 520.;
 
@@ -40,12 +40,21 @@ pub(crate) fn clamp_right_width(width: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct RemoteTab {
+    pub connection: turbobook::hosting::SshConnection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct SavedTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteTab>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -66,6 +75,8 @@ pub(crate) struct WorkspaceState {
     pub open_tabs: Vec<SavedTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_tab_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_remote: Option<RemoteTab>,
 }
 
 impl Default for WorkspaceState {
@@ -79,6 +90,7 @@ impl Default for WorkspaceState {
             collapsed_projects: Vec::new(),
             open_tabs: Vec::new(),
             active_tab_path: None,
+            active_remote: None,
         }
     }
 }
@@ -178,13 +190,16 @@ mod tests {
                 SavedTab {
                     path: Some(tab_a.clone()),
                     project: Some(project.clone()),
+                    remote: None,
                 },
                 SavedTab {
                     path: Some(tab_b.clone()),
                     project: Some(project.clone()),
+                    remote: None,
                 },
             ],
             active_tab_path: Some(tab_b.clone()),
+            active_remote: None,
         };
         save_to_path(&state, &path).unwrap();
 
@@ -200,6 +215,56 @@ mod tests {
         );
         assert_eq!(loaded.open_tabs.len(), 2);
         assert_eq!(loaded.active_tab_path, Some(tab_b));
+    }
+
+    #[gpui_kit::test]
+    fn workspace_restores_remote_notebook_without_a_local_file(cx: &mut gpui_kit::TestAppContext) {
+        use crate::workspace::Workspace;
+        use gpui_kit::{AppContext as _, WindowOptions};
+
+        let path = PathBuf::from("/host-project/training.tb");
+        let remote = RemoteTab {
+            connection: turbobook::hosting::SshConnection {
+                destination: "training-host".into(),
+                executable: "/usr/local/bin/turbobook".into(),
+            },
+            session: Some("0123456789abcdef0123456789abcdef".into()),
+        };
+        let state = WorkspaceState {
+            active_tab_path: Some(path.clone()),
+            active_remote: Some(remote.clone()),
+            open_tabs: vec![SavedTab {
+                path: Some(path.clone()),
+                project: None,
+                remote: Some(remote.clone()),
+            }],
+            ..WorkspaceState::default()
+        };
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::appearance::init(cx);
+            crate::appearance::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new_restored_offline(state, window, cx))
+            })
+            .unwrap()
+        });
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let workspace = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let workspace = workspace.read(cx);
+            let book = workspace.active_notebook();
+            let book = book.read(cx);
+            assert_eq!(book.path.as_ref(), Some(&path));
+            assert_eq!(book.remote.as_ref(), Some(&remote));
+            assert!(workspace.find_notebook_by_path(&path, cx).is_none());
+            assert_eq!(workspace.snapshot_state(cx).active_remote, Some(remote));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -232,17 +297,21 @@ mod tests {
                 SavedTab {
                     path: Some(missing),
                     project: Some(proj.clone()),
+                    remote: None,
                 },
                 SavedTab {
                     path: Some(existing.clone()),
                     project: Some(proj.clone()),
+                    remote: None,
                 },
                 SavedTab {
                     path: Some(second.clone()),
                     project: Some(proj.clone()),
+                    remote: None,
                 },
             ],
             active_tab_path: Some(second.clone()),
+            active_remote: None,
         };
         save_to_path(&initial, &state_path).unwrap();
 

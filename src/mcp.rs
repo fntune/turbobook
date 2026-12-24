@@ -1,5 +1,6 @@
 //! Model Context Protocol tools for the session that owns a notebook.
-use crate::{client::Client, protocol::*, storage};
+pub(crate) mod guided;
+use crate::{branches::BranchRequest, client::Client, protocol::*, storage};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Scope {
+    policy: Option<crate::guided::Policy>,
     actor: String,
     turn_id: Option<String>,
     notebook: Option<PathBuf>,
@@ -45,8 +47,8 @@ impl Scope {
         let inline = scope.cell.is_some();
         ensure!(
             inline == scope.revision.is_some()
-                && inline == scope.session.is_some()
-                && (!inline || scope.notebook.is_some())
+                && (scope.policy.is_some() || inline == scope.session.is_some())
+                && (!inline || scope.notebook.is_some() || scope.policy.is_some())
                 && scope.session.as_deref().is_none_or(|id| !id.is_empty()),
             "inline scope requires a notebook, session ID, cell, and revision"
         );
@@ -78,6 +80,46 @@ impl Scope {
 
 const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     (
+        "list_branches",
+        "List notebook branches in this family.",
+        &["notebook"],
+    ),
+    (
+        "list_checkpoints",
+        "List the available checkpoints.",
+        &["notebook"],
+    ),
+    (
+        "create_checkpoint",
+        "Capture selected values from the idle runtime.",
+        &["notebook", "names"],
+    ),
+    (
+        "create_branch",
+        "Create a new notebook from the specified checkpoint.",
+        &["notebook", "checkpoint", "name"],
+    ),
+    (
+        "compare_branches",
+        "Compare source with the specified branch.",
+        &["notebook", "branch"],
+    ),
+    (
+        "keep_cells",
+        "Preview selected child cells for user review. Only the user can apply the preview. No cells are inserted or executed.",
+        &["notebook", "branch", "cells"],
+    ),
+    (
+        "close_branch",
+        "Stop the specified branch session. Keep the saved notebook.",
+        &["notebook", "branch"],
+    ),
+    (
+        "delete_branch",
+        "Delete the specified branch only after explicit user confirmation.",
+        &["notebook", "branch", "confirm"],
+    ),
+    (
         "read_notebook",
         "Read live cell IDs, sources, revisions, and output references. Supply cell to read one cell.",
         &["notebook", "cell?"],
@@ -104,7 +146,7 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "run_scratch",
-        "Queue Python in the live notebook kernel without adding a cell. Use get_run to read its result.",
+        "Run Python in a disposable interpreter without access to live variables. Use get_run to read its result.",
         &["notebook", "source", "request_id"],
     ),
     (
@@ -253,6 +295,8 @@ fn listed_tools() -> Vec<Value> {
         for field in *fields {
             let key = field.trim_end_matches('?');
             let schema = match key {
+                "names" | "cells" => json!({"type":"array","minItems":1,"items":{"type":"string","minLength":1},"uniqueItems":true}),
+                "confirm" => json!({"type":"boolean","const":true}),
                 "revision" => json!({"type":"integer","minimum":1}),
                 "index" | "offset" => json!({"type":"integer","minimum":0}),
                 "collapsed" | "output_collapsed" | "refresh" | "high_mem" | "force" | "pull" => {
@@ -296,6 +340,39 @@ enum MoveDirection {
     deny_unknown_fields
 )]
 enum Tool {
+    ListBranches {
+        notebook: PathBuf,
+    },
+    ListCheckpoints {
+        notebook: PathBuf,
+    },
+    CreateCheckpoint {
+        notebook: PathBuf,
+        names: Vec<String>,
+    },
+    CreateBranch {
+        notebook: PathBuf,
+        checkpoint: String,
+        name: String,
+    },
+    CompareBranches {
+        notebook: PathBuf,
+        branch: String,
+    },
+    KeepCells {
+        notebook: PathBuf,
+        branch: String,
+        cells: Vec<String>,
+    },
+    CloseBranch {
+        notebook: PathBuf,
+        branch: String,
+    },
+    DeleteBranch {
+        notebook: PathBuf,
+        branch: String,
+        confirm: bool,
+    },
     ReadNotebook {
         notebook: PathBuf,
         cell: Option<String>,
@@ -461,7 +538,15 @@ enum Tool {
 impl Tool {
     fn path(&self) -> &Path {
         match self {
-            Self::ReadNotebook { notebook, .. }
+            Self::ListBranches { notebook }
+            | Self::ListCheckpoints { notebook }
+            | Self::CreateCheckpoint { notebook, .. }
+            | Self::CreateBranch { notebook, .. }
+            | Self::CompareBranches { notebook, .. }
+            | Self::KeepCells { notebook, .. }
+            | Self::CloseBranch { notebook, .. }
+            | Self::DeleteBranch { notebook, .. }
+            | Self::ReadNotebook { notebook, .. }
             | Self::AddCell { notebook, .. }
             | Self::EditCell { notebook, .. }
             | Self::DeleteCell { notebook, .. }
@@ -531,7 +616,11 @@ impl Tool {
     fn changes_notebook(&self) -> bool {
         !matches!(
             self,
-            Self::ReadNotebook { .. }
+            Self::ListBranches { .. }
+                | Self::ListCheckpoints { .. }
+                | Self::CompareBranches { .. }
+                | Self::KeepCells { .. }
+                | Self::ReadNotebook { .. }
                 | Self::GetRun { .. }
                 | Self::GetEdit { .. }
                 | Self::Variables { .. }
@@ -555,6 +644,37 @@ impl Tool {
             ))?))
         };
         Ok(match self {
+            Self::ListBranches { .. } => Request::Branch {
+                action: BranchRequest::ListBranches,
+            },
+            Self::ListCheckpoints { .. } => Request::Branch {
+                action: BranchRequest::ListCheckpoints,
+            },
+            Self::CreateCheckpoint { names, .. } => Request::Branch {
+                action: BranchRequest::CreateCheckpoint { names },
+            },
+            Self::CreateBranch {
+                checkpoint, name, ..
+            } => Request::Branch {
+                action: BranchRequest::CreateBranch { checkpoint, name },
+            },
+            Self::CompareBranches { branch, .. } => Request::Branch {
+                action: BranchRequest::CompareBranches { branch },
+            },
+            Self::KeepCells { branch, cells, .. } => Request::Branch {
+                action: BranchRequest::PreviewKeep { branch, cells },
+            },
+            Self::CloseBranch { branch, .. } => Request::Branch {
+                action: BranchRequest::CloseBranch { branch },
+            },
+            Self::DeleteBranch {
+                branch, confirm, ..
+            } => {
+                ensure!(confirm, "Deleting a branch requires explicit confirmation.");
+                Request::Branch {
+                    action: BranchRequest::DeleteBranch { branch, confirm },
+                }
+            }
             Self::ReadNotebook { cell, .. } => Request::NotebookCells { cell },
             Self::AddCell {
                 source,
@@ -792,6 +912,12 @@ impl Tool {
 
 fn result_for(reply: Reply) -> Result<Value> {
     Ok(match reply {
+        Reply::Branch(mut state) => {
+            if let Some(preview) = &mut state.comparison {
+                preview.token = None;
+            }
+            json!(state)
+        }
         Reply::NotebookCells { revision, cells } => json!({"revision":revision,"cells":cells}),
         Reply::Snapshot(snapshot) => {
             json!({
@@ -874,6 +1000,10 @@ fn append_link(scope_file: &Path, turn: &str, value: &Value) -> Result<()> {
 
 fn call(tool: Tool, project: &Path, scope_file: &Path) -> Result<Value> {
     let scope = Scope::read(scope_file)?;
+    ensure!(
+        scope.policy.is_none(),
+        "Managed turns require the restricted tool set."
+    );
     let path = storage::absolute(&project.join(tool.path()))?;
     ensure!(
         path.starts_with(project)
@@ -952,6 +1082,7 @@ fn dispatch(
     project: &Path,
     scope: &Path,
     initialized: &mut bool,
+    managed: bool,
 ) -> std::result::Result<Value, Value> {
     match request["method"].as_str() {
         Some("initialize") => {
@@ -969,12 +1100,24 @@ fn dispatch(
         }
         Some("ping") => Ok(json!({})),
         _ if !*initialized => Err(rpc_error(-32002, "initialize the server first")),
-        Some("tools/list") => Ok(json!({"tools":listed_tools()})),
+        Some("tools/list") => {
+            Ok(json!({"tools": if managed {guided::tools()} else {listed_tools()}}))
+        }
         Some("tools/call") => {
             let params = &request["params"];
             let name = params["name"]
                 .as_str()
                 .ok_or_else(|| rpc_error(-32602, "missing tool name"))?;
+            if managed {
+                return Ok(match guided::call(params, scope) {
+                    Ok(value) => {
+                        json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value})
+                    }
+                    Err(error) => {
+                        json!({"isError":true,"content":[{"type":"text","text":format!("{error:#}")}]})
+                    }
+                });
+            }
             if !ALL_TOOLS.iter().any(|tool| tool.0 == name) {
                 return Err(rpc_error(-32602, "unknown tool"));
             }
@@ -996,7 +1139,7 @@ fn dispatch(
     }
 }
 
-pub fn serve(project: &Path, scope_file: &Path) -> Result<()> {
+pub fn serve(project: &Path, scope_file: &Path, managed: bool) -> Result<()> {
     let project = fs::canonicalize(project)?;
     ensure!(project.is_dir(), "project must be a directory");
     let mut initialized = false;
@@ -1017,7 +1160,7 @@ pub fn serve(project: &Path, scope_file: &Path) -> Result<()> {
             Ok(request) if request.get("id").is_none() => continue,
             Ok(request) => (
                 request["id"].clone(),
-                dispatch(&request, &project, scope_file, &mut initialized),
+                dispatch(&request, &project, scope_file, &mut initialized, managed),
             ),
         };
         let response = match result {

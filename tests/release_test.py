@@ -2,7 +2,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -226,6 +228,79 @@ def test_release_requires_signing_and_notary_credentials(
     assert not output.exists()
 
 
+def test_cli_archive_preserves_executable_and_runtime_recipe(tmp_path: Path) -> None:
+    binary = tmp_path / "helper"
+    binary.write_bytes(b"signed\x00cli")
+    package = "turbobook-v0.3.0-beta.1-darwin-arm64"
+    archive = tmp_path / "dist" / f"{package}.tar.gz"
+    subprocess.run([SCRIPTS / "package-cli.sh", binary, archive], check=True)
+
+    with tarfile.open(archive, "r:gz") as packaged:
+        cli = packaged.getmember(f"{package}/turbobook")
+        assert cli.mode == 0o755
+        for name, source in {
+            "turbobook": binary,
+            "LICENSE": ROOT / "LICENSE",
+            "LICENSE-APACHE.txt": ROOT / "desktop/vendor/gpui-base/LICENSE-APACHE",
+            "THIRD-PARTY.txt": ROOT / "THIRD-PARTY.txt",
+            "README.md": ROOT / "README.md",
+            "Dockerfile.runtime": ROOT / "runtime" / "Dockerfile",
+        }.items():
+            contents = packaged.extractfile(f"{package}/{name}")
+            assert contents is not None
+            with contents:
+                assert contents.read() == source.read_bytes()
+
+
+def test_mac_licenses_preserve_bundled_python_notices(tmp_path: Path) -> None:
+    licenses = tmp_path / "Contents/Resources/Licenses"
+    licenses.mkdir(parents=True)
+    python_notice = licenses / "LICENSE.zlib-ng.txt"
+    python_notice.write_text("Bundled runtime notice")
+
+    subprocess.run(["bash", SCRIPTS / "install-licenses.sh", "mac", licenses], check=True)
+
+    assert python_notice.read_text() == "Bundled runtime notice"
+    assert (licenses / "Turbobook.txt").read_bytes() == (ROOT / "LICENSE").read_bytes()
+    apache = ROOT / "desktop/vendor/gpui-base/LICENSE-APACHE"
+    assert (licenses / "LICENSE-APACHE.txt").read_bytes() == apache.read_bytes()
+    credits = (licenses / "THIRD-PARTY.txt").read_text()
+    for project in ("modalkit", "gpui-base", "gpui-pre-macos", "similar"):
+        assert project in credits
+
+
+@pytest.mark.parametrize(
+    ("helper", "expected_error"),
+    [
+        (b"signed\x00cli", ""),
+        (b"different\x00cli", "archived Mac CLI differs from the signed app helper"),
+        (None, "filename not matched"),
+    ],
+)
+def test_staged_mac_cli_must_match_app_helper(
+    tmp_path: Path, helper: bytes | None, expected_error: str
+) -> None:
+    binary = tmp_path / "helper"
+    binary.write_bytes(b"signed\x00cli")
+    archive = tmp_path / "turbobook-v0.3.0-beta.1-darwin-arm64.tar.gz"
+    subprocess.run([SCRIPTS / "package-cli.sh", binary, archive], check=True)
+
+    app = tmp_path / "Turbobook.app.zip"
+    with ZipFile(app, "w") as packaged:
+        packaged.writestr("Turbobook.app/Contents/MacOS/Turbobook", b"desktop")
+        if helper is not None:
+            packaged.writestr("Turbobook.app/Contents/Helpers/turbobook", helper)
+
+    result = subprocess.run(
+        [SCRIPTS / "verify-mac-cli.sh", app, archive], text=True, capture_output=True
+    )
+    if expected_error:
+        assert result.returncode != 0
+        assert expected_error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS code signing and ditto")
 def test_extracted_adhoc_app_passes_dry_run_but_fails_release(tmp_path: Path) -> None:
     app = tmp_path / "Turbobook.app"
@@ -250,16 +325,35 @@ def test_extracted_adhoc_app_passes_dry_run_but_fails_release(tmp_path: Path) ->
     )
     verify = SCRIPTS / "verify-mac-archive.sh"
     subprocess.run([verify, archive], check=True)
+    cli_package = "turbobook-v0.3.0-beta.1-darwin-arm64"
+    rehearsal = tmp_path / "rehearsal" / f"{cli_package}.tar.gz"
+    subprocess.run([SCRIPTS / "package-cli.sh", helper, rehearsal], check=True)
+    subprocess.run([SCRIPTS / "verify-mac-cli.sh", archive, rehearsal], check=True)
+    subprocess.run(["tar", "-xzf", rehearsal, "-C", rehearsal.parent], check=True)
+    subprocess.run(
+        ["codesign", "--verify", "--strict", rehearsal.parent / cli_package / "turbobook"],
+        check=True,
+    )
+
     release = subprocess.run(
         [verify, archive, "A123456789"], text=True, capture_output=True
     )
     assert release.returncode != 0
     assert "failed to satisfy specified code requirement" in release.stderr
 
+    cli_archive = tmp_path / f"{cli_package}.tar.gz"
     smoke = subprocess.run(
-        [SCRIPTS / "test-mac-release.sh", archive, "A123456789", "0.3.0-beta.1", "0.3.0"],
+        [
+            SCRIPTS / "test-mac-release.sh",
+            archive,
+            "A123456789",
+            "0.3.0-beta.1",
+            "0.3.0",
+            cli_archive,
+        ],
         text=True,
         capture_output=True,
     )
     assert smoke.returncode != 0
     assert "failed to satisfy specified code requirement" in smoke.stderr
+    assert not cli_archive.exists()

@@ -6,8 +6,8 @@ fail() {
     exit 1
 }
 
-[[ $# == 4 && -n "$2" && -n "$3" && -n "$4" ]] \
-    || fail "usage: $0 Turbobook.app.zip developer-team-id cli-version bundle-version"
+[[ ( $# == 4 || $# == 5 ) && -n "$2" && -n "$3" && -n "$4" ]] \
+    || fail "usage: $0 Turbobook.app.zip developer-team-id cli-version bundle-version [CLI_ARCHIVE.tar.gz]"
 
 script_dir="$(cd "$(dirname "$0")" && pwd -P)"
 "$script_dir/verify-mac-archive.sh" "$1" "$2"
@@ -54,6 +54,9 @@ for _ in {1..30}; do
         if [[ "$editor_count" -gt 0 ]]; then
             printf 'The Mac app opened the sample with %s editor(s).\n' "$editor_count"
             "$helper" --notebook "$sample" session stop --force
+            if [[ $# == 5 ]]; then
+                "$script_dir/package-cli.sh" "$helper" "$5"
+            fi
             exit 0
         fi
     fi

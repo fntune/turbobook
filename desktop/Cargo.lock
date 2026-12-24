@@ -2390,8 +2390,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3e9ae5237737cfd110d0ff513fcd9c20f97d98ebabd0a73164068177f0aca4f"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3098,6 +3096,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers",
  "objc2-user-notifications",
@@ -5110,6 +5109,7 @@ dependencies = [
  "block2 0.6.2",
  "dispatch2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
 ]
 
@@ -7722,9 +7722,10 @@ dependencies = [
 
 [[package]]
 name = "turbobook"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.20"
 dependencies = [
  "anyhow",
+ "async-channel",
  "base64 0.22.1",
  "chrono",
  "clap",
@@ -7732,23 +7733,27 @@ dependencies = [
  "diffy",
  "libc",
  "modalkit",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "unicode-width",
  "ureq",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "turbobook-mac"
-version = "0.3.0-beta.1"
+version = "0.3.0-beta.20"
 dependencies = [
  "anyhow",
  "async-channel",
  "base64 0.22.1",
  "block2 0.6.2",
+ "chrono",
  "crossterm",
  "dispatch2",
  "gpui-kit",

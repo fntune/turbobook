@@ -375,6 +375,7 @@ pub(crate) fn read(
                     .find(|cell| cell.id == id)
                     .context("unknown cell for metadata update")?;
                 cell.meta = meta;
+                state.revisions.insert(id, cell.source_revision());
             }
             Entry::Start { run } => state.active = Some(run),
             Entry::Finish { result, unknown } => {

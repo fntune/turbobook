@@ -51,7 +51,7 @@ try {
     `--extensionTestsPath=${join(extension, "dist", "smoke.js")}`,
   ], { env, stdio: "inherit", timeout: 120000 });
   const result = JSON.parse(readFileSync(proof, "utf8"));
-  if (!result.savedPreview || !result.refreshed || !result.refreshOrdering || !result.staleRunRejected || !result.restartIsolated) {
+  if (!result.savedRevisionVerified || !result.savedPreview || !result.refreshed || !result.refreshOrdering || !result.staleRunRejected || !result.restartIsolated) {
     throw new Error("The VS Code smoke test did not verify every acceptance check.");
   }
   if (process.env.TURBOBOOK_TEST_PROOF) {

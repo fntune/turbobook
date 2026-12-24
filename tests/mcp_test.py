@@ -32,8 +32,8 @@ class Mcp:
         assert result["id"] == self.sequence
         return result["result"]
 
-    def tool(self, name: str, *, rejects: str | None = None, **args: Any) -> dict[str, Any]:
-        result = self.request("tools/call", name=name, arguments=args)
+    def tool(self, tool_name: str, *, rejects: str | None = None, **args: Any) -> dict[str, Any]:
+        result = self.request("tools/call", name=tool_name, arguments=args)
         if rejects:
             assert result.get("isError") and rejects in result["content"][0]["text"], result
             return {}
@@ -43,8 +43,10 @@ class Mcp:
 
 
 @contextmanager
-def mcp(app: App, scope: Path) -> Iterator[Mcp]:
+def mcp(app: App, scope: Path, managed: bool = False) -> Iterator[Mcp]:
     command = [str(BINARY), "mcp", "--project", str(app.root), "--scope-file", str(scope)]
+    if managed:
+        command.append("--managed")
     with subprocess.Popen(command, env=app.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True) as process:
         client = Mcp(process)
@@ -81,9 +83,16 @@ def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
     cli.call("session", "start", second, "--python", sys.executable, attach=False)
     scope = cli.root / "scope.json"
     with hold_turn(scope), mcp(cli, scope) as client:
-        assert len(client.request("tools/list")["tools"]) == 32
+        tools = {tool["name"] for tool in client.request("tools/list")["tools"]}
+        assert {
+            "list_branches", "list_checkpoints", "create_checkpoint", "create_branch",
+            "compare_branches", "keep_cells", "close_branch", "delete_branch",
+        } <= tools
         client.tool("read_notebook", notebook=first, rejects="no active notebook tool scope")
         activate(scope, notebook=first)
+        client.tool("delete_branch", notebook=first, branch="missing", confirm=False, rejects="confirmation")
+        assert client.tool("list_branches", notebook=first)["current"]
+        assert client.tool("list_checkpoints", notebook=first)["checkpoints"] == []
         args = {"notebook": first, "source": "n = 8", "request_id": "add"}
         change = client.tool("add_cell", **args)
         assert change["session"] == first_session
@@ -99,7 +108,7 @@ def test_two_notebooks_runs_and_scoped_edits(cli: App) -> None:
 
         run = client.tool("run_cell", notebook=first, cell=cell, revision=1, request_id="run")
         cli.call("run", "wait", run["run"])
-        scratch = {"notebook": first, "source": "n * 2", "request_id": "scratch"}
+        scratch = {"notebook": first, "source": "assert 'n' not in globals()\n8 * 2", "request_id": "scratch"}
         execution = client.tool("run_scratch", **scratch)
         cli.call("run", "wait", execution["run"])
         assert client.tool("run_scratch", **scratch)["run"] == execution["run"]
@@ -375,3 +384,26 @@ password_env = "MCP_SECRET_ENV"
             conn.commit()
         refreshed = client.tool("schema", notebook=notebook, connection="mcp_db", refresh=True)
         assert [t["name"] for t in refreshed["tables"]] == ["customers", "invoices"]
+
+
+def test_external_branch_review_never_inserts_or_runs_a_cell(cli: App) -> None:
+    cli.start()
+    notebook = str(cli.notebook)
+    cli.call("cell", "add", "--stdin", "--run", "--request-id", "start", source="score = 12")
+    scope = cli.root / "project-scope"
+    with scope.open("w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        json.dump({"actor": "trusted-client"}, handle)
+    with mcp(cli, scope) as client:
+        point = client.tool("create_checkpoint", notebook=notebook, names=["score"])["checkpoints"][0]
+        opened = client.tool("create_branch", notebook=notebook, checkpoint=point["id"], name="Trial")["opened"]
+        child = opened["id"]
+        cell = cli.call(
+            "--session", opened["session"], "cell", "add", "--stdin", source="score += 1", attach=False,
+        )["id"]
+        assert client.tool("compare_branches", notebook=notebook, branch=child)["comparison"]
+        preview = client.tool("keep_cells", notebook=notebook, branch=child, cells=[cell])["comparison"]
+        assert preview["selected"] == [cell]
+        assert preview["token"] is None
+        assert len(cli.status()["cells"]) == 1
+        assert len(cli.call("run", "list")) == 1

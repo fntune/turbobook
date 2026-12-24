@@ -73,7 +73,8 @@ mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Resources"
 install -m 755 "$cli_bin" "$contents/Helpers/turbobook"
 install -m 755 "$desktop_bin" "$contents/MacOS/Turbobook"
 install -m 644 desktop/Info.plist "$contents/Info.plist"
-install -m 644 examples/demo.tb "$contents/Resources/demo.tb"
+install -m 644 examples/{demo,checkpoints}.tb "$contents/Resources/"
+bash "$script_dir/install-licenses.sh" mac "$contents/Resources/Licenses"
 
 if [[ -n "$app_version" ]]; then
     clean_version="${app_version#v}"

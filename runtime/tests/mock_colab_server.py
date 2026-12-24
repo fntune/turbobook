@@ -7,6 +7,7 @@ import base64
 import contextlib
 import hashlib
 import http.server
+from http import HTTPStatus
 import io
 import json
 import queue
@@ -93,16 +94,32 @@ class MockColabServer:
         self.proxy_tokens: dict[str, str] = {}
         self.kernels: dict[str, _MockKernel] = {}
         self.deleted_runtimes: list[str] = []
+        self.runtime_create_status = HTTPStatus.CREATED
+        self.runtime_delete_status = HTTPStatus.OK
         self.restarts: dict[str, int] = {}
         self.interrupts: dict[str, int] = {}
         self.remote_files: dict[str, dict[str, bytes]] = {}
         self.drive_files: dict[str, dict[str, Any]] = {}
-        self.specs = [
-            {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
-            {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
-            {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
-            {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
-            {"variant": "VARIANT_TPU", "accelerator": "v5e1", "shape": "SHAPE_STANDARD"},
+        self.specs: list[dict[str, Any]] = [
+            {
+                "key": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"},
+            },
+            {
+                "key": {"variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM"},
+                "eligible": False,
+            },
+            {
+                "key": {"variant": "VARIANT_TPU", "accelerator": "v5e1", "shape": "SHAPE_STANDARD"},
+                "eligible": True,
+            },
         ]
 
         server_ref = self
@@ -154,7 +171,7 @@ class MockColabServer:
                 path = parsed.path
                 query = urllib.parse.parse_qs(parsed.query)
 
-                if path == "/v1beta/runtimeSpecs":
+                if path == "/v1beta/runtimespecs":
                     if not self._check_bearer():
                         return
                     self._send_json(200, {"runtimeSpecs": server_ref.specs})
@@ -238,7 +255,7 @@ class MockColabServer:
                         "shape": "SHAPE_STANDARD",
                     }
                     rt = server_ref.create_runtime_record(spec)
-                    self._send_json(200, rt)
+                    self._send_json(server_ref.runtime_create_status, rt)
                     return
 
                 if path.startswith("/proxy/"):
@@ -249,10 +266,7 @@ class MockColabServer:
                         return
                     sub = "/" + "/".join(parts[3:])
                     if sub == "/api/kernels":
-                        with server_ref.lock:
-                            server_ref._kernel_seq += 1
-                            kid = f"k-{server_ref._kernel_seq}"
-                            server_ref.kernels[kid] = _MockKernel(kid)
+                        kid = server_ref.create_kernel_record()
                         self._send_json(201, {"id": kid, "name": "python3"})
                         return
                     if sub.startswith("/api/kernels/") and sub.endswith("/interrupt"):
@@ -346,8 +360,22 @@ class MockColabServer:
             def do_DELETE(self) -> None:  # noqa: N802
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
+                parts = path.split("/")
+                if len(parts) == 6 and parts[1] == "proxy" and parts[3:5] == ["api", "kernels"]:
+                    if not self._check_proxy_token(parts[2], urllib.parse.parse_qs(parsed.query)):
+                        return
+                    with server_ref.lock:
+                        removed = server_ref.kernels.pop(parts[5], None)
+                    if removed is None:
+                        self._send_json(404, {"error": "kernel not found"})
+                    else:
+                        self._send_json(204, {})
+                    return
                 if path.startswith("/v1beta/runtimes/"):
                     if not self._check_bearer():
+                        return
+                    if server_ref.runtime_delete_status != HTTPStatus.OK:
+                        self._send_json(server_ref.runtime_delete_status, {"error": "runtime deletion failed"})
                         return
                     rt_id = path.split("/v1beta/runtimes/", 1)[1]
                     with server_ref.lock:
@@ -407,6 +435,13 @@ class MockColabServer:
         self.base_url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
         self._thread.start()
+
+    def create_kernel_record(self) -> str:
+        with self.lock:
+            self._kernel_seq += 1
+            kernel_id = f"k-{self._kernel_seq}"
+            self.kernels[kernel_id] = _MockKernel(kernel_id)
+            return kernel_id
 
     def create_runtime_record(self, spec: dict[str, Any]) -> dict[str, Any]:
         with self.lock:
@@ -550,7 +585,9 @@ class MockColabServer:
                     result = eval(compile(last_expr, "<colab>", "eval"), ns) if last_expr is not None else None
                 stdout_text = out_buf.getvalue()
                 stderr_text = err_buf.getvalue()
+                # A shell reply can arrive before the final IOPub data.
                 if stdout_text:
+                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
                     send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
                 if stderr_text:
                     send_msg("iopub", "stream", {"name": "stderr", "text": stderr_text}, parent_header)
@@ -561,7 +598,9 @@ class MockColabServer:
                         {"data": {"text/plain": repr(result)}, "metadata": {}},
                         parent_header,
                     )
-                send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
+                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                if not stdout_text:
+                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
             except KeyboardInterrupt:
                 send_msg(
                     "iopub",
@@ -575,6 +614,7 @@ class MockColabServer:
                     {"status": "abort", "ename": "KeyboardInterrupt", "evalue": "interrupted"},
                     parent_header,
                 )
+                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
             except Exception as err:
                 stdout_text = out_buf.getvalue()
                 if stdout_text:
@@ -595,6 +635,7 @@ class MockColabServer:
                     {"status": "error", "ename": type(err).__name__, "evalue": str(err)},
                     parent_header,
                 )
+                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
             finally:
                 if prev_ipy is None:
                     sys.modules.pop("IPython", None)

@@ -167,16 +167,12 @@ impl Notebook {
         if !self.connected() {
             return;
         }
-        let target = name.to_owned();
-        self.variables_panel.vars.retain(|v| v.name != target);
-        if self.variables_panel.selected.as_deref() == Some(target.as_str()) {
-            self.variables_panel.selected = None;
-        }
-        let request_id = uuid::Uuid::new_v4().to_string();
         self.command(
-            Request::Eval {
+            Request::Add {
+                kind: turbobook::protocol::CellKind::Code,
                 source: code,
-                request_id,
+                index: self.positions_index_after_active(),
+                run: None,
             },
             window,
             cx,
@@ -394,7 +390,7 @@ impl Notebook {
                                 .hover(|s| {
                                     s.bg(colors.danger.opacity(0.16)).text_color(colors.danger)
                                 })
-                                .tooltip(|w, cx| Tooltip::new("Delete variable").build(w, cx))
+                                .tooltip(|w, cx| Tooltip::new("Insert deletion cell").build(w, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
@@ -462,6 +458,7 @@ impl Notebook {
                                         .px(px(5.))
                                         .py(px(1.))
                                         .cursor_pointer()
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .text_size(px(10.))
@@ -506,6 +503,7 @@ impl Notebook {
                 .child(
                     div()
                         .p(px(6.))
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.hairline())
                         .bg(colors.surface)

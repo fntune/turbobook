@@ -1,6 +1,7 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod chart;
 mod colab_forms;
 mod command_palette;
 mod completion;
@@ -184,10 +185,20 @@ fn workspace_window_options(cx: &mut App) -> WindowOptions {
     if let Some(titlebar) = base.titlebar.as_mut() {
         titlebar.traffic_light_position = Some(point(px(14.), px(14.)));
     }
+    // Use a 16:10 Store window when the screen has room for the menu bar and Dock.
+    let initial_size = if cfg!(feature = "mac-app-store")
+        && cx.primary_display().is_some_and(|display| {
+            let screen = display.bounds().size;
+            screen.width >= px(1340.) && screen.height >= px(900.)
+        }) {
+        size(px(1280.), px(800.))
+    } else {
+        size(px(1220.), px(780.))
+    };
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1220.), px(780.)),
+            initial_size,
             cx,
         ))),
         window_min_size: Some(size(px(620.), px(380.))),
@@ -211,7 +222,10 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
 
 fn open_restored(cx: &mut App) {
     let state = workspace_state::WorkspaceState::current(cx);
-    let active_path = state.active_tab_path.clone();
+    let active_path = state
+        .active_tab_path
+        .clone()
+        .filter(|_| state.active_remote.is_none());
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
         cx.new(|cx| Workspace::new_restored(state, window, cx))
@@ -224,6 +238,41 @@ fn open_restored(cx: &mut App) {
             cx.activate(true);
         }
         Err(error) => eprintln!("Turbobook: {error:#}"),
+    }
+}
+
+pub(crate) fn open_remote_notebook(
+    connection: turbobook::hosting::SshConnection,
+    path: Option<PathBuf>,
+    cx: &mut App,
+) {
+    if cx.global::<Documents>().windows.is_empty() {
+        open(None, cx);
+    }
+    let target = cx
+        .active_window()
+        .into_iter()
+        .chain(cx.windows().into_iter().rev())
+        .find(|handle| {
+            handle
+                .downcast::<gpui_kit::base::Root>()
+                .and_then(|root| root.read(cx).ok())
+                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
+                .is_some()
+        });
+    if let Some(handle) = target {
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |root, window, cx| {
+                if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
+                    && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                {
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_remote_notebook(connection, path, window, cx);
+                    });
+                    window.activate_window();
+                }
+            });
+        });
     }
 }
 
@@ -261,7 +310,9 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
                             workspace.read(cx).tabs_for_project(Some(p.as_path()), cx)
                         }))
                         .chain(workspace.read(cx).tabs_for_project(None, cx))
-                        .find(|tab| workspace::same_notebook_path(tab.path.as_deref(), &path))
+                        .find(|tab| {
+                            !tab.remote && workspace::same_notebook_path(tab.path.as_deref(), &path)
+                        })
                         .map(|tab| tab.id)
                 });
         if let Some(tab_id) = matched {
@@ -1057,7 +1108,7 @@ fn install_menus(cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Toggle Project Navigator", ShowProjectAgents),
             MenuItem::action("Toggle Outline", ToggleOutline),
-            MenuItem::action("Toggle Activity & Threads", ToggleRightPane),
+            MenuItem::action("Toggle Turbobook Agent & Activity", ToggleRightPane),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),
             MenuItem::action("Zoom Out", ZoomOut),
@@ -1092,7 +1143,7 @@ fn run() -> anyhow::Result<()> {
         return Ok(());
     }
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     let (open_requests, requests) = async_channel::unbounded();
     app.on_open_urls(move |urls| {
         for path in urls.iter().filter_map(|url| notebook_url(url)) {

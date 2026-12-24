@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "metadata": {},
+  "cells": [
+    {
+      "id": "heading",
+      "type": "markdown",
+      "source": "# Which checkpoint should we keep?\nTraining and validation loss over ten epochs. Lower is better.",
+      "outputs": [],
+      "meta": {}
+    },
+    {
+      "id": "training",
+      "type": "code",
+      "source": "history = {\n    \"loss\":     [0.82, 0.61, 0.46, 0.36, 0.29, 0.23, 0.19, 0.16, 0.13, 0.11],\n    \"val_loss\": [0.87, 0.69, 0.54, 0.43, 0.38, 0.34, 0.36, 0.41, 0.47, 0.58],\n}\nprint(f\"{len(history['loss'])} checkpoints ready\")",
+      "outputs": [],
+      "meta": {}
+    }
+  ]
+}

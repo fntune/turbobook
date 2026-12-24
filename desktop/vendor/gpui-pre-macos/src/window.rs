@@ -1,4 +1,4 @@
-// Modified by Turbobook to present GPUI frames in an AppKit transaction.
+// Modified by Turbobook to pace GPUI frames with the AppKit window's Core Animation display link.
 use crate::{
     BoolExt, MacDisplay, MetalFrames, NSRange, NSStringExt, TISCopyCurrentKeyboardInputSource,
     TISGetInputSourceProperty, WindowFrameSource, events::platform_input_from_native,
@@ -7,15 +7,16 @@ use crate::{
 };
 use anyhow::Result;
 use block2::RcBlock;
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchQoS, DispatchQueue, GlobalQueueIdentifier};
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent, Keystroke,
-    Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, WindowVisibility, point, px, size,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DevicePixels,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
+    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -51,11 +52,14 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSInteger, NSNotFound, NSObjectProtocol, NSOperatingSystemVersion, NSPoint,
+    NSProcessInfo, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
+#[cfg(feature = "frame-timing")]
+use objc2_quartz_core::CACurrentMediaTime;
+use objc2_quartz_core::{CADisplayLink, CAMetalDrawable, CAMetalLayer};
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
@@ -207,6 +211,10 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(displayLayer:),
                 display_layer as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(turbobookDisplayLink:),
+                core_animation_frame as extern "C" fn(_, Sel, *mut CADisplayLink),
             );
 
             decl.add_protocol(AnyProtocol::get(c"NSTextInputClient").unwrap());
@@ -643,10 +651,329 @@ unsafe fn apply_simple_fullscreen_plan(
 enum FrameSource {
     /// AppKit displays an invalidated layer at the next Core Animation commit.
     AppKit(Rc<AppKitFrames>),
+    /// macOS 14+: a `CADisplayLink` bound to the window's screen.
+    CoreAnimation(Rc<CoreAnimationFrames>),
     /// macOS 14+: a `CAMetalDisplayLink` that hands out each frame's drawable.
     Metal(Rc<MetalFrames>),
     /// Earlier systems: the shared `CVDisplayLink` registry, joined on first start.
     DisplayLink(Option<WindowFrameSource>),
+}
+
+impl FrameSource {
+    fn new(window: &NSWindow) -> Self {
+        if cfg!(feature = "appkit-window-display-link") {
+            let acquire_drawable_on_main = if cfg!(feature = "frame-timing") {
+                match std::env::var_os("TURBOBOOK_FRAME_SOURCE") {
+                    None => false,
+                    Some(value) if value == "ca" => true,
+                    Some(value) if value == "appkit" => return Self::AppKit(Rc::default()),
+                    Some(_) => {
+                        panic!("TURBOBOOK_FRAME_SOURCE must be unset or set to ca or appkit")
+                    }
+                }
+            } else {
+                false
+            };
+            if window.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+                return Self::CoreAnimation(Rc::new(CoreAnimationFrames::new(
+                    !acquire_drawable_on_main,
+                )));
+            }
+            return Self::AppKit(Rc::default());
+        }
+        if MetalFrameSource::is_available() {
+            Self::Metal(Rc::default())
+        } else {
+            Self::DisplayLink(None)
+        }
+    }
+}
+
+struct CoreAnimationFrames {
+    link: RefCell<Option<Retained<CADisplayLink>>>,
+    activity: Cell<bool>,
+    needs_transaction: Cell<bool>,
+    retry_presentation: Cell<bool>,
+    waiting_for_drawable: Cell<bool>,
+    drawables: Option<DrawableQueue>,
+}
+
+impl CoreAnimationFrames {
+    fn new(acquire_drawable_in_background: bool) -> Self {
+        Self {
+            link: RefCell::new(None),
+            activity: Cell::new(false),
+            needs_transaction: Cell::new(true),
+            retry_presentation: Cell::new(false),
+            waiting_for_drawable: Cell::new(false),
+            drawables: acquire_drawable_in_background.then(DrawableQueue::default),
+        }
+    }
+
+    fn start(&self, window: &NSWindow, target: &AnyObject) {
+        // SAFETY: The window supports this selector on macOS 14 and later.
+        // The GPUI view registers turbobookDisplayLink: with the SDK's signature.
+        let link =
+            unsafe { window.displayLinkWithTarget_selector(target, sel!(turbobookDisplayLink:)) };
+        link.setPaused(true);
+        // SAFETY: The window and the display link are confined to the main thread.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        self.link.replace(Some(link));
+        self.activity.set(false);
+        self.wake();
+    }
+
+    fn stop(&self) {
+        if let Some(link) = self.link.take() {
+            // Invalidation also releases the native view used as the target.
+            link.invalidate();
+        }
+        self.discard_drawable();
+    }
+
+    fn discard_drawable(&self) {
+        if let Some(drawables) = &self.drawables {
+            drawables.discard();
+        }
+        if self.waiting_for_drawable.replace(false) {
+            self.set_paused(false);
+        }
+    }
+
+    fn wait_for_drawable(&self) {
+        self.waiting_for_drawable.set(true);
+        self.set_paused(true);
+    }
+
+    fn set_paused(&self, paused: bool) {
+        if let Some(link) = self.link.borrow().as_ref()
+            && link.isPaused() != paused
+        {
+            link.setPaused(paused);
+        }
+    }
+
+    fn wake(&self) {
+        if !self.activity.replace(true) && !self.waiting_for_drawable.get() {
+            self.set_paused(false);
+        }
+    }
+
+    fn begin_frame(&self) {
+        self.activity.set(false);
+    }
+
+    fn finish_presentation(&self, submitted: bool) {
+        // GPUI clears its own presentation request even if Metal supplied no surface.
+        self.retry_presentation.set(!submitted);
+        if submitted {
+            self.activity.set(true);
+            self.needs_transaction.set(false);
+        } else {
+            self.wake();
+        }
+    }
+
+    fn frame_options(&self, signal_at: Option<scheduler::Instant>) -> RequestFrameOptions {
+        RequestFrameOptions {
+            require_presentation: self.retry_presentation.get(),
+            signal_at,
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        }
+    }
+
+    fn end_frame(&self) {
+        self.set_paused(!self.activity.get());
+    }
+}
+
+type MetalDrawable = Retained<ProtocolObject<dyn CAMetalDrawable>>;
+
+fn has_drawable_size(layer: &CAMetalLayer) -> bool {
+    let size = layer.drawableSize();
+    size.width > 0.0 && size.height > 0.0
+}
+
+// Apple acquires the backing-layer drawable off the main thread in its custom
+// Metal view sample. Keep all AppKit and layer configuration on the main thread.
+// https://developer.apple.com/documentation/metal/creating-a-custom-metal-view
+struct DrawableLayer(Retained<CAMetalLayer>);
+
+// SAFETY: The worker can call only `nextDrawable`, with a retained layer.
+unsafe impl Send for DrawableLayer {}
+
+impl DrawableLayer {
+    fn next_drawable(self) -> Option<MetalDrawable> {
+        self.0.nextDrawable()
+    }
+}
+
+struct AcquiredDrawable {
+    drawable: MetalDrawable,
+    #[cfg(feature = "frame-timing")]
+    timing: DrawableTiming,
+}
+
+// SAFETY: Only ownership of the retained drawable crosses threads. The worker
+// does not access its texture or submit it. Metal manages and releases it itself.
+unsafe impl Send for AcquiredDrawable {}
+
+#[derive(Default)]
+struct DrawableJob {
+    // The worker never holds this lock during nextDrawable.
+    state: Mutex<DrawableJobState>,
+}
+
+#[derive(Default)]
+struct DrawableJobState {
+    canceled: bool,
+    drawable: Option<AcquiredDrawable>,
+}
+
+impl DrawableJob {
+    fn cancel(&self) {
+        let mut state = self.state.lock();
+        state.canceled = true;
+        let drawable = state.drawable.take();
+        drop(state);
+        drop(drawable);
+    }
+}
+
+#[cfg(feature = "frame-timing")]
+#[derive(Clone, Copy)]
+struct DrawableTiming {
+    queued: f64,
+    started: f64,
+    ready: f64,
+}
+
+#[derive(Clone, Copy)]
+struct DisplayTick {
+    signal_at: Option<scheduler::Instant>,
+    #[cfg(feature = "frame-timing")]
+    timestamp: f64,
+    #[cfg(feature = "frame-timing")]
+    target: f64,
+}
+
+impl DisplayTick {
+    fn new(signal_at: Option<scheduler::Instant>, _link: &CADisplayLink) -> Self {
+        Self {
+            signal_at,
+            #[cfg(feature = "frame-timing")]
+            timestamp: CACurrentMediaTime(),
+            #[cfg(feature = "frame-timing")]
+            target: _link.targetTimestamp(),
+        }
+    }
+
+    fn log(&self, _source: &str) {
+        #[cfg(feature = "frame-timing")]
+        eprintln!(
+            "tb-begin {:.9} {_source}\ntb-target {:.9} {:.9}",
+            self.timestamp, self.timestamp, self.target,
+        );
+    }
+}
+
+#[derive(Default)]
+enum DrawableState {
+    #[default]
+    Idle,
+    Acquiring {
+        tick: Option<DisplayTick>,
+        job: Arc<DrawableJob>,
+    },
+    Ready(AcquiredDrawable),
+}
+
+enum DrawableRequest {
+    Start(Arc<DrawableJob>),
+    Wait,
+    Draw(AcquiredDrawable),
+}
+
+#[derive(Default)]
+struct DrawableQueue {
+    state: RefCell<DrawableState>,
+    current: RefCell<Option<AcquiredDrawable>>,
+    delivering: Cell<bool>,
+}
+
+impl DrawableQueue {
+    fn request(&self, tick: DisplayTick) -> DrawableRequest {
+        let mut state = self.state.borrow_mut();
+        match mem::take(&mut *state) {
+            DrawableState::Acquiring {
+                tick: mut waiting,
+                job,
+            } => {
+                if waiting.is_none() && !job.state.lock().canceled {
+                    tick.log("async");
+                    waiting = Some(tick);
+                } else {
+                    #[cfg(feature = "frame-timing")]
+                    eprintln!("tb-frame-deferred {:.9}", tick.timestamp);
+                }
+                *state = DrawableState::Acquiring { tick: waiting, job };
+                DrawableRequest::Wait
+            }
+            DrawableState::Ready(drawable) => {
+                tick.log("async");
+                DrawableRequest::Draw(drawable)
+            }
+            DrawableState::Idle => {
+                tick.log("async");
+                let job = Arc::new(DrawableJob::default());
+                *state = DrawableState::Acquiring {
+                    tick: Some(tick),
+                    job: job.clone(),
+                };
+                DrawableRequest::Start(job)
+            }
+        }
+    }
+
+    fn prefetch(&self) -> Option<Arc<DrawableJob>> {
+        let mut state = self.state.borrow_mut();
+        if matches!(*state, DrawableState::Idle) {
+            let job = Arc::new(DrawableJob::default());
+            *state = DrawableState::Acquiring {
+                tick: None,
+                job: job.clone(),
+            };
+            Some(job)
+        } else {
+            None
+        }
+    }
+
+    fn finish(&self) -> Option<(DisplayTick, AcquiredDrawable)> {
+        let mut state = self.state.borrow_mut();
+        let DrawableState::Acquiring { tick, job } = mem::take(&mut *state) else {
+            unreachable!("only an in-flight drawable can finish")
+        };
+        let drawable = job.state.lock().drawable.take()?;
+        if let Some(tick) = tick {
+            Some((tick, drawable))
+        } else {
+            *state = DrawableState::Ready(drawable);
+            None
+        }
+    }
+
+    fn discard(&self) {
+        self.current.take();
+        let mut state = self.state.borrow_mut();
+        if let DrawableState::Acquiring { tick, job } = &mut *state {
+            job.cancel();
+            tick.take();
+        } else {
+            *state = DrawableState::Idle;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -687,6 +1014,67 @@ impl AppKitFrames {
                 }
             })
             .detach();
+    }
+}
+
+impl MacWindowState {
+    fn draw_to_drawable(&mut self, scene: &gpui::Scene, drawable: MetalDrawable) {
+        self.renderer.set_display_link_attached(true);
+        self.renderer.set_frame_drawable(Some(drawable));
+        self.renderer.draw(scene);
+        self.renderer.set_display_link_attached(false);
+    }
+
+    fn draw_layer(&mut self, scene: &gpui::Scene, acquired: Option<AcquiredDrawable>) -> bool {
+        #[cfg(feature = "frame-timing")]
+        let (begin, key, worker_timing) = (
+            CACurrentMediaTime(),
+            self.native_window().isKeyWindow(),
+            acquired.as_ref().map(|acquired| acquired.timing),
+        );
+        let drawable = acquired.map(|acquired| acquired.drawable);
+        let Some(drawable) = drawable.or_else(|| {
+            self.renderer
+                .layer()
+                .filter(|layer| has_drawable_size(layer))
+                .and_then(CAMetalLayer::nextDrawable)
+        }) else {
+            #[cfg(feature = "frame-timing")]
+            eprintln!("tb-no-drawable {begin:.9}");
+            return false;
+        };
+        #[cfg(feature = "frame-timing")]
+        let ready = {
+            use objc2_metal::MTLDrawable;
+
+            let ready = if worker_timing.is_some() {
+                begin
+            } else {
+                CACurrentMediaTime()
+            };
+            let shown = RcBlock::new(move |surface: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                // SAFETY: Metal supplies this drawable for the duration of the callback.
+                let time = unsafe { surface.as_ref() }.presentedTime();
+                eprintln!("tb-present {begin:.9} {time:.9}");
+            });
+            // SAFETY: Metal copies the block. It captures only a timestamp.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&shown)) };
+            ready
+        };
+        self.draw_to_drawable(scene, drawable);
+        #[cfg(feature = "frame-timing")]
+        {
+            let submitted = CACurrentMediaTime();
+            if let Some(timing) = worker_timing {
+                eprintln!(
+                    "tb-draw {begin:.9} {ready:.9} {submitted:.9} {key}\ntb-acquire {begin:.9} {:.9} {:.9} {:.9}",
+                    timing.queued, timing.started, timing.ready,
+                );
+            } else {
+                eprintln!("tb-draw {begin:.9} {ready:.9} {submitted:.9} {key}");
+            }
+        }
+        true
     }
 }
 
@@ -880,6 +1268,12 @@ impl MacWindowState {
         }
         match &mut self.frame_source {
             FrameSource::AppKit(frames) => frames.wake(&self.foreground_executor),
+            FrameSource::CoreAnimation(frames) => {
+                // SAFETY: The state owns this window and its GPUI view.
+                let window = unsafe { &*self.native_window.cast::<NSWindow>() };
+                let view = unsafe { self.native_view.as_ref() };
+                frames.start(window, view);
+            }
             FrameSource::Metal(metal_frames) => {
                 let Some(layer) = self.renderer.layer() else {
                     return;
@@ -914,6 +1308,7 @@ impl MacWindowState {
 
     fn stop_display_link(&mut self) {
         match &mut self.frame_source {
+            FrameSource::CoreAnimation(frames) => frames.stop(),
             FrameSource::Metal(metal_frames) => {
                 if metal_frames.is_attached() {
                     // Detach the link rather than pause it, so that a synchronous
@@ -925,6 +1320,17 @@ impl MacWindowState {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.stop(),
             FrameSource::AppKit(_) | FrameSource::DisplayLink(None) => {}
         }
+    }
+
+    fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        if let FrameSource::CoreAnimation(frames) = &self.frame_source {
+            frames.discard_drawable();
+            frames.needs_transaction.set(true);
+            if size.width.0 > 0 && size.height.0 > 0 {
+                frames.wake();
+            }
+        }
+        self.renderer.update_drawable_size(size);
     }
 
     fn is_maximized(&self) -> bool {
@@ -1151,13 +1557,18 @@ impl MacWindow {
             let native_view: *mut AnyObject = msg_send![native_view, initWithFrame: content_bounds];
             assert!(!native_view.is_null());
 
-            let appkit_frames =
-                cfg!(feature = "appkit-transaction-frames").then(Rc::<AppKitFrames>::default);
-            let metal_frames = (appkit_frames.is_none() && MetalFrameSource::is_available())
-                .then(Rc::<MetalFrames>::default);
+            let frame_source = FrameSource::new(&*native_window.cast::<NSWindow>());
             let mut renderer = renderer;
-            if appkit_frames.is_some() {
+            if matches!(&frame_source, FrameSource::AppKit(_)) {
                 renderer.set_presents_with_transaction(true);
+            }
+            if let FrameSource::CoreAnimation(frames) = &frame_source
+                && frames.drawables.is_some()
+                && let Some(layer) = renderer.layer()
+            {
+                // A blocked worker must release its layer even if the window
+                // closes or is covered before the compositor returns a drawable.
+                layer.setAllowsNextDrawableTimeout(true);
             }
             let executor = foreground_executor.clone();
             let state = Rc::new(Mutex::new(MacWindowState {
@@ -1170,11 +1581,7 @@ impl MacWindow {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
-                frame_source: match (&appkit_frames, &metal_frames) {
-                    (Some(frames), _) => FrameSource::AppKit(frames.clone()),
-                    (_, Some(frames)) => FrameSource::Metal(frames.clone()),
-                    _ => FrameSource::DisplayLink(None),
-                },
+                frame_source,
                 renderer,
                 request_frame_callback: None,
                 event_callback: None,
@@ -1218,23 +1625,33 @@ impl MacWindow {
                 accesskit_adapter: None,
                 sheet_parent: None,
             }));
-            let wake: Option<Rc<dyn Fn()>> = if let Some(frames) = &appkit_frames {
-                frames.window.replace(Some(Rc::downgrade(&state)));
-                let frames = Rc::downgrade(frames);
-                Some(Rc::new(move || {
-                    if let Some(frames) = frames.upgrade() {
-                        frames.wake(&executor);
-                    }
-                }))
-            } else if let Some(frames) = &metal_frames {
-                let frames = Rc::downgrade(frames);
-                Some(Rc::new(move || {
-                    if let Some(frames) = frames.upgrade() {
-                        frames.wake();
-                    }
-                }))
-            } else {
-                None
+            let wake: Option<Rc<dyn Fn()>> = match &state.lock().frame_source {
+                FrameSource::AppKit(frames) => {
+                    frames.window.replace(Some(Rc::downgrade(&state)));
+                    let frames = Rc::downgrade(frames);
+                    Some(Rc::new(move || {
+                        if let Some(frames) = frames.upgrade() {
+                            frames.wake(&executor);
+                        }
+                    }))
+                }
+                FrameSource::CoreAnimation(frames) => {
+                    let frames = Rc::downgrade(frames);
+                    Some(Rc::new(move || {
+                        if let Some(frames) = frames.upgrade() {
+                            frames.wake();
+                        }
+                    }))
+                }
+                FrameSource::Metal(frames) => {
+                    let frames = Rc::downgrade(frames);
+                    Some(Rc::new(move || {
+                        if let Some(frames) = frames.upgrade() {
+                            frames.wake();
+                        }
+                    }))
+                }
+                FrameSource::DisplayLink(_) => None,
             };
             let mut window = Self(state, marker, wake);
 
@@ -1484,6 +1901,7 @@ impl Drop for MacWindow {
         let sheet_parent = this.sheet_parent.take();
         match &mut this.frame_source {
             FrameSource::AppKit(frames) => drop(frames.window.borrow_mut().take()),
+            FrameSource::CoreAnimation(frames) => frames.stop(),
             FrameSource::Metal(metal_frames) => metal_frames.replace(None),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
         }
@@ -2114,8 +2532,10 @@ impl PlatformWindow for MacWindow {
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         let mut state = self.0.as_ref().lock();
         state.request_frame_callback = Some(callback);
-        if let FrameSource::AppKit(frames) = &state.frame_source {
-            frames.wake(&state.foreground_executor);
+        match &state.frame_source {
+            FrameSource::AppKit(frames) => frames.wake(&state.foreground_executor),
+            FrameSource::CoreAnimation(frames) => frames.wake(),
+            _ => {}
         }
     }
 
@@ -2220,6 +2640,23 @@ impl PlatformWindow for MacWindow {
 
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
+        if let FrameSource::CoreAnimation(frames) = &this.frame_source {
+            let frames = frames.clone();
+            let queue = frames.drawables.as_ref();
+            let acquired = queue.and_then(|queue| queue.current.take());
+            // A resize can discard the acquired drawable during the GPUI callback.
+            // Let the next native tick use the new layer size and transaction.
+            let has_drawable =
+                acquired.is_some() || !queue.is_some_and(|queue| queue.delivering.get());
+            let submitted = has_drawable && this.draw_layer(scene, acquired);
+            frames.finish_presentation(submitted);
+            return;
+        }
+        #[cfg(feature = "frame-timing")]
+        if matches!(&this.frame_source, FrameSource::AppKit(_)) {
+            this.draw_layer(scene, None);
+            return;
+        }
         this.renderer.draw(scene);
     }
 
@@ -3244,7 +3681,7 @@ fn update_window_scale_factor(window_state: &Rc<Mutex<MacWindowState>>) {
         }
     }
 
-    lock.renderer.update_drawable_size(drawable_size);
+    lock.update_drawable_size(drawable_size);
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();
@@ -3371,6 +3808,9 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
+            if let FrameSource::CoreAnimation(frames) = &lock.frame_source {
+                frames.stop();
+            }
             (
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
@@ -3427,7 +3867,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 
     let scale_factor = lock.scale_factor();
     let drawable_size = new_size.to_device_pixels(scale_factor);
-    lock.renderer.update_drawable_size(drawable_size);
+    lock.update_drawable_size(drawable_size);
 
     if let Some(mut callback) = lock.resize_callback.take() {
         let content_size = lock.content_size();
@@ -3452,22 +3892,39 @@ fn request_transaction_frame(
     let Some(mut callback) = lock.request_frame_callback.take() else {
         return;
     };
-    let uses_display_link = !matches!(&lock.frame_source, FrameSource::AppKit(_));
-    if uses_display_link {
+    let change_presentation = !matches!(&lock.frame_source, FrameSource::AppKit(_));
+    let options = if let FrameSource::CoreAnimation(frames) = &lock.frame_source {
+        frames.discard_drawable();
+        frames.needs_transaction.set(true);
+        frames.frame_options(signal_at)
+    } else {
+        RequestFrameOptions {
+            signal_at,
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        }
+    };
+    let restart_link = matches!(
+        &lock.frame_source,
+        FrameSource::Metal(_) | FrameSource::DisplayLink(_)
+    );
+    if change_presentation {
         lock.renderer.set_presents_with_transaction(true);
+    }
+    if restart_link {
         lock.stop_display_link();
     }
     drop(lock);
-    callback(RequestFrameOptions {
-        signal_at,
-        signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
-    });
+    #[cfg(feature = "frame-timing")]
+    eprintln!("tb-begin {:.9} transaction", CACurrentMediaTime());
+    callback(options);
 
     let mut lock = window_state.lock();
     lock.request_frame_callback = Some(callback);
-    if uses_display_link {
+    if change_presentation {
         lock.renderer.set_presents_with_transaction(false);
+    }
+    if restart_link {
         lock.start_display_link(window_state);
     }
 }
@@ -3494,6 +3951,199 @@ extern "C" fn step(view: *mut c_void) {
         });
         window_state.lock().request_frame_callback = Some(callback);
     }
+}
+
+extern "C" fn core_animation_frame(this: &AnyObject, _: Sel, _link: *mut CADisplayLink) {
+    let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
+    let window_state = unsafe { get_window_state(this) };
+    let lock = window_state.lock();
+    let FrameSource::CoreAnimation(frames) = &lock.frame_source else {
+        return;
+    };
+    if lock.closed.load(Ordering::Acquire) || lock.request_frame_callback.is_none() {
+        return;
+    }
+    // SAFETY: CADisplayLink passes itself as the nonnull sender.
+    let tick = DisplayTick::new(signal_at, unsafe { &*_link });
+    let needs_transaction = frames.needs_transaction.get() || lock.native_window().inLiveResize();
+    let Some(layer) = lock.renderer.layer() else {
+        return;
+    };
+    if !has_drawable_size(layer) {
+        frames.discard_drawable();
+        frames.begin_frame();
+        frames.set_paused(true);
+        return;
+    }
+    if !needs_transaction && let Some(drawables) = &frames.drawables {
+        match drawables.request(tick) {
+            DrawableRequest::Start(job) => {
+                // The completion wakes the window or runs the accepted GPUI frame.
+                // Native ticks and GPUI callbacks do not repeat while Metal waits.
+                frames.wait_for_drawable();
+                acquire_drawable(&window_state, &lock, layer, job);
+            }
+            DrawableRequest::Wait => frames.wait_for_drawable(),
+            DrawableRequest::Draw(drawable) => {
+                run_core_animation_frame(
+                    &window_state,
+                    lock,
+                    tick,
+                    CoreAnimationFrame::Drawable(drawable),
+                );
+            }
+        }
+    } else {
+        let frame = if needs_transaction {
+            frames.discard_drawable();
+            tick.log("transaction");
+            CoreAnimationFrame::Transaction
+        } else {
+            tick.log("ca");
+            CoreAnimationFrame::Direct
+        };
+        run_core_animation_frame(&window_state, lock, tick, frame);
+    }
+}
+
+fn acquire_drawable(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    lock: &MacWindowState,
+    layer: &CAMetalLayer,
+    job: Arc<DrawableJob>,
+) {
+    let layer = DrawableLayer(layer.retain());
+    let (send, receive) = oneshot::channel();
+    #[cfg(feature = "frame-timing")]
+    let queued = CACurrentMediaTime();
+    DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::UserInteractive,
+    ))
+    .exec_async(move || {
+        let mut result = autoreleasepool(|_| {
+            if job.state.lock().canceled {
+                return None;
+            }
+            #[cfg(feature = "frame-timing")]
+            let started = CACurrentMediaTime();
+            let drawable = layer.next_drawable()?;
+            Some(AcquiredDrawable {
+                drawable,
+                #[cfg(feature = "frame-timing")]
+                timing: DrawableTiming {
+                    queued,
+                    started,
+                    ready: CACurrentMediaTime(),
+                },
+            })
+        });
+        let mut state = job.state.lock();
+        if !state.canceled {
+            state.drawable = result.take();
+        }
+        drop(state);
+        drop(result);
+        let _ = send.send(());
+    });
+    let window_state = Rc::downgrade(window_state);
+    lock.foreground_executor
+        .spawn(async move {
+            let _ = receive.await;
+            let Some(window_state) = window_state.upgrade() else {
+                return;
+            };
+            let lock = window_state.lock();
+            let FrameSource::CoreAnimation(frames) = &lock.frame_source else {
+                return;
+            };
+            let Some(drawables) = &frames.drawables else {
+                return;
+            };
+            let was_waiting = frames.waiting_for_drawable.replace(false);
+            if let Some((tick, drawable)) = drawables.finish() {
+                if frames.needs_transaction.get() || lock.native_window().inLiveResize() {
+                    frames.set_paused(false);
+                    return;
+                }
+                run_core_animation_frame(
+                    &window_state,
+                    lock,
+                    tick,
+                    CoreAnimationFrame::Drawable(drawable),
+                );
+            } else if was_waiting {
+                // The link can be paused for an invalidated or unavailable drawable.
+                // A visible window retries on the next native tick. A hidden or closed
+                // window has already invalidated its link.
+                frames.set_paused(false);
+            }
+        })
+        .detach();
+}
+
+enum CoreAnimationFrame {
+    Direct,
+    Transaction,
+    Drawable(AcquiredDrawable),
+}
+
+fn run_core_animation_frame(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    mut lock: MutexGuard<'_, MacWindowState>,
+    tick: DisplayTick,
+    frame: CoreAnimationFrame,
+) {
+    let FrameSource::CoreAnimation(frames) = &lock.frame_source else {
+        return;
+    };
+    let frames = frames.clone();
+    let Some(mut callback) = lock.request_frame_callback.take() else {
+        frames.set_paused(true);
+        return;
+    };
+    let transaction = matches!(&frame, CoreAnimationFrame::Transaction);
+    if transaction {
+        // Coordinate the first frame and resize frames with the native layer geometry.
+        frames.needs_transaction.set(true);
+        lock.renderer.set_presents_with_transaction(true);
+    }
+    let drawables = frames.drawables.as_ref();
+    let uses_acquired_drawable = matches!(&frame, CoreAnimationFrame::Drawable(_));
+    if let CoreAnimationFrame::Drawable(drawable) = frame {
+        let drawables = drawables.expect("an acquired drawable needs a queue");
+        drawables.delivering.set(true);
+        drawables.current.replace(Some(drawable));
+    }
+    drop(lock);
+    frames.begin_frame();
+    #[cfg(feature = "frame-timing")]
+    if uses_acquired_drawable {
+        eprintln!(
+            "tb-resume {:.9} {:.9}",
+            tick.timestamp,
+            CACurrentMediaTime()
+        );
+    }
+    callback(frames.frame_options(tick.signal_at));
+    let mut lock = window_state.lock();
+    lock.request_frame_callback = Some(callback);
+    if transaction {
+        lock.renderer.set_presents_with_transaction(false);
+    }
+    if let Some(drawables) = drawables {
+        drawables.delivering.set(false);
+        let used_drawable = uses_acquired_drawable && drawables.current.take().is_none();
+        if used_drawable
+            && frames.link.borrow().is_some()
+            && !frames.needs_transaction.get()
+            && !frames.retry_presentation.get()
+            && let Some(layer) = lock.renderer.layer()
+            && let Some(job) = drawables.prefetch()
+        {
+            acquire_drawable(window_state, &lock, layer, job);
+        }
+    }
+    frames.end_frame();
 }
 
 fn metal_frame(
@@ -4164,6 +4814,87 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display_tick(signal_at: scheduler::Instant) -> DisplayTick {
+        DisplayTick {
+            signal_at: Some(signal_at),
+            #[cfg(feature = "frame-timing")]
+            timestamp: 0.0,
+            #[cfg(feature = "frame-timing")]
+            target: 0.0,
+        }
+    }
+
+    #[test]
+    fn missed_drawable_retries_the_pending_transaction() {
+        let frames = CoreAnimationFrames::new(true);
+        assert!(frames.needs_transaction.get());
+        assert!(!frames.frame_options(None).require_presentation);
+
+        frames.begin_frame();
+        frames.finish_presentation(false);
+        assert!(frames.needs_transaction.get());
+        assert!(frames.frame_options(None).require_presentation);
+        assert!(frames.activity.get());
+
+        frames.begin_frame();
+        frames.finish_presentation(false);
+        assert!(frames.needs_transaction.get());
+        assert!(frames.frame_options(None).require_presentation);
+
+        frames.begin_frame();
+        frames.finish_presentation(true);
+        assert!(!frames.needs_transaction.get());
+        assert!(!frames.frame_options(None).require_presentation);
+    }
+
+    #[test]
+    fn drawable_requests_keep_the_first_tick_while_acquisition_is_pending() {
+        let queue = DrawableQueue::default();
+        let job = queue.prefetch().expect("idle queue must accept a prefetch");
+        let first_signal = scheduler::Instant::now();
+        let next_signal = first_signal + Duration::from_millis(8);
+        assert!(matches!(
+            queue.request(display_tick(first_signal)),
+            DrawableRequest::Wait
+        ));
+        assert!(matches!(
+            queue.request(display_tick(next_signal)),
+            DrawableRequest::Wait
+        ));
+        assert!(queue.prefetch().is_none());
+        let state = queue.state.borrow();
+        let DrawableState::Acquiring {
+            tick: Some(tick),
+            job: pending,
+        } = &*state
+        else {
+            panic!("the first native tick must wait for the prefetch");
+        };
+        assert_eq!(tick.signal_at, Some(first_signal));
+        assert!(Arc::ptr_eq(&job, pending));
+    }
+
+    #[test]
+    fn discarded_drawable_stays_canceled_until_the_worker_finishes() {
+        let queue = DrawableQueue::default();
+        let signal = scheduler::Instant::now();
+        let DrawableRequest::Start(job) = queue.request(display_tick(signal)) else {
+            panic!("idle queue must accept a drawable request");
+        };
+        queue.discard();
+        assert!(job.state.lock().canceled);
+        assert!(matches!(
+            queue.request(display_tick(signal)),
+            DrawableRequest::Wait
+        ));
+        assert!(queue.prefetch().is_none());
+        assert!(queue.finish().is_none());
+        assert!(matches!(
+            queue.request(display_tick(signal)),
+            DrawableRequest::Start(_)
+        ));
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

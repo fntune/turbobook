@@ -17,7 +17,7 @@ export PATH="$HOME/.local/bin:$PATH"
 cargo build --release --locked
 ```
 
-Stable v0.2.0 has 26 MCP tools. This checkout targets v0.3.0-beta.1 and adds Google Colab runtimes, Colab forms, Google Drive sync, and six MCP tools for those features.
+Stable v0.2.0 has 26 MCP tools. This checkout targets v0.3.0-beta.20. It adds Google Colab runtimes, Colab forms, Google Drive sync and notebook branches. It includes six additional MCP tools for Colab and Drive and eight for branches.
 
 Build the native GPUI Mac app on Apple Silicon macOS with Xcode installed:
 
@@ -37,21 +37,28 @@ The Mac app opens each notebook in its own window with both side panels closed, 
 - **Code & Markdown cells:**
   - Code cells show `[n]` / `[*]` execution counts and elapsed run times (`exec_ms` / `duration_ms`) in the gutter, soft-wrap dynamically to full cell height, and support Vim or Standard editing with preserved undo history (`⌘Z` / `⌘⇧Z`) across mode switches, cell switches, and live syncs.
   - Markdown cells (`type: "markdown"`) render rich Markdown previews, hide Run / `[n]` / duration chrome, enter edit mode on click or `Enter`, and return to preview on `⇧Return` (advancing to the next cell), `⌘Return`, `Ctrl+Return`, `Ctrl+D`, `Esc`, or focus blur.
-  - Switch any cell between code and Markdown with the cell's **`Py` / `MD`** button, the **`…`** cell actions menu, or `m` / `y` in cell navigation mode.
+  - Switch any cell between code and Markdown with the cell's **`Py` / `MD`** button, the **`…`** cell actions menu, or `m` / `c` in cell navigation mode.
+  - Click the chevron beside a cell number to reduce the source to one line. Click it again to expand the source. The output stays visible. This is cell folding.
 - **Cell navigation & actions:**
   - Click source to enter insert mode at the pointer. Keyboard entry starts in Vim Normal mode by default (choose **Settings → Editor → Standard** for standard Mac editing).
-  - Press `Ctrl+D` (in Normal or Standard mode) or click a cell gutter to enter cell navigation mode: `j`/`k` (Vim) or `Up`/`Down` to select, `Enter` to edit, `a`/`b` to insert below/above, `dd` to delete, `Shift+K`/`Shift+J` or `Option+Up`/`Option+Down` to move up/down, `⌘⇧D` to duplicate, and `m`/`y` to switch Markdown/code.
+  - Press `Esc` in Vim Normal or Standard mode to select a whole cell. Press `?` for shortcuts. Use `⇧Return` to run and select the next cell. Use `⌘⌥Return` to inspect the result and `Esc` to return. See [Mac keyboard controls](keys.md#select-cells).
   - Every cell has a **`…`** menu with `Insert Cell Above`, `Insert Cell Below`, `Move Cell Up`, `Move Cell Down`, `Duplicate Cell`, `Convert to Markdown`/`Convert to Code`, `Run Above`, `Run Below`, `Clear Output`, `Ask Agent…`, and `Delete Cell`.
   - See [docs/keys.md](keys.md) for the complete Mac and Terminal keybinding reference.
+- **Notebook branches**
+  - Press `⌘⇧P` and choose **Save Checkpoint After Run…** to select inputs. After the cell succeeds, choose **Fork from Here…**. Each branch has its own tab, kernel and execution history.
+  - Use **Compare Branches…** in the parent to review selected source. [Try the branch example](notebook-branches.md).
 - **Kernel pill & Kernel menu:**
   - The TitleBar right cluster always displays a **kernel pill** with a live status dot (`green` ready, `accent` running, `warning` paused, `red` disconnected) and concise interpreter label.
   - Click the kernel pill for `Run All`, `Run Above`, `Run Below`, `Restart Kernel`, `Clear Outputs`, `Switch Interpreter…`, and `Session Details…`.
   - The macOS **Kernel** menu bar also provides `Run All Cells`, `Restart Kernel`, and `Clear All Outputs`.
 - **Outputs, `stderr`, and ANSI tracebacks:**
-  - `stdout` and `stderr` stream live while a cell executes (scrolling up pauses auto-follow; scrolling back to the bottom resumes it).
+  - **Copy output text** copies the text from a cell's outputs. A plot without text has its own **Copy PNG** action.
+  - **Copy CSV** and **Export CSV** use the rows in the filtered table, in the displayed sort order. Clear the filter to include the full preview. An empty result exports the column names only.
+  - Press Tab to reach table actions, SVG controls, JSON disclosures and checkboxes. Use Space or Return to activate a focused control. In a focused table, select a column with the arrow keys. Press `S` to cycle through descending, ascending and original order. The **Sort** button does the same for the selected column.
+  - Scroll over code and results to move the notebook. Click a table or a log to scroll through its rows. When you reach either end, scrolling continues in the notebook. During a run, scroll up in the log to pause automatic scrolling. Return to the last line to follow new output.
   - `stderr` renders in its own danger-accented section (`stderr` label, red accent rail and subtle tint) with ANSI SGR color parsing.
   - Python exceptions render in red-accented error cards with ANSI SGR rendering or structured Python traceback syntax highlighting (stack frame paths, caret markers, and exception summaries).
-  - Matplotlib figures render inline as PNGs; Pandas and Polars DataFrames render interactive structured previews (up to 100 rows × 32 columns).
+  - The Mac app shows [interactive Matplotlib line charts](agent-workflow.md#compare-points-on-a-chart) in cells and Explore. A full-height vertical checkpoint line stays at its sample when you select another point. The app keeps the original PNG. Pandas and Polars DataFrames have interactive previews of up to 100 rows × 32 columns. See [GPUI performance and interface references](gpui-notebook.md).
   - Results from older code (`Source edited`) or a previous session (`Saved output`) are labeled clearly; open result technical details to copy the cell revision, actor, and run ID.
 - **Saving & Open Recent:**
   - `⌘S` saves the shared notebook in place and publishes the current draft (`overwrite: false`).
@@ -60,37 +67,42 @@ The Mac app opens each notebook in its own window with both side panels closed, 
 
 ### Settings (`⌘,`)
 
+**Colab** shows **Not checked** until you select **Refresh**. A successful check shows the runtime count and local check time. If the check fails, retry before you assume that a paid runtime has stopped. The accelerator and High-RAM selections configure future requests.
+
+**Zoom In** enlarges code and the agent controls. In a small window, scroll inside the agent conversation or use Tab to reach a pending permission. The review shows what the agent requests before you choose an action.
+
 - **Appearance:**
-  - **Window translucency:** **Entire window** (default, macOS blurred background across notebook, sidebar, and toolbar; defaults to 85% opacity in dark mode and 90% in light mode, adjustable `0–100%`) or **Sidebar & toolbar only** (opaque notebook surface). macOS **Reduce Transparency** automatically makes all surfaces opaque while preserving your selection.
+  - **Window translucency:** **Entire window** (default, macOS blurred background across notebook, sidebar, and toolbar; the notebook starts at 85% opacity in dark mode and 90% in light mode. The sidebars and toolbar start at 71% and 78% respectively. A manual setting from 0 to 100% applies to the entire window) or **Sidebar & toolbar only** (opaque notebook surface). macOS **Reduce Transparency** automatically makes all surfaces opaque while preserving your selection.
   - **Theme:** **System**, **Light**, or **Dark**, applied live and persisted. Dark mode uses distinct canvas (`#1c1c1e`) and chrome (`#141416`) tonal separation with subtle active-cell framing.
 - **Editor:**
   - **Cell editing:** **Vim** or **Standard**.
   - **Code font size:** Adjustable from **11 px to 24 px** (default **13 px**) with `−`, `+`, and `Default`, applied live and persisted.
-- **Local Agent:**
-  - Configure any Agent Client Protocol (ACP) executable and optional per-row launch arguments under **Show advanced options**, then click **Save agent settings**.
+- **Connections**
+  - Choose Codex, Claude Code, Antigravity, Grok Build or fx for new conversations. Select the agent in **⌘K** or use **+** in the Agent pane. The server detects agents on the selected host. The advanced options accept a trusted custom ACP executable and its arguments.
 
 ---
 
 ## Using an Agent in the Mac App
 
-- **Inline cell request (`⌘K`):** Inspect the selected text and cell revision, describe the edit, and press `⌘Return` to send (`Return` inserts a newline). **Apply edits and ask** publishes local draft edits first and sends that revision. Open **View reply** beside the cell to read or continue the thread.
+- Press **⌘K** to open a temporary prompt over the notebook. Share the selection or current cell. Press **Escape** to discard the prompt. Choose **Ask**, **Explore** or **Live** and send with **⌘Return**. A prompt can include a draft. Sending the prompt leaves the saved revision unchanged. Review any subsequent edits separately.
 - **Project Navigator (`⌘⇧J`):** Lists project notebooks and searchable agent threads (switches to a temporary picker below 1,100 pt width). Use **File → Open Project Folder…** to pin a project root; otherwise Turbobook uses the nearest Git worktree or the notebook's parent folder.
-- **Activity & Threads (`⌘⌥B`):** Right panel showing live runs/edits from other editors or agents (**Activity**) and project-wide agent conversations (**Threads**). Below 900 pt width, the panel opens as an overlay; `Esc` closes an unpinned overlay.
-- **Scratch runs & provenance:** Scratch evaluations (`Scratch run`) can be promoted into real notebook cells via **Keep as Cell** without re-executing. Clicking any edit or run link in a thread jumps straight to the diff or run receipt; **Needs attention** surfaces queue pauses, edit conflicts, recovered drafts, and pending agent permissions even when both side panels are closed.
-- **Durable thread history & reply recovery:** Thread transcripts are saved in private local files (`0700` state directory). If writing a completed agent reply to thread history fails, Turbobook writes a private recovery copy so you can reopen the project and restore the reply once history is writable, without resending the prompt or rerunning notebook actions. If both writes fail, the last project window stays open so you can copy the reply or retry saving.
+- **Turbobook Agent and Activity (`⌘⌥B`)** share a pane with **Vars** and **Data**. The pane opens on the right by default. Select **Settings → Appearance → Agent pane → Left** to put it on the left and move Projects to the right. Below 900 points, the pane floats over the notebook. Press `Esc` to close it.
+- **Explore** shows results and code proposals in the **Agent** pane. Choose **Show experiment** to inspect the source and output. **Add cells** saves only the proposed source. **Add & Run** saves and runs the new cells. Only live runs produce notebook output.
+- In beta.19, reopen the same saved notebook and conversation on the same server profile. Choose **Show saved experiment** to load a previous chart or **Inspect run** to read its source and output. You can change compute, for example from Colab to local Python. These controls read private records without starting a kernel. Each record can contain up to 16 MiB. Copies at other paths, missing records and results from earlier builds without saved evidence can be unavailable. The shared notebook contains no experiment records.
+- The host stores private conversation files. If saving a reply fails, a recovery copy can preserve it. Reopen the thread to check the recorded response before resending a prompt.
 
 ---
 
 ## Shared Sessions, Editors & Agents
 
-An editor-started session (`lifetime: "editor"`) exits when its last attached editor closes. A CLI-started session (`turbobook session start analysis.tb`, `lifetime: "headless"`) stays running until `turbobook session stop [--force]`. Opening the same `.tb` path from any surface joins the running session and preserves its lifetime.
+An ordinary editor session exits with its last editor. Starting a hosted agent turn makes the session persistent. Remote notebooks and sessions opened with `turbobook session start` also stay active after disconnect. Stop the session on the host when you finish.
 
 ### Terminal, CLI & MCP
 
 - **Inline terminal:** Run `turbobook analysis.tb` to share the exact same kernel in your terminal with real-time delta synchronization, Markdown cells, syntax highlighting, and the `/` command palette.
-- **Agent CLI and MCP server:** Commands for live sessions return newline-delimited JSON. Start the MCP server with `turbobook mcp --project DIR --scope-file FILE`. It advertises 32 tools on this branch. [CLI and MCP reference](llms.txt)
+- **Agent CLI and MCP server:** Commands for live sessions return newline-delimited JSON. Start the MCP server with `turbobook mcp --project DIR --scope-file FILE`. It advertises 40 tools on this branch. [CLI and MCP reference](llms.txt)
 
-Watch the terminal and agent CLI share one Python session in the [45-second recording](shared-session.mp4). You can also [run the same steps](../README.md#share-a-session-with-the-cli).
+Watch the [45-second checkpoint investigation](shared-session.mp4). Follow the [agent workflow](agent-workflow.md) or [share a session with the CLI](../README.md#share-a-session-with-the-cli).
 
 ### VS Code & Zed
 
@@ -113,13 +125,7 @@ If VS Code or Zed cannot locate the Rust CLI on `PATH`, point it at `Turbobook.a
 
 ## Development & Verification
 
-To record the demo again, build the CLI and install tmux, jq, FFmpeg, and Pillow for your Python interpreter. The recording script starts a private tmux server and captures its two terminal panes.
-
-```sh
-cargo build --release --locked
-python scripts/demo.py --binary target/release/turbobook --output docs/shared-session.mp4
-ffmpeg -y -ss 27 -i docs/shared-session.mp4 -frames:v 1 docs/shared-session.png
-```
+To capture a new demo, follow the [checkpoint example](agent-workflow.md#use-the-checkpoint-example) with both Turbo switches off. Capture only the notebook window. Include the request for history, the experiment, its chart and the approved live cell. Save the 45-second recording and its preview in this directory.
 
 To update the standalone terminal screenshot, run `scripts/hero.sh` with tmux and Python available. [Terminal screenshot](hero.svg)
 
@@ -132,10 +138,10 @@ python3 -m pytest runtime/tests tests
 cargo test --locked --manifest-path desktop/Cargo.toml
 ```
 
-To run the live ACP adapter integration test against a signed-in agent, set `TURBOBOOK_TEST_ACP` and `TURBOBOOK_TEST_HELPER`:
+To check fx with a real model, sign in and prepare the sandbox. The test sends synthetic checkpoint data to the configured provider.
 
 ```sh
-cargo test --locked --manifest-path desktop/Cargo.toml agent_runtime::real::real_adapter -- --ignored
+cargo test --locked --test fx_acceptance checkpoint_in_an_isolated_kernel -- --ignored
 ```
 
 For Mac desktop reply-recovery verification:

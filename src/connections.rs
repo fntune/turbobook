@@ -216,6 +216,21 @@ impl ConnectionConfig {
     /// Resolve runtime credentials (`password_env` / `password_cmd`) into a JSON
     /// payload suitable for the Python worker's `execute_sql` and
     /// `introspect_schema` commands.
+    pub(crate) fn worker_spec(&self, colab: bool) -> Result<Value> {
+        if !colab {
+            return self.resolve_runtime_spec();
+        }
+        ensure!(
+            matches!(self.kind, ConnectionKind::Duckdb | ConnectionKind::Sqlite),
+            "Colab supports only DuckDB and SQLite. Choose a supported connection before running SQL."
+        );
+        let mut spec = serde_json::json!({"type":self.kind.as_str(),"name":self.name});
+        if let Some(path) = &self.path {
+            spec["path"] = Value::String(path.clone());
+        }
+        Ok(spec)
+    }
+
     pub fn resolve_runtime_spec(&self) -> Result<Value> {
         self.resolve_runtime_spec_with_timeout(DEFAULT_PASSWORD_CMD_TIMEOUT)
     }
@@ -1345,6 +1360,22 @@ role = "ANALYST_ROLE"
         let loaded = load_connections(Some(&resolved))?;
 
         assert_eq!(loaded, vec![local]);
+        Ok(())
+    }
+
+    #[test]
+    fn colab_checks_engine_before_password_resolution_and_limits_the_spec() -> Result<()> {
+        let mut c = default_local_connection();
+        c.kind = ConnectionKind::Postgres;
+        c.password_env = Some("MUST_NOT_RESOLVE_THIS".into());
+        c.host = Some("private-host".into());
+        let message = c.worker_spec(true).unwrap_err().to_string();
+        assert!(message.contains("only DuckDB and SQLite"), "{message}");
+        c.kind = ConnectionKind::Duckdb;
+        assert_eq!(
+            c.worker_spec(true)?,
+            serde_json::json!({"name":"local","type":"duckdb","path":":memory:"})
+        );
         Ok(())
     }
 

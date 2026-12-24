@@ -10,7 +10,6 @@ use std::{
     os::unix::net::UnixStream,
     sync::{Arc, Condvar, Mutex, mpsc::Sender},
     thread,
-    time::Duration,
 };
 
 const MAX_REPLAY_EVENTS: usize = 512;
@@ -249,7 +248,7 @@ impl Subscriber {
         let state = self.state.lock().expect("subscriber lock");
         let (mut state, _) = self
             .ready
-            .wait_timeout_while(state, Duration::from_secs(20), |state| {
+            .wait_timeout_while(state, super::CHECKPOINT_TIMEOUT, |state| {
                 !state.closed && state.response.is_none()
             })
             .expect("subscriber lock");
@@ -612,7 +611,7 @@ impl Session {
         let run = self.get_run(id)?;
         Ok(Reply::RunPreview {
             count: run.outputs.len(),
-            outputs: preview_outputs(&run.outputs, MAX_PREVIEW_OUTPUTS),
+            outputs: run_output_previews(&run.outputs),
         })
     }
 
@@ -687,6 +686,10 @@ impl Session {
     }
 }
 
+pub(super) fn run_output_previews(outputs: &[Output]) -> Vec<OutputPreview> {
+    preview_outputs(outputs, MAX_PREVIEW_OUTPUTS)
+}
+
 fn preview_outputs(outputs: &[Output], limit: usize) -> Vec<OutputPreview> {
     outputs
         .iter()
@@ -700,7 +703,7 @@ fn preview_outputs(outputs: &[Output], limit: usize) -> Vec<OutputPreview> {
                     .data
                     .values()
                     .any(|text| text.len() >= MAX_PREVIEW_BYTES);
-            if !oversized && client::encode_with_limit(output, MAX_PREVIEW_BYTES).is_ok() {
+            if !oversized && client::encoded_size(output, MAX_PREVIEW_BYTES).is_ok() {
                 return OutputPreview::Complete {
                     output: output.clone(),
                 };
@@ -721,7 +724,7 @@ fn preview_outputs(outputs: &[Output], limit: usize) -> Vec<OutputPreview> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::{sync::mpsc, time::Duration};
 
     #[test]
     fn disconnect_cancels_a_subscription_waiting_for_the_actor() -> Result<()> {

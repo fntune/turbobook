@@ -1,17 +1,17 @@
 //! Google Colab runtime lifecycle, hybrid credential discovery, and file transfer bridge.
 //!
-//! All HTTPS/OAuth/Jupyter-proxy I/O executes inside the embedded stdlib-only Python helper
-//! (`colab_worker.py`) so Turbobook adds zero new Rust crates and never exposes credentials in
-//! process command lines (`argv`).
+//! The embedded Python helper (`colab_worker.py`) handles HTTPS, OAuth, and Jupyter proxy I/O.
+//! It can use the installed Google Colab CLI for personal Colab sessions.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    env,
     ffi::OsString,
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -155,6 +155,7 @@ pub struct ColabTransferReport {
 pub enum KernelBackend {
     #[default]
     Local,
+    Sandbox,
     Colab {
         runtime_name: String,
         #[serde(default)]
@@ -177,13 +178,14 @@ impl KernelBackend {
 
     pub fn runtime_name(&self) -> Option<&str> {
         match self {
-            Self::Local => None,
+            Self::Local | Self::Sandbox => None,
             Self::Colab { runtime_name, .. } => Some(runtime_name.as_str()),
         }
     }
 
     pub fn display_label(&self) -> Option<String> {
         match self {
+            Self::Sandbox => Some("Local sandbox".into()),
             Self::Local => None,
             Self::Colab {
                 label,
@@ -205,6 +207,7 @@ impl KernelBackend {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum KernelTarget {
+    Sandbox,
     Local {
         #[serde(default)]
         python: Option<PathBuf>,
@@ -268,6 +271,7 @@ pub fn parse_accelerator_spec(input: &str, high_mem: bool) -> Result<ColabRuntim
     }
     match raw.to_ascii_lowercase().as_str() {
         "gpu" | "t4" | "nvidia_tesla_t4" => Ok(ColabRuntimeSpec::gpu("T4", high_mem)),
+        "g4" => Ok(ColabRuntimeSpec::gpu("G4", high_mem)),
         "l4" | "nvidia_l4" => Ok(ColabRuntimeSpec::gpu("L4", high_mem)),
         "v100" | "nvidia_tesla_v100" => Ok(ColabRuntimeSpec::gpu("V100", high_mem)),
         "a100" | "nvidia_tesla_a100" => Ok(ColabRuntimeSpec::gpu("A100", high_mem)),
@@ -276,7 +280,7 @@ pub fn parse_accelerator_spec(input: &str, high_mem: bool) -> Result<ColabRuntim
         "v6e1" | "v6e-1" => Ok(ColabRuntimeSpec::tpu("v6e1", high_mem)),
         "v28" | "v2-8" => Ok(ColabRuntimeSpec::tpu("v28", high_mem)),
         other => bail!(
-            "unsupported Colab accelerator '{other}' (expected cpu, t4, l4, v100, a100, h100, tpu, v5e1, v6e1, or v28)"
+            "unsupported Colab accelerator '{other}'. Choose cpu, g4, t4, l4, a100, h100, tpu, v5e1 or v6e1. V100 and v28 require a compatible REST connection."
         ),
     }
 }
@@ -321,8 +325,59 @@ pub fn import_oauth_client_json(source_path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-pub(crate) fn resolve_bridge_python(python: Option<&Path>) -> Result<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+pub(crate) fn installed_cli_python() -> Option<PathBuf> {
+    let custom_api = env::var_os("TURBOBOOK_COLAB_API_BASE").is_some()
+        || env::var_os("TURBOBOOK_COLAB_TOKEN")
+            .is_some_and(|token| !token.to_string_lossy().trim().is_empty());
+    installed_cli_python_from(
+        env::var_os("UV_TOOL_DIR").as_deref().map(Path::new),
+        env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
+        env::home_dir().as_deref(),
+        custom_api,
+    )
+}
+
+fn installed_cli_python_from(
+    tool_dir: Option<&Path>,
+    data_home: Option<&Path>,
+    home: Option<&Path>,
+    custom_api: bool,
+) -> Option<PathBuf> {
+    if custom_api {
+        return None;
+    }
+    let tools = tool_dir
+        .filter(|path| path.is_absolute())
+        .map(Path::to_owned)
+        .or_else(|| {
+            data_home
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("uv/tools"))
+        })
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/share/uv/tools"))
+        })?;
+    let tool = tools.join("google-colab-cli");
+    // The tool environment must belong to this user. Its Python can link to a shared install.
+    if tool.metadata().ok()?.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    let python = tool.join("bin/python");
+    [tool.join("bin/colab"), python.clone()]
+        .iter()
+        .all(|path| {
+            path.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
+        })
+        .then_some(python)
+}
+
+fn resolve_bridge_python(python: Option<&Path>) -> Result<PathBuf> {
+    if let Some(installed) = installed_cli_python() {
+        return Ok(installed);
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     if let Ok(resolved) = crate::client::resolve_python(python, &cwd) {
         return Ok(resolved);
     }
@@ -345,7 +400,7 @@ struct ApiEnvelope {
 pub fn call_colab_api(python: Option<&Path>, action: &str, params: Value) -> Result<Value> {
     let py = resolve_bridge_python(python)?;
     let mut child = Command::new(&py)
-        .args(["-u", "-c", COLAB_SCRIPT, "--api"])
+        .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -406,12 +461,52 @@ pub fn list_specs(python: Option<&Path>) -> Result<Vec<ColabRuntimeSpec>> {
 }
 
 pub fn list_runtimes(python: Option<&Path>) -> Result<Vec<ColabRuntime>> {
+    #[derive(Deserialize)]
+    struct RuntimeList {
+        runtimes: Vec<ColabRuntime>,
+    }
     let data = call_colab_api(python, "list_runtimes", json!({}))?;
-    let runtimes = data.get("runtimes").cloned().unwrap_or_else(|| json!([]));
-    Ok(serde_json::from_value(runtimes)?)
+    Ok(serde_json::from_value::<RuntimeList>(data)?.runtimes)
 }
 
 pub fn create_runtime(python: Option<&Path>, spec: &ColabRuntimeSpec) -> Result<ColabRuntime> {
+    allocate_runtime(python, spec, None).map(|(runtime, _)| runtime)
+}
+
+pub(crate) struct RuntimeAllocation {
+    name: String,
+    created: bool,
+}
+
+impl RuntimeAllocation {
+    pub(crate) fn startup_failed(
+        &self,
+        python: Option<&Path>,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        let name = &self.name;
+        let stop_command = format!("turbobook colab stop {name}");
+        if !self.created {
+            return error.context(format!(
+                "Colab returned runtime {name} without confirmation of a new allocation. \
+                 To stop it after you verify ownership, run `{stop_command}`."
+            ));
+        }
+        match delete_runtime(python, name) {
+            Ok(_) => error.context(format!("Stopped newly allocated Colab runtime {name}.")),
+            Err(cleanup) => error.context(format!(
+                "Colab runtime {name} can still be active because cleanup failed ({cleanup:#}). \
+                 To stop it, run `{stop_command}`."
+            )),
+        }
+    }
+}
+
+pub(crate) fn allocate_runtime(
+    python: Option<&Path>,
+    spec: &ColabRuntimeSpec,
+    current_runtime: Option<&str>,
+) -> Result<(ColabRuntime, RuntimeAllocation)> {
     let data = call_colab_api(
         python,
         "create_runtime",
@@ -420,12 +515,31 @@ pub fn create_runtime(python: Option<&Path>, spec: &ColabRuntimeSpec) -> Result<
             "accelerator": spec.accelerator,
             "shape": spec.shape,
         }),
-    )?;
-    let rt = data
-        .get("runtime")
-        .cloned()
-        .context("create_runtime response missing runtime")?;
-    Ok(serde_json::from_value(rt)?)
+    )
+    .context("Colab allocation failed. To check for an active runtime, run `turbobook colab runtimes`. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
+    let runtime = data.get("runtime").unwrap_or(&Value::Null);
+    let name = runtime
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(allocation_name)
+        .context("Colab returned no usable runtime ID. Run `turbobook colab runtimes` to find it. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
+    let created = data.get("created").and_then(Value::as_bool) == Some(true)
+        && current_runtime != Some(name.as_str());
+    let allocation = RuntimeAllocation { name, created };
+    let runtime = serde_json::from_value(runtime.clone())
+        .context("Colab returned invalid runtime details")
+        .map_err(|error| allocation.startup_failed(python, error))?;
+    Ok((runtime, allocation))
+}
+
+fn allocation_name(name: &str) -> Option<String> {
+    let name = normalize_runtime_name(name);
+    let id = name.strip_prefix("runtimes/")?;
+    (!matches!(id, "" | "." | "..")
+        && id.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':')
+        }))
+    .then_some(name)
 }
 
 pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRuntime> {
@@ -520,6 +634,84 @@ pub fn download_file(
 mod tests {
     use super::*;
 
+    fn install_mock_cli(tools: &Path) -> Result<PathBuf> {
+        let bin = tools.join("google-colab-cli/bin");
+        fs::create_dir_all(&bin)?;
+        for name in ["python", "colab"] {
+            let executable = bin.join(name);
+            fs::write(&executable, "")?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(bin.join("python"))
+    }
+
+    #[test]
+    fn installed_cli_python_honors_uv_tool_directory_order() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let data_home = root.path().join("data");
+        let tool_dir = root.path().join("tools");
+        let default_python = install_mock_cli(&home.join(".local/share/uv/tools"))?;
+        let xdg_python = install_mock_cli(&data_home.join("uv/tools"))?;
+        let override_python = install_mock_cli(&tool_dir)?;
+
+        assert_eq!(
+            installed_cli_python_from(Some(&tool_dir), Some(&data_home), Some(&home), false),
+            Some(override_python)
+        );
+        assert_eq!(
+            installed_cli_python_from(
+                Some(Path::new("tools")),
+                Some(&data_home),
+                Some(&home),
+                false
+            ),
+            Some(xdg_python)
+        );
+        assert_eq!(
+            installed_cli_python_from(None, Some(Path::new("data")), Some(&home), false),
+            Some(default_python)
+        );
+        assert_eq!(
+            installed_cli_python_from(Some(&tool_dir), None, None, true),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn installed_cli_python_requires_an_executable_installation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let tool_dir = root.path();
+        assert_eq!(
+            installed_cli_python_from(Some(tool_dir), None, None, false),
+            None
+        );
+
+        let python = install_mock_cli(tool_dir)?;
+        let interpreter = tool_dir.join("shared-python");
+        fs::rename(&python, &interpreter)?;
+        std::os::unix::fs::symlink(&interpreter, &python)?;
+        assert_eq!(
+            installed_cli_python_from(Some(tool_dir), None, None, false),
+            Some(python.clone())
+        );
+
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            installed_cli_python_from(Some(tool_dir), None, None, false),
+            None
+        );
+
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o700))?;
+        fs::remove_file(python.with_file_name("colab"))?;
+        assert_eq!(
+            installed_cli_python_from(Some(tool_dir), None, None, false),
+            None
+        );
+        Ok(())
+    }
+
     #[test]
     fn embedded_colab_script_fits_within_linux_argv_limit() {
         // Linux enforces MAX_ARG_STRLEN (128 KiB) on each argv element passed to `python -c`.
@@ -542,6 +734,10 @@ mod tests {
         assert_eq!(t4.variant, "VARIANT_GPU");
         assert_eq!(t4.accelerator, "T4");
         assert_eq!(t4.label(), "Colab · T4");
+
+        let g4 = parse_accelerator_spec("g4", false).unwrap();
+        assert_eq!(g4.variant, "VARIANT_GPU");
+        assert_eq!(g4.accelerator, "G4");
 
         let a100_hi = parse_accelerator_spec("A100", true).unwrap();
         assert_eq!(a100_hi.shape, "SHAPE_HIGHMEM");

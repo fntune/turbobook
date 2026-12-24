@@ -1,0 +1,29 @@
+name: Turbobook
+targets:
+  Turbobook:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.fntune.turbobook
+        ARCHS: arm64
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_ENTITLEMENTS: App.entitlements
+        ENABLE_APP_SANDBOX: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_USER_SELECTED_FILES: readwrite
+        ENABLE_OUTGOING_NETWORK_CONNECTIONS: YES
+        INFOPLIST_FILE: Info.plist
+    preBuildScripts:
+      - name: Install signed notebook runtime
+        script: |
+          set -eu
+          dest="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH"
+          /usr/bin/ditto "$SRCROOT/payload" "$dest"
+          for helper in turbobook python3.13; do
+            /usr/bin/codesign --force --options runtime --sign "$EXPANDED_CODE_SIGN_IDENTITY" \
+              --identifier "$PRODUCT_BUNDLE_IDENTIFIER.$helper" --entitlements "$SRCROOT/Helper.entitlements" \
+              "$dest/Helpers/$helper"
+          done
+        basedOnDependencyAnalysis: false

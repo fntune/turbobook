@@ -1,0 +1,721 @@
+use super::*;
+use gpui_kit::{
+    Role, ScrollHandle, TestSupportExt as _, assets::IconName, component::ActiveTheme as _, point,
+};
+use turbobook::guided::{Action, BranchProposal, Decision, Mode as AgentMode, Policy, fx};
+
+// The preview belongs to the first pending review. Moving or changing an
+// edited cell also changes the label or the diff, even with the same request.
+pub(super) struct ReviewPreview {
+    targets: Vec<Option<(usize, u64)>>,
+    text: SharedString,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+}
+
+impl ReviewPreview {
+    fn targets<'a>(
+        action: &'a Action,
+        book: &'a Notebook,
+    ) -> impl Iterator<Item = Option<(usize, u64)>> + 'a {
+        let cells = match action {
+            Action::Cells { cells, .. } => cells.as_slice(),
+            _ => &[],
+        };
+        cells
+            .iter()
+            .filter_map(|c| c.cell.as_deref())
+            .map(|id| book.cell(id).map(|cell| (book.row(id), cell.revision)))
+    }
+
+    fn new(action: &Action, book: &Notebook, cx: &Context<Notebook>) -> Self {
+        let text = match action {
+            Action::Branch { proposal } => match proposal {
+                BranchProposal::CreateCheckpoint { names } => {
+                    format!(
+                        "Save these variables in a checkpoint.\n{}",
+                        names.join("\n")
+                    )
+                }
+                BranchProposal::CreateBranch { checkpoint, name } => {
+                    format!(
+                        "Open a new branch named {name} from checkpoint {checkpoint}. The new tab starts in Ask."
+                    )
+                }
+                BranchProposal::CompareBranches { branch } => {
+                    format!(
+                        "Compare this notebook with the child below. Only you can see the comparison.\n{}",
+                        book.branch_label(branch)
+                    )
+                }
+                BranchProposal::KeepCells { branch, cells } => {
+                    format!(
+                        "Preview only. You decide separately whether to insert the source.\n{}\nSelected cells\n{}",
+                        book.branch_label(branch),
+                        cells.join("\n")
+                    )
+                }
+                BranchProposal::CloseBranch { branch } => {
+                    format!(
+                        "Stop this branch and release its live variables.\n{}",
+                        book.branch_label(branch)
+                    )
+                }
+                BranchProposal::DeleteBranch { branch } => {
+                    format!(
+                        "Permanently delete this branch. You cannot undo this action.\n{}",
+                        book.branch_label(branch)
+                    )
+                }
+            },
+            Action::Preview { name } => name.clone(),
+            Action::Import { names, .. } => names.join(", "),
+            Action::Experiment { source, .. } => source.clone(),
+            Action::Cells { cells, .. } => cells
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let Some(target) = &c.cell else {
+                        return format!("{}. {:?}\n{}", i + 1, c.kind, c.source);
+                    };
+                    let Some(old) = book.cell(target) else {
+                        return format!("Cell deleted\n{}", c.source);
+                    };
+                    let diff = similar::TextDiff::from_lines(&old.source, &c.source);
+                    format!(
+                        "Edit cell {}\n{}",
+                        book.row(target) + 1,
+                        diff.unified_diff()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
+        Self {
+            targets: Self::targets(action, book).collect(),
+            text: text.into(),
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+pub(super) fn activity_caption(text: &str) -> &'static str {
+    let (tool, state) = text.rsplit_once(" · ").unwrap_or((text, ""));
+    if state == "Failed" {
+        return "Tool failed. Open the request for details.";
+    }
+    let complete = state == "Completed";
+    match tool {
+        "inspect_runtime" | "schema" | "list_branches" | "list_checkpoints" => {
+            if complete {
+                "Inspected metadata"
+            } else {
+                "Inspecting metadata…"
+            }
+        }
+        "create_checkpoint" | "create_branch" | "compare_branches" | "keep_cells"
+        | "close_branch" | "delete_branch" => {
+            if complete {
+                "Branch request reviewed"
+            } else {
+                "Waiting for branch approval…"
+            }
+        }
+        "inspect_variable" => {
+            if complete {
+                "Preview received"
+            } else {
+                "Requesting a preview…"
+            }
+        }
+        "create_exploration" => {
+            if complete {
+                "Explore is ready"
+            } else {
+                "Starting Explore…"
+            }
+        }
+        "close_exploration" => {
+            if complete {
+                "Closed Explore"
+            } else {
+                "Closing Explore…"
+            }
+        }
+        "import_variables" => {
+            if complete {
+                "Copied selected variables"
+            } else {
+                "Requesting variables…"
+            }
+        }
+        "run_experiment" => {
+            if complete {
+                "Experiment complete"
+            } else {
+                "Running in Explore…"
+            }
+        }
+        "propose_cells" => {
+            if complete {
+                "Submitted cells"
+            } else {
+                "Preparing cells…"
+            }
+        }
+        _ => "Working…",
+    }
+}
+
+impl Notebook {
+    pub(super) fn agent_config(&self, cx: &App) -> Option<crate::preferences::AdapterConfig> {
+        if let Some(choice) = self.agents.choice.as_ref() {
+            return Some(choice.clone());
+        }
+        if self.remote_connection().is_some() {
+            return self
+                .agents
+                .project
+                .as_ref()?
+                .read(cx)
+                .remote_fx()
+                .map(|p| fx::adapter(p.to_owned()));
+        }
+        let prefs = cx.try_global::<Preferences>()?;
+        if let Some(default) = prefs.default_cli {
+            return self
+                .agents
+                .project
+                .as_ref()?
+                .read(cx)
+                .available_agents
+                .iter()
+                .find(|a| a.cli == Some(default))
+                .cloned();
+        }
+        prefs.adapter.clone()
+    }
+
+    fn policy_key(&self, cx: &App) -> Option<String> {
+        let state = self.state.as_ref()?;
+        let host = self
+            .remote_connection()
+            .map(|c| (&c.destination, &c.executable));
+        let compute = match &state.backend {
+            turbobook::colab::KernelBackend::Local => ("local", state.python.to_str()?),
+            turbobook::colab::KernelBackend::Sandbox => ("sandbox", ""),
+            turbobook::colab::KernelBackend::Colab { runtime_name, .. } => {
+                ("colab", runtime_name.as_str())
+            }
+        };
+        serde_json::to_string(&(host, compute, self.bound_project_root(cx)?)).ok()
+    }
+
+    pub(in crate::notebook) fn reset_branch_agent(&mut self, cx: &mut Context<Self>) {
+        self.agents.branch_policy = Some(Policy::default());
+        self.agents.selected = None;
+        self.agents.choice = None;
+        self.agents.runtime_context = Default::default();
+        self.agents.inline = None;
+        self.agents.review = None;
+        self.agents.pending_reviews.clear();
+        self.agents.review_preview = None;
+        self.agents.review_generation += 1;
+        cx.notify();
+    }
+
+    pub(super) fn agent_policy(&self, cx: &App) -> Policy {
+        if let Some(policy) = self.agents.branch_policy {
+            return policy;
+        }
+        self.policy_key(cx)
+            .and_then(|k| {
+                cx.try_global::<Preferences>()?
+                    .agent_policies
+                    .get(&k)
+                    .copied()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_agent_policy(
+        &mut self,
+        mode: AgentMode,
+        turbo: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut policy = self.agent_policy(cx);
+        if policy.mode == mode && turbo.is_none_or(|value| value == policy.turbo()) {
+            return;
+        }
+        policy.mode = mode;
+        if let Some(value) = turbo {
+            match mode {
+                AgentMode::Explore => policy.explore_turbo = value,
+                AgentMode::Live => policy.live_turbo = value,
+                AgentMode::Ask => return,
+            }
+        }
+        if self.agents.branch_policy.is_some() {
+            self.agents.branch_policy = Some(policy);
+        } else if let Some(key) = self.policy_key(cx) {
+            let mut prefs = Preferences::current(cx);
+            prefs.agent_policies.insert(key, policy);
+            if let Err(error) = prefs.save(cx) {
+                self.message = Some(error.to_string());
+            }
+        } else {
+            self.message = Some("Connect to the notebook first.".into());
+        }
+        if let Some(detail) = &self.agents.detail {
+            detail.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    pub(in crate::notebook) fn refresh_reviews(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.agents.review_generation += 1;
+        let generation = self.agents.review_generation;
+        self.request_remote(
+            |client| request(&client, Request::PendingReviews),
+            move |this, result, window, cx| {
+                if generation != this.agents.review_generation {
+                    return;
+                }
+                match result {
+                    Ok(Reply::Reviews(reviews)) if this.agents.pending_reviews != reviews => {
+                        if this.agents.pending_reviews.first() != reviews.first() {
+                            this.agents.review_preview = None;
+                        }
+                        this.agents.pending_reviews = reviews;
+                        if let Some(detail) = &this.agents.detail {
+                            detail.update(cx, |_, cx| cx.notify());
+                        }
+                        if let Some(first) = this.agents.pending_reviews.first() {
+                            if let Some(target) = this.review_owner(&first.item.turn, cx) {
+                                this.select_agent(target, window, cx);
+                            } else {
+                                this.agents.review = None;
+                                this.shell.tab = PaneTab::Threads;
+                                this.shell.pane_open = true;
+                                this.persist_workspace_chrome(cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.message = Some(format!("Could not check pending reviews. {error}"));
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn review_owner(&self, turn: &str, cx: &App) -> Option<ThreadId> {
+        self.agents
+            .project
+            .as_ref()?
+            .read(cx)
+            .live
+            .iter()
+            .find_map(|(thread, live)| (live.id.as_deref() == Some(turn)).then(|| thread.clone()))
+    }
+
+    pub(super) fn review_card(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let review = self.agents.pending_reviews.first()?;
+        if let Some(owner) = self.review_owner(&review.item.turn, cx)
+            && self.agents.selected.as_ref() != Some(&owner)
+        {
+            return Some(
+                action(
+                    "show-pending-review",
+                    "Review pending request…",
+                    move |n, w, cx| n.select_agent(owner.clone(), w, cx),
+                    cx,
+                )
+                .primary()
+                .into_any_element(),
+            );
+        }
+        let colors = Colors::from(cx);
+        let mut card = stack()
+            .flex_shrink_0()
+            .p_2()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.panel);
+        let mut actions = row().flex_shrink_0();
+        let button = |label: &'static str, decision: Decision| {
+            let id = review.id.clone();
+            decision_button(
+                SharedString::from(format!("panel-{id}-{label}")),
+                label,
+                move |n, w, cx| {
+                    let Some(review) = n.agents.pending_reviews.iter().find(|r| r.id == id) else {
+                        return;
+                    };
+                    if decision == Decision::Allow
+                        && let Action::Branch { proposal } = &review.item.action
+                    {
+                        n.approve_branch_request(id.clone(), proposal.clone(), w, cx);
+                        return;
+                    }
+                    if decision != Decision::Reject
+                        && let Action::Cells { cells, .. } = &review.item.action
+                        && cells
+                            .iter()
+                            .filter_map(|c| c.cell.as_ref())
+                            .any(|cell| n.fields.get(cell).is_some_and(|f| f.dirty(cell, cx)))
+                    {
+                        n.message =
+                            Some("Finish editing this cell before accepting the proposal.".into());
+                        cx.notify();
+                        return;
+                    }
+                    let command = Request::ResolveReview {
+                        id: id.clone(),
+                        decision,
+                    };
+                    n.request_remote(
+                        move |client| request(&client, command),
+                        |this, outcome, w, cx| {
+                            if let Err(error) = outcome {
+                                this.message = Some(error.to_string());
+                            }
+                            this.refresh_reviews(w, cx);
+                            cx.notify();
+                        },
+                        w,
+                        cx,
+                    );
+                },
+                cx,
+            )
+        };
+        let request = &review.item.action;
+        if self.agents.review_preview.as_ref().is_none_or(|cached| {
+            !cached
+                .targets
+                .iter()
+                .copied()
+                .eq(ReviewPreview::targets(request, self))
+        }) {
+            self.agents.review_preview = Some(ReviewPreview::new(request, self, cx));
+        }
+        let preview = self.agents.review_preview.as_ref()?;
+        let text = preview.text.clone();
+        let scroll = preview.scroll.clone();
+        let focus = preview.focus.clone();
+        let preview_text_size = crate::preferences::FontSize::current(cx).px();
+        let title = match request {
+            Action::Branch { proposal } => {
+                let label = match proposal {
+                    BranchProposal::CreateCheckpoint { .. } => "Save checkpoint",
+                    BranchProposal::CreateBranch { .. } => "Create branch",
+                    BranchProposal::CompareBranches { .. } => "Compare branches",
+                    BranchProposal::KeepCells { .. } => "Preview cells",
+                    BranchProposal::CloseBranch { .. } => "Close branch",
+                    BranchProposal::DeleteBranch { .. } => "Delete branch",
+                };
+                actions = actions.child(button(label, Decision::Allow));
+                "Review branch request"
+            }
+            Action::Preview { .. } => "Share a preview with the model",
+            Action::Import { .. } => "Copy into Explore",
+            Action::Experiment { .. } => "Run in Explore",
+            Action::Cells { cells, .. } => {
+                actions = actions.child(
+                    button(
+                        if cells.iter().any(|c| c.cell.is_some()) {
+                            "Apply"
+                        } else {
+                            "Add cells"
+                        },
+                        Decision::Add,
+                    )
+                    .primary(),
+                );
+                if cells.iter().any(|c| c.kind.is_executable()) {
+                    actions = actions.child(button("Add & Run", Decision::Run));
+                }
+                "Proposed notebook cells"
+            }
+        };
+        if !matches!(
+            &review.item.action,
+            Action::Cells { .. } | Action::Branch { .. }
+        ) {
+            actions = actions.child(button("Allow once", Decision::Allow).primary());
+        }
+        card = card
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("review-title")
+                            .role(Role::Heading)
+                            .aria_label(title)
+                            .test_support()
+                            .text_size(agent_text_size(14., cx))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .children(review.item.anchor.as_ref().map(|(cell, _)| {
+                        let label = self.agent_cell_label(cell);
+                        div()
+                            .id("review-cell")
+                            .role(Role::Label)
+                            .aria_label(label.clone())
+                            .test_support()
+                            .text_size(agent_text_size(12., cx))
+                            .text_color(colors.muted)
+                            .child(label)
+                    })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("panel-source-{}", review.id)))
+                    .role(Role::Label)
+                    .aria_label(text.clone())
+                    .test_support()
+                    .track_focus(&preview.focus)
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_color(colors.accent))
+                    .overflow_y_scroll()
+                    .track_scroll(&preview.scroll)
+                    .min_h(preview_text_size + px(12.))
+                    .max_h(px(if short_agent_pane(window) { 62. } else { 225. }))
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .rounded(px(8.))
+                    .bg(colors.ink(0.035))
+                    .p(px(5.))
+                    .text_size(preview_text_size)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .on_key_down(move |event, window, cx| {
+                        if !focus.is_focused(window) || event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let offset = scroll.offset();
+                        let page = scroll.bounds().size.height;
+                        let y = match event.keystroke.key.as_str() {
+                            "up" => offset.y + px(24.),
+                            "down" => offset.y - px(24.),
+                            "pageup" => offset.y + page,
+                            "pagedown" => offset.y - page,
+                            "home" => px(0.),
+                            "end" => -scroll.max_offset().y,
+                            _ => return,
+                        };
+                        scroll.set_offset(point(offset.x, y.clamp(-scroll.max_offset().y, px(0.))));
+                        window.refresh();
+                        cx.stop_propagation();
+                    })
+                    .child(text),
+            )
+            .child(actions.child(button("Reject", Decision::Reject)));
+        Some(card.into_any_element())
+    }
+
+    pub(super) fn experiment_evidence(
+        &mut self,
+        target: &ThreadId,
+        turn: &str,
+        index: usize,
+        experiments: &[experiments::ResultView],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let latest = experiments.last()?;
+        let elapsed = self
+            .experiment_duration(latest)
+            .map(crate::view::format_duration);
+        let colors = Colors::from(cx);
+        let expanded = self
+            .agents
+            .conversations
+            .get(target)?
+            .experiments
+            .contains(turn);
+        let all_saved = experiments
+            .iter()
+            .all(|run| matches!(run, experiments::ResultView::Saved(_)));
+        let title = if expanded {
+            "Hide experiments".into()
+        } else if all_saved && experiments.len() == 1 {
+            "Show saved experiment".into()
+        } else if all_saved {
+            format!("Show {} saved experiments", experiments.len())
+        } else if experiments.len() == 1 {
+            "Show experiment".into()
+        } else {
+            format!("Show {} experiments", experiments.len())
+        };
+        let target = target.clone();
+        let key = turn.to_owned();
+        let toggle = action(
+            "toggle-experiments",
+            title,
+            move |n, window, cx| {
+                if let Some(view) = n.agents.conversations.get_mut(&target) {
+                    view.toggle(conversation::Section::Experiments, &key, index);
+                }
+                n.refresh_experiment_history(window, cx);
+                if let Some(detail) = &n.agents.detail {
+                    detail.update(cx, |_, cx| cx.notify());
+                }
+            },
+            cx,
+        )
+        .icon(if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        });
+        let mut content = stack().child(row().justify_between().child(toggle).children(
+            elapsed.map(|duration| {
+                let label = if experiments.len() == 1 {
+                    duration
+                } else {
+                    format!("Latest · {duration}")
+                };
+                div().text_xs().text_color(colors.muted).child(label)
+            }),
+        ));
+        if expanded {
+            for run in experiments {
+                content = content.child(match run {
+                    experiments::ResultView::Live(id) => self.run_detail(id, colors, window, cx),
+                    experiments::ResultView::Saved(reference) => {
+                        self.saved_experiment_preview(reference, colors, window, cx)
+                    }
+                });
+            }
+        } else if let experiments::ResultView::Live(id) = latest {
+            content = content.children(self.experiment_result(id, colors, window, cx));
+        }
+        Some(content.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notebook::tests::state;
+    use gpui_kit::TestAppContext;
+    use turbobook::guided::{Candidate, Review, Submission};
+
+    #[gpui_kit::test]
+    fn branch_review_identifies_the_target_and_explains_the_effect(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
+        window
+            .update(cx, |book, _, cx| {
+                let preview =
+                    |proposal| ReviewPreview::new(&Action::Branch { proposal }, book, cx).text;
+                let keep = preview(BranchProposal::KeepCells {
+                    branch: "trial".into(),
+                    cells: vec!["cell-1".into(), "cell-2".into()],
+                });
+                assert!(keep.contains("Preview only"));
+                assert!(keep.contains("trial"));
+                assert!(keep.contains("cell-1\ncell-2"));
+                let delete = preview(BranchProposal::DeleteBranch {
+                    branch: "trial".into(),
+                });
+                assert!(delete.contains("Permanently delete"));
+                assert!(delete.contains("trial"));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_branch_starts_with_ask_and_does_not_keep_prior_approvals(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(state(1, "x = 1\n"), window, cx);
+            book
+        });
+        window
+            .update(cx, |book, _, cx| {
+                book.agents.selected = Some(ThreadId("previous".into()));
+                book.agents.runtime_context.enabled = true;
+                book.agents.branch_policy = Some(Policy {
+                    mode: AgentMode::Live,
+                    live_turbo: true,
+                    explore_turbo: true,
+                });
+                book.reset_branch_agent(cx);
+                assert!(book.agents.selected.is_none());
+                assert!(!book.agents.runtime_context.enabled);
+                assert_eq!(book.agent_policy(cx), Policy::default());
+                book.set_agent_policy(AgentMode::Explore, Some(true), cx);
+                assert!(book.agent_policy(cx).explore_turbo);
+                book.reset_branch_agent(cx);
+                assert_eq!(book.agent_policy(cx), Policy::default());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_pending_edit_tracks_changes_to_the_saved_target(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(state(1, "x = 1\n"), window, cx);
+            book.agents.pending_reviews.push(Review {
+                id: "edit".into(),
+                actor: "agent".into(),
+                item: Submission {
+                    turn: "turn".into(),
+                    request_id: "request".into(),
+                    policy: Policy::default(),
+                    anchor: None,
+                    action: Action::Cells {
+                        cells: vec![Candidate {
+                            kind: CellKind::Code,
+                            source: "x = 2\n".into(),
+                            cell: Some("cell".into()),
+                            revision: Some(1),
+                        }],
+                        run: false,
+                    },
+                },
+                decision: None,
+                runs: vec![],
+                cells: vec![],
+            });
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                let render = |book: &mut Notebook, window: &Window, cx: &Context<Notebook>| {
+                    book.review_card(window, cx).unwrap();
+                    book.agents.review_preview.as_ref().unwrap().text.clone()
+                };
+                let old = render(book, w, cx);
+                assert!(old.contains("-x = 1\n+x = 2"));
+                assert_eq!(render(book, w, cx), old);
+                book.receive(state(2, "x = 3\n"), w, cx);
+                assert!(render(book, w, cx).contains("-x = 3\n+x = 2"));
+                let mut empty = state(3, "");
+                empty.cells.clear();
+                book.receive(empty, w, cx);
+                assert!(render(book, w, cx).starts_with("Cell deleted"));
+            })
+            .unwrap();
+    }
+}

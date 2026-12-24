@@ -1,12 +1,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, FontWeight,
-    HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, MouseButton,
-    ObjectFit, ParentElement as _, Render, RenderOnce, SharedString,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, ElementId, Focusable as _,
+    FontWeight, HighlightStyle, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    MouseButton, ObjectFit, ParentElement as _, Render, RenderOnce, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, StyledText, WeakEntity, Window,
     assets::IconName,
     base::TestSupportExt as _,
+    base::input::RopeExt as _,
     component::{
         ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar,
         WindowExt as _,
@@ -27,8 +28,8 @@ use turbobook::{
     editor::Mode,
     lsp::LspSeverity,
     protocol::{
-        ActorKind, CellKind, MoveTarget, Outcome, OutputOwner, OutputRange, Pause, PauseReason,
-        Request, Resolution, Run, RunScope,
+        ActorKind, Cell, CellKind, MoveTarget, Outcome, OutputOwner, OutputRange, Pause,
+        PauseReason, Request, Resolution, Run, RunScope,
     },
 };
 
@@ -39,10 +40,13 @@ use crate::{
     SaveNotebook, SaveNotebookAs, SaveNotebookClean, ShowProjectAgents, ShowSessionDetails,
     SplitCellAtCursor, ToggleOutline, ToggleRightPane,
     agent_ui::ThreadId,
-    appearance::{Colors, PaneTab, Shell, SidebarResize},
+    appearance::{Colors, PANE_HEADER_HEIGHT, PANE_INSET, PaneTab, Shell, SidebarResize},
     command_palette::PaletteMode,
     completion::cell_diagnostic_summary,
-    notebook::{ExportFormat, Notebook, OutputItem, OutputView, RunView},
+    notebook::{
+        BranchCommand, Destination, ExportFormat, Inspector, Notebook, OutputItem, OutputView,
+        RunView,
+    },
     output::{
         Plot, PresentedOutput, Preview, SortOrder, StreamChannel, highlight_traceback, parse_ansi,
     },
@@ -50,12 +54,121 @@ use crate::{
     transcript::{Pane, Transcript},
 };
 
-const CONTENT_WIDTH: f32 = 840.;
+fn reveal_find_match(book: &Notebook, id: &str, window: &mut Window, cx: &App) {
+    let Some(bar) = &book.find_bar else { return };
+    let Some(matched) = bar.current_match().filter(|matched| matched.cell_id == id) else {
+        return;
+    };
+    if !bar.reveal_pending.get() {
+        return;
+    }
+    let input = book.fields[id].input.read(cx);
+    if let Some(mut bounds) = input.display_row_bounds_for_range(&matched.byte_range)
+        && let Some(line) = input.line_height()
+    {
+        bar.reveal_pending.set(false);
+        bounds.origin.y -= line;
+        bounds.size.height += line * 2;
+        window.request_autoscroll(bounds);
+    }
+}
+
+// Track the native layout in the same paint pass. A wheel gesture can
+// leave the caret off screen. Only a changed caret should bring it back.
+fn editor_cursor(notebook: WeakEntity<Notebook>, color: Hsla) -> impl IntoElement {
+    gpui_kit::canvas(
+        |_, _, _| (),
+        move |_, _, window, cx| {
+            let Some(entity) = notebook.upgrade() else {
+                return;
+            };
+            let book = entity.read(cx);
+            let Some(field) = book.fields.get(&book.active) else {
+                return;
+            };
+            let input = field.input.read(cx);
+            if !input.focus_handle(cx).is_focused(window) {
+                field.painted_cursor.set(None);
+                return;
+            }
+            let offset = input.cursor();
+            if field
+                .painted_cursor
+                .replace(Some(offset))
+                .is_some_and(|old| old != offset)
+                && let Some(caret) = input.prepaint_caret_geometry()
+            {
+                let top = caret.cursor_bounds().top() + caret.scroll_offset().y;
+                let bottom = top + caret.line_height();
+                let viewport = book.scroll.viewport_bounds();
+                let dy = if top < viewport.top() {
+                    top - viewport.top() - caret.line_height()
+                } else if bottom > viewport.bottom() {
+                    bottom - viewport.bottom() + caret.line_height()
+                } else {
+                    px(0.)
+                };
+                if dy != px(0.) && viewport.size.height > caret.line_height() {
+                    let scroll = book.scroll.clone();
+                    let content = book.content_view.clone();
+                    cx.defer(move |cx| {
+                        scroll.scroll_by(dy);
+                        if let Some(view) = content {
+                            view.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                    return;
+                }
+            }
+            if book.editing_mode != EditingMode::Vim {
+                return;
+            }
+            let Some(editor) = book.active_editor() else {
+                return;
+            };
+            let mode = editor.mode();
+            // Vim's inclusive head may be at either end of a half-open selection.
+            let offset = match mode {
+                Mode::Normal if input.selected_range().is_empty() => offset,
+                Mode::Visual => editor.cursor(),
+                _ => return,
+            };
+            let end = offset + input.text().char_at(offset).map_or(0, char::len_utf8);
+            let Some(mut bounds) = input.range_to_bounds(&(offset..end)) else {
+                return;
+            };
+            let Some(line) = input.line_height() else {
+                return;
+            };
+            if bounds.size.height > line || bounds.size.width <= px(0.) {
+                let font = gpui_kit::font(cx.theme().mono_font_family.clone());
+                let system = window.text_system();
+                bounds.size.width =
+                    system.layout_width(system.resolve_font(&font), cx.theme().mono_font_size, 'm');
+            }
+            bounds.origin += input.scroll_offset();
+            if mode == Mode::Visual {
+                bounds.origin.y += line - px(3.);
+                bounds.size.height = px(2.);
+                window.paint_quad(gpui_kit::fill(bounds, color));
+            } else {
+                bounds.origin.y += px(1.);
+                bounds.size.height = line - px(2.);
+                window.paint_quad(gpui_kit::fill(bounds, color.opacity(0.36)).corner_radii(px(1.)));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+// Match the line-number gutter and horizontal text inset of NativeEditor.
+const SOURCE_INSET: f32 = 54.;
 const MAX_OUTPUT_HEIGHT: f32 = 300.;
 const COLUMN_WIDTH: f32 = 156.;
 const TABLE_HEADER_HEIGHT: f32 = 42.;
 const TITLE_BAR_HEIGHT: f32 = 40.;
-const PANE_HEADER_HEIGHT: f32 = 36.;
 const SPACE: f32 = 12.;
 const TIGHT_SPACE: f32 = 8.;
 
@@ -180,6 +293,10 @@ impl PreviewRows {
         self.visible_rows = self.preview.filtered_sorted_rows(&self.filter, self.sort);
     }
 
+    fn visible_csv(&self) -> String {
+        self.preview.csv_rows(self.visible_rows.iter().copied())
+    }
+
     fn filtered_caption(&self) -> String {
         if self.filter.trim().is_empty() {
             self.preview.caption()
@@ -190,6 +307,19 @@ impl PreviewRows {
                 self.preview.rows.len(),
                 self.preview.columns.len()
             )
+        }
+    }
+
+    fn order_label(&self) -> String {
+        match self.sort {
+            None => "original order".into(),
+            Some((index, order)) => {
+                let direction = match order {
+                    SortOrder::Ascending => "ascending",
+                    SortOrder::Descending => "descending",
+                };
+                format!("{} {direction}", self.preview.columns[index].name)
+            }
         }
     }
 }
@@ -221,11 +351,15 @@ impl TableDelegate for PreviewRows {
         _window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        self.sort = match sort {
+        let next = match sort {
             ColumnSort::Ascending => Some((col_ix, SortOrder::Ascending)),
             ColumnSort::Descending => Some((col_ix, SortOrder::Descending)),
             ColumnSort::Default => None,
         };
+        if next == self.sort {
+            return;
+        }
+        self.sort = next;
         self.recompute();
         cx.notify();
     }
@@ -240,11 +374,14 @@ impl TableDelegate for PreviewRows {
         div()
             .flex()
             .flex_col()
+            .w_full()
             .min_w_0()
+            .when(column.numeric(), |el| el.items_end())
             .child(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Colors::from(cx).foreground)
                     .truncate()
                     .child(column.name.clone()),
             )
@@ -262,13 +399,26 @@ impl TableDelegate for PreviewRows {
         row: usize,
         column: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let source_row = self.visible_rows.get(row).copied();
+        let source_row = self.visible_rows[row];
+        let raw = self.preview.rows[source_row][column].clone();
+        let field = &self.preview.columns[column];
+        let text = field.display(source_row, &raw);
         div()
+            .w_full()
+            .when(field.numeric(), |el| {
+                el.text_right()
+                    .font_family(cx.theme().mono_font_family.clone())
+            })
             .text_sm()
             .truncate()
-            .children(source_row.and_then(|ix| self.preview.rows[ix].get(column).cloned()))
+            .child(text)
+            .id((
+                "preview-value",
+                source_row * self.preview.columns.len() + column,
+            ))
+            .tooltip(move |w, cx| Tooltip::new(raw.clone()).build(w, cx))
     }
 
     fn cell_label(&self, row: usize, column: usize, _: &App) -> Option<SharedString> {
@@ -304,6 +454,22 @@ struct TableOutputView {
 }
 
 impl TableOutputView {
+    fn cycle_sort(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            let Some((_, index)) = table.selected_cell() else {
+                return;
+            };
+            // Keep the cycle identical to the table's pointer-operated sort icon.
+            let order = match table.delegate().sort {
+                Some((i, SortOrder::Descending)) if i == index => ColumnSort::Ascending,
+                Some((i, SortOrder::Ascending)) if i == index => ColumnSort::Default,
+                _ => ColumnSort::Descending,
+            };
+            table.delegate_mut().perform_sort(index, order, window, cx);
+            table.refresh(cx);
+        });
+    }
+
     fn new(
         preview: Arc<Preview>,
         notebook: WeakEntity<Notebook>,
@@ -341,17 +507,46 @@ impl TableOutputView {
 impl Render for TableOutputView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = Colors::from(cx);
-        let (preview, caption, rows) = {
-            let delegate = self.table.read(cx).delegate();
-            (
-                delegate.preview.clone(),
-                delegate.filtered_caption(),
-                delegate.visible_rows.len().max(1),
+        let state = self.table.read(cx);
+        let delegate = state.delegate();
+        let rows = delegate.visible_rows.len();
+        let caption = delegate.filtered_caption();
+        let order = delegate.order_label();
+        let table_label =
+            format!("{caption}, {order}. Use arrow keys to choose a column. Press S to sort.");
+        let sort_label = state.selected_cell().map(|(_, index)| {
+            format!(
+                "Sort by {}, currently {order}. Press S in the table.",
+                delegate.preview.columns[index].name
             )
+        });
+        let row_count = if rows == 1 {
+            "1 row".to_owned()
+        } else {
+            format!("{rows} rows")
         };
-        let preview_for_copy = preview.clone();
-        let preview_for_export = preview;
+        let copy_label = format!("Copy CSV, {row_count}");
+        let export_label = format!("Export CSV, {row_count}");
+        let table_for_copy = self.table.clone();
+        let table_for_export = self.table.clone();
         let mono = cx.theme().mono_font_family.clone();
+        let action = |id: &'static str, label: String| {
+            output_button(id, label.clone(), colors)
+                .h(px(24.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(colors.stroke())
+                .bg(colors.plate_fill(false))
+                .font_family(mono.clone())
+                .text_size(px(10.))
+                .text_color(colors.muted)
+                .hover(|s| s.bg(colors.ink(0.10)).text_color(colors.foreground))
+                .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+        };
         let weak_export = self.notebook.clone();
         column()
             .min_w_0()
@@ -372,6 +567,7 @@ impl Render for TableOutputView {
                     )
                     .child(
                         row()
+                            .flex_wrap()
                             .gap(px(4.))
                             .child(
                                 div().w(px(136.)).child(
@@ -382,49 +578,24 @@ impl Render for TableOutputView {
                                 ),
                             )
                             .child(
-                                div()
-                                    .id("table-copy-csv")
-                                    .h(px(22.))
-                                    .px(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .border_1()
-                                    .border_color(colors.stroke())
-                                    .bg(colors.plate_fill(false))
-                                    .cursor_pointer()
-                                    .font_family(mono.clone())
-                                    .text_size(px(10.))
-                                    .text_color(colors.muted)
-                                    .hover(|s| s.bg(colors.ink(0.10)).text_color(colors.foreground))
-                                    .tooltip(|w, cx| Tooltip::new("Copy CSV").build(w, cx))
+                                action("table-copy-csv", copy_label)
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
-                                            preview_for_copy.to_csv(),
+                                            table_for_copy.read(cx).delegate().visible_csv(),
                                         ));
                                     })
                                     .child(Icon::new(IconName::Copy).size(px(11.)))
-                                    .child("CSV"),
+                                    .child("Copy CSV")
+                                    .test_support(),
                             )
                             .child(
-                                div()
-                                    .id("table-export-csv")
-                                    .h(px(22.))
-                                    .px(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .border_1()
-                                    .border_color(colors.stroke())
-                                    .bg(colors.plate_fill(false))
-                                    .cursor_pointer()
-                                    .font_family(mono)
-                                    .text_size(px(10.))
-                                    .text_color(colors.muted)
-                                    .hover(|s| s.bg(colors.ink(0.10)).text_color(colors.foreground))
-                                    .tooltip(|w, cx| Tooltip::new("Export CSV…").build(w, cx))
+                                action("table-export-csv", export_label)
                                     .on_click(move |_, window, cx| {
-                                        let bytes = preview_for_export.to_csv().into_bytes();
+                                        let bytes = table_for_export
+                                            .read(cx)
+                                            .delegate()
+                                            .visible_csv()
+                                            .into_bytes();
                                         let _ = weak_export.update(cx, |this, cx| {
                                             this.save_bytes_dialog(
                                                 "table.csv".into(),
@@ -434,18 +605,50 @@ impl Render for TableOutputView {
                                             );
                                         });
                                     })
-                                    .child("Export…"),
-                            ),
+                                    .child("Export CSV…")
+                                    .test_support(),
+                            )
+                            .when_some(sort_label, |actions, label| {
+                                actions.child(
+                                    action("table-sort", label)
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.cycle_sort(window, cx)
+                                        }))
+                                        .child("Sort")
+                                        .child(
+                                            div()
+                                                .text_color(colors.muted)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("S"),
+                                        )
+                                        .test_support(),
+                                )
+                            }),
                     ),
             )
             .child(
                 div()
                     .w_full()
                     .min_w_0()
+                    .rounded(px(9.))
                     .border_1()
                     .border_color(colors.stroke())
                     .overflow_hidden()
-                    .child(preview_table(&self.table, caption, rows)),
+                    .on_key_down(
+                        cx.listener(|view, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            let key = &event.keystroke;
+                            if key.key == "s"
+                                && key.modifiers == gpui_kit::Modifiers::none()
+                                && view.table.focus_handle(cx).is_focused(window)
+                            {
+                                cx.stop_propagation();
+                                if !event.is_held {
+                                    view.cycle_sort(window, cx);
+                                }
+                            }
+                        }),
+                    )
+                    .child(preview_table(&self.table, table_label, rows.max(1))),
             )
     }
 }
@@ -454,15 +657,93 @@ impl Render for TableOutputView {
 struct TableOutput {
     preview: Arc<Preview>,
     notebook: WeakEntity<Notebook>,
+    document: Option<gpui_kit::ListState>,
 }
 
 impl RenderOnce for TableOutput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let preview = self.preview;
         let notebook = self.notebook;
-        window.use_state(cx, |window, cx| {
+        let view = window.use_state(cx, |window, cx| {
             TableOutputView::new(preview, notebook, window, cx)
-        })
+        });
+        let Some(document) = self.document else {
+            return view.into_any_element();
+        };
+        let table = view.read(cx).table.read(cx);
+        let rows = table.vertical_scroll_handle.0.borrow().base_handle.clone();
+        div()
+            .relative()
+            .min_w_0()
+            .child(output_wheel(document, table.focus_handle(cx), Some(rows)))
+            .child(view)
+            .into_any_element()
+    }
+}
+
+// Claim vertical input before a nested output can consume it. A focused
+// text view already chains at its edges. DataTable consumes events even
+// at its limits, so check its row range before handing it the event.
+fn output_wheel(
+    document: gpui_kit::ListState,
+    focus: gpui_kit::FocusHandle,
+    rows: Option<gpui_kit::ScrollHandle>,
+) -> impl IntoElement {
+    gpui_kit::canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let owner = window.current_view();
+            window.on_mouse_event(move |event: &gpui_kit::ScrollEvent, phase, window, cx| {
+                if !phase.capture() || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(px(20.));
+                if delta.y == px(0.) || delta.x.abs() > delta.y.abs() {
+                    return;
+                }
+                if focus.contains_focused(window, cx)
+                    && rows.as_ref().is_none_or(|handle| {
+                        let limit = handle.max_offset().y;
+                        let y = handle.offset().y.clamp(-limit, px(0.));
+                        (y + delta.y).clamp(-limit, px(0.)) != y
+                    })
+                {
+                    return;
+                }
+                let before = document.logical_scroll_top();
+                document.scroll_by(-delta.y);
+                if before != document.logical_scroll_top() {
+                    cx.notify(owner);
+                }
+                cx.stop_propagation();
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+#[derive(IntoElement)]
+struct ScrollableCellText {
+    document: gpui_kit::ListState,
+    content: AnyElement,
+}
+
+impl RenderOnce for ScrollableCellText {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = window
+            .use_state(cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let highlight = Colors::from(cx).accent.opacity(0.06);
+        div()
+            .id("cell-output-text")
+            .track_focus(&focus)
+            .focus(|style| style.bg(highlight))
+            .relative()
+            .min_w_0()
+            .child(output_wheel(self.document, focus, None))
+            .child(self.content)
     }
 }
 
@@ -497,7 +778,7 @@ fn collect_initial_collapsed(
                 collapsed.insert(path.to_owned());
             }
             for (k, v) in map {
-                collect_initial_collapsed(v, &format!("{path}.{k}"), depth + 1, collapsed);
+                collect_initial_collapsed(v, &json_key_path(path, k), depth + 1, collapsed);
             }
         }
         serde_json::Value::Array(arr) => {
@@ -509,6 +790,14 @@ fn collect_initial_collapsed(
             }
         }
         _ => {}
+    }
+}
+
+fn json_key_path(path: &str, key: &str) -> String {
+    if key.contains(['.', '[', ']']) {
+        format!("{path}[{}]", serde_json::json!(key))
+    } else {
+        format!("{path}.{key}")
     }
 }
 
@@ -532,6 +821,7 @@ impl Render for JsonTreeView {
 
         column()
             .gap_0()
+            .rounded(px(9.))
             .border_1()
             .border_color(colors.stroke())
             .bg(colors.card_fill(false))
@@ -552,11 +842,9 @@ impl Render for JsonTreeView {
                             .child("JSON"),
                     )
                     .child(
-                        div()
-                            .id("copy-json-output")
+                        output_button("copy-json-output", "Copy JSON", colors)
                             .px(px(5.))
                             .py(px(1.))
-                            .cursor_pointer()
                             .font_family(mono)
                             .text_size(px(10.))
                             .text_color(colors.muted)
@@ -568,7 +856,8 @@ impl Render for JsonTreeView {
                                     cx.write_to_clipboard(ClipboardItem::new_string(pretty));
                                 }
                             })
-                            .child("Copy"),
+                            .child("Copy")
+                            .test_support(),
                     ),
             )
             .child(
@@ -613,59 +902,67 @@ fn render_json_node(
         return;
     }
     let indent = px((depth as f32) * 14.);
-    let key_el = key.map(|k| {
-        div()
-            .font_family(mono.clone())
-            .text_size(px(11.))
-            .text_color(colors.accent)
-            .child(format!("\"{k}\": "))
-    });
+    let key_element = || {
+        key.map(|k| {
+            div()
+                .font_family(mono.clone())
+                .text_size(px(11.))
+                .text_color(colors.accent)
+                .child(format!("\"{k}\": "))
+        })
+    };
+    let is_collapsed = collapsed.contains(path);
+    let disclosure = |kind, summary: String| {
+        let toggle_path = path.to_owned();
+        output_button(
+            (
+                ElementId::from("json-node"),
+                SharedString::from(toggle_path.clone()),
+            ),
+            format!("{kind} {path}"),
+            colors,
+        )
+        .role(gpui_kit::Role::DisclosureTriangle)
+        .aria_expanded(!is_collapsed)
+        .pl(indent)
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .hover(|s| s.bg(colors.ink(0.04)))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle(&toggle_path);
+            cx.notify();
+        }))
+        .child(
+            div()
+                .font_family(mono.clone())
+                .text_size(px(10.))
+                .text_color(colors.muted)
+                .child(if is_collapsed { "▸" } else { "▾" }),
+        )
+        .children(key_element())
+        .child(
+            div()
+                .font_family(mono.clone())
+                .text_size(px(11.))
+                .text_color(colors.muted)
+                .child(summary),
+        )
+        .test_support()
+        .into_any_element()
+    };
     match value {
         serde_json::Value::Object(map) => {
-            let is_collapsed = collapsed.contains(path);
-            let toggle_path = path.to_owned();
             let summary = if is_collapsed {
                 format!("{{… {} keys}}", map.len())
             } else {
                 format!("{{}} ({})", map.len())
             };
-            out.push(
-                div()
-                    .id((
-                        ElementId::from("json-node"),
-                        SharedString::from(path.to_owned()),
-                    ))
-                    .pl(indent)
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(colors.ink(0.04)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&toggle_path);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(10.))
-                            .text_color(colors.muted)
-                            .child(if is_collapsed { "▸" } else { "▾" }),
-                    )
-                    .children(key_el)
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .child(summary),
-                    )
-                    .into_any_element(),
-            );
+            out.push(disclosure("Object", summary));
             if !is_collapsed {
                 for (k, v) in map {
-                    let child_path = format!("{path}.{k}");
+                    let child_path = json_key_path(path, k);
                     render_json_node(
                         Some(k),
                         v,
@@ -681,47 +978,12 @@ fn render_json_node(
             }
         }
         serde_json::Value::Array(arr) => {
-            let is_collapsed = collapsed.contains(path);
-            let toggle_path = path.to_owned();
             let summary = if is_collapsed {
                 format!("[… {} items]", arr.len())
             } else {
                 format!("[] ({})", arr.len())
             };
-            out.push(
-                div()
-                    .id((
-                        ElementId::from("json-node"),
-                        SharedString::from(path.to_owned()),
-                    ))
-                    .pl(indent)
-                    .h(px(20.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(colors.ink(0.04)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle(&toggle_path);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(10.))
-                            .text_color(colors.muted)
-                            .child(if is_collapsed { "▸" } else { "▾" }),
-                    )
-                    .children(key_el)
-                    .child(
-                        div()
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .child(summary),
-                    )
-                    .into_any_element(),
-            );
+            out.push(disclosure("Array", summary));
             if !is_collapsed {
                 for (idx, v) in arr.iter().enumerate() {
                     let child_path = format!("{path}[{idx}]");
@@ -754,7 +1016,7 @@ fn render_json_node(
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .children(key_el)
+                    .children(key_element())
                     .child(
                         div()
                             .font_family(mono.clone())
@@ -767,6 +1029,24 @@ fn render_json_node(
             );
         }
     }
+}
+
+pub(crate) fn output_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    colors: Colors,
+) -> gpui_kit::Stateful<Div> {
+    div()
+        .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label)
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(gpui_kit::transparent_black())
+        .focus_visible(|s| s.border_color(colors.accent))
 }
 
 fn preview_table(
@@ -783,13 +1063,14 @@ fn preview_table(
         .child(
             DataTable::new(state)
                 .small()
+                .scroll_bounce(false)
                 .stripe(true)
                 .header_row_height(px(TABLE_HEADER_HEIGHT))
                 .accessibility_label(caption),
         )
 }
 
-fn format_duration(ms: u64) -> String {
+pub(crate) fn format_duration(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms} ms")
     } else if ms < 60_000 {
@@ -864,6 +1145,7 @@ fn stderr_section(content: AnyElement, colors: Colors) -> AnyElement {
         .pl_3()
         .pr_3()
         .py_2()
+        .rounded(px(9.))
         .border_1()
         .border_color(colors.danger.opacity(0.22))
         .border_l_2()
@@ -919,7 +1201,7 @@ pub(crate) fn technical_details(
     });
 }
 
-fn render_output_item(
+pub(crate) fn render_output_item(
     notebook: &mut Notebook,
     data: Arc<PresentedOutput>,
     cell_id: Option<&str>,
@@ -951,40 +1233,44 @@ fn render_output_item(
                 let cid = cid.to_owned();
                 let sum = summary.to_string();
                 let tb = plain.to_string();
-                div()
-                    .id((
+                output_button(
+                    (
                         ElementId::from("fix-with-agent"),
                         SharedString::from(format!("{cid}-{item_index}")),
-                    ))
-                    .flex_shrink_0()
-                    .h(px(22.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .border_1()
-                    .border_color(colors.danger.opacity(0.38))
-                    .bg(colors.surface)
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.foreground)
-                    .hover(|s| {
-                        s.bg(colors.accent.opacity(0.14))
-                            .border_color(colors.accent.opacity(0.6))
-                    })
-                    .tooltip(|w, cx| Tooltip::new("Fix this error with Agent").build(w, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.fix_cell_error(&cid, &sum, &tb, window, cx);
-                    }))
-                    .child(Icon::new(IconName::Bot).xsmall())
-                    .child("Fix with Agent")
+                    ),
+                    "Fix this error with Agent",
+                    colors,
+                )
+                .flex_shrink_0()
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(colors.danger.opacity(0.38))
+                .bg(colors.surface)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.foreground)
+                .hover(|s| {
+                    s.bg(colors.accent.opacity(0.14))
+                        .border_color(colors.accent.opacity(0.6))
+                })
+                .tooltip(|w, cx| Tooltip::new("Fix this error with Agent").build(w, cx))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.fix_cell_error(&cid, &sum, &tb, window, cx);
+                }))
+                .child(Icon::new(IconName::Bot).xsmall())
+                .child("Fix with Agent")
             });
             column()
                 .id("error-output")
                 .gap_1()
                 .px_3()
                 .py_2()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.danger.opacity(0.24))
                 .border_l_2()
@@ -1022,21 +1308,30 @@ fn render_output_item(
         PresentedOutput::Table(preview) => TableOutput {
             preview: preview.clone(),
             notebook: cx.weak_entity(),
+            document: cell_id.map(|_| notebook.scroll.clone()),
+        }
+        .into_any_element(),
+        PresentedOutput::Chart(chart, original) => crate::chart::ChartOutput {
+            chart: chart.clone(),
+            original: original.clone(),
+            notebook: cx.weak_entity(),
         }
         .into_any_element(),
         PresentedOutput::Plot(plot) => {
             let ratio = plot.width as f32 / plot.height as f32;
             let width = (MAX_OUTPUT_HEIGHT * ratio).min(plot.width as f32);
-            let plot_group = SharedString::from(format!("plot-card-{item_index}"));
             let zoom_plot = plot.clone();
             let img_zoom_plot = plot.clone();
             let copy_bytes = plot.png_bytes.clone();
             let save_bytes = plot.png_bytes.clone();
             div()
                 .id(("plot-card", item_index))
-                .group(plot_group.clone())
-                .relative()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
                 .p_2()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.stroke())
                 .bg(gpui_kit::rgb(0xffffff))
@@ -1065,24 +1360,20 @@ fn render_output_item(
                 .child(
                     row()
                         .gap(px(2.))
-                        .absolute()
-                        .top(px(6.))
-                        .right(px(6.))
+                        .flex_wrap()
+                        .self_end()
                         .p(px(2.))
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.stroke())
                         .bg(colors.overlay)
-                        .opacity(0.)
-                        .group_hover(plot_group, |el| el.opacity(1.))
                         .child(
-                            div()
-                                .id(("plot-zoom", item_index))
+                            output_button(("plot-zoom", item_index), "Zoom plot", colors)
                                 .h(px(20.))
                                 .px(px(6.))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .cursor_pointer()
                                 .font_family(mono.clone())
                                 .text_size(px(10.))
                                 .text_color(colors.foreground)
@@ -1095,14 +1386,12 @@ fn render_output_item(
                                 .child("Zoom"),
                         )
                         .child(
-                            div()
-                                .id(("plot-copy", item_index))
+                            output_button(("plot-copy", item_index), "Copy PNG", colors)
                                 .h(px(20.))
                                 .px(px(6.))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .cursor_pointer()
                                 .font_family(mono.clone())
                                 .text_size(px(10.))
                                 .text_color(colors.foreground)
@@ -1113,16 +1402,15 @@ fn render_output_item(
                                     cx.write_to_clipboard(ClipboardItem::new_image(&image));
                                 })
                                 .child(Icon::new(IconName::Copy).size(px(10.)))
-                                .child("Copy PNG"),
+                                .child("Copy PNG")
+                                .test_support(),
                         )
                         .child(
-                            div()
-                                .id(("plot-save", item_index))
+                            output_button(("plot-save", item_index), "Save PNG", colors)
                                 .h(px(20.))
                                 .px(px(6.))
                                 .flex()
                                 .items_center()
-                                .cursor_pointer()
                                 .font_family(mono)
                                 .text_size(px(10.))
                                 .text_color(colors.foreground)
@@ -1149,6 +1437,7 @@ fn render_output_item(
             let svg_image = svg_image.clone();
             column()
                 .gap_0()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.stroke())
                 .bg(colors.card_fill(false))
@@ -1172,11 +1461,9 @@ fn render_output_item(
                             row()
                                 .gap(px(4.))
                                 .child(
-                                    div()
-                                        .id(("copy-svg", item_index))
+                                    output_button(("copy-svg", item_index), "Copy SVG", colors)
                                         .px(px(5.))
                                         .py(px(1.))
-                                        .cursor_pointer()
                                         .font_family(mono.clone())
                                         .text_size(px(10.))
                                         .text_color(colors.muted)
@@ -1191,11 +1478,9 @@ fn render_output_item(
                                         .child("Copy SVG"),
                                 )
                                 .child(
-                                    div()
-                                        .id(("save-svg", item_index))
+                                    output_button(("save-svg", item_index), "Save SVG", colors)
                                         .px(px(5.))
                                         .py(px(1.))
-                                        .cursor_pointer()
                                         .font_family(mono.clone())
                                         .text_size(px(10.))
                                         .text_color(colors.muted)
@@ -1258,6 +1543,7 @@ fn render_output_item(
                 .gap(px(4.))
                 .px_3()
                 .py_2()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.stroke())
                 .bg(colors.card_fill(false))
@@ -1282,11 +1568,9 @@ fn render_output_item(
                                 .child("LaTeX"),
                         )
                         .child(
-                            div()
-                                .id(("copy-latex", item_index))
+                            output_button(("copy-latex", item_index), "Copy LaTeX", colors)
                                 .px(px(5.))
                                 .py(px(1.))
-                                .cursor_pointer()
                                 .font_family(mono.clone())
                                 .text_size(px(10.))
                                 .text_color(colors.muted)
@@ -1337,6 +1621,15 @@ fn output_list(
         .into_iter()
         .enumerate()
         .map(|(index, data)| {
+            let scrollable_text = match &data {
+                OutputItem::Stream(..) => true,
+                OutputItem::Result(value) => matches!(
+                    value.as_ref(),
+                    PresentedOutput::Text(_)
+                        | PresentedOutput::Json(_)
+                        | PresentedOutput::Error { .. }
+                ),
+            };
             let element = match data {
                 OutputItem::Result(value) => {
                     render_output_item(notebook, value, cell_id, index, colors, window, cx)
@@ -1348,6 +1641,15 @@ fn output_list(
                 OutputItem::Stream(StreamChannel::Stdout, transcript) => {
                     Transcript::pane(&transcript, pane, cx).into_any_element()
                 }
+            };
+            let element = if scrollable_text && matches!(pane, Pane::Cell) {
+                ScrollableCellText {
+                    document: notebook.scroll.clone(),
+                    content: element,
+                }
+                .into_any_element()
+            } else {
+                element
             };
             div().id(index).min_w_0().child(element).into_any_element()
         })
@@ -1365,50 +1667,44 @@ fn output_list(
 fn source_change(
     run: Option<&Run>,
     pause: &Pause,
-    current: Option<&str>,
+    current: Option<&Cell>,
     colors: Colors,
     cx: &mut Context<Notebook>,
 ) -> Div {
     let token = pause.id.clone();
     let original = run.map(|run| run.source.as_str());
-    let (original_view, updated_view) = if let (Some(original), Some(updated)) = (original, current)
-    {
-        let diff = similar::TextDiff::configure()
-            .timeout(std::time::Duration::from_millis(8))
-            .diff_lines(original, updated);
-        (
-            code_diff(&diff, true, colors, cx),
-            code_diff(&diff, false, colors, cx),
-        )
-    } else {
-        (
-            original.map_or_else(
-                || label("Original code is unavailable.", colors.muted).into_any_element(),
-                |code| output_text(code.to_owned(), colors, cx),
-            ),
-            current.map_or_else(
-                || label("The cell was deleted.", colors.muted).into_any_element(),
-                |code| output_text(code.to_owned(), colors, cx),
-            ),
-        )
-    };
+    let current_source = current.map(|cell| cell.source.as_str());
+    let (original_view, updated_view) =
+        if let (Some(original), Some(updated)) = (original, current_source) {
+            let diff = similar::TextDiff::configure()
+                .timeout(std::time::Duration::from_millis(8))
+                .diff_lines(original, updated);
+            (
+                code_diff(&diff, true, colors, cx),
+                code_diff(&diff, false, colors, cx),
+            )
+        } else {
+            (
+                original.map_or_else(
+                    || label("Original code is unavailable.", colors.muted).into_any_element(),
+                    |code| output_text(code.to_owned(), colors, cx),
+                ),
+                current_source.map_or_else(
+                    || label("The cell was deleted.", colors.muted).into_any_element(),
+                    |code| output_text(code.to_owned(), colors, cx),
+                ),
+            )
+        };
     let submitted = column()
         .child(label("Original code", colors.foreground))
-        .child(original_view)
-        .child(row().child(command_button(
-            "run-submitted",
-            "Run original code",
-            Request::Resolve {
-                pause: token.clone(),
-                choice: Resolution::Submitted,
-                revision: None,
-            },
-            cx,
-        )));
+        .child(original_view);
+    let runnable_revision = current
+        .filter(|cell| cell.kind.is_executable())
+        .and(pause.current_revision);
     let current = column()
         .child(label("Updated code", colors.foreground))
         .child(updated_view)
-        .children(current.and(pause.current_revision).map(|revision| {
+        .children(runnable_revision.map(|revision| {
             row().child(command_button(
                 "run-current",
                 "Run updated code",
@@ -1500,6 +1796,101 @@ enum AttentionTarget {
 }
 
 impl Notebook {
+    fn status_actions(&self, window: &Window, colors: Colors, cx: &Context<Self>) -> Div {
+        let vim = self.editing_mode == EditingMode::Vim;
+        let named = window.viewport_size().width >= px(840.);
+        let shortcut =
+            |id: &'static str, name: SharedString, keys: &'static str, title: SharedString| {
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .px(px(5.))
+                    .rounded(px(6.))
+                    .tooltip(format!("{title}  {keys}"))
+                    .accessibility_label(title)
+                    .text_color(colors.muted)
+                    .when(named, |b| b.child(div().text_size(px(11.)).child(name)))
+                    .child(
+                        div()
+                            .rounded(px(4.))
+                            .bg(colors.ink(0.06))
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .child(keys),
+                    )
+            };
+        let selected = self.selection().count();
+        let (run_label, run_description) = if selected > 1 {
+            (
+                SharedString::from(format!("Run selected ({selected})")),
+                SharedString::from(format!("Run selection, {selected} cells")),
+            )
+        } else {
+            ("Run".into(), "Run selected cell".into())
+        };
+        row()
+            .flex_shrink_0()
+            .gap(px(2.))
+            .child(
+                Button::new("status-editing-mode")
+                    .small()
+                    .ghost()
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .toggled(vim)
+                    .accessibility_label("Vim editing")
+                    .tooltip(if vim {
+                        "Switch to standard editing"
+                    } else {
+                        "Switch to Vim editing"
+                    })
+                    .text_color(colors.muted)
+                    .child(Icon::new(IconName::Keyboard).with_size(px(14.)))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .child(if vim { "Vim" } else { "Standard" }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut prefs = Preferences::current(cx);
+                        prefs.editing_mode = match prefs.editing_mode {
+                            EditingMode::Vim => EditingMode::Standard,
+                            EditingMode::Standard => EditingMode::Vim,
+                        };
+                        if let Err(error) = prefs.save(cx) {
+                            this.message = Some(error.to_string());
+                        }
+                        this.refresh_editing_mode(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(div().mx(px(4.)).w(px(1.)).h(px(12.)).bg(colors.border))
+            .child(
+                shortcut("status-run", run_label, "⌘↩", run_description)
+                    .disabled(!self.connected())
+                    .on_click(cx.listener(|n, _, w, cx| n.run_selected(Destination::Stay, w, cx))),
+            )
+            .child(
+                shortcut(
+                    "status-ask",
+                    "Ask".into(),
+                    "⌘K",
+                    "Ask about this cell".into(),
+                )
+                .on_click(cx.listener(|n, _, w, cx| n.ask_active_agent(w, cx))),
+            )
+            .child(
+                shortcut(
+                    "status-palette",
+                    "Commands".into(),
+                    "⇧⌘P",
+                    "Command palette".into(),
+                )
+                .on_click(cx.listener(|n, _, w, cx| n.open_palette(PaletteMode::Commands, w, cx))),
+            )
+    }
+
     pub(crate) fn toggle_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shell.pane_open {
             self.close_pane(window, cx);
@@ -1561,18 +1952,22 @@ impl Notebook {
             self.end_sidebar_resize(cx);
             return;
         }
+        let viewport = f32::from(window.viewport_size().width);
+        let x = f32::from(event.position.x);
+        let from_project_edge = if crate::preferences::AgentSide::on_left(cx) {
+            viewport - x
+        } else {
+            x
+        };
         let changed = match side {
             SidebarResize::Left => {
-                let next = crate::workspace_state::clamp_left_width(f32::from(event.position.x));
+                let next = crate::workspace_state::clamp_left_width(from_project_edge);
                 let changed = (self.shell.left_width - next).abs() > 0.5;
                 self.shell.left_width = next;
                 changed
             }
             SidebarResize::Right => {
-                let viewport = f32::from(window.viewport_size().width);
-                let next = crate::workspace_state::clamp_right_width(
-                    viewport - f32::from(event.position.x),
-                );
+                let next = crate::workspace_state::clamp_right_width(viewport - from_project_edge);
                 let changed = (self.shell.right_width - next).abs() > 0.5;
                 self.shell.right_width = next;
                 changed
@@ -1901,8 +2296,11 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = self.rows[index].clone();
-        self.ensure_field(&id, window, cx);
+        self.render_field(&id, window, cx);
         let active = self.active == id;
+        let inherited = self.inherited_cell(&id);
+        let selected = self.focus.is_focused(window) && self.selection().contains(&index);
+        let compact = self.controls.compact.contains(&id);
         let position = index + 1;
         let cell_count = self.state.as_ref().map_or(0, |state| state.cells.len());
         let cell_collapsed = self.is_cell_collapsed(&id);
@@ -1942,13 +2340,13 @@ impl Notebook {
         let field = &self.fields[&id];
         let cell = self.cell(&id);
         let deleted = !id.is_empty() && cell.is_none();
-        let mode = match field.editor.mode() {
+        let mode = match field.mode() {
             Mode::Normal => "Normal",
             Mode::Insert => "Insert",
             Mode::Visual => "Visual",
             Mode::Other => "Command",
         };
-        let focused = self.row_focus(&id).contains_focused(window, cx);
+        let focused = field.focus.contains_focused(window, cx);
         let group = SharedString::from(format!("cell-tools-{id}"));
         let secondary = |control: Button| {
             control.when(!active && !focused, |item| {
@@ -1966,6 +2364,14 @@ impl Notebook {
             "zc / zo".into()
         } else if field.conflict.is_some() || deleted {
             "Conflict".into()
+        } else if active && self.focus.is_focused(window) {
+            if compact {
+                format!("{} · Space", self.result_status(&id)).into()
+            } else {
+                "Cell · ↩ Edit".into()
+            }
+        } else if compact {
+            format!("{} · Space", self.result_status(&id)).into()
         } else if markdown_editing {
             if self.editing_mode == EditingMode::Vim {
                 format!("{mode} · ⇧↩").into()
@@ -1977,11 +2383,11 @@ impl Notebook {
         } else {
             "".into()
         };
-        if let Some(cell) = cell {
+        if let Some(cell) = cell.filter(|_| !inherited) {
             let target = cell.id.clone();
             let revision = cell.revision;
             let cell_kind = cell.kind;
-            let can_move_up = index > 0;
+            let can_move_up = index > self.inherited_count();
             let can_move_down = index + 1 < cell_count;
             let can_merge_below = index + 1 < cell_count;
             let weak = cx.weak_entity();
@@ -2172,6 +2578,24 @@ impl Notebook {
                                 },
                             ));
                         }
+                        if cell_kind.is_executable() {
+                            menu = menu.separator();
+                            for command in [
+                                BranchCommand::Mark,
+                                BranchCommand::Save,
+                                BranchCommand::Fork,
+                            ] {
+                                let weak = weak.clone();
+                                let cell = target.clone();
+                                menu = menu.item(PopupMenuItem::new(command.label()).on_click(
+                                    move |_, window, cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.branch_command(command, cell.clone(), window, cx)
+                                        });
+                                    },
+                                ));
+                            }
+                        }
                         let menu = if cell_kind.is_executable() {
                             menu.separator()
                                 .item(PopupMenuItem::new("Run Above").on_click(
@@ -2229,16 +2653,16 @@ impl Notebook {
         }
         let click_target = id.clone();
         let code = if cell_collapsed {
-            let source = field.input.read(cx).value().to_string();
-            let total_lines = source.lines().count().max(1);
+            let source = field.input.read(cx).text();
+            let total_lines = source.lines_len().max(1);
             let preview_line = source
-                .lines()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-                .unwrap_or("Empty cell")
-                .chars()
-                .take(120)
-                .collect::<String>();
+                .iter_lines()
+                .find_map(|line| {
+                    let mut chars = line.chars().skip_while(|c| c.is_whitespace()).peekable();
+                    chars.peek()?;
+                    Some(chars.take(120).collect::<String>())
+                })
+                .unwrap_or_else(|| "Empty cell".into());
             let line_badge = if total_lines == 1 {
                 "1 line".to_owned()
             } else {
@@ -2253,7 +2677,8 @@ impl Notebook {
                 .min_w_0()
                 .flex_1()
                 .h(px(26.))
-                .px_3()
+                .pl(px(SOURCE_INSET))
+                .pr(px(PANE_INSET))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -2327,9 +2752,10 @@ impl Notebook {
                 .input
                 .read(cx)
                 .line_height()
-                .unwrap_or(cx.theme().mono_font_size * 1.5);
+                .unwrap_or_else(|| (cx.theme().mono_font_size * 1.5).round());
             let editor_height = line_height * (lines as f32) + px(18.);
             div()
+                .relative()
                 .min_w_0()
                 .overflow_hidden()
                 .flex_1()
@@ -2354,15 +2780,33 @@ impl Notebook {
                             format!("Python source for cell {position}")
                         }),
                 )
+                .when(active && !self.source_readonly(&id), |el| {
+                    el.child(editor_cursor(cx.weak_entity(), colors.accent))
+                })
+                .when(
+                    self.find_bar
+                        .as_ref()
+                        .and_then(|bar| bar.current_match())
+                        .is_some_and(|matched| matched.cell_id == id),
+                    |el| {
+                        let notebook = cx.weak_entity();
+                        let id = id.clone();
+                        el.on_children_prepainted(move |_, window, cx| {
+                            if let Some(book) = notebook.upgrade() {
+                                reveal_find_match(book.read(cx), &id, window, cx);
+                            }
+                        })
+                    },
+                )
                 .into_any_element()
         };
         let has_body = deleted
             || field.conflict.is_some()
-            || (active && self.editing_mode == EditingMode::Vim && field.editor.prompt().is_some());
+            || (active && self.editing_mode == EditingMode::Vim && self.active_prompt().is_some());
         let mut body = column().min_w_0();
         if active
             && self.editing_mode == EditingMode::Vim
-            && let Some((prompt, search)) = field.editor.prompt()
+            && let Some((prompt, search)) = self.active_prompt()
         {
             body = body.child(label(format!("{prompt}{search}"), colors.foreground).px_2());
         }
@@ -2495,13 +2939,18 @@ impl Notebook {
                     .map(format_duration)
             })
             .flatten();
-        let run_summary = (!is_markdown)
+        // The header owns transient state. A separate running row changes
+        // the height of every result when Python finishes.
+        let run_summary = (!is_markdown && running.is_none())
             .then(|| run.map(|run| self.run_summary(run, Pane::Cell, colors, cx)))
             .flatten();
+        let old_range = self.cell_outputs.get(&id).filter(|r| r.count > 0).cloned();
+        let previous_result = running.is_some_and(|r| r.outputs.count == 0) && old_range.is_some();
         let range = (!is_markdown)
             .then(|| {
                 running
-                    .or(matching_run)
+                    .filter(|_| !previous_result)
+                    .or(matching_run.filter(|_| running.is_none()))
                     .map(|run| &run.outputs)
                     .or_else(|| self.cell_outputs.get(&id))
                     .cloned()
@@ -2537,13 +2986,7 @@ impl Notebook {
         {
             if pause.reason == PauseReason::SourceChanged {
                 has_activity = true;
-                activity = activity.child(source_change(
-                    Some(&run.run),
-                    pause,
-                    cell.map(|cell| cell.source.as_str()),
-                    colors,
-                    cx,
-                ));
+                activity = activity.child(source_change(Some(&run.run), pause, cell, colors, cx));
             } else if pause.reason == PauseReason::RunFailed {
                 has_activity = true;
                 activity = activity.child(
@@ -2562,20 +3005,51 @@ impl Notebook {
         }
         let interrupt = running.map(|view| view.run.id.clone());
         let exec_count = cell.and_then(|c| c.exec_count);
-        let output_copy_range = range.clone().filter(|r| r.count != 0);
-        let output = range.filter(|range| range.count != 0).map(|range| {
-            let view = self.output(&range, window, cx);
-            output_list(
-                self,
-                &range,
-                view,
-                Pane::Cell,
-                (!id.is_empty()).then_some(id.as_str()),
-                colors,
-                window,
-                cx,
+        let mut output_copy_range = range.filter(|r| r.count != 0);
+        let mut showing_previous = previous_result;
+        let output = if !compact
+            && !output_collapsed
+            && let Some(mut range) = output_copy_range.clone()
+        {
+            let mut view = self.output(&range, window, cx);
+            if view.loading
+                && interrupt.is_some()
+                && let Some(old) = &old_range
+                && old.owner != range.owner
+            {
+                range = old.clone();
+                view = self.output(&range, window, cx);
+                showing_previous = true;
+                output_copy_range = Some(range.clone());
+            }
+            let prior_lines = if interrupt.is_some() {
+                old_range
+                    .as_ref()
+                    .and_then(|r| self.stream_lines.get(&r.owner))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let same_log = matches!(view.values.as_slice(), [OutputItem::Stream(..)]);
+            Some(
+                output_list(
+                    self,
+                    &range,
+                    view,
+                    Pane::Cell,
+                    (!id.is_empty()).then_some(id.as_str()),
+                    colors,
+                    window,
+                    cx,
+                )
+                .when(same_log && prior_lines > 0, |list| {
+                    list.min_h(Transcript::visible_height(prior_lines))
+                }),
             )
-        });
+        } else {
+            None
+        };
         let stdin_bar = stdin_prompt.map(|prompt| {
             let input_entity =
                 self.ensure_stdin_input(&prompt.run, &prompt.prompt, prompt.password, window, cx);
@@ -2600,6 +3074,7 @@ impl Notebook {
                 .gap(px(8.))
                 .px_2()
                 .py(px(6.))
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.accent.opacity(0.55))
                 .bg(colors.surface)
@@ -2630,6 +3105,7 @@ impl Notebook {
                         .px_2()
                         .flex()
                         .items_center()
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.accent.opacity(0.6))
                         .bg(colors.accent.opacity(0.14))
@@ -2673,13 +3149,24 @@ impl Notebook {
                             ElementId::from("toggle-cell-collapse"),
                             SharedString::from(id.clone()),
                         ))
-                        .size(px(18.))
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(if cell_collapsed {
+                            "Expand cell source"
+                        } else {
+                            "Fold cell source"
+                        })
+                        .size(px(22.))
+                        .rounded(px(5.))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_color(colors.muted)
+                        .text_color(if cell_collapsed {
+                            colors.accent
+                        } else {
+                            colors.muted
+                        })
                         .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
                         .tooltip(move |w, cx| {
                             Tooltip::new(if cell_collapsed {
@@ -2708,8 +3195,11 @@ impl Notebook {
                 div()
                     .px(px(5.))
                     .py(px(1.))
-                    .when(active || interrupt.is_some(), |badge| {
-                        badge.bg(if interrupt.is_some() {
+                    .rounded(px(5.))
+                    .when(selected || active || interrupt.is_some(), |badge| {
+                        badge.bg(if selected {
+                            colors.accent.opacity(0.24)
+                        } else if interrupt.is_some() {
                             colors.accent.opacity(0.14)
                         } else {
                             colors.ink(0.07)
@@ -2726,18 +3216,21 @@ impl Notebook {
                     })
                     .child(gutter_label),
             );
-        if is_markdown {
+        if inherited {
+            header_left = header_left.child(label("Inherited · Read only", colors.muted));
+        } else if let Some(badge) = self.checkpoint_badge(&id) {
+            let cell = id.clone();
             header_left = header_left.child(
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .bg(colors.ink(0.06))
-                    .font_family(mono.clone())
-                    .text_size(px(10.))
-                    .text_color(colors.muted)
-                    .child("MD"),
+                Button::new("checkpoint-badge")
+                    .small()
+                    .ghost()
+                    .label(badge)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.branch_command(BranchCommand::Fork, cell.clone(), window, cx)
+                    })),
             );
-        } else if !deleted {
+        }
+        if !is_markdown && !deleted && !inherited {
             let run = id.clone();
             let (icon, title) = if interrupt.is_some() {
                 (IconName::Square, "Interrupt cell")
@@ -2754,7 +3247,7 @@ impl Notebook {
                 },
             )));
         }
-        if is_sql {
+        if is_sql && !inherited {
             let active_conn = sql_connection.clone().unwrap_or_else(|| "local".to_owned());
             let sql_cell_id = id.clone();
             let current_into_for_conn = sql_into.clone();
@@ -2785,6 +3278,7 @@ impl Notebook {
                             .ghost()
                             .h(px(20.))
                             .px(px(5.))
+                            .rounded(px(9.))
                             .border_1()
                             .border_color(colors.stroke())
                             .bg(colors.ink(0.04))
@@ -2869,6 +3363,7 @@ impl Notebook {
                         .px(px(6.))
                         .flex()
                         .items_center()
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.hairline())
                         .bg(colors.ink(0.04))
@@ -2902,6 +3397,9 @@ impl Notebook {
                 );
             }
         }
+        if showing_previous && !compact {
+            header_left = header_left.child(label("Previous result", colors.muted));
+        }
         if is_stale {
             header_left = header_left.child(
                 div()
@@ -2909,10 +3407,8 @@ impl Notebook {
                         ElementId::from("stale-output-dot"),
                         SharedString::from(id.clone()),
                     ))
-                    .size(px(6.))
                     .flex_shrink_0()
-                    .rounded_full()
-                    .bg(colors.warning)
+                    .child(label("Earlier code", colors.warning))
                     .tooltip(|w, cx| Tooltip::new("Source edited since last run").build(w, cx)),
             );
         }
@@ -2921,6 +3417,7 @@ impl Notebook {
                 div()
                     .px(px(4.))
                     .py(px(1.))
+                    .rounded_full()
                     .bg(colors.ink(0.05))
                     .font_family(mono.clone())
                     .text_size(px(10.))
@@ -2973,14 +3470,20 @@ impl Notebook {
                 div()
                     .px(px(6.))
                     .py(px(1.))
+                    .rounded(px(4.))
+                    .font_weight(FontWeight::MEDIUM)
                     .bg(if active && self.pending_delete {
                         colors.warning.opacity(0.14)
+                    } else if focused {
+                        colors.accent.opacity(0.10)
                     } else {
                         colors.ink(0.05)
                     })
                     .text_size(px(11.))
                     .text_color(if active && self.pending_delete {
                         colors.warning
+                    } else if focused {
+                        colors.foreground
                     } else {
                         colors.muted
                     })
@@ -2995,22 +3498,24 @@ impl Notebook {
             (
                 Some(
                     row()
-                        .h(px(28.))
-                        .px_3()
+                        .h(px(PANE_HEADER_HEIGHT))
+                        .pl(px(16.))
+                        .pr(px(PANE_INSET))
                         .justify_between()
-                        .border_b_1()
-                        .border_color(colors.hairline())
                         .child(header_left)
                         .child(tools),
                 ),
                 None,
             )
         };
-        let has_output_well =
-            run_summary.is_some() || output.is_some() || has_activity || stdin_bar.is_some();
+        let has_output_well = run_summary.is_some()
+            || output.is_some()
+            || output_collapsed && output_copy_range.is_some()
+            || has_activity
+            || stdin_bar.is_some();
+        let output_copy_range = output_copy_range.filter(|range| self.has_cell_output_text(range));
         let output_toggle_id = id.clone();
         let output_clear_id = id.clone();
-        let inline_ask = self.render_inline(&id, window, cx);
         let edits = self.render_edits(&id, window, cx);
         let completion_popover = (!cell_collapsed && active)
             .then(|| self.render_completion_popover(&id, colors, cx))
@@ -3041,37 +3546,19 @@ impl Notebook {
             .relative()
             .gap_0()
             .min_w_0()
-            .border_1()
-            .when(plain_markdown_preview, |card| {
-                card.border_color(gpui_kit::transparent_black())
-                    .hover(|s| s.border_color(colors.stroke()))
+            .border_b_1()
+            .border_color(colors.stroke())
+            .when(active || selected, |cell| {
+                cell.bg(colors.accent.opacity(if selected {
+                    0.10
+                } else if colors.dark {
+                    0.055
+                } else {
+                    0.035
+                }))
             })
-            .when(!plain_markdown_preview, |card| {
-                card.bg(colors.card_fill(active))
-                    .border_color(if active {
-                        colors.accent.opacity(0.45)
-                    } else {
-                        colors.stroke()
-                    })
-                    .hover(|s| {
-                        s.border_color(if active {
-                            colors.accent.opacity(0.6)
-                        } else {
-                            colors.ink(0.16)
-                        })
-                    })
-                    .when(active && !colors.dark, |card| card.shadow_xs())
-            })
-            .when_some(diag_rail_color, |card, rail| {
-                card.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(2.))
-                        .bg(rail.opacity(0.75)),
-                )
+            .when(!active && !selected, |cell| {
+                cell.hover(|s| s.bg(colors.ink(0.018)))
             })
             .children(header)
             .children(colab_form_card)
@@ -3084,10 +3571,6 @@ impl Notebook {
                         .when(
                             !cell_collapsed && is_markdown && !markdown_editing,
                             |body| body.px_2().py_1(),
-                        )
-                        .when(
-                            !cell_collapsed && (!is_markdown || markdown_editing),
-                            |body| body.py(px(4.)),
                         )
                         .child(code)
                         .children(preview_tools.map(|t| div().pt_1().child(t))),
@@ -3107,31 +3590,39 @@ impl Notebook {
                 },
             )
             .when(has_body, |card| card.child(div().px_3().pb_2().child(body)))
-            .when(has_output_well, |card| {
-                if output_collapsed && stdin_bar.is_none() {
-                    let clear_collapsed_id = id.clone();
-                    card.child(
-                        div()
-                            .id((
-                                ElementId::from("toggle-output-collapse"),
-                                SharedString::from(id.clone()),
-                            ))
-                            .h(px(24.))
-                            .px_3()
-                            .border_t_1()
-                            .border_color(colors.hairline())
-                            .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(colors.ink(0.05)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_output_collapsed(&output_toggle_id, cx);
-                            }))
-                            .child(
-                                row()
+            .when(
+                has_output_well && (!compact || stdin_bar.is_some()),
+                |card| {
+                    if output_collapsed && stdin_bar.is_none() {
+                        let clear_collapsed_id = id.clone();
+                        card.child(
+                            row()
+                                .h(px(24.))
+                                .pr_3()
+                                .border_t_1()
+                                .border_color(colors.hairline())
+                                .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                                .child(
+                                    output_button(
+                                        (
+                                            ElementId::from("toggle-output-collapse"),
+                                            SharedString::from(id.clone()),
+                                        ),
+                                        "Expand output",
+                                        colors,
+                                    )
+                                    .role(gpui_kit::Role::DisclosureTriangle)
+                                    .aria_expanded(false)
+                                    .h_full()
+                                    .flex()
+                                    .flex_1()
+                                    .items_center()
+                                    .px_3()
                                     .gap(px(5.))
+                                    .hover(|s| s.bg(colors.ink(0.05)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_output_collapsed(&output_toggle_id, cx);
+                                    }))
                                     .child(
                                         div()
                                             .text_color(colors.muted)
@@ -3144,14 +3635,17 @@ impl Notebook {
                                             .text_color(colors.muted)
                                             .child("Output hidden"),
                                     ),
-                            )
-                            .when(!id.is_empty(), |bar| {
-                                bar.child(
-                                    div()
-                                        .id((
-                                            ElementId::from("clear-collapsed-output"),
-                                            SharedString::from(id.clone()),
-                                        ))
+                                )
+                                .when(!id.is_empty(), |bar| {
+                                    bar.child(
+                                        output_button(
+                                            (
+                                                ElementId::from("clear-collapsed-output"),
+                                                SharedString::from(id.clone()),
+                                            ),
+                                            "Clear output",
+                                            colors,
+                                        )
                                         .px(px(4.))
                                         .py(px(1.))
                                         .font_family(mono.clone())
@@ -3172,59 +3666,60 @@ impl Notebook {
                                             );
                                         }))
                                         .child("Clear"),
+                                    )
+                                }),
+                        )
+                    } else {
+                        card.child(
+                            column()
+                                .relative()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .pl(px(SOURCE_INSET))
+                                .pr(px(PANE_INSET))
+                                .py_2()
+                                .border_t_1()
+                                .border_color(colors.hairline())
+                                .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left(px(20.))
+                                        .top(px(9.))
+                                        .text_xs()
+                                        .text_color(colors.muted)
+                                        .child("↳"),
                                 )
-                            }),
-                    )
-                } else {
-                    let has_error_output = output_copy_range
-                        .as_ref()
-                        .is_some_and(|range| self.output_has_error(range));
-                    card.child(
-                        column()
-                            .relative()
-                            .min_w_0()
-                            .gap(px(6.))
-                            .px_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(colors.hairline())
-                            .bg(colors.ink(if colors.dark { 0.02 } else { 0.014 }))
-                            .children(run_summary)
-                            .children(output)
-                            .children(stdin_bar)
-                            .when(has_activity, |well| well.child(activity))
-                            .child(
-                                row()
-                                    .gap(px(2.))
-                                    .absolute()
-                                    .when(has_error_output, |bar| bar.bottom(px(4.)))
-                                    .when(!has_error_output, |bar| bar.top(px(4.)))
-                                    .right(px(6.))
-                                    .p(px(1.))
-                                    .border_1()
-                                    .border_color(colors.stroke())
-                                    .bg(colors.overlay)
-                                    .opacity(0.)
-                                    .group_hover(group.clone(), |d| d.opacity(1.))
-                                    .when_some(output_copy_range, |bar, copy_range| {
-                                        bar.child(
-                                            div()
-                                                .id((
-                                                    ElementId::from("copy-cell-output"),
-                                                    SharedString::from(id.clone()),
-                                                ))
+                                .child(
+                                    row()
+                                        .gap(px(2.))
+                                        .self_end()
+                                        .p(px(1.))
+                                        .rounded(px(9.))
+                                        .border_1()
+                                        .border_color(colors.stroke())
+                                        .bg(colors.overlay)
+                                        .when_some(output_copy_range, |bar, copy_range| {
+                                            bar.child(
+                                                output_button(
+                                                    (
+                                                        ElementId::from("copy-cell-output"),
+                                                        SharedString::from(id.clone()),
+                                                    ),
+                                                    "Copy output text",
+                                                    colors,
+                                                )
                                                 .size(px(18.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .cursor_pointer()
                                                 .text_color(colors.muted)
                                                 .hover(|s| {
                                                     s.bg(colors.ink(0.09))
                                                         .text_color(colors.foreground)
                                                 })
                                                 .tooltip(|w, cx| {
-                                                    Tooltip::new("Copy output").build(w, cx)
+                                                    Tooltip::new("Copy output text").build(w, cx)
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(text) =
@@ -3235,20 +3730,25 @@ impl Notebook {
                                                         );
                                                     }
                                                 }))
-                                                .child(Icon::new(IconName::Copy).size(px(11.))),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id((
-                                                ElementId::from("toggle-output-collapse"),
-                                                SharedString::from(id.clone()),
-                                            ))
+                                                .child(Icon::new(IconName::Copy).size(px(11.)))
+                                                .test_support(),
+                                            )
+                                        })
+                                        .child(
+                                            output_button(
+                                                (
+                                                    ElementId::from("toggle-output-collapse"),
+                                                    SharedString::from(id.clone()),
+                                                ),
+                                                "Collapse output",
+                                                colors,
+                                            )
+                                            .role(gpui_kit::Role::DisclosureTriangle)
+                                            .aria_expanded(true)
                                             .size(px(18.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_pointer()
                                             .text_color(colors.muted)
                                             .hover(|s| {
                                                 s.bg(colors.ink(0.09)).text_color(colors.foreground)
@@ -3260,19 +3760,21 @@ impl Notebook {
                                                 this.toggle_output_collapsed(&output_toggle_id, cx);
                                             }))
                                             .child(Icon::new(IconName::ChevronDown).xsmall()),
-                                    )
-                                    .when(!id.is_empty(), |bar| {
-                                        bar.child(
-                                            div()
-                                                .id((
-                                                    ElementId::from("clear-cell-output"),
-                                                    SharedString::from(id.clone()),
-                                                ))
+                                        )
+                                        .when(!id.is_empty(), |bar| {
+                                            bar.child(
+                                                output_button(
+                                                    (
+                                                        ElementId::from("clear-cell-output"),
+                                                        SharedString::from(id.clone()),
+                                                    ),
+                                                    "Clear output",
+                                                    colors,
+                                                )
                                                 .size(px(18.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .cursor_pointer()
                                                 .text_color(colors.muted)
                                                 .hover(|s| {
                                                     s.bg(colors.danger.opacity(0.14))
@@ -3291,15 +3793,34 @@ impl Notebook {
                                                     },
                                                 ))
                                                 .child(Icon::new(IconName::Close).size(px(11.))),
-                                        )
-                                    }),
-                            ),
-                    )
-                }
+                                            )
+                                        }),
+                                )
+                                .children(run_summary)
+                                .children(output)
+                                .children(stdin_bar)
+                                .when(has_activity, |well| well.child(activity)),
+                        )
+                    }
+                },
+            )
+            .when(edits.is_some(), |card| {
+                card.child(column().px_3().pb_2().children(edits))
             })
-            .when(inline_ask.is_some() || edits.is_some(), |card| {
-                card.child(column().px_3().pb_2().children(inline_ask).children(edits))
-            });
+            .when_some(
+                diag_rail_color.or_else(|| (active || selected).then_some(colors.accent)),
+                |cell, rail| {
+                    cell.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(2.))
+                            .bg(rail.opacity(0.85)),
+                    )
+                },
+            );
         let is_last = index + 1 == self.rows.len();
         let show_add_bar = is_last && self.connected() && self.state.is_some();
         div()
@@ -3307,24 +3828,20 @@ impl Notebook {
             .flex()
             .flex_col()
             .items_center()
+            .when(is_last, |cell| cell.pb(px(SPACE)))
             .child(
                 div()
                     .id((ElementId::from("cell"), SharedString::from(id.clone())))
                     .group(group)
-                    .track_focus(self.row_focus(&id))
+                    .track_focus(&self.fields[&id].focus)
                     .w_full()
-                    .max_w(px(CONTENT_WIDTH))
-                    .px_6()
-                    .py(px(6.))
-                    .when(index == 0, |cell| cell.pt(px(20.)))
                     .child(card),
             )
             .when(show_add_bar, |container| {
                 container.child(
                     div()
                         .w_full()
-                        .max_w(px(CONTENT_WIDTH))
-                        .px_6()
+                        .px_3()
                         .pt_2()
                         .pb_4()
                         .flex()
@@ -3337,6 +3854,7 @@ impl Notebook {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(10.))
+                                .rounded(px(9.))
                                 .border_1()
                                 .border_color(colors.hairline())
                                 .icon(IconName::Plus)
@@ -3352,6 +3870,7 @@ impl Notebook {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(10.))
+                                .rounded(px(9.))
                                 .border_1()
                                 .border_color(colors.hairline())
                                 .icon(IconName::Plus)
@@ -3367,6 +3886,7 @@ impl Notebook {
                                 .ghost()
                                 .h(px(26.))
                                 .px(px(10.))
+                                .rounded(px(9.))
                                 .border_1()
                                 .border_color(colors.hairline())
                                 .icon(IconName::Plus)
@@ -3456,6 +3976,7 @@ impl Notebook {
                                 div()
                                     .size(px(28.))
                                     .bg(colors.ink(0.05))
+                                    .rounded(px(9.))
                                     .border_1()
                                     .border_color(colors.stroke())
                                     .flex()
@@ -3469,6 +3990,7 @@ impl Notebook {
                                 div()
                                     .px(px(6.))
                                     .py(px(2.))
+                                    .rounded(px(9.))
                                     .border_1()
                                     .border_color(colors.stroke())
                                     .bg(colors.ink(0.03))
@@ -3481,7 +4003,15 @@ impl Notebook {
                 })
             })
             .when(!self.activity_rows.is_empty(), |section| {
-                section.child(div().flex_1().min_h_0().py_1().child(content))
+                section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .py_1()
+                        .child(content),
+                )
             })
             .children(selected.map(|id| self.run_detail(&id, colors, window, cx)))
     }
@@ -3498,7 +4028,7 @@ impl Notebook {
 
     fn run_title(&self, run: &Run) -> String {
         match run.cell.as_ref() {
-            None => "Scratch run".into(),
+            None => "Explore experiment".into(),
             Some(id) => {
                 if self.cell(id).is_some() {
                     format!("Cell {}", self.row(id) + 1)
@@ -3640,6 +4170,52 @@ impl Notebook {
             .into_any_element()
     }
 
+    pub(crate) fn experiment_result(
+        &mut self,
+        id: &str,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let range = self.runs.get(id)?.outputs.clone();
+        if range.count == 0 {
+            return None;
+        }
+        let view = self.output(&range, window, cx);
+        Some(self.render_experiment_outputs(&range, view, colors, window, cx))
+    }
+
+    pub(crate) fn render_experiment_outputs(
+        &mut self,
+        range: &OutputRange,
+        view: OutputView,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        output_list(self, range, view, Pane::Activity, None, colors, window, cx).into_any_element()
+    }
+
+    pub(crate) fn run_detail_contents(
+        &self,
+        view: &RunView,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        column()
+            .child(self.run_summary(view, Pane::Activity, colors, cx))
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(colors.hairline())
+                    .bg(colors.ink(if colors.dark { 0.03 } else { 0.025 }))
+                    .child(output_text(view.run.source.clone(), colors, cx)),
+            )
+    }
+
     pub(crate) fn run_detail(
         &mut self,
         id: &str,
@@ -3686,7 +4262,6 @@ impl Notebook {
             );
         let outputs = view.outputs.clone();
         let header = self.run_title(&view.run);
-        let source = view.run.source.clone();
         let body = column()
             .flex_shrink_0()
             .child(
@@ -3701,16 +4276,7 @@ impl Notebook {
                     )
                     .children(closer),
             )
-            .child(self.run_summary(view, Pane::Activity, colors, cx))
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_1()
-                    .border_color(colors.hairline())
-                    .bg(colors.ink(if colors.dark { 0.03 } else { 0.025 }))
-                    .child(output_text(source, colors, cx)),
-            )
+            .child(self.run_detail_contents(view, colors, cx))
             .when(outputs.count != 0, |detail| {
                 let view = self.output(&outputs, window, cx);
                 detail.child(output_list(
@@ -3727,6 +4293,16 @@ impl Notebook {
             .when(keep, |detail| {
                 detail.child(row_button_keep(id.to_owned(), cx))
             });
+        self.run_detail_container(id, body, colors, window)
+    }
+
+    pub(crate) fn run_detail_container(
+        &self,
+        id: &str,
+        body: Div,
+        colors: Colors,
+        window: &Window,
+    ) -> AnyElement {
         div()
             .id((
                 ElementId::from("activity-detail"),
@@ -3788,24 +4364,19 @@ impl Notebook {
             }
             return colab_label;
         }
-        let active_canon = if state.python.as_os_str().is_empty() {
-            None
-        } else {
-            std::fs::canonicalize(&state.python).ok()
-        };
-        let matched = self.discovered_pythons.iter().find(|item| {
-            item.path == state.python
-                || active_canon.as_ref().is_some_and(|canon| {
-                    std::fs::canonicalize(&item.path).is_ok_and(|other| &other == canon)
-                })
+        let version = state.python_version.as_deref().or_else(|| {
+            self.discovered_pythons
+                .iter()
+                .find(|item| item.path == state.python)
+                .map(|item| item.version.as_str())
         });
         let raw = interpreter_label(&state.python);
         let short = raw.strip_prefix("Python · ").unwrap_or(&raw);
-        let mut label = if let Some(item) = matched {
-            if short.starts_with("python") || short == "Python" {
-                format!("Python {}", item.version)
+        let mut label = if let Some(version) = version {
+            if short.starts_with("python") || short == "Python" || short == version {
+                format!("Python {version}")
             } else {
-                format!("{short} · {}", item.version)
+                format!("{short} · {version}")
             }
         } else if short == "python3" || short == "python" {
             "Python 3".to_owned()
@@ -3861,6 +4432,7 @@ impl Notebook {
             .h(px(24.))
             .px_2()
             .bg(colors.plate_fill(false))
+            .rounded_full()
             .border_1()
             .border_color(if is_colab {
                 colors.accent.opacity(0.55)
@@ -3949,6 +4521,36 @@ impl Notebook {
                     )
                     .separator();
 
+                let sandbox = weak.clone();
+                let local = weak.clone();
+                if active_colab_runtime.is_none() {
+                    menu = menu.item(
+                        PopupMenuItem::new("Local Python")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ = local.update(cx, |this, cx| {
+                                    this.switch_backend(
+                                        turbobook::colab::KernelTarget::Local { python: None },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
+                menu = menu.item(
+                    PopupMenuItem::new("Local sandbox · No network")
+                        .disabled(!connected)
+                        .on_click(move |_, window, cx| {
+                            let _ = sandbox.update(cx, |this, cx| {
+                                this.switch_backend(
+                                    turbobook::colab::KernelTarget::Sandbox,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                );
                 // Google Colab section
                 if let Some(current_rt) = active_colab_runtime.clone() {
                     let w_local = weak.clone();
@@ -4105,17 +4707,48 @@ impl Notebook {
     fn render_content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let colors = Colors::from(cx);
         if self.state.is_some() {
+            self.prepare_scroll(cx);
+            let anchor = self.take_layout_anchor();
             let entity = cx.weak_entity();
-            list(self.scroll.clone(), move |index, window, cx| {
+            let rows = list(self.scroll.clone(), move |index, window, cx| {
                 entity
                     .update(cx, |this, cx| {
-                        this.render_cell(index, Colors::from(cx), window, cx)
+                        let cell = this.render_cell(index, Colors::from(cx), window, cx);
+                        if let Some((target, y, bounds)) = anchor
+                            && target == index
+                        {
+                            // Request the correction while GPUI can still lay out
+                            // the list again, before the displaced frame is shown.
+                            return div()
+                                .w_full()
+                                .child(cell)
+                                .on_children_prepainted(move |children, window, _| {
+                                    let delta = children[0].top() - y;
+                                    if delta.abs() >= px(0.5) {
+                                        let mut target = bounds;
+                                        target.origin.y += delta;
+                                        window.request_autoscroll(target);
+                                    }
+                                })
+                                .into_any_element();
+                        }
+                        cell
                     })
                     .unwrap_or_else(|_| div().into_any_element())
             })
-            .size_full()
-            .py(px(SPACE))
-            .into_any_element()
+            .size_full();
+            div()
+                .relative()
+                .size_full()
+                .child(rows)
+                .child(
+                    div().absolute().inset_0().child(
+                        gpui_kit::base::Scrollbar::vertical(&self.scroll)
+                            .id("notebook-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .into_any_element()
         } else if self.connecting {
             label("Opening notebook…", colors.muted)
                 .size_full()
@@ -4186,8 +4819,17 @@ impl Render for NotebookContent {
 
 impl Render for Notebook {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if (self.pending_delete || self.pending_yank || self.pending_fold)
+            && !self.focus.is_focused(window)
+        {
+            self.pending_delete = false;
+            self.pending_yank = false;
+            self.pending_fold = false;
+        }
         self.refresh_editing_mode(cx);
         self.check_layout_metrics(window, cx);
+        #[cfg(feature = "scroll-benchmark")]
+        self.start_scroll_benchmark(window, cx);
         self.bind_project(window, cx);
         let colors = Colors::from(cx);
         let connected = self.state.is_some() && self.connected();
@@ -4197,19 +4839,36 @@ impl Render for Notebook {
         self.activity = pane_open && self.shell.tab == PaneTab::Activity;
         let title = self.tab_title();
         let dirty = self.is_dirty();
-        let left_toggle = icon_button(
+        let agent_left = crate::preferences::AgentSide::on_left(cx);
+        let panel_icon = |left, open| match (left, open) {
+            (true, true) => IconName::PanelLeftClose,
+            (true, false) => IconName::PanelLeftOpen,
+            (false, true) => IconName::PanelRightClose,
+            (false, false) => IconName::PanelRightOpen,
+        };
+        let project_toggle = icon_button(
             "project-picker-toggle",
-            if navigator_open {
-                IconName::PanelLeftClose
-            } else {
-                IconName::PanelLeftOpen
-            },
+            panel_icon(!agent_left, navigator_open),
             "Projects",
         )
         .accessibility_id("project-picker-toggle")
         .toggled(navigator_open)
         .tooltip("Projects (⌘B)")
         .on_click(cx.listener(|this, _, window, cx| this.show_project_picker(window, cx)));
+        let agent_toggle = icon_button(
+            "toggle-sidebar",
+            panel_icon(agent_left, pane_open),
+            "Turbobook Agent & Activity",
+        )
+        .accessibility_id("toggle-sidebar")
+        .toggled(pane_open)
+        .tooltip("Turbobook Agent & Activity (⌘⌥B)")
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx)));
+        let (left_toggle, right_toggle) = if agent_left {
+            (agent_toggle, project_toggle)
+        } else {
+            (project_toggle, agent_toggle)
+        };
 
         let title_strip: AnyElement = if let Some(workspace) =
             self.workspace.as_ref().and_then(WeakEntity::upgrade)
@@ -4218,6 +4877,9 @@ impl Render for Notebook {
                 .read(cx)
                 .visible_tabs_for(cx.entity().entity_id(), self, cx);
             let mut strip = div()
+                .id("notebook-tabs")
+                .role(gpui_kit::Role::TabList)
+                .aria_label("Open notebooks")
                 .flex()
                 .items_center()
                 .flex_1()
@@ -4232,16 +4894,25 @@ impl Render for Notebook {
                 let active_tab = tab.active;
                 let tab_dirty = tab.dirty;
                 let tab_running = tab.running;
-                let group = SharedString::from(format!("tab-item-{tab_id}"));
                 let tooltip_text = tab
                     .path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| tab.title.clone());
+                let tab_label = if tab_dirty {
+                    format!("{}, modified", tab.title)
+                } else {
+                    tab.title.clone()
+                };
                 strip = strip.child(
                     div()
                         .id(("workspace-tab", tab_id))
-                        .group(group.clone())
+                        .role(gpui_kit::Role::Tab)
+                        .aria_label(tab_label.clone())
+                        .aria_selected(active_tab)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus_visible(|s| s.border_color(colors.accent))
                         .h(px(26.))
                         .min_w(px(72.))
                         .max_w(px(180.))
@@ -4250,6 +4921,7 @@ impl Render for Notebook {
                         .items_center()
                         .gap(px(6.))
                         .cursor_pointer()
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(if active_tab {
                             colors.stroke()
@@ -4303,9 +4975,23 @@ impl Render for Notebook {
                                 })
                                 .child(tab.title),
                         )
+                        .when(tab_dirty, |tab| {
+                            tab.child(
+                                div()
+                                    .size(px(6.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(colors.accent),
+                            )
+                        })
                         .child(
                             div()
                                 .id(("tab-close", tab_id))
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(format!("Close {tab_label}"))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_visible(|s| s.bg(colors.accent.opacity(0.25)))
                                 .size(px(16.))
                                 .flex_shrink_0()
                                 .flex()
@@ -4317,43 +5003,8 @@ impl Render for Notebook {
                                     cx.stop_propagation();
                                     ws_close.update(cx, |ws, cx| ws.close_tab(tab_id, window, cx));
                                 })
-                                .child(if tab_dirty {
-                                    div()
-                                        .relative()
-                                        .size(px(14.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .size(px(6.))
-                                                .rounded_full()
-                                                .bg(colors.accent)
-                                                .group_hover(group.clone(), |d| d.opacity(0.)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_color(colors.muted)
-                                                .opacity(0.)
-                                                .group_hover(group.clone(), |d| d.opacity(1.))
-                                                .child(Icon::new(IconName::Close).xsmall()),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .text_color(colors.muted)
-                                        .when(!active_tab, |d| {
-                                            d.opacity(0.)
-                                                .group_hover(group.clone(), |d| d.opacity(1.))
-                                        })
-                                        .child(Icon::new(IconName::Close).xsmall())
-                                        .into_any_element()
-                                }),
+                                .text_color(colors.muted)
+                                .child(Icon::new(IconName::Close).xsmall()),
                         ),
                 );
             }
@@ -4415,21 +5066,7 @@ impl Render for Notebook {
         }
         right_controls = right_controls
             .child(div().w(px(1.)).h(px(14.)).mx(px(2.)).bg(colors.stroke()))
-            .child(
-                icon_button(
-                    "toggle-sidebar",
-                    if pane_open {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    },
-                    "Activity & Threads",
-                )
-                .accessibility_id("toggle-sidebar")
-                .toggled(pane_open)
-                .tooltip("Activity & Threads (⌘⌥B)")
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_pane(window, cx))),
-            );
+            .child(right_toggle);
         let bar = TitleBar::new()
             .h(px(TITLE_BAR_HEIGHT))
             .bg(colors.frame)
@@ -4469,13 +5106,21 @@ impl Render for Notebook {
         let pane = pane_open.then(|| {
             let run_count = self.activity_rows.len();
             let tabs = [
+                (PaneTab::Threads, "Agent"),
                 (PaneTab::Activity, "Activity"),
                 (PaneTab::Vars, "Vars"),
                 (PaneTab::Data, "Data"),
-                (PaneTab::Threads, "Threads"),
             ];
+            let tab_text = crate::appearance::agent_text_size(11., cx);
             let segmented = tabs.into_iter().fold(
-                row().gap(px(1.)).p(px(2.)).bg(colors.ink(0.05)),
+                row()
+                    .flex_1()
+                    .flex_wrap()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .p(px(2.))
+                    .rounded(px(9.))
+                    .bg(colors.ink(0.05)),
                 |bar, (tab, name)| {
                     let active_tab = self.shell.tab == tab;
                     let show_count = tab == PaneTab::Activity && run_count > 0;
@@ -4483,8 +5128,9 @@ impl Render for Notebook {
                         Button::new(name)
                             .small()
                             .ghost()
-                            .h(px(22.))
+                            .h(tab_text + px(11.))
                             .px(px(6.))
+                            .flex_shrink_0()
                             .when(active_tab, |b| b.bg(colors.plate_fill(true)))
                             .selected(active_tab)
                             .toggled(active_tab)
@@ -4494,7 +5140,7 @@ impl Render for Notebook {
                                     .gap(px(3.))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(tab_text)
                                             .font_weight(if active_tab {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -4513,7 +5159,9 @@ impl Render for Notebook {
                                                 .px(px(3.))
                                                 .bg(colors.ink(0.08))
                                                 .font_family(cx.theme().mono_font_family.clone())
-                                                .text_size(px(10.))
+                                                .text_size(crate::appearance::agent_text_size(
+                                                    10., cx,
+                                                ))
                                                 .text_color(colors.muted)
                                                 .child(run_count.to_string()),
                                         )
@@ -4531,23 +5179,25 @@ impl Render for Notebook {
             );
             let header = row()
                 .gap_1()
-                .h(px(PANE_HEADER_HEIGHT))
-                .px_2()
+                .min_h(px(PANE_HEADER_HEIGHT))
+                .px(px(PANE_INSET))
+                .py(px(4.))
                 .border_b_1()
                 .border_color(colors.stroke())
                 .flex_shrink_0()
                 .child(segmented)
-                .child(div().flex_1())
                 .child(
                     icon_button(
                         "session-details",
                         IconName::Info,
                         "Python technical details",
                     )
+                    .flex_shrink_0()
                     .on_click(cx.listener(|this, _, window, cx| this.session_details(window, cx))),
                 )
                 .child(
-                    dismiss_button("close-right-panel", "Close Activity & Threads")
+                    dismiss_button("close-right-panel", "Close Turbobook Agent & Activity")
+                        .flex_shrink_0()
                         .on_click(cx.listener(|this, _, window, cx| this.close_pane(window, cx))),
                 );
             let content = match self.shell.tab {
@@ -4566,7 +5216,7 @@ impl Render for Notebook {
                 .id("right-panel")
                 .accessibility_id("right-panel")
                 .role(gpui_kit::Role::Region)
-                .aria_label("Activity & Threads")
+                .aria_label("Turbobook Agent & Activity")
                 .test_support()
                 .track_focus(focus)
                 .capture_key_down(cx.listener(
@@ -4583,14 +5233,16 @@ impl Render for Notebook {
                 .flex_shrink_0()
                 .h_full()
                 .w(right_width)
-                .border_l_1()
+                .when(agent_left, |p| p.border_r_1())
+                .when(!agent_left, |p| p.border_l_1())
                 .border_color(colors.stroke())
                 .bg(colors.frame)
                 .when(Shell::pane_pinned(window), |pane| pane.relative())
                 .when(!Shell::pane_pinned(window), |pane| {
                     pane.absolute()
                         .top_0()
-                        .right_0()
+                        .when(agent_left, |p| p.left_0())
+                        .when(!agent_left, |p| p.right_0())
                         .occlude()
                         .bg(colors.overlay)
                         .shadow_md()
@@ -4605,7 +5257,8 @@ impl Render for Notebook {
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .left_0()
+                        .when(agent_left, |p| p.right_0())
+                        .when(!agent_left, |p| p.left_0())
                         .w(px(4.))
                         .cursor(gpui_kit::CursorStyle::ResizeLeftRight)
                         .when(right_resizing, |el| el.bg(colors.accent.opacity(0.45)))
@@ -4625,6 +5278,16 @@ impl Render for Notebook {
             (navigator, None)
         } else {
             (None, navigator)
+        };
+        let (inspector, floating) = if Shell::pane_pinned(window) {
+            (pane.map(IntoElement::into_any_element), None)
+        } else {
+            (None, pane)
+        };
+        let (left, right) = if agent_left {
+            (inspector, pinned)
+        } else {
+            (pinned, inspector)
         };
         let find_bar = self.render_find_bar(colors, cx);
         let palette = self.render_palette(colors, cx);
@@ -4741,7 +5404,7 @@ impl Render for Notebook {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .children(pinned)
+                    .children(left)
                     .child(
                         div()
                             .id("notebook-page")
@@ -4757,13 +5420,15 @@ impl Render for Notebook {
                             .child(main.cached(div().flex_1().min_h_0().w_full().style().clone()))
                             .children(find_bar),
                     )
+                    .children(right)
+                    .children(self.render_agent_prompt(window, cx))
                     .when(pane_open && !Shell::pane_pinned(window), |layout| {
                         layout.child(div().absolute().inset_0().occlude().on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| this.close_pane(window, cx)),
                         ))
                     })
-                    .children(pane)
+                    .children(floating)
                     .children(picker),
             );
         let disconnected = self.state.is_some() && !self.connected() && !self.connecting;
@@ -4823,10 +5488,6 @@ impl Render for Notebook {
         } else {
             format!("{cell_count} cells")
         };
-        let mode_label = match self.editing_mode {
-            EditingMode::Vim => "Vim",
-            EditingMode::Standard => "Standard",
-        };
         let py_version = self
             .state
             .as_ref()
@@ -4838,8 +5499,23 @@ impl Render for Notebook {
             .and_then(|state| state.kernel_rss_bytes)
             .map(|bytes| format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0)));
         let status_mono = cx.theme().mono_font_family.clone();
+        let cell_mode = self.focus.is_focused(window);
+        let mode = if cell_mode {
+            "CELL"
+        } else if !self.active_cell_focus_handle(cx).is_focused(window) {
+            ""
+        } else if self.editing_mode == EditingMode::Standard {
+            "EDIT"
+        } else {
+            match self.active_mode() {
+                Mode::Insert => "INSERT",
+                Mode::Visual => "VISUAL",
+                Mode::Normal => "NORMAL",
+                Mode::Other => "COMMAND",
+            }
+        };
         let status_bar = row()
-            .h(px(26.))
+            .h(px(30.))
             .px_3()
             .justify_between()
             .border_t_1()
@@ -4849,6 +5525,108 @@ impl Render for Notebook {
             .child(
                 row()
                     .gap(px(10.))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .when(!mode.is_empty(), |left| {
+                        left.child(
+                            Button::new("keyboard-reference")
+                                .small()
+                                .ghost()
+                                .accessibility_label("Notebook keyboard shortcuts")
+                                .tooltip(if cell_mode {
+                                    "Notebook keyboard shortcuts  ?"
+                                } else {
+                                    "Notebook keyboard shortcuts"
+                                })
+                                .text_color(colors.accent)
+                                .child(div().text_size(px(11.)).child(
+                                    if cell_mode && self.controls.anchor.is_some() {
+                                        format!("{} CELLS · ?", self.selection().count())
+                                    } else if cell_mode {
+                                        format!("{mode} · ?")
+                                    } else {
+                                        format!("{mode} · Help")
+                                    },
+                                ))
+                                .on_click(cx.listener(|book, _, w, cx| {
+                                    book.inspect(Inspector::Keys, w, cx)
+                                })),
+                        )
+                    })
+                    .when_some(
+                        self.state
+                            .as_ref()
+                            .and_then(|s| s.pause.as_ref())
+                            .filter(|pause| pause.reason == PauseReason::RunFailed),
+                        |mut left, pause| {
+                            if let Some(cell) =
+                                self.runs.get(&pause.run).and_then(|v| v.run.cell.clone())
+                            {
+                                left = left.child(make_button(
+                                    "review-run-error",
+                                    "Review error",
+                                    move |book, w, cx| {
+                                        book.inspect(Inspector::Output(cell.clone()), w, cx)
+                                    },
+                                    cx,
+                                ));
+                            }
+                            left.child(command_button(
+                                "resume-notebook",
+                                "Resume",
+                                Request::Resume {
+                                    pause: pause.id.clone(),
+                                },
+                                cx,
+                            ))
+                        },
+                    )
+                    .when_some(
+                        self.state
+                            .as_ref()
+                            .map(|s| s.pending.len())
+                            .filter(|count| *count > 0),
+                        |left, count| left.child(label(format!("{count} queued"), colors.muted)),
+                    )
+                    .when_some(
+                        self.controls
+                            .latest
+                            .as_ref()
+                            .filter(|id| self.cell(id).is_some()),
+                        |left, id| {
+                            let target = id.clone();
+                            let status = self.result_status(id);
+                            let index = self.row(id);
+                            let arrow = if self.scroll.item_is_above_viewport(index) == Some(true) {
+                                "↑ "
+                            } else if self.scroll.item_is_below_viewport(index) == Some(true) {
+                                "↓ "
+                            } else {
+                                ""
+                            };
+                            left.child(
+                                Button::new("inspect-last-run")
+                                    .small()
+                                    .ghost()
+                                    .accessibility_label("Inspect last run")
+                                    .tooltip("Inspect last run  ⌘⌥↩")
+                                    .text_color(if status == "Error" {
+                                        colors.danger
+                                    } else {
+                                        colors.foreground
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .child(format!("{arrow}{} · {status}  ⌘⌥↩", index + 1)),
+                                    )
+                                    .on_click(cx.listener(move |book, _, w, cx| {
+                                        book.inspect(Inspector::Output(target.clone()), w, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .when(connected, |left| {
                         left.child(
                             div()
@@ -4886,50 +5664,20 @@ impl Render for Notebook {
                                     .text_size(px(11.))
                                     .text_color(colors.muted)
                                     .child(Icon::new(IconName::Folder).xsmall())
-                                    .child(name),
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(div().truncate().child(name)),
                             )
                         },
                     ),
             )
-            .child(
-                row()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .id("status-editing-mode")
-                            .px(px(6.))
-                            .py(px(1.))
-                            .cursor_pointer()
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .hover(|s| s.bg(colors.ink(0.08)).text_color(colors.foreground))
-                            .tooltip(|w, cx| {
-                                Tooltip::new("Toggle Vim / Standard editing").build(w, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let mut prefs = Preferences::current(cx);
-                                prefs.editing_mode = match prefs.editing_mode {
-                                    EditingMode::Vim => EditingMode::Standard,
-                                    EditingMode::Standard => EditingMode::Vim,
-                                };
-                                let _ = prefs.save(cx);
-                                this.refresh_editing_mode(cx);
-                                cx.notify();
-                            }))
-                            .child(mode_label),
-                    )
-                    .child(
-                        div()
-                            .font_family(status_mono)
-                            .text_size(px(10.))
-                            .text_color(colors.ink(0.38))
-                            .child("⇧↩  ⌘K  ⌘⇧P"),
-                    ),
-            );
+            .child(self.status_actions(window, colors, cx));
+        let inspector = self.render_inspector(colors, window, cx);
         let lightbox = self
             .plot_lightbox
             .clone()
             .map(|plot| render_plot_lightbox(plot, colors, cx));
+        let remote_save = self.render_remote_save(colors, cx);
         let drive_modal = self.render_drive_modal(colors, cx);
         let colab_download_modal = self.render_colab_download_modal(colors, cx);
         root = root
@@ -4953,9 +5701,12 @@ impl Render for Notebook {
                         ),
                 )
             })
-            .children(lightbox)
+            .children(inspector)
+            .children(remote_save)
             .children(drive_modal)
             .children(colab_download_modal)
+            .children(self.render_branches(colors, window, cx))
+            .children(lightbox)
             .children(palette);
         root
     }
@@ -4991,6 +5742,7 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                 .max_h(px(780.))
                 .flex()
                 .flex_col()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(colors.stroke())
                 .bg(colors.overlay)
@@ -5023,6 +5775,7 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .cursor_pointer()
@@ -5047,6 +5800,7 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                                         .px_2()
                                         .flex()
                                         .items_center()
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .cursor_pointer()
@@ -5071,6 +5825,7 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                                         .flex()
                                         .items_center()
                                         .justify_center()
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .cursor_pointer()
@@ -5101,12 +5856,300 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
         .into_any_element()
 }
 
+impl Notebook {
+    fn render_inspector(
+        &mut self,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let overlay = self.controls.overlay.as_ref()?;
+        let focus = overlay.focus.clone();
+        let scroll = overlay.scroll.clone();
+        let (title, body) = match &overlay.content {
+            Inspector::Keys => {
+                let mut keys = column().gap(px(6.));
+                for (shortcut, action) in [
+                    (
+                        "Esc",
+                        "Close the current view, leave Insert or select the cell",
+                    ),
+                    ("↩  /  i", "Edit at the cursor / start typing"),
+                    ("j  k  /  ↓  ↑", "Next / previous cell"),
+                    ("g  G  /  Home  End", "First / last cell"),
+                    ("⇧↓  ⇧↑", "Extend or reduce the selection"),
+                    ("a  b", "Insert after / before"),
+                    ("J  K  /  ⌥↓  ⌥↑", "Move selected cells down / up"),
+                    ("yy  ·  p  P", "Copy cells · paste below / above"),
+                    ("dd  /  u", "Delete / undo a structural change"),
+                    ("⌘⇧D  ·  ⌘⇧−  ⌘⇧M", "Duplicate · split / merge below"),
+                    ("m  c  s", "Markdown / Python / SQL"),
+                    ("za  zc  zo", "Toggle / fold / expand source"),
+                    ("o  /  Space", "Toggle output / inspect selected result"),
+                    ("⌘↩  /  ⌃↩", "Run and stay here"),
+                    ("⇧↩", "Run and select the next cell"),
+                    ("⌥↩", "Run and insert a cell below"),
+                    ("⌘⌥↩", "Inspect the last run"),
+                    ("⌃C  /  ⌘K", "Interrupt / ask the agent"),
+                ] {
+                    keys = keys.child(
+                        row()
+                            .id(shortcut)
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(format!("{shortcut} — {action}"))
+                            .gap_3()
+                            .child(label(shortcut, colors.accent).w(px(155.)).flex_shrink_0())
+                            .child(label(action, colors.foreground)),
+                    );
+                }
+                (
+                    "Notebook keyboard shortcuts".to_string(),
+                    keys.into_any_element(),
+                )
+            }
+            Inspector::Output(id) => {
+                let id = id.clone();
+                let status = self.result_status(&id);
+                let title = format!("Cell {} · {status}", self.row(&id) + 1);
+                let body = if let Some(range) = self.result_range(&id).filter(|r| r.count > 0) {
+                    let view = self.output(&range, window, cx);
+                    output_list(
+                        self,
+                        &range,
+                        view,
+                        Pane::Inspector,
+                        Some(&id),
+                        colors,
+                        window,
+                        cx,
+                    )
+                    .into_any_element()
+                } else {
+                    label(
+                        if matches!(status, "Queued" | "Running") {
+                            "Waiting for output…"
+                        } else {
+                            "This cell has no output."
+                        },
+                        colors.muted,
+                    )
+                    .into_any_element()
+                };
+                (title, body)
+            }
+        };
+        Some(
+            div()
+                .id("inspector-shade")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(gpui_kit::black().opacity(0.40))
+                .p_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|book, _, w, cx| book.dismiss_inspector(w, cx)),
+                )
+                .child(
+                    column()
+                        .id("notebook-inspector")
+                        .role(gpui_kit::Role::Dialog)
+                        .aria_label(title.clone())
+                        .track_focus(&focus)
+                        .w_full()
+                        .h_full()
+                        .max_w(px(820.))
+                        .max_h(px(610.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(colors.stroke())
+                        .bg(colors.overlay)
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            row()
+                                .h(px(44.))
+                                .px_4()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(colors.stroke())
+                                .flex_shrink_0()
+                                .child(label(title, colors.foreground))
+                                .child(
+                                    Button::new("dismiss-inspector")
+                                        .small()
+                                        .ghost()
+                                        .label("Close   Esc")
+                                        .accessibility_label("Close inspector")
+                                        .on_click(cx.listener(|book, _, w, cx| {
+                                            book.dismiss_inspector(w, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inspect-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .p_4()
+                                .child(body),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Entity, Focusable as _, TestAppContext, size};
+    use gpui_kit::{Entity, TestAppContext, size};
 
     use super::*;
-    use crate::output::PreviewColumn;
+
+    #[gpui_kit::test]
+    fn table_csv_actions_use_filtered_rows_in_display_order(cx: &mut TestAppContext) {
+        use gpui_kit::{base::Root, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::init);
+        let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+        let window = cx.open_window(size(px(650.), px(480.)), |window, cx| {
+            let preview = Arc::new(
+                Preview::parse(
+                    r#"{
+                        "total_rows":3,"total_columns":2,"truncated_values":0,
+                        "columns":[{"name":"step","dtype":"int"},{"name":"tag","dtype":"str"}],
+                        "rows":[[1,"match"],[2,"skip"],[3,"match, with comma"]]
+                    }"#,
+                )
+                .unwrap(),
+            );
+            let table = cx.new(|cx| TableOutputView::new(preview, book.downgrade(), window, cx));
+            Root::new(table, window, cx)
+        });
+        let table = cx
+            .update_window(window.into(), |root, window, cx| {
+                let root = root.downcast::<Root>().unwrap();
+                let view = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<TableOutputView>()
+                    .unwrap();
+                let view = view.read(cx);
+                let focus = view.filter_input.focus_handle(cx);
+                let table = view.table.clone();
+                focus.focus(window, cx);
+                window.render_frame(cx);
+                window.input("match", cx);
+                table
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window.into(), |_, window, cx| {
+            for _ in 0..3 {
+                window.press("tab", cx);
+            }
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("table-sort").label(),
+                Some("Sort by step, currently step descending. Press S in the table.")
+            );
+            window.press("tab", cx);
+            assert!(table.focus_handle(cx).is_focused(window));
+            window.press("s", cx);
+            assert_eq!(table.read(cx).delegate().visible_rows, [0, 2]);
+            assert_eq!(
+                table.read(cx).delegate().sort,
+                Some((0, SortOrder::Ascending))
+            );
+            window.press("s", cx);
+            assert_eq!(table.read(cx).delegate().sort, None);
+            window.press("right", cx);
+            window.press("s", cx);
+            assert_eq!(
+                table.read(cx).delegate().sort,
+                Some((1, SortOrder::Descending))
+            );
+            window.press("left", cx);
+            window.press("s", cx);
+            window.render_frame(cx);
+            assert_eq!(table.read(cx).delegate().visible_rows, [2, 0]);
+            let copy = window.find("table-copy-csv");
+            assert_eq!(copy.role(), Some(gpui_kit::Role::Button));
+            assert_eq!(copy.label(), Some("Copy CSV, 2 rows"));
+            assert_eq!(
+                window.find("table-export-csv").label(),
+                Some("Export CSV, 2 rows")
+            );
+            for _ in 0..3 {
+                window.press("shift-tab", cx);
+            }
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let expected = "step,tag\n3,\"match, with comma\"\n1,match\n";
+        assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), expected);
+
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("selected.csv");
+        cx.update_window(window.into(), |_, window, cx| {
+            window.press("tab", cx);
+            window.press("space", cx);
+        })
+        .unwrap();
+        cx.simulate_new_path_selection(|_| Some(destination.clone()));
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), expected);
+
+        table.update(cx, |table, _| {
+            let rows = table.delegate_mut();
+            rows.set_filter("no matches".to_owned());
+            assert_eq!(rows.visible_csv(), "step,tag\n");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn json_output_supports_keyboard_copy_and_disclosure(cx: &mut TestAppContext) {
+        use gpui_kit::{base::Root, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::init);
+        let value = Arc::new(serde_json::json!({"nested": [1, 2]}));
+        let window = cx.open_window(size(px(650.), px(480.)), |window, cx| {
+            let tree = cx.new(|_| JsonTreeView::new(value.clone()));
+            Root::new(tree, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let copy = window.find("copy-json-output");
+            assert_eq!(copy.label(), Some("Copy JSON"));
+            window.focus_next(cx);
+            window.press("enter", cx);
+            let node = (ElementId::from("json-node"), SharedString::from("$"));
+            assert_eq!(
+                window.find(node.clone()).role(),
+                Some(gpui_kit::Role::DisclosureTriangle)
+            );
+            assert_eq!(window.find(node.clone()).expanded(), Some(true));
+            window.press("tab", cx);
+            window.press("space", cx);
+            assert_eq!(window.find(node.clone()).expanded(), Some(false));
+            window.press("enter", cx);
+            assert_eq!(window.find(node).expanded(), Some(true));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            serde_json::to_string_pretty(value.as_ref()).unwrap(),
+        );
+    }
 
     struct TableHarness(Entity<TableState<PreviewRows>>);
 
@@ -5126,20 +6169,22 @@ mod tests {
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(375.), px(430.)), |window, cx| {
             TableHarness(cx.new(|cx| {
-                let preview = Arc::new(Preview {
-                    total_rows: 100,
-                    total_columns: 32,
-                    columns: (0..32)
-                        .map(|index| PreviewColumn {
-                            name: format!("Column {index}"),
-                            dtype: "int".into(),
+                let columns: Vec<_> = (0..32)
+                    .map(
+                        |index| serde_json::json!({"name":format!("Column {index}"),"dtype":"int"}),
+                    )
+                    .collect();
+                let rows: Vec<_> = (0..100).map(|index| vec![index; 32]).collect();
+                let preview = Arc::new(
+                    Preview::parse(
+                        &serde_json::json!({
+                            "total_rows":100,"total_columns":32,"truncated_values":0,
+                            "columns":columns, "rows":rows,
                         })
-                        .collect(),
-                    rows: (0..100)
-                        .map(|index| vec![SharedString::from(index.to_string()); 32])
-                        .collect(),
-                    truncated_values: 0,
-                });
+                        .to_string(),
+                    )
+                    .unwrap(),
+                );
                 preview_state(preview, window, cx)
             }))
         });
@@ -5178,6 +6223,20 @@ mod tests {
             "Python · python3"
         );
         assert_eq!(interpreter_label(std::path::Path::new("")), "Python");
+    }
+
+    #[gpui_kit::test]
+    fn version_named_python_environment_has_one_version_in_the_toolbar(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        cx.open_window(size(px(1100.), px(640.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snap = crate::notebook::tests::state(1, "x = 1");
+            snap.python = "/env/3.13.7/bin/python".into();
+            snap.python_version = Some("3.13.7".into());
+            book.receive(snap, window, cx);
+            assert_eq!(book.compact_kernel_label(), "Python 3.13.7");
+            book
+        });
     }
 
     #[gpui_kit::test]

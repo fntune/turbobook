@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     agent_runtime::AgentThread,
     agent_ui::LiveTurn,
-    appearance::{NavigatorTab, Shell, SidebarResize},
+    appearance::{NavigatorTab, PANE_HEADER_HEIGHT, PANE_INSET, Shell, SidebarResize},
 };
 use gpui_kit::{
     Anchor, CursorStyle, FocusHandle, KeyDownEvent, MouseButton, Role, ScrollStrategy,
@@ -376,6 +376,17 @@ impl Notebook {
         }
     }
 
+    pub(super) fn show_conversations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shell.navigator_tab = NavigatorTab::Projects;
+        if !self.agents.navigator.open {
+            self.show_project_picker(window, cx);
+        } else {
+            self.agents.navigator.focus(window, cx);
+            self.persist_workspace_chrome(cx);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn show_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agents.navigator.open {
             self.close_project_picker(window, cx);
@@ -592,6 +603,7 @@ impl Notebook {
         self.agents.selected = Some(target);
         self.shell.tab = PaneTab::Threads;
         self.shell.pane_open = true;
+        self.retry_failed_experiment_history(window, cx);
         if self.agents.navigator.open && !Shell::navigator_pinned(window) {
             self.close_project_picker(window, cx);
         } else {
@@ -779,6 +791,7 @@ impl Notebook {
                     div()
                         .size(px(28.))
                         .bg(colors.ink(0.05))
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.stroke())
                         .flex()
@@ -827,6 +840,7 @@ impl Notebook {
                     .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
+                    .rounded(px(7.))
                     .when(active, |el| el.bg(colors.plate_fill(true)))
                     .hover(|el| el.bg(colors.ink(0.07)))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -883,6 +897,7 @@ impl Notebook {
     ) -> AnyElement {
         self.bind_project(window, cx);
         let pinned = Shell::navigator_pinned(window);
+        let agent_left = crate::preferences::AgentSide::on_left(cx);
         let left_width = self.shell.effective_left_width();
         let left_resizing = self.shell.resizing == Some(SidebarResize::Left);
         let nav_tab = self.shell.navigator_tab;
@@ -946,13 +961,15 @@ impl Notebook {
             .min_h_0()
             .w(left_width)
             .h_full()
-            .border_r_1()
+            .when(agent_left, |p| p.border_l_1())
+            .when(!agent_left, |p| p.border_r_1())
             .border_color(colors.stroke())
             .bg(colors.frame)
             .when(pinned, |pane| pane.relative())
             .when(!pinned, |pane| {
                 pane.absolute()
-                    .left_0()
+                    .when(agent_left, |p| p.right_0())
+                    .when(!agent_left, |p| p.left_0())
                     .top_0()
                     .bg(colors.overlay)
                     .shadow_md()
@@ -967,7 +984,11 @@ impl Notebook {
             (NavigatorTab::Outline, "nav-tab-outline", "Outline"),
         ];
         let segmented = nav_tabs.into_iter().fold(
-            row().gap(px(2.)).p(px(2.)).bg(colors.ink(0.05)),
+            row()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(9.))
+                .bg(colors.ink(0.05)),
             |bar, (tab, id, name)| {
                 let active_tab = nav_tab == tab;
                 bar.child(
@@ -1005,9 +1026,9 @@ impl Notebook {
         );
         let mut header = row()
             .flex_nowrap()
-            .h(px(36.))
+            .h(px(PANE_HEADER_HEIGHT))
             .flex_shrink_0()
-            .px_2()
+            .px(px(PANE_INSET))
             .border_b_1()
             .border_color(colors.stroke())
             .justify_between()
@@ -1067,7 +1088,8 @@ impl Notebook {
             .absolute()
             .top_0()
             .bottom_0()
-            .right_0()
+            .when(agent_left, |p| p.left_0())
+            .when(!agent_left, |p| p.right_0())
             .w(px(4.))
             .cursor(CursorStyle::ResizeLeftRight)
             .when(left_resizing, |el| el.bg(colors.accent.opacity(0.45)))
@@ -1194,6 +1216,7 @@ impl Notebook {
                         .items_center()
                         .gap(px(5.))
                         .cursor_pointer()
+                        .rounded(px(7.))
                         .when(is_active_project, |el| el.bg(colors.ink(0.06)))
                         .hover(|el| el.bg(colors.ink(0.08)))
                         .tooltip(move |w, cx| Tooltip::new(tooltip_root.clone()).build(w, cx))
@@ -1359,6 +1382,7 @@ impl Notebook {
                                 .items_center()
                                 .gap(px(5.))
                                 .cursor_pointer()
+                                .rounded(px(7.))
                                 .when(is_active, |el| el.bg(colors.plate_fill(true)))
                                 .hover(|el| el.bg(colors.ink(0.07)))
                                 .on_click(move |_, window, cx| {
@@ -1567,6 +1591,7 @@ impl Notebook {
                             .items_center()
                             .gap(px(6.))
                             .cursor_pointer()
+                            .rounded(px(7.))
                             .when(is_active, |el| el.bg(colors.plate_fill(true)))
                             .hover(|el| el.bg(colors.ink(0.07)))
                             .on_click(move |_, window, cx| {
@@ -1747,10 +1772,11 @@ impl Notebook {
         pane = pane
             .child(header)
             .children(projects_section)
+            .child(self.branch_navigator(colors, cx))
             .children(threads_header)
             .children(search.map(|input| {
                 div()
-                    .px_2()
+                    .px(px(PANE_INSET))
                     .pb_1()
                     .child(
                         Input::new(&input)
@@ -1919,7 +1945,7 @@ fn render_entry(
         .when(cursor, |row| row.aria_active_descendant())
         .h(px(ROW_HEIGHT))
         .w_full()
-        .px(px(6.))
+        .px_2()
         .py(px(1.))
         .cursor_pointer()
         .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
@@ -1936,6 +1962,7 @@ fn render_entry(
                 .justify_center()
                 .min_w_0()
                 .px_2()
+                .rounded(px(9.))
                 .border_1()
                 .border_color(if cursor {
                     colors.accent.opacity(0.55)

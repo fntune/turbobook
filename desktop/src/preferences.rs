@@ -140,25 +140,20 @@ impl EditingMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct AdapterConfig {
-    pub executable: PathBuf,
-    pub arguments: Vec<String>,
+pub(crate) use turbobook::agent_runtime::AdapterConfig;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AgentSide {
+    Left,
+    #[default]
+    Right,
 }
 
-impl AdapterConfig {
-    pub(crate) fn from_fields(path: &str, arguments: Vec<String>) -> Result<Option<Self>> {
-        if path.is_empty() {
-            ensure!(
-                arguments.is_empty(),
-                "Choose an executable for these arguments."
-            );
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            executable: path.into(),
-            arguments,
-        }))
+impl AgentSide {
+    pub fn on_left(cx: &App) -> bool {
+        cx.try_global::<Preferences>()
+            .is_some_and(|p| p.agent_side == Self::Left)
     }
 }
 
@@ -170,6 +165,8 @@ pub(crate) struct Preferences {
     pub workspace_opacity: Option<WorkspaceOpacity>,
     #[serde(default)]
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub agent_side: AgentSide,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_size: Option<FontSize>,
     #[serde(default)]
@@ -177,6 +174,12 @@ pub(crate) struct Preferences {
     #[serde(default)]
     pub lsp_backend: LspBackend,
     pub adapter: Option<AdapterConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cli: Option<turbobook::agent_runtime::CliAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<turbobook::hosting::SshConnection>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_policies: std::collections::BTreeMap<String, turbobook::guided::Policy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_folders: Vec<PathBuf>,
     #[serde(default = "default_colab_accelerator")]
@@ -191,10 +194,14 @@ impl Default for Preferences {
             material: Material::default(),
             workspace_opacity: None,
             theme: ThemePreference::default(),
+            agent_side: AgentSide::default(),
             font_size: None,
             editing_mode: EditingMode::default(),
             lsp_backend: LspBackend::default(),
             adapter: None,
+            default_cli: None,
+            remote: None,
+            agent_policies: Default::default(),
             project_folders: Vec::new(),
             default_colab_accelerator: default_colab_accelerator(),
             colab_high_mem: false,

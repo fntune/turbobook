@@ -117,7 +117,7 @@ def test_projection_orders_cell_and_run_updates_and_resumes(cli: App) -> None:
                 index=None, run="first",
             )
             assert queued["type"] == "run"
-            expected = ("cell_added", "run_queued", "run_started", "run_output", "run_finished")
+            expected = ("cell_added", "run_queued", "notebook_saved", "run_started", "run_output", "run_finished")
             for kind in expected:
                 update = frame(stream)
                 assert update["type"] == "change"

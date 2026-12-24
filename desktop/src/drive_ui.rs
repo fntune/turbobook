@@ -348,6 +348,7 @@ impl Notebook {
         let directory = self
             .path
             .as_deref()
+            .filter(|_| self.remote_connection().is_none())
             .and_then(|p| p.parent())
             .map(ToOwned::to_owned)
             .or_else(std::env::home_dir)
@@ -362,13 +363,9 @@ impl Notebook {
                 cx.notify();
                 this.request_remote(
                     move |client| {
-                        request(
-                            &client,
-                            Request::ColabDownload {
-                                remote_path,
-                                local_path,
-                            },
-                        )
+                        client
+                            .colab_download(remote_path, local_path)
+                            .map(Reply::ColabTransfer)
                     },
                     move |this, result, _, cx| {
                         match result {
@@ -419,6 +416,7 @@ impl Notebook {
                 .h(px(24.))
                 .px_2()
                 .bg(colors.plate_fill(false))
+                .rounded(px(9.))
                 .border_1()
                 .border_color(if is_conflict {
                     colors.danger.opacity(0.6)
@@ -517,6 +515,7 @@ impl Notebook {
             .flex_col()
             .max_h(px(280.))
             .overflow_y_scroll()
+            .rounded(px(9.))
             .border_1()
             .border_color(colors.stroke())
             .bg(colors.surface);
@@ -615,6 +614,7 @@ impl Notebook {
                     div()
                         .id("drive-picker-modal")
                         .w(px(560.))
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.stroke())
                         .bg(colors.overlay)
@@ -693,6 +693,7 @@ impl Notebook {
                                             Button::new("drive-search-refresh")
                                                 .small()
                                                 .ghost()
+                                                .rounded(px(9.))
                                                 .border_1()
                                                 .border_color(colors.stroke())
                                                 .label(if loading { "…" } else { "Search" })
@@ -706,6 +707,7 @@ impl Notebook {
                                     div()
                                         .px_2()
                                         .py(px(6.))
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.danger.opacity(0.5))
                                         .bg(colors.danger.opacity(0.08))
@@ -756,6 +758,7 @@ impl Notebook {
                     div()
                         .id("colab-download-modal")
                         .w(px(420.))
+                        .rounded(px(9.))
                         .border_1()
                         .border_color(colors.stroke())
                         .bg(colors.overlay)

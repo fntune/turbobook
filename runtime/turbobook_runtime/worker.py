@@ -409,9 +409,13 @@ def _representation(value: Any) -> dict[str, str]:
 
 
 class _Capture:
-    def __init__(self, run: str, emit: Callable[[dict[str, Any]], None]) -> None:
+    def __init__(
+        self, run: str, emit: Callable[[dict[str, Any]], None],
+        chart_bundle: Callable[[Any], dict[str, str]] | None = None,
+    ) -> None:
         self.run = run
         self.emit = emit
+        self.chart_bundle = chart_bundle
         self.remaining = MAX_STREAM_BYTES
         self.events = MAX_STREAM_EVENTS
         self.truncated = False
@@ -472,11 +476,14 @@ class _Capture:
             if not self.active or self.display_truncated:
                 return
             figure = sys.modules.get("matplotlib.figure")
-            if isinstance(value, getattr(figure, "Figure", ())):
+            is_figure = isinstance(value, getattr(figure, "Figure", ()))
+            if is_figure:
                 self._record_figure(value)
             elif isinstance(value, _Widget):
                 self.displayed_widgets.add(value.widget_id)
             data = _representation(value)
+            if is_figure and self.chart_bundle and "image/png" in data:
+                data.update(self.chart_bundle(value))
             self.display_data(data)
 
     def stream(self, name: str, text: str) -> None:
@@ -2368,7 +2375,13 @@ class _SqlEngine:
 
 
 class _Worker:
-    def __init__(self, connection: socket.socket) -> None:
+    def __init__(
+        self,
+        connection: socket.socket,
+        extension: dict[str, Any],
+        launch: tuple[str, str, str] | None = None,
+        mode: str = "",
+    ) -> None:
         self.connection = connection
         self.commands: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self.events: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
@@ -2381,6 +2394,15 @@ class _Worker:
         self._loop: Any = None
         self.namespace: dict[str, Any] = {}
         self._reset_namespace()
+        self.experiment = mode == "--experiment"
+        self.runtime_kind = "docker" if mode == "--sandbox-worker" else "local"
+        self.extension = extension
+        self.explorer = (
+            extension["Explorer"](
+                self.namespace, self.events.put, launch, inside_sandbox=mode == "--sandbox-worker"
+            )
+            if launch is not None and not self.experiment else None
+        )
 
         self.active_run: str | None = None
         self.pending_interrupt: tuple[str, int] = ("", 0)
@@ -2437,6 +2459,8 @@ class _Worker:
             raise
 
     def _request_stdin(self, prompt: str, password: bool) -> str:
+        if self.experiment:
+            raise EOFError("Explore runs do not accept interactive input")
         run = self.active_run
         if run is None:
             raise EOFError("stdin is not available outside a cell run")
@@ -2517,6 +2541,23 @@ class _Worker:
                     message.get("request_id", ""),
                     message.get("connection"),
                 )
+            elif cmd.startswith("checkpoint_") and self.explorer is not None:
+                self.events.put(self.extension["checkpoint_event"](
+                    message, lambda: self.extension["checkpoint_command"](
+                        self.namespace, message, self.runtime_kind
+                    )
+                ))
+            elif cmd == "exploration_request" and self.explorer is not None:
+                self.explorer.request(message["request_id"], message["action"])
+            elif cmd == "execute_experiment" and self.explorer is not None:
+                run = message["run"]
+                self.explorer.execute(
+                    run, message["exploration"], message["source"], message["names"],
+                    lambda: self.pending_interrupt[0] == run,
+                )
+            elif cmd == "install_snapshot" and self.experiment:
+                result = self.extension["install_snapshot"](self.namespace, message["values"])
+                self.events.put({"event": "snapshot_installed", **result})
 
     def _install_pyplot_hook(self) -> None:
         sys.meta_path.insert(0, _PyplotFinder(self._patch_pyplot))
@@ -2575,12 +2616,19 @@ class _Worker:
                         break
                     message = json.loads(frame)
                     cmd = message.get("command")
-                    if cmd in ("execute", "execute_sql", "inspect_vars", "complete", "introspect_schema"):
+                    if cmd in (
+                        "execute", "execute_sql", "inspect_vars", "complete", "introspect_schema",
+                        "exploration_request", "execute_experiment", "install_snapshot",
+                        "checkpoint_capture", "checkpoint_restore", "checkpoint_delete",
+                        "checkpoint_read", "checkpoint_write", "checkpoint_discard",
+                    ):
                         self.commands.put(message)
                     elif cmd == "interrupt":
                         target_run = message["run"]
                         self._interrupt_seq += 1
                         self.pending_interrupt = (target_run, self._interrupt_seq)
+                        if self.explorer is not None and self.explorer.interrupt(target_run):
+                            continue
                         with self._stdin_lock:
                             if self._stdin_waiting_run == target_run:
                                 self._stdin_interrupted = True
@@ -2602,6 +2650,8 @@ class _Worker:
                             if widget is not None:
                                 widget._value = new_value
         finally:
+            if self.explorer is not None:
+                self.explorer.close()
             _host_disconnected()
 
     def _send(self) -> NoReturn:
@@ -2675,7 +2725,7 @@ class _Worker:
         return value
 
     def _execute(self, run: str, source: str) -> None:
-        capture = _Capture(run, self.events.put)
+        capture = _Capture(run, self.events.put, self.extension.get("chart_bundle"))
         stdout = _TextStream(capture, "stdout")
         stderr = _TextStream(capture, "stderr")
 
@@ -2802,7 +2852,7 @@ def _host_disconnected() -> NoReturn:
     os._exit(0)
 
 
-def main() -> NoReturn:
+def main() -> None:
     """Start the interpreter on the already-connected private socket."""
     with socket.socket(fileno=int(sys.argv[1])) as connection:
         os.set_inheritable(connection.fileno(), False)
@@ -2811,8 +2861,24 @@ def main() -> NoReturn:
                 _encode({"event": "startup_error", "message": "Turbobook requires Python 3.12 or newer"}) + b"\n"
             )
             raise SystemExit(1)
+        launch = None
+        extension: dict[str, Any] = {"__name__": "_turbobook_exploration"}
+        mode = sys.argv[4] if len(sys.argv) > 4 else ""
+        if len(sys.argv) >= 4:
+            args = sys.orig_argv
+            if "-c" in args:
+                worker_source = args[args.index("-c") + 1]
+            else:
+                with open(__file__, encoding="utf-8") as script:
+                    worker_source = script.read()
+            codec, runner = sys.argv[2:4]
+            launch = (worker_source, codec, runner)
+            exec(compile(codec + "\n" + runner, "<exploration>", "exec"), extension)
+            if mode == "--container":
+                extension["run_container_worker"](connection, launch)
+                return
         sys.argv[:] = [""]
-        _Worker(connection).run()
+        _Worker(connection, extension, launch, mode).run()
 
 
 if __name__ == "__main__":

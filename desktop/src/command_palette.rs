@@ -17,7 +17,7 @@ use turbobook::protocol::{CellKind, RunScope};
 
 use crate::{
     appearance::Colors,
-    notebook::{ExportFormat, Notebook},
+    notebook::{BranchCommand, ExportFormat, Notebook},
     preferences::{EditingMode, Preferences, ThemePreference},
     workspace::{is_ipynb_path, same_notebook_path},
 };
@@ -57,6 +57,7 @@ pub(crate) enum PaletteAction {
     UploadToColab,
     DownloadFromColab,
     ColabSettings,
+    Branch(BranchCommand),
     SplitCell,
     MergeCellBelow,
     UndoStructure,
@@ -185,6 +186,16 @@ pub(crate) fn filter_items(items: &[PaletteItem], query: &str) -> Vec<usize> {
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.into_iter().map(|(_, index)| index).collect()
+}
+
+fn branch_item(command: BranchCommand) -> PaletteItem {
+    PaletteItem {
+        label: command.label().into(),
+        detail: None,
+        shortcut: None,
+        tag: Some("Branches"),
+        action: PaletteAction::Branch(command),
+    }
 }
 
 pub(crate) fn command_catalog() -> Vec<PaletteItem> {
@@ -371,6 +382,11 @@ pub(crate) fn command_catalog() -> Vec<PaletteItem> {
             tag: Some("Colab"),
             action: PaletteAction::ColabSettings,
         },
+        branch_item(BranchCommand::Library),
+        branch_item(BranchCommand::Mark),
+        branch_item(BranchCommand::Save),
+        branch_item(BranchCommand::Fork),
+        branch_item(BranchCommand::Compare),
         PaletteItem {
             label: "Split Cell at Cursor".into(),
             detail: None,
@@ -739,6 +755,9 @@ impl Notebook {
             PaletteAction::UploadToColab => self.upload_file_to_colab(window, cx),
             PaletteAction::DownloadFromColab => self.open_colab_download_modal(window, cx),
             PaletteAction::ColabSettings => cx.defer(crate::appearance::open_colab_settings),
+            PaletteAction::Branch(command) => {
+                self.branch_command(command, self.active.clone(), window, cx)
+            }
             PaletteAction::SplitCell => self.split_active_cell(window, cx),
             PaletteAction::MergeCellBelow => self.merge_active_cell_below(window, cx),
             PaletteAction::UndoStructure => self.undo_structure(window, cx),
@@ -914,6 +933,7 @@ impl Notebook {
                                         .flex_shrink_0()
                                         .px(px(5.))
                                         .py(px(1.))
+                                        .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .bg(colors.ink(0.04))
@@ -944,6 +964,7 @@ impl Notebook {
             .w(px(PALETTE_WIDTH))
             .max_w_full()
             .bg(colors.overlay)
+            .rounded(px(9.))
             .border_1()
             .border_color(colors.border)
             .shadow_lg()
@@ -1018,6 +1039,7 @@ impl Notebook {
                             .flex_shrink_0()
                             .px(px(5.))
                             .py(px(1.))
+                            .rounded(px(9.))
                             .border_1()
                             .border_color(colors.stroke())
                             .bg(colors.ink(0.04))

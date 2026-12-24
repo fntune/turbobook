@@ -15,7 +15,7 @@ use crate::{
     appearance::{ChromeState, NavigatorTab, PaneTab},
     notebook::Notebook,
     preferences::{Preferences, project_for_notebook},
-    workspace_state::{SavedTab, WorkspaceState, clamp_left_width, clamp_right_width},
+    workspace_state::{RemoteTab, SavedTab, WorkspaceState, clamp_left_width, clamp_right_width},
 };
 
 const SCAN_TTL: Duration = Duration::from_secs(4);
@@ -28,6 +28,7 @@ pub(crate) struct TabInfo {
     pub title: String,
     pub dirty: bool,
     pub running: bool,
+    pub remote: bool,
     pub active: bool,
 }
 
@@ -187,6 +188,31 @@ impl Workspace {
         let mut last_tab_by_project = HashMap::new();
 
         for saved in &state.open_tabs {
+            if let Some(remote) = &saved.remote {
+                let id = next_id;
+                next_id += 1;
+                let notebook = Self::create_remote_notebook(
+                    saved.path.clone(),
+                    remote.clone(),
+                    chrome,
+                    offline,
+                    workspace_weak.clone(),
+                    window,
+                    cx,
+                );
+                let observer = cx.observe(&notebook, |this, _, cx| {
+                    this.sync_active_metadata(cx);
+                    cx.notify();
+                });
+                last_tab_by_project.insert(None, id);
+                tabs.push(TabEntry {
+                    id,
+                    notebook,
+                    project: None,
+                    _observer: observer,
+                });
+                continue;
+            }
             let Some(path) = saved.path.as_ref() else {
                 continue;
             };
@@ -257,19 +283,30 @@ impl Workspace {
             });
         }
 
-        let active = state
-            .active_tab_path
-            .as_deref()
-            .and_then(|target| {
-                tabs.iter().position(|tab| {
-                    same_notebook_path(tab.notebook.read(cx).path.as_deref(), target)
+        let active =
+            tabs.iter()
+                .position(|tab| {
+                    let book = tab.notebook.read(cx);
+                    if let Some(remote) = &state.active_remote {
+                        book.remote.as_ref() == Some(remote)
+                            && book.path.as_deref() == state.active_tab_path.as_deref()
+                    } else {
+                        book.remote.is_none()
+                            && state.active_tab_path.as_deref().is_some_and(|target| {
+                                same_notebook_path(book.path.as_deref(), target)
+                            })
+                    }
                 })
-            })
-            .unwrap_or(0);
-        let active_project = tabs[active]
-            .project
-            .clone()
-            .or_else(|| state.active_project.filter(|dir| dir.is_dir()));
+                .unwrap_or(0);
+        let active_project = tabs[active].project.clone().or_else(|| {
+            tabs[active]
+                .notebook
+                .read(cx)
+                .remote
+                .is_none()
+                .then(|| state.active_project.filter(|dir| dir.is_dir()))
+                .flatten()
+        });
         last_tab_by_project.insert(active_project.clone(), tabs[active].id);
 
         let collapsed_projects: HashSet<PathBuf> = state
@@ -319,6 +356,78 @@ impl Workspace {
         })
     }
 
+    fn create_remote_notebook(
+        path: Option<PathBuf>,
+        remote: RemoteTab,
+        chrome: ChromeState,
+        offline: bool,
+        workspace: gpui_kit::WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Notebook> {
+        cx.new(|cx| {
+            let mut book = Notebook::unconnected(path, cx);
+            book.workspace = Some(workspace);
+            book.remote = Some(remote);
+            book.apply_chrome_state(chrome);
+            if !offline {
+                book.connect(None, window, cx);
+            }
+            book
+        })
+    }
+
+    pub(crate) fn open_remote_notebook(
+        &mut self,
+        connection: turbobook::hosting::SshConnection,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &path
+            && let Some(id) = self.tabs.iter().find_map(|tab| {
+                let book = tab.notebook.read(cx);
+                (book.remote_connection() == Some(&connection) && book.path.as_ref() == Some(path))
+                    .then_some(tab.id)
+            })
+        {
+            self.select_tab(id, window, cx);
+            return;
+        }
+        let chrome = self.current_chrome_state(cx);
+        let id = self.next_id;
+        self.next_id += 1;
+        let notebook = Self::create_remote_notebook(
+            path,
+            RemoteTab {
+                connection,
+                session: None,
+            },
+            chrome,
+            false,
+            cx.entity().downgrade(),
+            window,
+            cx,
+        );
+        let observer = cx.observe(&notebook, |this, _, cx| {
+            this.sync_active_metadata(cx);
+            cx.notify();
+        });
+        self.tabs.push(TabEntry {
+            id,
+            notebook,
+            project: None,
+            _observer: observer,
+        });
+        self.active = self.tabs.len() - 1;
+        self.active_project = None;
+        self.last_tab_by_project.insert(None, id);
+        self.update_window_title(window, cx);
+        self.persist_state(cx);
+        self.focus_active(window, cx);
+        self.notify_all(cx);
+    }
+
     fn spawn_notebook(
         &self,
         path: Option<PathBuf>,
@@ -363,7 +472,10 @@ impl Workspace {
         self.tabs
             .iter()
             .filter(|tab| Some(tab.notebook.entity_id()) != skip)
-            .find(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), path))
+            .find(|tab| {
+                let book = tab.notebook.read(cx);
+                book.remote.is_none() && same_notebook_path(book.path.as_deref(), path)
+            })
             .map(|tab| tab.notebook.clone())
     }
 
@@ -416,15 +528,18 @@ impl Workspace {
         let open_tabs = self
             .tabs
             .iter()
+            .filter(|tab| tab.notebook.read(cx).branch_id().is_none())
             .map(|tab| SavedTab {
                 path: tab.notebook.read(cx).path.clone(),
                 project: tab.project.clone(),
+                remote: tab.notebook.read(cx).remote.clone(),
             })
             .collect();
-        let active_tab_path = self
+        let active = self
             .tabs
             .get(self.active)
-            .and_then(|tab| tab.notebook.read(cx).path.clone());
+            .map(|tab| tab.notebook.read(cx))
+            .filter(|book| book.branch_id().is_none());
         WorkspaceState {
             left_sidebar_open: chrome.navigator_open,
             right_sidebar_open: chrome.pane_open,
@@ -433,7 +548,8 @@ impl Workspace {
             active_project: self.active_project.clone(),
             collapsed_projects: collapsed,
             open_tabs,
-            active_tab_path,
+            active_tab_path: active.and_then(|book| book.path.clone()),
+            active_remote: active.and_then(|book| book.remote.clone()),
         }
     }
 
@@ -611,10 +727,10 @@ impl Workspace {
         }
         ensure!(!new_path.exists(), "{final_name} already exists.");
 
-        let open_index = self
-            .tabs
-            .iter()
-            .position(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), old_path));
+        let open_index = self.tabs.iter().position(|tab| {
+            let book = tab.notebook.read(cx);
+            book.remote.is_none() && same_notebook_path(book.path.as_deref(), old_path)
+        });
         if let Some(idx) = open_index
             && self.tabs[idx].notebook.read(cx).is_dirty()
         {
@@ -689,11 +805,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if let Some(idx) = self
-            .tabs
-            .iter()
-            .position(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), target))
-        {
+        if let Some(idx) = self.tabs.iter().position(|tab| {
+            let book = tab.notebook.read(cx);
+            book.remote.is_none() && same_notebook_path(book.path.as_deref(), target)
+        }) {
             let closed = self.tabs[idx].notebook.clone();
             if self.tabs.len() == 1 {
                 // Replace with an empty untitled tab so deleting a file doesn't unexpectedly kill the whole window.
@@ -745,6 +860,83 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         let notebook = self.spawn_notebook(path, target_project.clone(), chrome, window, cx);
+        self.push_tab(notebook, id, target_project, window, cx);
+    }
+
+    pub(crate) fn remove_closed_branch(
+        &mut self,
+        id: &str,
+        host: Option<&turbobook::hosting::SshConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| {
+            let book = tab.notebook.read(cx);
+            book.branch_id() == Some(id) && book.remote_connection() == host
+        }) else {
+            return;
+        };
+        let book = self.tabs[index].notebook.clone();
+        if book.read(cx).has_draft() {
+            return;
+        }
+        book.update(cx, |book, cx| book.shutdown_lsp(cx));
+        if index == self.active {
+            self.finish_tab_closed(&book, window, cx);
+        } else {
+            self.tabs.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+            self.persist_state(cx);
+            self.notify_all(cx);
+        }
+    }
+
+    pub(crate) fn open_branch_tab(
+        &mut self,
+        branch: turbobook::branches::BranchInfo,
+        remote: Option<RemoteTab>,
+        project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            let book = tab.notebook.read(cx);
+            book.branch_id() == Some(branch.id.as_str())
+                && book.remote_connection() == remote.as_ref().map(|r| &r.connection)
+        }) {
+            tab.notebook
+                .update(cx, |book, cx| book.attach_branch(branch, window, cx));
+            self.select_tab(tab.id, window, cx);
+            return;
+        }
+        let chrome = self.current_chrome_state(cx);
+        let workspace = cx.entity().downgrade();
+        let notebook = cx.new(|cx| {
+            let mut book = Notebook::unconnected(branch.path.clone(), cx);
+            book.workspace = Some(workspace);
+            book.remote = remote;
+            if let Some(root) = &project {
+                book.set_initial_project_root(root.clone());
+            }
+            book.apply_chrome_state(chrome);
+            book.attach_branch(branch, window, cx);
+            book
+        });
+        let id = self.next_id;
+        self.next_id += 1;
+        self.push_tab(notebook, id, project, window, cx);
+    }
+
+    fn push_tab(
+        &mut self,
+        notebook: Entity<Notebook>,
+        id: u64,
+        target_project: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let observer = cx.observe(&notebook, |this, _, cx| {
             this.sync_active_metadata(cx);
             cx.notify();
@@ -779,7 +971,10 @@ impl Workspace {
         if let Some(existing_id) = self
             .tabs
             .iter()
-            .find(|tab| same_notebook_path(tab.notebook.read(cx).path.as_deref(), &path))
+            .find(|tab| {
+                let book = tab.notebook.read(cx);
+                book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
+            })
             .map(|tab| tab.id)
         {
             self.select_tab(existing_id, window, cx);
@@ -840,6 +1035,7 @@ impl Workspace {
         let notebook = self.tabs[index].notebook.clone();
         notebook.update(cx, |book, cx| {
             book.apply_chrome_state(chrome);
+            book.refresh_branches(window, cx);
             cx.notify();
         });
         self.persist_state(cx);
@@ -1068,7 +1264,8 @@ impl Workspace {
     fn sync_active_metadata(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             let book = tab.notebook.read(cx);
-            if let Some(root) = book.bound_project_root(cx)
+            if book.remote.is_none()
+                && let Some(root) = book.bound_project_root(cx)
                 && tab.project.as_ref() != Some(&root)
             {
                 tab.project = Some(root.clone());
@@ -1140,6 +1337,7 @@ fn tab_info(
         title: book.tab_title(),
         dirty: book.is_dirty(),
         running: book.is_running(),
+        remote: book.remote.is_some(),
         active: active_id == Some(tab.id),
     }
 }

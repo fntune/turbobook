@@ -63,22 +63,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: darwin
-            arch: arm64
-            target: aarch64-apple-darwin
-            runner: macos-latest
-            cross_linux_arm64: false
-          - os: linux
-            arch: x86_64
+          - arch: x86_64
             target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-            cross_linux_arm64: false
-          - os: linux
-            arch: arm64
+          - arch: arm64
             target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
-            cross_linux_arm64: true
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -86,7 +75,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Linux ARM64 cross-compiler
-        if: matrix.cross_linux_arm64
+        if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -115,31 +104,59 @@ jobs:
       - name: Package CLI tarball
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          TARGET_OS: ${{ matrix.os }}
           TARGET_ARCH: ${{ matrix.arch }}
           RUST_TARGET: ${{ matrix.target }}
-          COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
           bin="target/${RUST_TARGET}/release/turbobook"
           file "$bin"
-          if [ "${TARGET_OS}" = "darwin" ] || [ "${TARGET_ARCH}" = "x86_64" ]; then
+          if [[ "$TARGET_ARCH" == x86_64 ]]; then
             "$bin" --version
           fi
-          pkg="turbobook-${RELEASE_TAG}-${TARGET_OS}-${TARGET_ARCH}"
-          mkdir -p "dist/${pkg}"
-          install -m 755 "$bin" "dist/${pkg}/turbobook"
-          install -m 644 LICENSE "dist/${pkg}/LICENSE"
-          install -m 644 README.md "dist/${pkg}/README.md"
-          tar -C dist -czf "dist/${pkg}.tar.gz" "${pkg}"
-          tar -tzf "dist/${pkg}.tar.gz"
+          ./scripts/package-cli.sh "$bin" "dist/turbobook-${RELEASE_TAG}-linux-${TARGET_ARCH}.tar.gz"
 
       - name: Upload CLI tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: cli-${{ matrix.os }}-${{ matrix.arch }}
+          name: cli-linux-${{ matrix.arch }}
           path: dist/turbobook-*.tar.gz
           if-no-files-found: error
+
+  verify-linux-arm64:
+    needs: [prepare, build-cli]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    outputs:
+      archive_sha256: ${{ steps.archive.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download the Linux ARM64 CLI archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: cli-linux-arm64
+          path: staged
+
+      - name: Verify and run the extracted Linux ARM64 CLI
+        id: archive
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          package="turbobook-${RELEASE_TAG}-linux-arm64"
+          archive="staged/$package.tar.gz"
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          cmp runtime/Dockerfile "$RUNNER_TEMP/$package/Dockerfile.runtime"
+          python scripts/test-linux-arm64-package.py "$RUNNER_TEMP/$package/turbobook"
+          read -r sha256 _ < <(sha256sum "$archive")
+          printf 'sha256=%s\n' "$sha256" >> "$GITHUB_OUTPUT"
 
   build-mac-app:
     needs: prepare
@@ -173,6 +190,23 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$app_path" "$zip_path"
           ./scripts/verify-mac-archive.sh "$zip_path"
 
+      - name: Package the Mac CLI for the unsigned rehearsal
+        if: needs.prepare.outputs.sign_mac == 'false'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ./scripts/package-cli.sh "$RUNNER_TEMP/mac-bundle/Turbobook.app/Contents/Helpers/turbobook" \
+            "dist/turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz"
+
+      - name: Upload the ad-hoc Mac CLI tarball
+        if: needs.prepare.outputs.sign_mac == 'false'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-darwin-arm64
+          path: dist/turbobook-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+
       - name: Upload the staged Mac archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -181,7 +215,7 @@ jobs:
           if-no-files-found: error
 
   sign-mac-app:
-    needs: [prepare, checks, build-cli, build-mac-app]
+    needs: [prepare, checks, verify-linux-arm64, build-mac-app]
     if: needs.prepare.outputs.sign_mac == 'true'
     runs-on: macos-latest
     environment: mac-release
@@ -250,7 +284,7 @@ jobs:
           path: signed
           merge-multiple: true
 
-      - name: Verify and run the signed Mac app
+      - name: Verify and run the signed Mac app, then package its CLI
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
@@ -260,14 +294,22 @@ jobs:
           set -euo pipefail
           : "${APPLE_TEAM_ID:?Set the APPLE_TEAM_ID repository variable to the public Developer ID team ID}"
           ./scripts/test-mac-release.sh "signed/Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip" \
-            "$APPLE_TEAM_ID" "$CLI_VERSION" "$APP_VERSION"
+            "$APPLE_TEAM_ID" "$CLI_VERSION" "$APP_VERSION" "dist/turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz"
+
+      - name: Upload the signed Mac CLI tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cli-darwin-arm64
+          path: dist/turbobook-*-darwin-arm64.tar.gz
+          if-no-files-found: error
 
   assemble:
-    needs: [prepare, checks, build-cli, build-mac-app, sign-mac-app, verify-mac-app]
+    needs: [prepare, checks, build-cli, verify-linux-arm64, build-mac-app, sign-mac-app, verify-mac-app]
     if: >-
       !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.build-cli.result == 'success' &&
+      needs.verify-linux-arm64.result == 'success' &&
       needs.build-mac-app.result == 'success' &&
       ((needs.prepare.outputs.sign_mac == 'true' && needs.checks.result == 'success' &&
         needs.sign-mac-app.result == 'success' && needs.verify-mac-app.result == 'success') ||
@@ -276,6 +318,12 @@ jobs:
     outputs:
       bundle_id: ${{ steps.bundle.outputs.artifact-id }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: needs.prepare.outputs.sign_mac == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Download CLI archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -297,6 +345,23 @@ jobs:
         with:
           name: mac-app-adhoc
           path: dist
+
+      - name: Compare the staged Mac CLI to the signed app helper
+        if: needs.prepare.outputs.sign_mac == 'true'
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ./scripts/verify-mac-cli.sh "dist/Turbobook-${RELEASE_TAG}-darwin-arm64.app.zip" \
+            "dist/turbobook-${RELEASE_TAG}-darwin-arm64.tar.gz"
+
+      - name: Verify the staged Linux ARM64 archive matches the tested archive
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          TESTED_SHA256: ${{ needs.verify-linux-arm64.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$TESTED_SHA256" "dist/turbobook-${RELEASE_TAG}-linux-arm64.tar.gz" | sha256sum --check --strict
 
       - name: Generate SHA-256 checksums
         env:

@@ -33,7 +33,8 @@ zed-version = "0.1.0"
 zed-rev = "d2a4fb6ded7c470be25d1541281da3882495b65b"
 
 [features]
-appkit-transaction-frames = []
+appkit-window-display-link = []
+frame-timing = ["dep:objc2-metal", "objc2-quartz-core/CABase", "objc2-quartz-core/objc2-core-foundation"]
 
 bench-support = [
     "gpui/bench-support",
@@ -51,6 +52,12 @@ test-support = [
     "gpui/test-support",
     "gpui_apple/test-support",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-metal]
+version = "0.3.2"
+optional = true
+default-features = false
+features = ["MTLDrawable", "block2", "objc2-core-foundation"]
 
 [lib]
 name = "gpui_macos"
@@ -180,6 +187,7 @@ features = [
     "NSWorkspace",
     "block2",
     "objc2-core-foundation",
+    "objc2-quartz-core",
     "objc2-uniform-type-identifiers",
 ]
 default-features = false
@@ -243,6 +251,7 @@ default-features = false
 version = "0.3.2"
 features = [
     "std",
+    "CADisplayLink",
     "CALayer",
     "CAMetalDisplayLink",
     "CAMetalLayer",

@@ -659,9 +659,9 @@ impl Notebook {
             input.replace_all(updated.clone(), window, cx);
             input.set_selected_range(new_cursor..new_cursor, cx);
         });
-        let insert = field.editor.mode() == turbobook::editor::Mode::Insert
+        let insert = field.mode() == turbobook::editor::Mode::Insert
             || self.editing_mode == crate::preferences::EditingMode::Standard;
-        field.editor.sync(&updated, new_cursor, insert);
+        field.editor_mut().sync(&updated, new_cursor, insert);
         self.remeasure(&cell_id);
         self.note_draft_public(window, cx);
         self.schedule_lsp_sync(window, cx);
@@ -849,8 +849,8 @@ impl Notebook {
             field.input.update(cx, |input, cx| {
                 input.set_selected_range(offset..offset, cx);
             });
-            let insert = field.editor.mode() == turbobook::editor::Mode::Insert;
-            field.editor.position(offset, insert);
+            let insert = field.mode() == turbobook::editor::Mode::Insert;
+            field.editor_mut().position(offset, insert);
         }
         cx.notify();
     }

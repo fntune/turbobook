@@ -103,9 +103,15 @@ pub(crate) fn parse_ipynb(document: &Value) -> Result<Notebook> {
     if let Some(meta) = root.get("metadata").and_then(Value::as_object)
         && !meta.is_empty()
     {
+        let mut meta = meta.clone();
+        if let Some(id) = meta.remove(storage::EXECUTION_HISTORY_KEY) {
+            notebook
+                .metadata
+                .insert(storage::EXECUTION_HISTORY_KEY.into(), id);
+        }
         notebook
             .metadata
-            .insert("ipynb".into(), Value::Object(meta.clone()));
+            .insert("ipynb".into(), Value::Object(meta));
     }
 
     let mut used_ids = HashSet::new();
@@ -153,6 +159,18 @@ pub(crate) fn parse_ipynb(document: &Value) -> Result<Notebook> {
                 .insert("ipynb_cell_type".into(), Value::String("raw".into()));
         }
         if let Some(tb) = tb_meta {
+            if let Some(revision) = tb.get("source_revision").and_then(Value::as_u64)
+                && revision > 0
+            {
+                cell.set_source_revision(revision);
+            }
+            if let (Some(revision), Some(actor)) = (
+                tb.get("result_revision").and_then(Value::as_u64),
+                tb.get("result_actor")
+                    .and_then(|actor| serde_json::from_value(actor.clone()).ok()),
+            ) {
+                cell.record_result(revision, &actor);
+            }
             if let Some(conn) = tb.get("connection").and_then(Value::as_str) {
                 cell.set_sql_connection(Some(conn.to_owned()));
             }
@@ -282,6 +300,9 @@ pub(crate) fn build_ipynb(notebook: &Notebook) -> Value {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
+    if let Some(id) = notebook.metadata.get(storage::EXECUTION_HISTORY_KEY) {
+        metadata.insert(storage::EXECUTION_HISTORY_KEY.into(), id.clone());
+    }
     metadata.entry("kernelspec".to_owned()).or_insert_with(|| {
         json!({
             "display_name": "Python 3",
@@ -313,7 +334,7 @@ pub(crate) fn build_ipynb_string(notebook: &Notebook) -> Result<String> {
     Ok(text)
 }
 
-pub(crate) fn build_ipynb_bytes(notebook: &Notebook) -> Result<Vec<u8>> {
+pub fn build_ipynb_bytes(notebook: &Notebook) -> Result<Vec<u8>> {
     Ok(build_ipynb_string(notebook)?.into_bytes())
 }
 
@@ -325,6 +346,16 @@ fn export_cell(cell: &StoredCell) -> Value {
         .cloned()
         .unwrap_or_default();
     let mut tb_meta = Map::new();
+    if cell.source_revision() > 1 {
+        tb_meta.insert(
+            "source_revision".into(),
+            Value::from(cell.source_revision()),
+        );
+    }
+    if let (Some(revision), Some(actor)) = (cell.result_revision(), cell.result_actor()) {
+        tb_meta.insert("result_revision".into(), Value::from(revision));
+        tb_meta.insert("result_actor".into(), json!(actor));
+    }
     if cell.kind == CellKind::Sql {
         tb_meta.insert("type".into(), Value::String("sql".into()));
         if let Some(conn) = cell.sql_connection() {

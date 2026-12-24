@@ -1,0 +1,25 @@
+Apache License 2.0 notices for Turbobook
+
+See LICENSE-APACHE.txt in this directory for the license terms.
+
+CLI and Mac app
+
+modalkit 0.0.32, editor-types and keybindings
+Ulyssa and contributors
+https://github.com/ulyssa/modalkit
+
+Mac app only
+
+gpui-kit 0.9.1 and gpui-base 0.9.1
+Copyright 2024 - 2026 Longbridge <https://longbridge.com>
+https://github.com/longbridge/gpui-kit
+Turbobook modified gpui-base to limit text layout to the visible editor area.
+
+gpui-pre-macos 0.3.12
+Copyright 2022 - 2025 Zed Industries, Inc.
+https://crates.io/crates/gpui-pre-macos/0.3.12
+Turbobook modified frame presentation and application termination.
+
+similar 2.7.0
+Armin Ronacher, Pierre-Étienne Meunier, Brandon Williams and contributors
+https://github.com/mitsuhiko/similar
