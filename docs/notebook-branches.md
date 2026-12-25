@@ -1,11 +1,11 @@
 # Compare experiments from the same saved inputs
 
-Use the beta.21 Mac app and a matching notebook server for these instructions. No agent is required.
+Use the beta.22 Mac app and a matching notebook server for these instructions. No agent is required.
 
 > [!WARNING]
 > Use **Close** to keep your branch. In beta.20, an agent can request deletion before your last edit. Approval can still delete the edited branch. Reject these requests. After a crash, restore and back up your work before you delete any branch.
 
-In beta.21, the server checks the branch again when you approve deletion. A change to the session, revision or saved file cancels the old request. Save unsaved changes or resolve pending recovery before you request deletion again. Closing a branch still saves it.
+In beta.22, the server checks the branch again when you approve deletion. A change to the session, revision or saved file cancels the old request. Save unsaved changes or resolve pending recovery before you request deletion again. Closing a branch still saves it.
 
 The branch list updates when another client creates or deletes a branch on the same server. To return to a closed parent tab, open the parent file with **⌘O**. The branch stays open.
 

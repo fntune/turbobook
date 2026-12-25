@@ -17,7 +17,7 @@ export PATH="$HOME/.local/bin:$PATH"
 cargo build --release --locked
 ```
 
-Stable v0.2.0 has 26 MCP tools. This checkout targets v0.3.0-beta.21. It adds Google Colab runtimes, Colab forms, Google Drive sync and notebook branches. It includes six additional MCP tools for Colab and Drive and eight for branches.
+Stable v0.2.0 has 26 MCP tools. This checkout targets v0.3.0-beta.22. It adds Google Colab runtimes, Colab forms, Google Drive sync and notebook branches. It includes six additional MCP tools for Colab and Drive and eight for branches.
 
 Build the native GPUI Mac app on Apple Silicon macOS with Xcode installed:
 

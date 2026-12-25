@@ -6,7 +6,7 @@ A live run starts from a saved notebook cell. The notebook server checks its rev
 
 ## Connect the agent
 
-Use the beta.21 CLI and Mac app together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
+Use the beta.22 CLI and Mac app together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
 
 | Agent | Command | How to connect |
 | --- | --- | --- |
