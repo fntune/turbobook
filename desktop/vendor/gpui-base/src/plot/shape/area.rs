@@ -4,6 +4,50 @@ use gpui::{Background, Bounds, Path, PathBuilder, Pixels, Point, Window, px};
 
 use crate::plot::{Curve, PathCache, ShapeKey, origin_point};
 
+/// Reduce only dense, left-to-right straight segments. Each skipped sample
+/// constrains the slopes from the last retained point to future endpoints.
+/// Once a slope falls outside that interval the previous endpoint is final.
+/// Preserve both sides of flat peaks as well as individual extrema.
+fn simplify_linear(points: &mut Vec<Point<Pixels>>, scale_factor: f32) {
+    let n = points.len();
+    if n < 3
+        || (n - 1) as f32 <= (points[n - 1].x - points[0].x).as_f32() * scale_factor
+        || points.windows(2).any(|pair| pair[0].x >= pair[1].x)
+    {
+        return;
+    }
+
+    let tolerance = 0.1 / f64::from(scale_factor);
+    let mut lower = f64::NEG_INFINITY;
+    let mut upper = f64::INFINITY;
+    let mut anchor = points[0];
+    let mut retained = 1;
+    for i in 1..n {
+        let point = points[i];
+        let previous = points[i - 1];
+        let turn =
+            i > 1 && previous.y.partial_cmp(&points[i - 2].y) != point.y.partial_cmp(&previous.y);
+        let delta = |start: Point<Pixels>| {
+            let dx = f64::from(point.x.as_f32()) - f64::from(start.x.as_f32());
+            let dy = f64::from(point.y.as_f32()) - f64::from(start.y.as_f32());
+            (dx, dy)
+        };
+        let (mut dx, mut dy) = delta(anchor);
+        if turn || dy < lower * dx || dy > upper * dx {
+            points[retained] = previous;
+            retained += 1;
+            anchor = previous;
+            lower = f64::NEG_INFINITY;
+            upper = f64::INFINITY;
+            (dx, dy) = delta(anchor);
+        }
+        lower = lower.max((dy - tolerance) / dx);
+        upper = upper.min((dy + tolerance) / dx);
+    }
+    points[retained] = points[n - 1];
+    points.truncate(retained + 1);
+}
+
 #[allow(clippy::type_complexity)]
 pub struct Area<T> {
     data: Vec<T>,
@@ -86,23 +130,27 @@ impl<T> Area<T> {
         self
     }
 
-    fn path(&self, bounds: &Bounds<Pixels>) -> (Option<Path<Pixels>>, Option<Path<Pixels>>) {
+    fn path(
+        &self,
+        bounds: &Bounds<Pixels>,
+        scale_factor: f32,
+    ) -> (Option<Path<Pixels>>, Option<Path<Pixels>>) {
         let origin = bounds.origin;
         let mut area_builder = PathBuilder::fill();
         let mut line_builder = PathBuilder::stroke(px(1.));
 
-        let mut points = vec![];
+        let mut points = Vec::with_capacity(self.data.len());
 
         let mut first_x_tick = None;
         let mut last_x_tick = None;
         for (index, v) in self.data.iter().enumerate() {
+            let x_tick = (self.x)(v);
             if index == 0 {
-                first_x_tick = (self.x)(v);
+                first_x_tick = x_tick;
             }
             if index == self.data.len() - 1 {
-                last_x_tick = (self.x)(v);
+                last_x_tick = x_tick;
             }
-            let x_tick = (self.x)(v);
             let y_tick = (self.y1)(v);
 
             if let (Some(x), Some(y)) = (x_tick, y_tick) {
@@ -146,6 +194,7 @@ impl<T> Area<T> {
                 }
             }
             Curve::Linear => {
+                simplify_linear(&mut points, scale_factor);
                 area_builder.move_to(points[0]);
                 line_builder.move_to(points[0]);
                 for p in &points[1..] {
@@ -189,7 +238,14 @@ impl<T> Area<T> {
         line: &mut PathCache,
         window: &mut Window,
     ) {
+        if window.content_mask().bounds.is_empty() {
+            return;
+        }
+        let scale_factor = window.scale_factor();
         let mut key = ShapeKey::new((self.curve, self.y0.map(f32::to_bits)));
+        if self.curve == Curve::Linear {
+            key.f32(scale_factor);
+        }
         for v in self.data.iter() {
             if let (Some(x), Some(y)) = ((self.x)(v), (self.y1)(v)) {
                 key.f32(x).f32(y);
@@ -201,12 +257,14 @@ impl<T> Area<T> {
         // the stash instead of building again.
         let mut stroke_path = None;
         let fill_path = fill.get(key, bounds.origin, || {
-            let (area, stroke) = self.path(&local);
+            let (area, stroke) = self.path(&local, scale_factor);
             stroke_path = Some(stroke);
             area
         });
         let line_path = line.get(key, bounds.origin, || {
-            stroke_path.take().unwrap_or_else(|| self.path(&local).1)
+            stroke_path
+                .take()
+                .unwrap_or_else(|| self.path(&local, scale_factor).1)
         });
         if let Some(area) = fill_path {
             window.paint_path(area, self.fill);
@@ -218,13 +276,69 @@ impl<T> Area<T> {
 
     /// Paint the Area.
     pub fn paint(&self, bounds: &Bounds<Pixels>, window: &mut Window) {
-        let (area, line) = self.path(bounds);
+        let (area, line) = self.path(bounds, window.scale_factor());
 
         if let Some(area) = area {
             window.paint_path(area, self.fill);
         }
         if let Some(line) = line {
             window.paint_path(line, self.stroke);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dense_linear_paths_bound_vertical_error_at_every_sample() {
+        let original = (0..4096)
+            .map(|i| {
+                let t = i as f32 / 4095.;
+                Point::new(px(540. * t.powi(2)), px(80. + 60. * (35. * t).sin()))
+            })
+            .collect::<Vec<_>>();
+        for scale in [1., 2., 3.] {
+            let mut reduced = original.clone();
+            simplify_linear(&mut reduced, scale);
+            assert!(reduced.len() < original.len());
+            assert_eq!(reduced.first(), original.first());
+            assert_eq!(reduced.last(), original.last());
+            let mut segment = 0;
+            for p in &original {
+                if p.x > reduced[segment + 1].x {
+                    segment += 1;
+                }
+                let a = reduced[segment];
+                let b = reduced[segment + 1];
+                let t = (p.x - a.x).as_f32() / (b.x - a.x).as_f32();
+                let error = (p.y - a.y).as_f32() - t * (b.y - a.y).as_f32();
+                assert!(error.abs() * scale <= 0.1);
+            }
+        }
+    }
+
+    #[test]
+    fn even_subpixel_spikes_and_both_edges_of_plateaus_survive() {
+        let mut points = [0., 0., 0.01, 0., 1., 1., 1., 0., 0.]
+            .into_iter()
+            .enumerate()
+            .map(|(i, y)| Point::new(px(i as f32 / 8.), px(y)))
+            .collect::<Vec<_>>();
+        let mut expected = points.clone();
+        expected.remove(5);
+        simplify_linear(&mut points, 2.);
+        assert_eq!(points, expected);
+    }
+
+    #[test]
+    fn sparse_or_non_increasing_paths_keep_every_point() {
+        for xs in [[0., 0.5, 1.], [0., 0., 0.1], [0., 0.1, 0.05]] {
+            let original = xs.map(|x| Point::new(px(x), px(1.)));
+            let mut points = original.to_vec();
+            simplify_linear(&mut points, 2.);
+            assert_eq!(points, original);
         }
     }
 }

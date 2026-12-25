@@ -7722,7 +7722,7 @@ dependencies = [
 
 [[package]]
 name = "turbobook"
-version = "0.3.0-beta.21"
+version = "0.3.0-beta.22"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7747,7 +7747,7 @@ dependencies = [
 
 [[package]]
 name = "turbobook-mac"
-version = "0.3.0-beta.21"
+version = "0.3.0-beta.22"
 dependencies = [
  "anyhow",
  "async-channel",

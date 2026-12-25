@@ -60,6 +60,16 @@ impl Notebook {
 }
 
 #[cfg(feature = "agent-benchmark")]
+struct ScrollTrial {
+    start: Instant,
+    position: f32,
+    next_sample_ms: u128,
+    // The subscription lives exactly as long as the foreground scroll.
+    focus: Option<Subscription>,
+    measuring: bool,
+}
+
+#[cfg(feature = "agent-benchmark")]
 impl Notebook {
     pub(super) fn observe_stream(window: &Window, cx: &Context<Self>) {
         let mode = match std::env::var("TURBOBOOK_AGENT_BENCHMARK") {
@@ -68,7 +78,15 @@ impl Notebook {
             Err(error) => panic!("Invalid TURBOBOOK_AGENT_BENCHMARK: {error}"),
         };
         match mode.as_str() {
-            "still" | "scroll" => Self::measure_stream(&mode, window, cx),
+            "still" | "scroll" => {
+                Self::measure_stream(&mode, window, cx);
+                if mode == "scroll" {
+                    let weak = cx.weak_entity();
+                    window.on_next_frame(move |window, cx| {
+                        let _ = weak.update(cx, |book, cx| book.begin_trial(None, window, cx));
+                    });
+                }
+            }
             "foreground-scroll" => {
                 let weak = cx.weak_entity();
                 window.on_next_frame(move |window, cx| {
@@ -76,8 +94,15 @@ impl Notebook {
                     cx.activate(true);
                     // Activation is asynchronous. Let AppKit deliver the key-window event.
                     window.on_next_frame(move |window, cx| {
-                        let _ = weak.update(cx, |_, cx| {
-                            Self::measure_stream("scroll", window, cx);
+                        let _ = weak.update(cx, |book, cx| {
+                            let focus = cx.observe_window_activation(window, |_, window, _| {
+                                eprintln!(
+                                    "tb-focus {:.9} {}",
+                                    objc2_quartz_core::CACurrentMediaTime(),
+                                    window.is_window_active()
+                                );
+                            });
+                            book.begin_trial(Some(focus), window, cx);
                         });
                     });
                 });
@@ -98,32 +123,39 @@ impl Notebook {
             cx.power_mode(),
             cx.thermal_state(),
         );
-        if mode == "scroll" {
-            let weak = cx.weak_entity();
-            window.on_next_frame(move |window, cx| {
-                let _ = weak.update(cx, |book, cx| {
-                    if !book.controls.benchmark_started {
-                        book.controls.benchmark_started = true;
-                        book.agent_sample(Instant::now(), 0., 0, window, cx);
-                    }
-                });
-            });
-        }
     }
 
-    fn agent_sample(
-        &self,
-        start: Instant,
-        last: f32,
-        next_sample_ms: u128,
-        window: &Window,
-        cx: &Context<Self>,
-    ) {
+    fn begin_trial(&mut self, focus: Option<Subscription>, window: &Window, cx: &Context<Self>) {
+        if self.controls.benchmark_started {
+            return;
+        }
+        self.controls.benchmark_started = true;
+        self.agent_sample(
+            ScrollTrial {
+                start: Instant::now(),
+                position: 0.,
+                next_sample_ms: 0,
+                measuring: focus.is_none(),
+                focus,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn agent_sample(&self, mut trial: ScrollTrial, window: &Window, cx: &Context<Self>) {
         let weak = cx.weak_entity();
         window.on_next_frame(move |window, cx| {
             let _ = weak.update(cx, |book, cx| {
-                let duration = start.elapsed();
+                let duration = trial.start.elapsed();
                 let elapsed = duration.as_secs_f32();
+                // Measure five complete round trips inside six. This places motion
+                // on both sides of the interval, even with a slow initial layout.
+                if !trial.measuring && elapsed >= 1. {
+                    Self::measure_stream("scroll", window, cx);
+                    eprintln!("tb-foreground");
+                    trial.measuring = true;
+                }
                 let top = book.scroll.logical_scroll_top();
                 let now = objc2_quartz_core::CACurrentMediaTime();
                 eprintln!(
@@ -135,15 +167,14 @@ impl Notebook {
                     cx.power_mode(),
                     cx.thermal_state(),
                 );
-                if elapsed >= 10. {
+                if elapsed >= if trial.focus.is_some() { 12. } else { 10. } {
                     book.controls.benchmark_started = false;
                     return;
                 }
                 // Sample the previous layout of the top cell at most ten times per second.
                 // Use the same position as tb-step, before moving the list again.
-                let mut next_sample_ms = next_sample_ms;
-                if duration.as_millis() >= next_sample_ms {
-                    next_sample_ms = duration.as_millis() + 100;
+                if duration.as_millis() >= trial.next_sample_ms {
+                    trial.next_sample_ms = duration.as_millis() + 100;
                     if let Some(field) = book
                         .rows
                         .get(top.item_ix)
@@ -161,8 +192,9 @@ impl Notebook {
                 }
                 // Travel 1,200 points and back each two seconds, independent of FPS.
                 let position = 1200. * (1. - (elapsed % 2. - 1.).abs());
-                book.scroll.scroll_by(px(position - last));
-                book.agent_sample(start, position, next_sample_ms, window, cx);
+                book.scroll.scroll_by(px(position - trial.position));
+                trial.position = position;
+                book.agent_sample(trial, window, cx);
                 let content = book.content_view.as_ref().expect("rendered notebook");
                 content.update(cx, |_, cx| cx.notify());
             });

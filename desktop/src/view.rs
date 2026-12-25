@@ -268,6 +268,8 @@ struct PreviewRows {
     visible_rows: Vec<usize>,
     filter: String,
     sort: Option<(usize, SortOrder)>,
+    #[cfg(test)]
+    rendered_cells: Vec<(usize, usize)>,
 }
 
 impl PreviewRows {
@@ -278,6 +280,8 @@ impl PreviewRows {
             visible_rows,
             filter: String::new(),
             sort: None,
+            #[cfg(test)]
+            rendered_cells: Vec::new(),
         }
     }
 
@@ -401,6 +405,8 @@ impl TableDelegate for PreviewRows {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        #[cfg(test)]
+        self.rendered_cells.push((row, column));
         let source_row = self.visible_rows[row];
         let raw = self.preview.rows[source_row][column].clone();
         let field = &self.preview.columns[column];
@@ -6159,15 +6165,23 @@ mod tests {
         );
     }
 
-    struct TableHarness(Entity<TableState<PreviewRows>>);
+    struct TableHarness {
+        table: Entity<TableState<PreviewRows>>,
+        clip_height: f32,
+    }
 
     impl Render for TableHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let delegate = self.0.read(cx).delegate();
-            preview_table(
-                &self.0,
-                delegate.preview.caption(),
-                delegate.visible_rows.len(),
+            self.table
+                .update(cx, |state, _| state.delegate_mut().rendered_cells.clear());
+            let delegate = self.table.read(cx).delegate();
+            div().h(px(self.clip_height)).overflow_hidden().child(
+                preview_table(
+                    &self.table,
+                    delegate.preview.caption(),
+                    delegate.visible_rows.len(),
+                )
+                .flex_shrink_0(),
             )
         }
     }
@@ -6176,7 +6190,7 @@ mod tests {
     fn focused_table_renders_visible_previews_and_navigates_both_axes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let window = cx.open_window(size(px(375.), px(430.)), |window, cx| {
-            TableHarness(cx.new(|cx| {
+            let table = cx.new(|cx| {
                 let columns: Vec<_> = (0..32)
                     .map(
                         |index| serde_json::json!({"name":format!("Column {index}"),"dtype":"int"}),
@@ -6194,22 +6208,50 @@ mod tests {
                     .unwrap(),
                 );
                 preview_state(preview, window, cx)
-            }))
+            });
+            TableHarness {
+                table,
+                clip_height: TABLE_HEADER_HEIGHT - 1.,
+            }
         });
         cx.run_until_parked();
         window
-            .update(cx, |table, window, cx| {
-                table.0.focus_handle(cx).focus(window, cx);
-                assert!(table.0.read(cx).visible_range().rows().end < 100);
+            .update(cx, |harness, window, cx| {
+                harness.table.focus_handle(cx).focus(window, cx);
+                assert!(harness.table.read(cx).delegate().rendered_cells.is_empty());
+                harness.clip_height = TABLE_HEADER_HEIGHT + 8.;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |harness, _, cx| {
+                // A 375 px viewport shows two full columns and part of the third.
+                let cells = &harness.table.read(cx).delegate().rendered_cells;
+                assert_eq!(cells, &[(0, 0), (0, 1), (0, 2)]);
+                harness.clip_height = MAX_OUTPUT_HEIGHT;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |harness, window, cx| {
+                assert!(harness.table.focus_handle(cx).contains_focused(window, cx));
+                let state = harness.table.read(cx);
+                let cells = &state.delegate().rendered_cells;
+                assert!(cells.contains(&(8, 2)));
+                assert_eq!(cells.len(), 9 * 3);
+                assert!(state.visible_range().rows().end < 100);
             })
             .unwrap();
         cx.simulate_keystrokes(*window, "right right right pagedown");
         window
-            .update(cx, |table, _, cx| {
-                let state = table.0.read(cx);
+            .update(cx, |harness, _, cx| {
+                let state = harness.table.read(cx);
                 let (row, column) = state.selected_cell().unwrap();
                 assert!(row > 0);
                 assert_eq!(column, 3);
+                assert!(state.delegate().rendered_cells.contains(&(row, column)));
                 assert!(state.visible_range().rows().end < 100);
             })
             .unwrap();

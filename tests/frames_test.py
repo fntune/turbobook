@@ -8,6 +8,56 @@ import pytest
 from scripts.desktop.frames import main, read_recording, summarize
 
 
+@pytest.mark.parametrize(
+    ("remove", "extra", "problem"),
+    [
+        ("", "", None),
+        ("", "tb-focus 5.5 false\ntb-focus 5.6 true\n", "Window inactive"),
+        ("tb-text 6.1 3 3\n", "", "reply did not span"),
+        ("tb-step 4.9 0 4 true Unknown Nominal\n", "", "movement did not span"),
+        ("tb-step 6.1 0 24 true Unknown Nominal\n", "", "movement did not span"),
+    ],
+)
+def test_foreground_scroll_requires_focus_motion_and_live_text(
+    tmp_path: Path, remove: str, extra: str, problem: str | None
+) -> None:
+    log = tmp_path / "stream.log"
+    trace = """tb-step 4.8 0 0 true Unknown Nominal
+tb-step 4.9 0 4 true Unknown Nominal
+tb-text 4.95 1 1
+tb-stream 5.0 100 scroll true Unknown Nominal
+tb-foreground
+tb-begin 5.1
+tb-step 5.11 0 10 true Unknown Nominal
+tb-text 5.2 2 2
+tb-draw 5.21 5.22 5.23 true
+tb-present 5.21 5.25
+tb-begin 5.7
+tb-step 5.71 0 20 true Unknown Nominal
+tb-draw 5.72 5.73 5.74 true
+tb-present 5.72 5.75
+tb-begin 6.05
+tb-text 6.1 3 3
+tb-step 6.1 0 24 true Unknown Nominal
+"""
+    log.write_text(trace.replace(remove, "") + extra)
+    report = summarize(read_recording(log), 120, 1)
+    assert report["foreground_trial"]
+    assert report["max_text_gap_ms"] == 800
+    assert report["focus_losses"] == int(bool(extra))
+    if problem is None:
+        assert not report["warnings"]
+    else:
+        assert any(problem in warning for warning in report["warnings"])
+
+
+def test_unknown_focus_state_invalidates_measurement(tmp_path: Path) -> None:
+    log = tmp_path / "stream.log"
+    log.write_text("tb-focus 5.1 unknown\n")
+    with pytest.raises(ValueError, match="key window state"):
+        read_recording(log)
+
+
 def test_frame_report_counts_display_times_and_preserves_pending_text(
     tmp_path: Path,
 ) -> None:
