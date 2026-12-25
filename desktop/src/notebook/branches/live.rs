@@ -202,13 +202,38 @@ fn live_branch_round_trip(cx: &mut TestAppContext) {
         "{:?}",
         result.outputs
     );
-    // A second client can reopen the same branch in a new session while this tab stays open.
     let branch_request = |action| {
         let Reply::Branch(state) = request(&server.0, Request::Branch { action }).unwrap() else {
             panic!("Expected branch details")
         };
         *state
     };
+    // The child remains active. A second client changes the catalog in the parent
+    // process without opening the branch dialog or changing tabs.
+    let checkpoint = branch_request(Action::CreateCheckpoint {
+        names: vec!["score".into()],
+    })
+    .checkpoints
+    .pop()
+    .unwrap();
+    wait_for(cx, &parent, |b| b.branches.catalog.checkpoints.len() == 3);
+    let sibling = branch_request(Action::CreateBranch {
+        checkpoint: checkpoint.id,
+        name: "sibling".into(),
+    })
+    .opened
+    .unwrap();
+    for book in [&child, &parent] {
+        wait_for(cx, book, |b| b.branches.catalog.branches.len() == 3);
+    }
+    branch_request(Action::DeleteBranch {
+        branch: sibling.id,
+        confirm: true,
+    });
+    for book in [&child, &parent] {
+        wait_for(cx, book, |b| b.branches.catalog.branches.len() == 2);
+    }
+    // A second client can reopen the same branch in a new session while this tab stays open.
     let mut active = session;
     for reopen_tab in [false, true] {
         branch_request(Action::CloseBranch {

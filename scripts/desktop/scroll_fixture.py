@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import logging
+import math
 from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
@@ -253,12 +254,120 @@ raise ValueError("Check epoch 6")""",
         }
 
 
+TRAINING_EXAMPLE = """# Validation loss after ten epochs
+# Saved synthetic log. No compute is needed to inspect these results.
+import math
+from statistics import mean
+
+history = {
+    "train_loss": [0.79, 0.54, 0.42, 0.32, 0.24, 0.18, 0.14, 0.11, 0.09, 0.07],
+    "val_loss": [0.87, 0.69, 0.54, 0.43, 0.38, 0.34, 0.36, 0.41, 0.47, 0.58],
+}
+
+def checkpoint_report(metrics, tolerance=0.05):
+    train = metrics["train_loss"]
+    validation = metrics["val_loss"]
+    best = min(validation)
+    earliest = next(
+        i for i, value in enumerate(validation)
+        if value <= best + tolerance
+    )
+    minimum = validation.index(best)
+    gaps = [v - t for t, v in zip(train, validation)]
+    return {
+        "best_epoch": minimum + 1,
+        "early_epoch": earliest + 1,
+        "minimum": best,
+        "tail_mean": mean(validation[minimum + 1:]),
+        "max_gap": max(gaps),
+        "tail_gain": round(validation[-1] - best, 4),
+    }
+
+report = checkpoint_report(history)
+for step in range(2048):
+    loss = 0.6 * math.exp(-step / 384) + 0.08
+    accuracy = 1 - loss / 2
+    print(f"Step {step:04}    loss {loss:.5f}    accuracy {accuracy:.5f}")
+report"""
+
+
+def _log_cells() -> Iterator[tuple[str, list[dict]]]:
+    rows = []
+    for step in range(2048):
+        loss = 0.6 * math.exp(-step / 384) + 0.08
+        rows.append(f"Step {step:04}    loss {loss:.5f}    accuracy {1 - loss / 2:.5f}\n")
+    outputs = [
+        {"type": "stream", "name": "stdout", "text": "".join(rows)},
+        {
+            "type": "execute_result",
+            "text": (
+                "{'best_epoch': 6, 'early_epoch': 5, 'minimum': 0.34, "
+                "'tail_mean': 0.455, 'max_gap': 0.51, 'tail_gain': 0.24}"
+            ),
+        },
+    ]
+    extra = "\n\n# Compare regularization values\n" + "\n".join(
+        f'trial_{run:03} = round({run / 256:.6f} * report["minimum"], 5)'
+        for run in range(256)
+    )
+    for _ in range(48):
+        yield TRAINING_EXAMPLE, outputs
+        yield TRAINING_EXAMPLE + extra, outputs
+
+
+def _workload(mode: str, chart: Callable[[int, int, int], dict]) -> Iterator[dict]:
+    def samples() -> Iterator[tuple[str, list[dict]]]:
+        if mode == "code":
+            yield from _log_cells()
+        elif mode == "tables":
+            for start in range(0, 38_400, 100):
+                yield f"# Validation metrics · steps {start} through {start + 99}", [table(start // 100)]
+        elif mode == "charts":
+            sizes = [(4096, 4), (2048, 8), (512, 3), (256, 2)]
+            for i in range(96):
+                samples, lines = sizes[i % len(sizes)]
+                yield f"# Cross-validation trial {i + 1} · saved validation curves", [
+                    chart(samples, lines, i % 3)
+                ]
+        else:
+            raise ValueError(f"Unknown workload {mode}")
+
+    results = samples()
+    for i in range(10_001):
+        item = next(results, None)
+        if item is None:
+            source = f"# Compare checkpoint candidates · trial {i + 1}\nloss_{i} = {1 / (1 + i):.9f}"
+            outputs = []
+        else:
+            source, outputs = item
+        yield {
+            "id": f"{mode}-{i}",
+            "type": "code",
+            "source": source,
+            "outputs": outputs,
+            "meta": {"turbobook_result_revision": 1} if outputs else {},
+        }
+
+
+def _cells(workload: str | None, blocks: int, live: bool) -> Iterator[dict]:
+    chart = lru_cache(maxsize=32)(render_chart)
+    if workload:
+        yield from _workload(workload, chart)
+        return
+    if live:
+        yield from keyboard_cells()
+    heatmap = lru_cache(maxsize=8)(render_heatmap)
+    for index in range(blocks):
+        yield from block(index, chart, heatmap)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
-    parser.add_argument(
-        "--blocks", type=int, default=500, help="Each block contains 20 cells."
-    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--blocks", type=int, default=500, help="Each block contains 20 cells.")
+    group.add_argument("--workload", choices=("code", "tables", "charts"),
+                       help="Start a 10,001-cell notebook with one type of saved output.")
     parser.add_argument(
         "--live",
         action="store_true",
@@ -267,23 +376,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.blocks < 1 or args.path.suffix != ".tb":
         parser.error("Use at least one block and a new .tb file.")
-    chart = lru_cache(maxsize=32)(render_chart)
-    heatmap = lru_cache(maxsize=8)(render_heatmap)
+    if args.live and args.workload:
+        parser.error("Use --live only with the mixed workload.")
     with args.path.open("x", encoding="utf-8") as file:
         file.write('{"version":1,"metadata":{"title":"Output stress test"},"cells":[')
         count = 0
-        if args.live:
-            for item in keyboard_cells():
-                if count:
-                    file.write(",\n")
-                file.write(encode(item))
-                count += 1
-        for index in range(args.blocks):
-            for item in block(index, chart, heatmap):
-                if count:
-                    file.write(",\n")
-                file.write(encode(item))
-                count += 1
+        for item in _cells(args.workload, args.blocks, args.live):
+            if count:
+                file.write(",\n")
+            file.write(encode(item))
+            count += 1
         file.write("]}\n")
     logging.info(
         "Wrote %d cells to %s (%.1f MiB)",

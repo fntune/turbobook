@@ -245,6 +245,7 @@ fn picker_restores_source_focus_and_selection_stays_in_its_window(cx: &mut TestA
                     revision: Some(1),
                     edit: None,
                     run: None,
+                    interactive_chart: None,
                 },
                 window,
                 cx,

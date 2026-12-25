@@ -13,11 +13,13 @@ from typing import Any
 
 import pytest
 
+from runtime.tests.worker_source import RUNTIME, WORKER_SOURCE
 
-RUNTIME = Path(__file__).resolve().parents[1] / "turbobook_runtime"
+
 SOURCES = [
-    (RUNTIME / name).read_text()
-    for name in ("worker.py", "exploration_state.py", "exploration.py")
+    WORKER_SOURCE,
+    (RUNTIME / "exploration_state.py").read_text(),
+    (RUNTIME / "exploration.py").read_text(),
 ]
 
 

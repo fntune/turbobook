@@ -840,6 +840,14 @@ fn cli_rejects_experiment_requests_in_live_and_cancels_a_slow_model() -> Result<
     );
     assert!(links.is_empty());
     let slow = start("slow reply")?;
+    // The only event before a validated operation is the phase, even for a slow CLI.
+    assert!(matches!(
+        slow.events.recv_blocking()?,
+        TurnEvent::Provider {
+            phase: ProviderPhase::Preparing { step: 1 },
+            ..
+        }
+    ));
     let deadline = Instant::now() + Duration::from_secs(4);
     while !exe.with_extension("started").try_exists()? {
         ensure!(Instant::now() < deadline, "CLI did not start");

@@ -544,7 +544,7 @@ impl Notebook {
 
     fn disconnect_session(&mut self) {
         self.connection.take();
-        self.branches.busy = false;
+        self.branches.disconnected();
         self.generation += 1;
         self.reset_experiment_history();
         self.sending_draft = false;
@@ -707,6 +707,9 @@ impl Notebook {
             "review_requested" | "review_closed" | "kernel_restarted" | "worker_lost"
         ) {
             self.refresh_reviews(window, cx);
+        }
+        if change.kind == turbobook::branches::CATALOG_CHANGED {
+            self.refresh_branches(window, cx);
         }
         let mut redraw = change.edit.is_some() || change.cell.is_some();
         if let Some(edit) = change.edit {
@@ -1114,12 +1117,16 @@ impl Notebook {
             && !gained_stream_text
             && entry.error.is_none()
             && entry.values.len() == before_items;
+        let preview_changed = self.finish_output_preview(owner, window, cx);
         // When streaming appends to an already-capped TranscriptPane, Transcript::extend
         // already notified that standalone TranscriptPane entity; skip Notebook-level
         // remeasure/notify so active editors and unrelated cells never redraw during bursts.
         if stream_only_in_place && prev_lines >= TRANSCRIPT_CAPPED_LINES {
             if let OutputOwner::Run { id } = owner {
                 self.hydrate_visible_stream(id, window, cx);
+            }
+            if preview_changed {
+                cx.notify();
             }
             return;
         }
@@ -1460,7 +1467,11 @@ impl Notebook {
     }
 
     pub fn source_readonly(&self, id: &str) -> bool {
-        self.inherited_cell(id) || (!self.connected() && self.has_draft() && self.active != id)
+        self.inherited_cell(id) || !self.can_select_cell(id)
+    }
+
+    fn can_select_cell(&self, id: &str) -> bool {
+        self.connected() || !self.has_draft() || self.active == id
     }
 
     pub fn saved_notice(&self) -> Option<&str> {
@@ -2723,6 +2734,9 @@ impl Notebook {
     }
 
     pub fn split_cell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inherited_cell(id) {
+            return;
+        }
         self.pending_delete = false;
         self.pending_yank = false;
         self.pending_fold = false;
@@ -2789,6 +2803,9 @@ impl Notebook {
     }
 
     pub fn merge_cell_below(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inherited_cell(id) {
+            return;
+        }
         self.pending_delete = false;
         self.pending_yank = false;
         self.pending_fold = false;
@@ -3310,7 +3327,8 @@ impl Notebook {
     }
 
     pub(crate) fn active_cell_focus_handle(&self, cx: &App) -> FocusHandle {
-        if let Some(field) = self.fields.get(&self.active)
+        if !self.inherited_cell(&self.active)
+            && let Some(field) = self.fields.get(&self.active)
             && (field.kind != CellKind::Markdown
                 || self.editing_markdown.as_deref() == Some(self.active.as_str()))
         {
@@ -3389,10 +3407,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.source_readonly(id) {
+        if !self.can_select_cell(id) {
             return;
         }
-        self.pending_delete = false;
+        self.cancel_cell_keys();
+        self.lsp.clear_popups();
         if self.active != id || (self.connected() && !id.is_empty()) {
             let target = id.to_owned();
             self.publish(
@@ -3508,7 +3527,7 @@ impl Notebook {
         let Some(id) = self.rows.get(row).cloned() else {
             return;
         };
-        if self.source_readonly(&id) {
+        if !self.can_select_cell(&id) {
             return;
         }
         self.ensure_field(&id, window, cx);
@@ -3540,7 +3559,11 @@ impl Notebook {
     }
 
     pub fn click_source(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter(id, true, window, cx);
+        if self.inherited_cell(id) {
+            self.select_cell_command_mode(id, window, cx);
+        } else {
+            self.enter(id, true, window, cx);
+        }
     }
 
     pub fn run_cell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3598,6 +3621,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if index.is_some_and(|row| row < self.inherited_count()) {
+            return;
+        }
         self.pending_delete = false;
         let origin = self.active.clone();
         let focus = window.focused(cx);
@@ -3659,6 +3685,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inherited_cell(&id)
+            || (target == MoveTarget::Up && self.row(&id) == self.inherited_count())
+        {
+            return;
+        }
         self.pending_delete = false;
         if !self.connected() {
             self.message = Some("Reconnect to Python before moving a cell.".into());
@@ -3745,6 +3776,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inherited_cell(id) {
+            return;
+        }
         self.pending_delete = false;
         if id.is_empty() {
             if kind != CellKind::Code {
@@ -3819,6 +3853,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cell.as_deref().is_some_and(|id| self.inherited_cell(id)) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before clearing outputs.".into());
             cx.notify();
@@ -3909,6 +3946,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inherited_cell(&id) {
+            return;
+        }
         let answer = window.prompt(
             PromptLevel::Warning,
             "Delete this cell?",
@@ -3935,6 +3975,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.inherited_cell(&id) {
+            return;
+        }
         self.pending_delete = false;
         let row = self.row(&id);
         let cell = id.clone();
@@ -4376,7 +4419,10 @@ impl Notebook {
                     let id = self.rows[*self.selection().start()].clone();
                     self.insert_cell_above(&id, window, cx);
                 }
-                "d" if no_mods && self.cell(&self.active).is_some() => {
+                "d" if no_mods
+                    && self.cell(&self.active).is_some()
+                    && !self.inherited_selection() =>
+                {
                     if self.pending_delete {
                         self.pending_delete = false;
                         self.send_block(BlockAction::Delete, window, cx);
@@ -4541,6 +4587,9 @@ impl Notebook {
     }
 
     fn vim_key(&mut self, key: KeyEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_readonly(&self.active) {
+            return;
+        }
         let active = self.active.clone();
         let Some(field) = self.fields.get_mut(&active) else {
             return;

@@ -87,7 +87,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         (
             "run_experiment",
-            "Run Python in this experiment and return its result. Reuse the same id when retrying.",
+            "Run Python and return text plus interactive_chart for each run. Chart data stays on the host. Reuse the same id when retrying.",
             json!({"exploration":string,"source":string,"request_id":string}),
             vec!["exploration", "source", "request_id"],
         ),
@@ -300,6 +300,34 @@ fn model_outputs(mut previews: Vec<OutputPreview>) -> Vec<OutputPreview> {
     previews
 }
 
+struct ReviewedRun {
+    run: RunState,
+    interactive_chart: Option<bool>,
+    outputs: Vec<OutputPreview>,
+    proceed: bool,
+}
+
+fn reviewed_run(client: &Client, id: &str) -> Result<ReviewedRun> {
+    let (status, pause) = client::wait_for_run_status(client, id)?;
+    let Reply::RunDetails {
+        run,
+        interactive_chart,
+        outputs,
+        ..
+    } = client
+        .call(Request::RunDetails { id: id.into() })?
+        .checked()?
+    else {
+        bail!("Expected run details")
+    };
+    Ok(ReviewedRun {
+        run,
+        interactive_chart,
+        outputs: model_outputs(outputs),
+        proceed: pause.is_none() && status.outcome == Some(Outcome::Succeeded),
+    })
+}
+
 pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
     let scope = Scope::read(scope_file)?;
     let policy = scope
@@ -451,23 +479,22 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
     }
     let mut results = vec![];
     for run in &status.runs {
+        // Preserve the link even if the session disconnects before returning details.
+        let result = reviewed_run(&client, run);
+        let interactive_chart = result.as_ref().ok().and_then(|item| item.interactive_chart);
         append_link(
             scope_file,
             &turn,
-            &json!({"notebook":scope.notebook,"session":session,"run":run}),
+            &json!({"notebook":scope.notebook,"session":session,"run":run,"interactive_chart":interactive_chart}),
         )?;
-        let (run_status, pause) = client::wait_for_run_status(&client, run)?;
-        let Reply::RunDetails { run, outputs, .. } = client
-            .call(Request::RunDetails { id: run.clone() })?
-            .checked()?
-        else {
-            bail!("Expected run details")
-        };
+        let result = result?;
+        let run = result.run;
         results.push(json!({
             "run":run.id, "cell":run.cell, "revision":run.revision,
-            "detail":{"outcome":run.outcome}, "outputs":model_outputs(outputs)
+            "detail":{"outcome":run.outcome}, "outputs":result.outputs,
+            "interactive_chart":interactive_chart
         }));
-        if pause.is_some() || run_status.outcome != Some(Outcome::Succeeded) {
+        if !result.proceed {
             break;
         }
     }

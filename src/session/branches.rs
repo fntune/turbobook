@@ -8,10 +8,13 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{fs::File, os::unix::ffi::OsStrExt};
 
+mod changes;
 mod checkpoints;
 mod compare;
+mod deletion;
 mod queue;
 use compare::peer_snapshot;
+pub(super) use deletion::DeletionTarget;
 
 const DEFAULT_BUDGET: u64 = 5 * 1024 * 1024 * 1024;
 
@@ -96,6 +99,15 @@ impl Family {
         Ok(())
     }
 
+    fn child_path(&self, parent: &str, id: &str) -> Result<&Path> {
+        let info = &self.node(id)?.info;
+        ensure!(
+            info.parent.as_deref() == Some(parent) && executions::valid_id(id),
+            "Only the immediate parent can close or delete this branch."
+        );
+        info.path.as_deref().context("Missing private branch file.")
+    }
+
     fn bytes(&self) -> u64 {
         self.points
             .iter()
@@ -132,6 +144,7 @@ pub(super) struct Branch {
     pub(super) waiting: bool,
     pub(super) last: Option<String>,
     notice: Option<String>,
+    changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
     lease: Option<File>,
 }
@@ -241,6 +254,7 @@ impl Branch {
             waiting: false,
             last: None,
             notice: None,
+            changes: None,
             preview: None,
             lease: None,
         };
@@ -327,8 +341,13 @@ impl Branch {
         storage::read_optional(&self.dir.join("family.json"))?
             .context("Branch history is unavailable.")
     }
-    fn write(&self, family: &Family) -> Result<()> {
+    fn persist(&self, family: &Family) -> Result<()> {
         storage::write_json(&self.dir.join("family.json"), family)
+    }
+    fn write(&mut self, family: &Family) -> Result<()> {
+        self.persist(family)?;
+        self.catalog_changed(family);
+        Ok(())
     }
     fn transaction(&self) -> Result<File> {
         storage::lock(&self.dir.join("family.lock"))
@@ -359,7 +378,7 @@ impl Branch {
         }
         Ok(bytes)
     }
-    pub(super) fn moved(&self, path: &Path) -> Result<()> {
+    pub(super) fn moved(&mut self, path: &Path) -> Result<()> {
         if !self.enabled || self.child() {
             return Ok(());
         }
@@ -380,7 +399,7 @@ impl Branch {
         path.starts_with(self.project().parent().expect("branch root"))
     }
 
-    pub(super) fn restore_status(&self, available: bool) -> Result<()> {
+    pub(super) fn restore_status(&mut self, available: bool) -> Result<()> {
         if self.child() {
             let _lock = self.transaction()?;
             let mut family = self.read()?;
@@ -613,6 +632,7 @@ impl Session {
                     ));
                 }
                 storage::write_json(&self.branch.project().join("budget.json"), &bytes)?;
+                self.branch.catalog_changed(&self.branch.read()?);
             }
             PinCheckpoint { checkpoint, pinned } => {
                 let _lock = self.branch.transaction()?;
@@ -670,12 +690,12 @@ impl Session {
                 }
                 opened = Some(self.open_child(&branch)?);
             }
-            CloseBranch { branch } => self.close_child(&branch, false)?,
+            CloseBranch { branch } => self.close_child(&branch)?,
             DeleteBranch { branch, confirm } => {
                 if !confirm {
                     return Err(Fault::conflict("Confirm branch deletion first."));
                 }
-                self.close_child(&branch, true)?;
+                return self.delete_child(&branch, self.deletion_target(&branch)?);
             }
         }
         let mut state = self.branch_state(false)?;
@@ -717,7 +737,7 @@ impl Session {
 }
 
 impl Session {
-    fn fork(&self, checkpoint: &str, name: String) -> Result<String> {
+    fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
@@ -767,7 +787,7 @@ impl Session {
         Ok(id)
     }
 
-    fn open_child(&self, id: &str) -> Result<BranchInfo> {
+    fn open_child(&mut self, id: &str) -> Result<BranchInfo> {
         let family = self.branch.read()?;
         let mut info = family.node(id)?.info.clone();
         ensure!(info.id != self.branch.id, "This notebook is already open.");
@@ -781,6 +801,7 @@ impl Session {
             None
         };
         let client = client::Client::open(Some(path), Lifetime::Headless, python)?;
+        self.branch.catalog_changed(&family);
         info.session = Some(client.id().into());
         client.call(Request::Ping)?.checked()?;
         if info.parent.is_some() {
@@ -793,17 +814,9 @@ impl Session {
         Ok(info)
     }
 
-    fn close_child(&self, id: &str, delete: bool) -> Result<()> {
+    fn close_child(&mut self, id: &str) -> Result<()> {
         let family = self.branch.read()?;
-        let info = &family.node(id)?.info;
-        ensure!(
-            info.parent.as_ref() == Some(&self.branch.id),
-            "Only the immediate parent can close this branch."
-        );
-        if delete {
-            family.removable(id)?;
-        }
-        let path = info.path.as_ref().context("Missing private branch file.")?;
+        let path = family.child_path(&self.branch.id, id)?;
         if let Some(client) = client::Client::for_notebook(path)? {
             let Reply::Snapshot(snapshot) = peer_snapshot(&client, false)? else {
                 anyhow::bail!("Unexpected branch reply.")
@@ -827,29 +840,7 @@ impl Session {
                     .checked()?;
             }
             client.call(Request::Stop { force: false })?.checked()?;
-        }
-        if delete {
-            let _registry = client::registry_lock(&self.config.root)?;
-            let _lock = self.branch.transaction()?;
-            let mut family = self.branch.read()?;
-            let info = &family.node(id)?.info;
-            ensure!(
-                info.parent.as_ref() == Some(&self.branch.id) && executions::valid_id(id),
-                "Invalid branch."
-            );
-            family.removable(id)?;
-            ensure!(
-                client::lookup(&self.config.root, path)?.is_none(),
-                "The branch was reopened. Close it first."
-            );
-            family.nodes.retain(|n| n.info.id != id);
-            self.branch.write(&family)?;
-            fs::remove_dir_all(self.branch.dir.join(id))?;
-            let history = self.history_state()?.join("executions").join(id);
-            match fs::remove_dir_all(history) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
+            self.branch.catalog_changed(&family);
         }
         Ok(())
     }

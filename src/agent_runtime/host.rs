@@ -484,3 +484,39 @@ pub(super) fn attach(
         cancel_on_drop: false,
     })
 }
+
+#[test]
+fn reconnect_retains_provider_step_and_elapsed_origin() -> Result<()> {
+    use super::ProviderPhase;
+    use std::time::SystemTime;
+
+    let log = tempfile::NamedTempFile::new()?;
+    let spool = Spool::new(log.reopen()?);
+    let started = SystemTime::now() - Duration::from_secs(137);
+    let observe = |offset| -> Result<Event> {
+        let mut bytes = Vec::new();
+        stream_events(log.reopen()?, &mut bytes, offset, None)?;
+        let mut reader = bytes.as_slice();
+        crate::hosting::receive_reply::<()>(&mut reader)?;
+        client::receive(&mut reader)?.context("missing provider status")
+    };
+    spool.append(TurnEvent::Provider {
+        started,
+        phase: ProviderPhase::Preparing { step: 1 },
+    })?;
+    let cursor = observe(0)?.next_offset;
+    spool.append(TurnEvent::Provider {
+        started,
+        phase: ProviderPhase::Preparing { step: 2 },
+    })?;
+    let TurnEvent::Provider {
+        started: origin,
+        phase,
+    } = observe(cursor)?.data
+    else {
+        bail!("expected provider status on reconnect")
+    };
+    assert_eq!(origin, started);
+    assert_eq!(phase, ProviderPhase::Preparing { step: 2 });
+    Ok(())
+}

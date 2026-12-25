@@ -1,9 +1,13 @@
 # Compare experiments from the same saved inputs
 
-Use the beta.20 Mac app and a matching notebook server. No agent is required.
+Use the beta.21 Mac app and a matching notebook server for these instructions. No agent is required.
 
 > [!WARNING]
 > Use **Close** to keep your branch. In beta.20, an agent can request deletion before your last edit. Approval can still delete the edited branch. Reject these requests. After a crash, restore and back up your work before you delete any branch.
+
+In beta.21, the server checks the branch again when you approve deletion. A change to the session, revision or saved file cancels the old request. Save unsaved changes or resolve pending recovery before you request deletion again. Closing a branch still saves it.
+
+The branch list updates when another client creates or deletes a branch on the same server. To return to a closed parent tab, open the parent file with **⌘O**. The branch stays open.
 
 Choose the values you want to retain after a successful cell run. Turbobook saves these values and the cells through that run. This is a **checkpoint**. Open it in a new tab to test an idea with its own variables and execution history. This is a **notebook branch**.
 
@@ -97,6 +101,6 @@ In **Branches and Checkpoints…**, choose **Storage limit…** to set a whole n
 
 An optional [conversation fork](agent-workflow.md#continue-a-conversation-in-a-notebook-branch) copies completed questions and replies. The new conversation starts in Ask with both Turbo settings off. Managed agents need human approval for checkpoint creation and branch actions. A request to keep cells only opens the review. Insertion and execution remain separate decisions.
 
-For a question about a saved result, use **Explore** and name the saved variable. In beta.20, **Current cell** shares source and **Context** shares variable descriptions. Neither includes the displayed output. **Notebook** sends a reference that a managed agent can lack permission to read. To repeat a training experiment on a branch, share the training source explicitly. Check the attachment's cell number. If the inherited cell cannot be selected, paste the source after you check it for private data.
+Select inherited code with a click or the arrow keys. You can share its source with the agent. You cannot edit, run or delete it in the branch. Use the paperclip to attach source. Review the cell numbers and revisions before you send. Use **Ask → Include output…** to share a current result after review. Use **Explore** to inspect a saved variable.
 
 The opt-in usage counts exclude branch sessions and branch runs. See the [CLI and MCP commands](llms.txt).

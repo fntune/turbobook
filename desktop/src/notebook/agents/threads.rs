@@ -29,8 +29,12 @@ fn attachment_title(title: &str) -> &str {
 }
 
 enum AttachmentPosition {
-    Draft,
-    Message { row: usize, turn: String },
+    Draft(Option<ThreadId>),
+    Message {
+        target: ThreadId,
+        row: usize,
+        turn: String,
+    },
 }
 
 struct AttachmentLabel<'a> {
@@ -177,16 +181,14 @@ impl Notebook {
 
     fn attachment_control(
         &self,
-        target: &ThreadId,
         position: AttachmentPosition,
         index: usize,
         attachment: &Attachment,
         cx: &Context<Self>,
     ) -> Div {
-        let target = target.clone();
         let uri = attachment.uri.clone();
         let session = attachment.session.clone();
-        let label = if matches!(position, AttachmentPosition::Draft) {
+        let label = if matches!(position, AttachmentPosition::Draft(_)) {
             self.attachment_label(attachment, None, cx)
         } else {
             AttachmentLabel {
@@ -204,13 +206,12 @@ impl Notebook {
                     return;
                 };
                 let source = match &position {
-                    AttachmentPosition::Draft => project
-                        .attachments
-                        .get(&target.0)
-                        .and_then(|attachments| attachments.get(index))
-                        .map(|source| (source, None)),
-                    AttachmentPosition::Message { row, turn } => {
-                        Self::conversation_turns(project, &target)
+                    AttachmentPosition::Draft(target) => book
+                        .sources_for(project, target.as_ref())
+                        .get(index)
+                        .map(|source| (&source.capture, None)),
+                    AttachmentPosition::Message { target, row, turn } => {
+                        Self::conversation_turns(project, target)
                             .get(*row)
                             .filter(|message| message.id() == turn)
                             .and_then(|message| {
@@ -231,7 +232,7 @@ impl Notebook {
                 let text: SharedString = source.text.clone().into();
                 window.open_dialog(cx, move |dialog, _, cx| {
                     dialog
-                        .title("Attached source")
+                        .title("Shared context")
                         .w(px(520.))
                         .child(div().text_xs().child(caption.clone()))
                         .child(
@@ -288,7 +289,9 @@ impl Notebook {
             let Some(input) = self.current_composer() else {
                 return;
             };
-            if input.read(cx).value().trim().is_empty() {
+            if !self.output_preview_ready(input.entity_id(), cx)
+                || input.read(cx).value().trim().is_empty()
+            {
                 return;
             }
             if self.agents.runtime_context.enabled && self.needs_runtime_vars_refresh() {
@@ -356,7 +359,12 @@ impl Notebook {
             .filter(|t| matches!(t.status, TurnStatus::NeedsNewSession(_)));
         let (text, mut context) = if fresh {
             let Some(previous) = retry else { return };
-            (previous.prompt.clone(), previous.context.clone())
+            let mut context = previous.context.clone();
+            // A result preview is approved for one send, not a fresh agent session.
+            context
+                .attachments
+                .retain(|item| item.uri != sharing::OUTPUT_URI);
+            (previous.prompt.clone(), context)
         } else {
             let Some(input) = self.current_composer() else {
                 return;
@@ -365,11 +373,16 @@ impl Notebook {
             if text.trim().is_empty() {
                 return;
             }
-            let mut attachments = target
-                .as_ref()
-                .and_then(|t| p.attachments.get(&t.0))
-                .cloned()
-                .unwrap_or_default();
+            let mut attachments: Vec<_> = self
+                .sources_for(p, target.as_ref())
+                .iter()
+                .map(|source| source.capture.clone())
+                .collect();
+            if let Err(reason) = self.append_output_preview(input, &mut attachments, cx) {
+                self.message = Some(reason.into());
+                cx.notify();
+                return;
+            }
             if self.agents.runtime_context.enabled
                 && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
                 && !attachments.iter().any(|item| item.uri == runtime_ctx.uri)
@@ -420,8 +433,15 @@ impl Notebook {
             }
             Ok::<_, anyhow::Error>(id)
         });
+        if result.is_ok()
+            && !fresh
+            && let Some(input) = self.current_composer()
+        {
+            self.clear_output_preview(input.entity_id());
+        }
         match result {
             Ok(id) if target.is_none() => {
+                self.agents.draft_sources.clear();
                 self.message = None;
                 self.agents.pending_draft = Some(id);
             }
@@ -435,56 +455,81 @@ impl Notebook {
         cx.notify();
     }
 
-    pub(super) fn attach_context(&mut self, whole: bool, cx: &mut Context<Self>) {
-        let Some(project) = self.agents.project.clone() else {
-            return;
-        };
-        let Some(ThreadId(id)) = self.agents.selected.clone() else {
-            return;
-        };
-        let Some(path) = &self.path else {
-            self.message = Some("Save the notebook before attaching it.".into());
-            cx.notify();
-            return;
-        };
-        let attachment = if whole {
-            let Some(state) = &self.state else { return };
-            let Ok(mut uri) = url::Url::from_file_path(path) else {
-                return;
-            };
-            uri.set_fragment(Some(&format!("revision={}", state.revision)));
-            Attachment {
-                uri: uri.to_string(),
-                title: path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                text: format!(
-                    "Notebook {} at shared revision {}. Use the notebook tools to inspect its cells.",
-                    path.display(),
-                    state.revision
-                ),
-                session: Some(state.id.clone()),
-            }
-        } else {
-            let Some(context) = self.inline_context(&self.active, None) else {
-                self.message = Some("Select an applied cell to attach its source.".into());
-                cx.notify();
-                return;
-            };
-            context.attachments.into_iter().next().unwrap()
-        };
-        project.update(cx, |p, cx| {
-            let list = p.attachments.entry(id.clone()).or_default();
-            if !list
-                .iter()
-                .any(|a| a.is_capture(&attachment.uri, attachment.session.as_deref()))
-            {
-                list.push(attachment);
-                p.turn_changed(&ThreadId(id), false, cx);
-            }
-        });
+    fn sources_for<'a>(
+        &'a self,
+        project: &'a Project,
+        target: Option<&ThreadId>,
+    ) -> &'a [DraftSource] {
+        match target {
+            Some(target) => project
+                .attachments
+                .get(&target.0)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            None => &self.agents.draft_sources,
+        }
+    }
+
+    fn source_controls(
+        &self,
+        project: &Entity<Project>,
+        target: Option<&ThreadId>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let items = self.sources_for(project.read(cx), target);
+        if items.is_empty() {
+            return None;
+        }
+        let mut controls = stack()
+            .id("agent-sources")
+            .max_h(px(116.))
+            .overflow_y_scroll();
+        for (index, source) in items.iter().enumerate() {
+            let attachment = &source.capture;
+            let uri = attachment.uri.clone();
+            let session = attachment.session.clone();
+            let remove_target = target.cloned();
+            let project = project.clone();
+            controls = controls.child(
+                row()
+                    .flex_nowrap()
+                    .items_start()
+                    .child(self.attachment_control(
+                        AttachmentPosition::Draft(target.cloned()),
+                        index,
+                        attachment,
+                        cx,
+                    ))
+                    .child(
+                        action(
+                            ("remove-attachment", index),
+                            "×",
+                            move |book, _, cx| {
+                                let keep = |item: &DraftSource| {
+                                    !item.capture.is_capture(&uri, session.as_deref())
+                                };
+                                if let Some(id) = &remove_target {
+                                    project.update(cx, |p, cx| {
+                                        if let Some(items) = p.attachments.get_mut(&id.0) {
+                                            let count = items.len();
+                                            items.retain(keep);
+                                            if items.len() != count {
+                                                p.turn_changed(id, false, cx);
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    book.agents.draft_sources.retain(keep);
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )
+                        .accessibility_label("Remove attachment"),
+                    ),
+            );
+        }
+        Some(div().child(controls))
     }
 
     pub(super) fn plan_insert_code_below(
@@ -1099,8 +1144,8 @@ impl Notebook {
                 stack().children(context.attachments.iter().enumerate().map(
                     |(attachment_index, attachment)| {
                         self.attachment_control(
-                            target,
                             AttachmentPosition::Message {
+                                target: target.clone(),
                                 row: index,
                                 turn: id.clone(),
                             },
@@ -1111,6 +1156,7 @@ impl Notebook {
                     },
                 ))
             }));
+        let show_footer = !matches!(turn, Turn::Live(turn) if turn.status == TurnStatus::Running && turn.provider_started.is_some());
         let status_label = if matches!(turn, Turn::Live(turn) if turn.cancel_requested && turn.status == TurnStatus::Running)
         {
             "Cancelling…".into()
@@ -1168,7 +1214,13 @@ impl Notebook {
         let can_fork = self.branch_id().is_some() && *status == TurnStatus::Complete;
         let experiments: Vec<_> = links
             .iter()
-            .filter_map(|link| self.conversation_experiment(context, actor, link))
+            .filter_map(|link| {
+                let result = self.conversation_experiment(context, actor, link)?;
+                Some(experiments::Experiment {
+                    result,
+                    chart: link.interactive_chart == Some(true),
+                })
+            })
             .collect();
         let status_color = if running {
             colors.accent
@@ -1213,11 +1265,11 @@ impl Notebook {
             .id((ElementId::from("agent-turn"), SharedString::from(id)))
             .role(Role::ListItem)
             .children(retained_activity)
-            .child(
+            .children(show_footer.then(|| {
                 row()
                     .child(div().text_xs().text_color(status_color).child(status_label))
-                    .children(fork),
-            )
+                    .children(fork)
+            }))
             .children(receipts)
             .children(controls)
             .into_any_element()
@@ -1373,7 +1425,13 @@ impl Notebook {
             let input = self.agents.draft.as_ref().expect("initialized draft");
             pane = pane
                 .child(self.agent_welcome(colors, cx))
-                .child(self.composer(input, Composer::Draft, None, window, cx));
+                .child(self.composer(
+                    input,
+                    Composer::Draft,
+                    self.source_controls(&project, None, cx),
+                    window,
+                    cx,
+                ));
             return pane.into_any_element();
         };
         self.render_thread(pane, &project, &target, actions, window, cx)
@@ -1427,11 +1485,17 @@ impl Notebook {
                 .into_any_element();
         };
         let busy = p.busy(target);
-        let running = p
+        let live = p
             .live
             .get(target)
-            .filter(|turn| turn.status == TurnStatus::Running)
-            .map(|turn| turn.cancel_requested);
+            .filter(|turn| turn.status == TurnStatus::Running);
+        let running = live.map(|turn| turn.cancel_requested);
+        let progress = live.and_then(|turn| {
+            let pending = self.agents.pending_reviews.iter().any(|review| {
+                turn.id.as_deref() == Some(review.item.turn.as_str()) && review.decision.is_none()
+            });
+            progress::bar(turn, pending)
+        });
         let title = thread_title(thread, p.live.get(target));
         let agent_name = configured_agent_name(&thread.agent);
         let source = thread
@@ -1444,6 +1508,7 @@ impl Notebook {
                     revision: context.revision,
                     edit: None,
                     run: None,
+                    interactive_chart: None,
                 })
             })
             .map(|link| {
@@ -1461,49 +1526,7 @@ impl Notebook {
                 .last()
                 .is_some_and(|t| matches!(t.status, TurnStatus::NeedsNewSession(_)));
         let empty = Self::conversation_turns(p, target).len() == 0;
-        let mut attachments = stack();
-        for (index, attachment) in p.attachments.get(id).into_iter().flatten().enumerate() {
-            let uri = attachment.uri.clone();
-            let session = attachment.session.clone();
-            let id = id.to_owned();
-            let project = project.clone();
-            attachments = attachments.child(
-                row()
-                    .flex_nowrap()
-                    .items_start()
-                    .child(self.attachment_control(
-                        target,
-                        AttachmentPosition::Draft,
-                        index,
-                        attachment,
-                        cx,
-                    ))
-                    .child(
-                        action(
-                            ("remove-attachment", index),
-                            "×",
-                            move |_, _, cx| {
-                                project.update(cx, |p, cx| {
-                                    if let Some(items) = p.attachments.get_mut(&id) {
-                                        let count = items.len();
-                                        items.retain(|a| !a.is_capture(&uri, session.as_deref()));
-                                        if items.len() != count {
-                                            p.turn_changed(&ThreadId(id.clone()), false, cx);
-                                        }
-                                    }
-                                });
-                            },
-                            cx,
-                        )
-                        .accessibility_label("Remove attachment"),
-                    ),
-            );
-        }
-        let attachments = p
-            .attachments
-            .get(id)
-            .filter(|a| !a.is_empty())
-            .map(|_| attachments);
+        let attachments = self.source_controls(project, Some(target), cx);
         let review = self.review_card(window, cx);
         let short = short_agent_pane(window);
         let body = if empty {
@@ -1601,6 +1624,10 @@ impl Notebook {
                         }),
                 )
         };
+        // A review replaces the composer, including its Stop button.
+        let stop = running
+            .filter(|_| review.is_some())
+            .map(|stopping| composer::stop(project, target, stopping, cx));
         let composer_dock = review.unwrap_or_else(|| {
             self.composer(
                 &input,
@@ -1622,7 +1649,7 @@ impl Notebook {
                 .pb(px(if short { 4. } else { 8. }))
                 .border_b_1()
                 .border_color(colors.hairline())
-                .child(header)
+                .child(header.children(stop))
                 .children((!short || source.is_some()).then(|| {
                     row()
                         .gap_1()
@@ -1637,7 +1664,8 @@ impl Notebook {
                                 .child(agent_name),
                         )
                         .children(source)
-                })),
+                }))
+                .children(progress),
         )
         .children(body)
         .children(retry.then(|| {

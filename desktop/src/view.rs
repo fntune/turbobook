@@ -1868,7 +1868,7 @@ impl Notebook {
             .child(div().mx(px(4.)).w(px(1.)).h(px(12.)).bg(colors.border))
             .child(
                 shortcut("status-run", run_label, "⌘↩", run_description)
-                    .disabled(!self.connected())
+                    .disabled(!self.connected() || self.inherited_selection())
                     .on_click(cx.listener(|n, _, w, cx| n.run_selected(Destination::Stay, w, cx))),
             )
             .child(
@@ -2742,7 +2742,11 @@ impl Notebook {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, window, cx| {
-                        this.edit_markdown(&click_target, true, window, cx);
+                        if inherited {
+                            this.select_cell_command_mode(&click_target, window, cx);
+                        } else {
+                            this.edit_markdown(&click_target, true, window, cx);
+                        }
                     }),
                 )
                 .child(preview)
@@ -2763,6 +2767,10 @@ impl Notebook {
                     move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
                         if event.button == MouseButton::Left {
                             this.click_source(&click_target, window, cx);
+                            if inherited {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
                         }
                     },
                 ))

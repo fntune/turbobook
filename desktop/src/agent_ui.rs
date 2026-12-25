@@ -1,8 +1,8 @@
 //! Project-wide agent state shared by notebook windows.
 use crate::{
     agent_runtime::{
-        AgentRuntime, AgentThread, Attachment, ConversationFork, NotebookLink, RunningTurn,
-        ThreadStore, TurnContext, TurnEvent, TurnStatus, user_error,
+        AgentRuntime, AgentThread, Attachment, ConversationFork, NotebookLink, ProviderPhase,
+        RunningTurn, ThreadStore, TurnContext, TurnEvent, TurnStatus, user_error,
     },
     preferences::AdapterConfig,
 };
@@ -12,6 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use turbobook::hosting::SshConnection;
@@ -96,6 +97,8 @@ pub(crate) struct LiveTurn {
     pub prompt: String,
     pub text: String,
     pub activity: Vec<String>,
+    pub provider_phase: Option<ProviderPhase>,
+    pub provider_started: Option<SystemTime>,
     pub links: Vec<NotebookLink>,
     pub permissions: Vec<Permission>,
     pub status: TurnStatus,
@@ -112,6 +115,8 @@ impl LiveTurn {
             prompt,
             text: String::new(),
             activity: vec![],
+            provider_phase: None,
+            provider_started: None,
             links: vec![],
             permissions: vec![],
             status: TurnStatus::Running,
@@ -130,6 +135,12 @@ impl LiveTurn {
 struct Projects(HashMap<(PathBuf, Option<SshConnection>), WeakEntity<Project>>);
 impl Global for Projects {}
 
+#[derive(Debug)]
+pub(crate) struct DraftSource {
+    pub capture: Attachment,
+    pub cells: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Project {
     pub root: PathBuf,
@@ -143,7 +154,7 @@ pub(crate) struct Project {
     pub threads: Vec<AgentThread>,
     thread_indices: HashMap<String, usize>,
     pub catalog_revision: u64,
-    pub attachments: HashMap<String, Vec<Attachment>>,
+    pub attachments: HashMap<String, Vec<DraftSource>>,
     pub live: HashMap<ThreadId, LiveTurn>,
     pub error: Option<String>,
     pub creating: bool,
@@ -678,7 +689,14 @@ impl Project {
                             text_only &= matches!(event, TurnEvent::Text(_));
                             match event {
                                 TurnEvent::Text(text) => t.text.push_str(&text),
-                                TurnEvent::Activity(text) => t.activity.push(text),
+                                TurnEvent::Provider { phase, started } => {
+                                    t.provider_started = Some(started);
+                                    t.provider_phase = Some(phase);
+                                }
+                                TurnEvent::Activity(text) => {
+                                    t.provider_phase = None;
+                                    t.activity.push(text);
+                                }
                                 TurnEvent::Permission {
                                     request_id,
                                     title,
@@ -692,6 +710,7 @@ impl Project {
                                     t.permissions.retain(|permission| permission.id != request);
                                 }
                                 TurnEvent::ControlFailed(error) => {
+                                    t.cancel_requested = false;
                                     p.error = Some(error);
                                 }
                                 TurnEvent::Link(link) => t.links.push(link),
@@ -800,6 +819,7 @@ impl Project {
             if let Some(h) = &t.handle
                 && let Err(e) = h.cancel()
             {
+                t.cancel_requested = false;
                 self.error = Some(user_error(&e, "Could not cancel the request."));
             }
             self.turn_changed(target, false, cx);

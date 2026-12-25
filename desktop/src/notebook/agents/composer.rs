@@ -1,4 +1,5 @@
 //! Shared controls for the cell prompt, new conversations and replies.
+use super::sharing::SourceScope;
 use super::*;
 use gpui_kit::{
     FontWeight, TestSupportExt as _,
@@ -236,7 +237,7 @@ impl Notebook {
         let tip = if enabled {
             format!("Exclude runtime context · {vars} variables, {schemas} SQL connections")
         } else {
-            "Include variable metadata and SQL schemas with this request".into()
+            "Include variable names, types and SQL schemas only. Cell output stays off.".into()
         };
         Button::new("agent-context")
             .small()
@@ -284,31 +285,32 @@ impl Notebook {
         let config = if reply { None } else { self.agent_config(cx) };
         let configured = reply || config.is_some();
         let policy = self.agent_policy(cx);
+        let output_ready = self.output_preview_ready(input.entity_id(), cx);
         let field = input.read(cx);
         let focused = field.focus_handle(cx).is_focused(window);
         let editor = div().capture_action(cx.listener(move |n, enter: &Enter, w, cx| {
             if enter.secondary {
                 cx.stop_propagation();
-                n.submit_message(inline, w, cx);
+                if output_ready {
+                    n.submit_message(inline, w, cx);
+                }
             }
         }));
         let tools = strip()
             .gap(px(2.))
-            .child(match target {
-                Composer::Reply { .. } => attach_button(cx).into_any_element(),
-                _ => self
-                    .agent_picker(
-                        if inline {
-                            "inline-agent"
-                        } else {
-                            "draft-agent"
-                        },
-                        false,
-                        config,
-                        cx,
-                    )
-                    .into_any_element(),
+            .when(!reply, |bar| {
+                bar.child(self.agent_picker(
+                    if inline {
+                        "inline-agent"
+                    } else {
+                        "draft-agent"
+                    },
+                    false,
+                    config,
+                    cx,
+                ))
             })
+            .when(!inline, |bar| bar.child(attach_button(cx)))
             .child(self.context_button(compact, colors, cx))
             .when(!short, |row| row.child(div().flex_1()))
             .when(focused && !compact && configured, |row| {
@@ -321,7 +323,7 @@ impl Notebook {
                 )
             })
             .child(if configured {
-                self.submission(target, has_message(field), colors, cx)
+                self.submission(target, output_ready && has_message(field), colors, cx)
             } else {
                 action(
                     "connect-agent",
@@ -380,6 +382,9 @@ impl Notebook {
                     .shadow_sm()
                     .child(modes(policy, compact, colors, cx))
                     .children(attachments)
+                    .when(policy.mode == Mode::Ask, |dock| {
+                        dock.child(self.output_control(input.entity_id(), cx))
+                    })
                     .child(entry),
             )
             .child(self.runtime_footer(policy, compact, colors, cx))
@@ -407,20 +412,7 @@ impl Notebook {
             ..
         } = target
         {
-            let project = project.clone();
-            let target = target.clone();
-            return Button::new("agent-cancel")
-                .small()
-                .size(px(30.))
-                .rounded(px(15.))
-                .secondary()
-                .icon(IconName::Square)
-                .loading(stopping)
-                .accessibility_label(if stopping { "Stopping…" } else { "Stop" })
-                .tooltip("Stop agent")
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    project.update(cx, |p, cx| p.cancel(&target, cx))
-                }));
+            return stop(project, target, stopping, cx);
         }
         let (id, pending) = match target {
             Composer::Inline => (
@@ -455,6 +447,26 @@ impl Notebook {
     }
 }
 
+pub(super) fn stop(
+    project: &Entity<Project>,
+    target: &ThreadId,
+    stopping: bool,
+    cx: &Context<Notebook>,
+) -> Button {
+    let project = project.clone();
+    let target = target.clone();
+    Button::new("agent-cancel")
+        .small()
+        .size(px(30.))
+        .rounded(px(15.))
+        .secondary()
+        .icon(IconName::Square)
+        .loading(stopping)
+        .accessibility_label(if stopping { "Stopping…" } else { "Stop" })
+        .tooltip("Stop agent")
+        .on_click(cx.listener(move |_, _, _, cx| project.update(cx, |p, cx| p.cancel(&target, cx))))
+}
+
 fn attach_button(cx: &Context<Notebook>) -> impl IntoElement + use<> {
     let weak = cx.weak_entity();
     Button::new("attach-context")
@@ -464,14 +476,41 @@ fn attach_button(cx: &Context<Notebook>) -> impl IntoElement + use<> {
         .rounded(px(8.))
         .icon(IconName::Paperclip)
         .accessibility_label("Attach context")
-        .tooltip("Attach cell or notebook")
-        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, _| {
-            for (label, whole) in [("Current cell", false), ("Notebook", true)] {
+        .tooltip("Attach source only. Select a range with Shift and the arrow keys.")
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopLeft, move |mut menu, _, cx| {
+            let Some(book) = weak.upgrade() else {
+                return menu;
+            };
+            let book = book.read(cx);
+            let rows = book.selection();
+            let mut choices = Vec::new();
+            if book.cell(&book.active).is_some() {
+                choices.push((
+                    format!("{} · Source only", book.agent_cell_label(&book.active)),
+                    SourceScope::Current,
+                ));
+            }
+            if rows.start() != rows.end() {
+                choices.push((
+                    format!(
+                        "Cells {}–{} · Source only",
+                        rows.start() + 1,
+                        rows.end() + 1
+                    ),
+                    SourceScope::Selected,
+                ));
+            }
+            choices.push((
+                format!("Notebook · {} cells · Source only", book.cell_count()),
+                SourceScope::Notebook,
+            ));
+            for (label, scope) in choices {
                 let book = weak.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    let _ = book.update(cx, |n, cx| n.attach_context(whole, cx));
+                    let _ = book.update(cx, |n, cx| n.attach_source(scope, cx));
                 }));
             }
-            menu
+            menu.separator()
+                .item(PopupMenuItem::new("Up to 12 cells · 32 KiB").disabled(true))
         })
 }

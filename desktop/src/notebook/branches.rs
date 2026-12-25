@@ -56,9 +56,17 @@ pub(super) struct Branches {
     dialog: Option<Dialog>,
     pub(super) busy: bool,
     refresh: u64,
+    fetching: bool,
+    refresh_pending: bool,
 }
 
 impl Branches {
+    pub(super) fn disconnected(&mut self) {
+        self.busy = false;
+        self.fetching = false;
+        self.refresh_pending = false;
+    }
+
     fn replace_catalog(&mut self, state: BranchState) {
         self.forkable.clear();
         self.downloaded_inputs.clear();
@@ -261,9 +269,16 @@ impl Notebook {
     }
 
     pub(crate) fn refresh_branches(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.connected() && !self.branches.busy {
-            self.send_branch(Action::ListBranches, window, cx);
+        if !self.connected() {
+            return;
         }
+        // Merge bursts of notifications, but never lose a change while the server
+        // is returning an older catalog or processing a foreground command.
+        if self.branches.busy || self.branches.fetching {
+            self.branches.refresh_pending = true;
+            return;
+        }
+        self.send_branch(Action::ListBranches, window, cx);
     }
 
     fn send_branch(&mut self, action: Action, window: &Window, cx: &mut Context<Self>) {
@@ -306,6 +321,7 @@ impl Notebook {
         let background = matches!(operation, Direct(Action::ListBranches));
         let approved = matches!(operation, Approval { .. });
         self.branches.busy = !background;
+        self.branches.fetching = background;
         self.branches.refresh += 1;
         let serial = self.branches.refresh;
         let compare = match &operation {
@@ -347,6 +363,10 @@ impl Notebook {
                     return;
                 }
                 this.branches.busy = false;
+                this.branches.fetching = false;
+                if std::mem::take(&mut this.branches.refresh_pending) {
+                    this.refresh_branches(window, cx);
+                }
                 if approved {
                     this.refresh_reviews(window, cx);
                 }

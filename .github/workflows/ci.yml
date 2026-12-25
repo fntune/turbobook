@@ -25,7 +25,7 @@ jobs:
         if: runner.os == 'Linux'
       - run: brew install tmux
         if: runner.os == 'macOS'
-      - run: python -m pip install pytest pandas polars matplotlib duckdb pyarrow
+      - run: python -m pip install pytest pandas polars matplotlib duckdb pyarrow ipython
       - name: Check release script syntax
         run: |
           sh -n scripts/install.sh

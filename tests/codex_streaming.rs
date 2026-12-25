@@ -8,8 +8,8 @@ use std::{
 };
 use turbobook::{
     agent_runtime::{
-        AdapterConfig, AgentRuntime, CliAgent, RunningTurn, ThreadStore, TurnContext, TurnEvent,
-        TurnStatus,
+        AdapterConfig, AgentRuntime, CliAgent, ProviderPhase, RunningTurn, ThreadStore,
+        TurnContext, TurnEvent, TurnStatus,
     },
     client::Client,
     guided::{Action, Mode, Policy},
@@ -79,6 +79,20 @@ fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
             false,
         )?;
         let deadline = Instant::now() + Duration::from_secs(5);
+        if mode == Mode::Explore {
+            let mut start = None;
+            for expected in [
+                ProviderPhase::Preparing { step: 1 },
+                ProviderPhase::Preparing { step: 2 },
+                ProviderPhase::Summarizing,
+            ] {
+                let TurnEvent::Provider { phase, started } = next(&turn, deadline)? else {
+                    bail!("Only provider stages and validated operations may precede the reply");
+                };
+                assert_eq!(phase, expected);
+                assert_eq!(*start.get_or_insert(started), started);
+            }
+        }
         assert!(matches!(next(&turn, deadline)?, TurnEvent::Text(text) if text == first));
         if mode == Mode::Explore {
             let Reply::Reviews(pending) = client.call(Request::PendingReviews)?.checked()? else {
@@ -120,7 +134,9 @@ fn next(turn: &RunningTurn, deadline: Instant) -> Result<TurnEvent> {
             "Codex did not send the next event"
         );
         match turn.events.try_recv() {
-            Ok(event @ (TurnEvent::Text(_) | TurnEvent::Finished(_))) => return Ok(event),
+            Ok(
+                event @ (TurnEvent::Provider { .. } | TurnEvent::Text(_) | TurnEvent::Finished(_)),
+            ) => return Ok(event),
             Ok(_) => continue,
             Err(async_channel::TryRecvError::Closed) => bail!("Agent closed its event stream"),
             Err(async_channel::TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),

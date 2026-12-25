@@ -1,6 +1,6 @@
 """Embedded interpreter for the Rust session host.
 
-Self-contained single-file Python runtime (embedded via include_str! in src/worker.rs).
+The session host embeds tables.py before this script.
 """
 
 import ast
@@ -16,7 +16,6 @@ import io
 import json
 import keyword
 import math
-import numbers
 import os
 import queue
 import re
@@ -38,6 +37,15 @@ import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NoReturn
 
+# Direct script and module runs use the same helpers as the embedded worker.
+if "_capture_table" not in globals():
+    if __name__ == "__main__":
+        from tables import MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table
+    else:
+        from runtime.turbobook_runtime.tables import (
+            MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table,
+        )
+
 # ---------------------------------------------------------------------------
 # Constants & Encoding Helpers
 # ---------------------------------------------------------------------------
@@ -53,13 +61,8 @@ MAX_PNG_PIXELS = 2560 * 2560
 MAX_SVG_BYTES = 2 * 1024 * 1024
 MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
-MAX_TABLE_ROWS = 100
-MAX_TABLE_COLUMNS = 32
-MAX_TABLE_BYTES = 256 * 1024
-MAX_VALUE_BYTES = 1024
 MAX_VARS = 200
 MAX_COMPLETIONS = 100
-TABLE_MIME = "application/vnd.turbobook.table+json"
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -77,20 +80,6 @@ _PREVIEW_REPR.maxlong = 40
 _PREVIEW_REPR.maxother = 120
 
 
-def _encode(value: object) -> bytes:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode(
-        "utf-8", errors="replace"
-    )
-
-
-def _clip(text: str, limit: int) -> tuple[str, bool]:
-    # Limit the input to the encoder as a Unicode character uses at least one byte.
-    encoded = text[:limit].encode("utf-8", errors="replace")
-    if len(text) > limit or len(encoded) > limit:
-        return encoded[: max(limit - 3, 0)].decode("utf-8", errors="ignore") + "…", True
-    return encoded.decode("utf-8"), False
-
-
 def _telemetry() -> dict[str, Any]:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     rss_bytes = int(rss) if sys.platform == "darwin" else int(rss) * 1024
@@ -99,33 +88,6 @@ def _telemetry() -> dict[str, Any]:
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "rss_bytes": rss_bytes,
     }
-
-
-def _scalar(value: Any) -> tuple[str | float | int | bool | None, bool]:
-    pandas = sys.modules.get("pandas")
-    if value is None or value is getattr(pandas, "NA", None) or value is getattr(pandas, "NaT", None):
-        return None, False
-    numpy = sys.modules.get("numpy")
-    if isinstance(value, bool) or isinstance(value, getattr(numpy, "bool_", ())):
-        return bool(value), False
-    if isinstance(value, numbers.Integral):
-        integer = int(value)
-        if -(2**53 - 1) <= integer <= 2**53 - 1:
-            return integer, False
-        # JSON clients can represent large integers precisely as strings.
-        if integer.bit_length() <= 4096:
-            return _clip(str(integer), MAX_VALUE_BYTES)
-        return ("-…" if integer < 0 else "…"), True
-    if isinstance(value, numbers.Real):
-        number = float(value)
-        return (number if math.isfinite(number) else None), False
-    if isinstance(value, (datetime.date, datetime.time)):
-        return _clip(value.isoformat(), MAX_VALUE_BYTES)
-    if isinstance(value, bytes):
-        clipped = value[: MAX_VALUE_BYTES // 4]
-        text, truncated = _clip(repr(clipped), MAX_VALUE_BYTES)
-        return text, truncated or len(value) > len(clipped)
-    return _clip(value if isinstance(value, str) else repr(value), MAX_VALUE_BYTES)
 
 
 # ---------------------------------------------------------------------------
@@ -215,49 +177,6 @@ class _Widget:
         return f"Widget({self.kind}, label={self.label!r}, value={self.value!r})"
 
 
-def _capture_table(
-    total_rows: int,
-    total_columns: int,
-    names: Iterable[object],
-    types: Iterable[object],
-    rows: Iterable[Sequence[object]],
-) -> tuple[str, str]:
-    columns = [
-        {"name": _clip(str(name), 256)[0], "dtype": _clip(str(dtype), 128)[0]}
-        for name, dtype in zip(names, types, strict=True)
-    ]
-    values: list[list[str | float | int | bool | None]] = []
-    preview = {
-        "total_rows": total_rows,
-        "total_columns": total_columns,
-        "columns": columns,
-        "rows": values,
-        "omitted_rows": total_rows,
-        "omitted_columns": total_columns - len(columns),
-        "truncated_values": 0,
-    }
-    available = MAX_TABLE_BYTES - len(_encode(preview)) - 32
-    for row in rows:
-        scalars = [_scalar(value) for value in row]
-        converted = [value for value, _ in scalars]
-        available -= len(_encode(converted)) + 1
-        if available < 0:
-            break
-        values.append(converted)
-        preview["truncated_values"] += sum(truncated for _, truncated in scalars)
-    preview["omitted_rows"] = total_rows - len(values)
-
-    heading = f"{total_rows:,} rows × {total_columns:,} columns"
-    text_rows = [" | ".join(_clip(column["name"], 24)[0] for column in columns[:8])]
-    text_rows.extend(
-        " | ".join(_clip("null" if value is None else str(value), 24)[0] for value in row[:8])
-        for row in values[:8]
-    )
-    if total_rows > 8 or total_columns > 8 or preview["truncated_values"]:
-        text_rows.append("… (preview)")
-    return "\n".join([heading, *text_rows]), _encode(preview).decode("utf-8")
-
-
 def _table(value: Any) -> tuple[str, str] | None:
     if isinstance(value, _TableResult):
         count, width = value.shape
@@ -267,10 +186,7 @@ def _table(value: Any) -> tuple[str, str] | None:
         return _capture_table(count, width, col_names, col_types, rows)
     pandas = sys.modules.get("pandas")
     if isinstance(value, getattr(pandas, "DataFrame", ())):
-        count, width = value.shape
-        subset = value.iloc[:MAX_TABLE_ROWS, :MAX_TABLE_COLUMNS]
-        rows = subset.itertuples(index=False, name=None) if width else ([] for _ in range(len(subset)))
-        return _capture_table(count, width, subset.columns, subset.dtypes, rows)
+        return _pandas_table(value)
     polars = sys.modules.get("polars")
     if isinstance(value, getattr(polars, "DataFrame", ())):
         count, width = value.shape

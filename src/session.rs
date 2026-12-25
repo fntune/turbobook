@@ -367,9 +367,10 @@ fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<(
         | Request::ResolveReview { .. } => CHECKPOINT_TIMEOUT,
         Request::Explore { .. } => reviews::EXPLORE_REQUEST_TIMEOUT,
         // Colab may still be returning the kernel ID needed for worker shutdown.
-        Request::Stop { .. } | Request::RestartKernel { .. } | Request::RestartAndRunAll => {
-            Duration::from_secs(50)
-        }
+        Request::Stop { .. }
+        | Request::StopForBranchDeletion { .. }
+        | Request::RestartKernel { .. }
+        | Request::RestartAndRunAll => Duration::from_secs(50),
         _ => Duration::from_secs(20),
     };
     let (respond, reply) = mpsc::sync_channel(1);
@@ -594,6 +595,7 @@ impl Session {
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            self.publish_branch_changes();
             self.expire_worker_rpcs();
         }
         self.shutdown();
@@ -1229,13 +1231,16 @@ impl Session {
             }
             Request::RunDetails { id } => {
                 let run = self.get_run(&id)?;
-                let Reply::RunPreview { outputs, .. } = self.run_preview(&id)? else {
-                    unreachable!()
-                };
+                // A large chart or a late display can be absent from the bounded preview.
+                let interactive_chart = run
+                    .outputs
+                    .iter()
+                    .any(|out| out.data.contains_key(CHART_MIME));
                 Reply::RunDetails {
                     run: self.run_state(run),
                     pause: self.pause_for_run(run),
-                    outputs,
+                    outputs: stream::run_output_previews(&run.outputs),
+                    interactive_chart: Some(interactive_chart),
                 }
             }
             Request::ListEdits {
@@ -1275,6 +1280,23 @@ impl Session {
             }
             Request::Snapshot => Reply::Snapshot(self.snapshot()),
             Request::BranchSnapshot { outputs } => Reply::Snapshot(self.branch_snapshot(outputs)?),
+            Request::BranchCatalogChanged { family } => {
+                self.receive_branch_change(&family)?;
+                Reply::Ok
+            }
+            Request::BranchDeletionVersion => {
+                Reply::BranchDeletionVersion(self.branch_deletion_version()?)
+            }
+            Request::StopForBranchDeletion { expected } => {
+                // No other request can edit, save or restart this child between the check and stop.
+                if self.branch_deletion_version()? != expected {
+                    return Err(Fault::conflict(
+                        "The branch changed. Review deletion again.",
+                    ));
+                }
+                self.stop = true;
+                Reply::Ok
+            }
             Request::GetCell { id } => {
                 let cell = self
                     .notebook
@@ -3881,7 +3903,10 @@ impl Session {
         });
         let state = (!matches!(
             kind,
-            "run_output" | "interrupt_requested" | "recovery_error"
+            "run_output"
+                | "interrupt_requested"
+                | "recovery_error"
+                | crate::branches::CATALOG_CHANGED
         ))
         .then(|| self.state());
         self.replay.record(SessionChange {

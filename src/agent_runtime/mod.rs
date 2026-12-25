@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 
@@ -128,6 +128,9 @@ pub struct NotebookLink {
     pub revision: Option<u64>,
     pub edit: Option<String>,
     pub run: Option<String>,
+    /// Absent for older receipts and links without a finished run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_chart: Option<bool>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -198,8 +201,19 @@ impl AgentThread {
     }
 }
 
+/// The host emits only the phase. CLI arguments remain private until validated.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ProviderPhase {
+    Preparing { step: u8 },
+    Summarizing,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum TurnEvent {
+    Provider {
+        phase: ProviderPhase,
+        started: SystemTime,
+    },
     Text(String),
     Activity(String),
     Link(NotebookLink),
@@ -657,6 +671,19 @@ struct Work {
     owner: Option<TurnOwner>,
 }
 
+const CHART_GUIDANCE: &str = r#"For native interactive line charts, use Matplotlib with one set of linear axes and automatic limits.
+Use 1–8 labeled solid lines sharing evenly spaced, increasing numeric x values (2–4096 samples, 16384 points total).
+Omit annotations and extra markers. Use at most one full-height axvline at a sample or a single scatter point exactly on a series.
+Leave the figure open. Chart data stays on the host. Return only needed metrics as text.
+Only claim an interactive chart if the run returns interactive_chart=true. False means no native chart was captured.
+Example for a two-curve comparison, using the actual data names:
+import matplotlib.pyplot as plt
+fig, ax = plt.subplots()
+ax.plot(epochs, baseline, label="Baseline")
+ax.plot(epochs, trial, label="Trial")
+ax.legend()
+plt.show()"#;
+
 impl Work {
     fn save(&mut self) -> Result<()> {
         *self.row.turns.last_mut().expect("started turn") = self.turn.clone();
@@ -775,7 +802,7 @@ impl Work {
                     "Answer from the provided context only. No tools or execution. Explain missing context."
                 }
                 crate::guided::Mode::Explore => {
-                    "Use only the turbobook MCP tools. Inspect runtime metadata, create an exploration and selectively import needed names. Run experiments in that copy only. For an interactive line chart, use one set of linear axes, solid lines and the same evenly spaced numeric x values for all series. To mark one sample, use a full-height solid or dashed axvline at that x value or a single scatter point at the exact x and y values of one series. Call plt.show() in the experiment and leave the figure open for capture. Never replay training or write files. Close it when done. Call propose_cells with the minimal ordered code or markdown and run=false. Reuse live variable names. Respond in 2 short sentences. Include the result and skipped inputs if relevant. Omit tool names, ids and progress narration."
+                    "Use only the turbobook MCP tools. Inspect runtime metadata, create an exploration and selectively import needed names. Run experiments in that copy only. Never replay training or write files. Close it when done. Call propose_cells with the minimal ordered code or markdown and run=false. Reuse live variable names. Respond in 2 short sentences. Include the result and skipped inputs if relevant. Omit tool names, ids and progress narration."
                 }
                 crate::guided::Mode::Live => {
                     "Use only turbobook MCP tools. Use propose_cells for cell edits, additions and execution. Include cell ID and revision to edit, omit both to add. Set run=true for requested execution. Check returned results. Never claim unapproved changes were applied."
@@ -792,6 +819,9 @@ impl Work {
         if c.policy
             .is_some_and(|policy| policy.mode != crate::guided::Mode::Ask)
         {
+            parts.push(acp::PromptContentBlock::Text {
+                text: CHART_GUIDANCE.into(),
+            });
             parts.push(acp::PromptContentBlock::Text {
                 text: "Branch and checkpoint requests always need user approval. Use only child IDs provided by the user. Only the user can examine a comparison or insert cells after a keep_cells preview.".into(),
             });

@@ -45,6 +45,18 @@ The charts include 50 with four series of 4,096 points and 50 with eight series 
 
 Scroll the same distance with the pointer over the code and over the gutter. Check the final cell number in each run. Click a table or a log and repeat. The rows inside the selected output must move first. At either end, the notebook must move on the next step. Test a folded source and a wide table with horizontal input. Keep the Agent pane separate from the notebook in this test.
 
+### Scrolling during Codex replies on Mac beta.21
+
+The installed diagnostic build opened three [10,001-cell notebooks](../scripts/desktop/README.md#scrolling-while-the-agent-pane-updates). Codex received the same request for 85 test cases in Ask mode. The diagnostic moved the notebook list during the reply. It recorded the actual list position, window focus and Metal display times. These were saved results. The GPU training test ran separately.
+
+| Saved results | Time with focus, movement and text updates | Frames displayed | Text updates | FPS |
+| --- | ---: | ---: | ---: | ---: |
+| 96 charts | 9.850 s | 675 | 131 | 68.53 |
+| 384 tables | 1.819 s | 126 | 20 | 69.27 |
+| 96 long logs | 0.936 s | 105 | 9 | 112.19 |
+
+Only the chart test kept focus for ten seconds. In that interval, Metal displayed 683 distinct frames. The 95th percentile gap was 25 ms. The table and log measurements use only the focused start of each test. They cannot establish a sustained rate or rank the workloads. The 120 FPS target remains open in [FNT-522](https://linear.app/fntune/issue/FNT-522).
+
 ### Scrolling during Codex replies on Mac beta.19
 
 The older 71.2 FPS run covered 713 complete intervals between display callbacks. On average, GPUI used 7.23 ms before drawing. Metal then took 3.96 ms to supply the surface for a frame. The two stages took 11.19 ms of the 8.33 ms available at 120 Hz. In the longest 216.37 ms interval, 159.45 ms passed between submission and the next callback. Those timestamps cannot identify the cause of the delay after submission.

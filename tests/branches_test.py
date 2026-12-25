@@ -8,9 +8,9 @@ from uuid import uuid4
 import pytest
 
 import session_test
-from regression_test import find_session_pids
+from regression_test import connect_socket, find_session_pids
 from session_test import App, result_text
-from stream_test import call
+from stream_test import call, frame, send
 
 cli = session_test.cli
 
@@ -32,6 +32,39 @@ def fork(book: App, checkpoint: str, name: str) -> tuple[App, str]:
     assert child.notebook != book.notebook
     assert child.call("branch", "list")["current"] == data["id"]
     return child, data["id"]
+
+
+def test_catalog_updates_reach_parent_and_sibling_without_a_notebook_edit(cli: App) -> None:
+    parent = cli.start()["id"]
+    submit(cli, "score = 4")
+    with connect_socket(cli, parent) as listener, listener.makefile("rb") as stream:
+        send(listener, "subscribe", version=2, after=None)
+        before = frame(stream)["data"]
+        point = cli.call("checkpoint", "create", "score")["checkpoints"][0]
+        changed = frame(stream)["data"]
+        assert changed["kind"] == "branch_catalog_changed"
+        assert changed["state"] is None and changed["cell"] is None and changed["run"] is None
+        child, child_id = fork(cli, point["id"], "First")
+        assert frame(stream)["data"]["kind"] == "branch_catalog_changed"
+        child_session = child.status()["id"]
+        with connect_socket(child, child_session) as sibling, sibling.makefile("rb") as other:
+            send(sibling, "subscribe", version=2, after=None)
+            assert frame(other)["type"] == "projection"
+            _, disposable = fork(cli, point["id"], "Second")
+            assert frame(stream)["data"]["kind"] == "branch_catalog_changed"
+            assert frame(other)["data"]["kind"] == "branch_catalog_changed"
+            assert len(child.call("branch", "list")["branches"]) == 3
+            cli.call("branch", "delete", disposable, "--confirm")
+            assert frame(stream)["data"]["kind"] == "branch_catalog_changed"
+            assert frame(other)["data"]["kind"] == "branch_catalog_changed"
+            assert [b["id"] for b in child.call("branch", "list")["branches"]] == [
+                point["branch"], child_id,
+            ]
+            cli.call("branch", "compare", child_id)
+            cli.call("branch", "list")
+            current = cli.status()
+            assert current["event"] == before["cursor"]["sequence"] + 4
+            assert current["revision"] == before["state"]["revision"]
 
 
 def test_training_example_branches_without_retraining(cli: App) -> None:
@@ -209,6 +242,25 @@ def test_branch_marks_survive_undo_and_restore_only_the_last_marked_run(cli: App
     assert not branch.call("checkpoint", "list")["marks"]
 
 
+def test_delete_refuses_unsaved_branch_but_close_saves_it(cli: App) -> None:
+    cli.start()
+    submit(cli, "total = 30")
+    point, = cli.call("checkpoint", "create", "total")["checkpoints"]
+    branch, child = fork(cli, point["id"], "Unsaved")
+    session = branch.status()["id"]
+    saved = branch.notebook.read_bytes()
+    branch.call("cell", "add", "--stdin", source="total += 5")
+    refused = cli.call("branch", "delete", child, "--confirm", code=2)
+    assert "unsaved" in refused["message"]
+    assert branch.status()["id"] == session
+    assert branch.notebook.read_bytes() == saved
+    cli.call("branch", "close", child)
+    cli.call("branch", "open", child)
+    assert branch.status()["cells"][-1]["source"] == "total += 5"
+    cli.call("branch", "delete", child, "--confirm")
+    assert not branch.notebook.exists()
+
+
 def test_pending_branch_recovery_preserves_marks_on_unsaved_cells(cli: App) -> None:
     cli.start()
     submit(cli, "total = 30")
@@ -220,8 +272,13 @@ def test_pending_branch_recovery_preserves_marks_on_unsaved_cells(cli: App) -> N
     owner, = find_session_pids(session)
     os.kill(owner, signal.SIGKILL)
     cli.wait_for(lambda: all(s["id"] != session for s in cli.call("session", "list", attach=False)))
+    refused = cli.call("branch", "delete", child, "--confirm", code=2)
+    assert "recovery" in refused["message"]
+    assert branch.notebook.exists()
     cli.call("branch", "open", child)
     assert branch.status()["recovery_available"]
+    refused = cli.call("branch", "delete", child, "--confirm", code=2)
+    assert "recovery" in refused["message"]
     cli.call("branch", "close", child, code=2)
     branch.call("recover", "restore")
     assert branch.call("checkpoint", "list")["marks"] == {cell: ["total"]}

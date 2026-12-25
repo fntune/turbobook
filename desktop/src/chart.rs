@@ -29,7 +29,7 @@ use crate::{
     output::{Png, compact_number},
 };
 
-pub(crate) const MIME: &str = "application/vnd.turbobook.chart+json";
+pub(crate) use turbobook::protocol::CHART_MIME as MIME;
 
 #[derive(Deserialize)]
 pub(crate) struct Chart {

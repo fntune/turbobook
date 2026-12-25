@@ -164,7 +164,7 @@ pub(super) fn activity_caption(text: &str) -> &'static str {
                 "Preparing cells…"
             }
         }
-        _ => "Working…",
+        _ => "Running a tool…",
     }
 }
 
@@ -217,6 +217,8 @@ impl Notebook {
         self.agents.selected = None;
         self.agents.choice = None;
         self.agents.runtime_context = Default::default();
+        self.agents.output_preview = None;
+        self.agents.draft_sources.clear();
         self.agents.inline = None;
         self.agents.review = None;
         self.agents.pending_reviews.clear();
@@ -250,6 +252,9 @@ impl Notebook {
             return;
         }
         policy.mode = mode;
+        if mode != AgentMode::Ask {
+            self.agents.output_preview = None;
+        }
         if let Some(value) = turbo {
             match mode {
                 AgentMode::Explore => policy.explore_turbo = value,
@@ -534,13 +539,13 @@ impl Notebook {
         target: &ThreadId,
         turn: &str,
         index: usize,
-        experiments: &[experiments::ResultView],
+        experiments: &[experiments::Experiment],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let latest = experiments.last()?;
         let elapsed = self
-            .experiment_duration(latest)
+            .experiment_duration(&latest.result)
             .map(crate::view::format_duration);
         let colors = Colors::from(cx);
         let expanded = self
@@ -551,7 +556,7 @@ impl Notebook {
             .contains(turn);
         let all_saved = experiments
             .iter()
-            .all(|run| matches!(run, experiments::ResultView::Saved(_)));
+            .all(|run| matches!(run.result, experiments::ResultView::Saved(_)));
         let title = if expanded {
             "Hide experiments".into()
         } else if all_saved && experiments.len() == 1 {
@@ -594,17 +599,42 @@ impl Notebook {
                 div().text_xs().text_color(colors.muted).child(label)
             }),
         ));
-        if expanded {
-            for run in experiments {
-                content = content.child(match run {
-                    experiments::ResultView::Live(id) => self.run_detail(id, colors, window, cx),
-                    experiments::ResultView::Saved(reference) => {
-                        self.saved_experiment_preview(reference, colors, window, cx)
-                    }
-                });
+        for (index, experiment) in experiments.iter().enumerate() {
+            let number = index + 1;
+            let latest = number == experiments.len();
+            if !experiment.visible(expanded, latest) {
+                continue;
             }
-        } else if let experiments::ResultView::Live(id) = latest {
-            content = content.children(self.experiment_result(id, colors, window, cx));
+            let result = match &experiment.result {
+                experiments::ResultView::Live(id) if expanded => {
+                    self.run_detail(id, colors, window, cx)
+                }
+                experiments::ResultView::Live(id) => {
+                    let Some(result) = self.experiment_result(id, colors, window, cx) else {
+                        continue;
+                    };
+                    result
+                }
+                experiments::ResultView::Saved(reference) => {
+                    self.saved_experiment_preview(reference, colors, window, cx)
+                }
+            };
+            if experiments.len() > 1 || experiment.chart {
+                let kind = if experiment.chart {
+                    " · Interactive chart"
+                } else if latest {
+                    " · Latest result"
+                } else {
+                    ""
+                };
+                content = content.child(
+                    div()
+                        .text_xs()
+                        .text_color(colors.muted)
+                        .child(format!("Experiment {number}{kind}")),
+                );
+            }
+            content = content.child(result);
         }
         Some(content.into_any_element())
     }

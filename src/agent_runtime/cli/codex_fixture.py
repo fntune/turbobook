@@ -77,6 +77,10 @@ def main() -> None:
         complete(json.dumps({"kind": "tool", "name": "run_experiment", "arguments": {}}))
         return
     if planning:
+        assert "Matplotlib" in prompt and "interactive_chart" in prompt
+        if "Completed operation:" not in prompt:
+            complete(json.dumps({"kind": "tool", "name": "inspect_runtime", "arguments": {}}))
+            return
         request = json.dumps({"kind": "tool", "name": "propose_cells", "arguments": {
             "cells": [{"source": "x = 2"}], "request_id": "proposal",
         }})

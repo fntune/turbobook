@@ -29,7 +29,7 @@ export PATH="$HOME/.local/bin:$PATH"
 turbobook --version
 ```
 
-The installer selects the [latest stable release](https://github.com/fntune/turbobook/releases/latest). Stable v0.2.0 includes 26 MCP tools. The v0.3.0-beta.20 source adds six Colab and Drive tools, eight [notebook branch tools](docs/notebook-branches.md) and the [agent workflow](docs/agent-workflow.md).
+The installer selects the [latest stable release](https://github.com/fntune/turbobook/releases/latest). Stable v0.2.0 includes 26 MCP tools. The v0.3.0-beta.21 source adds six Colab and Drive tools, eight [notebook branch tools](docs/notebook-branches.md) and the [agent workflow](docs/agent-workflow.md).
 
 ### Try the beta
 
@@ -117,7 +117,9 @@ To request a new T4 GPU, run `turbobook session start train.ipynb --gpu T4`. Thi
 
 ### Google Drive and the hardware list
 
-These APIs can return HTTP 403 even when a personal Colab runtime works. If Google requests a [quota project](https://docs.cloud.google.com/docs/quotas/set-quota-project), choose a project that you are authorized to use. Google tracks API usage and any applicable charges there. In the shell on the notebook host, replace `PROJECT_ID` with that project's ID.
+The beta.21 command `turbobook colab specs` lists the hardware options supported by your installed personal Colab CLI. This command allocates no compute. A listed GPU can be unavailable when you request it.
+
+Google Drive and the Google Cloud Colab API can return HTTP 403 even when a personal Colab runtime works. If Google requests a [quota project](https://docs.cloud.google.com/docs/quotas/set-quota-project), choose a project that you are authorized to use. Google tracks API usage and any applicable charges there. In the shell on the notebook host, replace `PROJECT_ID` with that project's ID.
 
 ```sh
 export GOOGLE_CLOUD_QUOTA_PROJECT=PROJECT_ID
@@ -137,7 +139,7 @@ See [docs/keys.md](docs/keys.md) for the complete terminal and Mac shortcut refe
 
 ### Investigate a training run
 
-Use the **beta.20** CLI and Mac app together. The stable installer does not include this workflow. Install Codex, Claude Code, Antigravity, Grok Build or [fx](https://fx.sh/) on the notebook host. Choose a Python environment with Matplotlib or prepare the [Docker sandbox](docs/agent-workflow.md#select-compute).
+For this checkout, use the **beta.21** CLI and Mac app together. The stable installer does not include this workflow. Install Codex, Claude Code, Antigravity, Grok Build or [fx](https://fx.sh/) on the notebook host. Choose a Python environment with Matplotlib or prepare the [Docker sandbox](docs/agent-workflow.md#select-compute).
 
 ```sh
 turbobook example checkpoints
@@ -183,7 +185,7 @@ Analytics are off by default in v0.3.0-beta.20. If you opt in, PostHog counts se
 
 ## For coding agents
 
-Give your agent the CLI and MCP reference for your build. The [reference in this checkout](docs/llms.txt) covers v0.3.0-beta.20.
+Give your agent the CLI and MCP reference for your build. The [reference in this checkout](docs/llms.txt) covers v0.3.0-beta.21.
 
 ### Drive a live notebook from the CLI
 

@@ -52,6 +52,16 @@ In the normal build, run the first cell with Shift+Return and wait for selection
 
 ## Scrolling while the Agent pane updates
 
+Use a new path for each fixture. Each file starts with one type of saved result and has 10,001 cells. Open the file at the top. Leave the cells unexecuted.
+
+```sh
+python3 scripts/desktop/scroll_fixture.py code.tb --workload code
+python3 scripts/desktop/scroll_fixture.py tables.tb --workload tables
+python3 scripts/desktop/scroll_fixture.py charts.tb --workload charts
+```
+
+The code fixture includes 96 saved logs of 2,048 lines. The tables fixture includes 384 tables of 100 rows and 32 columns. The charts fixture includes 96 native charts and their PNG fallbacks. The remaining cells contain short code samples.
+
 Build the optional Mac diagnostic executable from the repository root.
 
 ```sh
@@ -59,6 +69,8 @@ cargo build --locked --release --manifest-path desktop/Cargo.toml --features age
 ```
 
 Use this executable in a test bundle with the matching CLI. Keep one notebook window open and use the same notebook, window size and reply for each comparison. Use a notebook with at least 1,200 points of scroll range. Launch with `TURBOBOOK_AGENT_BENCHMARK=scroll` and redirect stderr to a private log. Send one long Ask prompt. The first reply text starts five round trips in the notebook list over ten seconds. Each trip covers 1,200 points down and back. It uses the same list as a wheel event. This tests layout and presentation without relying on the timing of wheel events. For a control, use `TURBOBOOK_AGENT_BENCHMARK=still`. Let the reply finish before quitting.
+
+If the app is in the background when text arrives, use `TURBOBOOK_AGENT_BENCHMARK=foreground-scroll`. This diagnostic requests focus once at the first text update. Measurement starts one frame callback after the request. The app still records the actual window state. Discard the run if focus is absent at the start or lost during the test.
 
 Analyze the log with the maximum refresh rate of the display. For a 120 Hz display, use the following command.
 

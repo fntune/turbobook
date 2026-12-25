@@ -17,6 +17,7 @@ struct Entry {
     review: Review,
     revision: u64,
     variables: u64,
+    deletion: Option<Result<branches::DeletionTarget>>,
     expires: Instant,
     turn_closed: bool,
     data: Option<Reply>,
@@ -241,7 +242,12 @@ impl Session {
         }
     }
 
-    fn approved_branch(&mut self, proposal: BranchProposal, reviewer: &str) -> Response {
+    fn approved_branch(
+        &mut self,
+        proposal: BranchProposal,
+        reviewer: &str,
+        deletion: Option<Result<branches::DeletionTarget>>,
+    ) -> Response {
         // Check ownership after approval. The model cannot probe child IDs by submitting a request.
         if let Some(child) = proposal.child() {
             self.require_direct_child(child)?;
@@ -256,10 +262,9 @@ impl Session {
                 BranchRequest::PreviewKeep { branch, cells }
             }
             BranchProposal::CloseBranch { branch } => BranchRequest::CloseBranch { branch },
-            BranchProposal::DeleteBranch { branch } => BranchRequest::DeleteBranch {
-                branch,
-                confirm: true,
-            },
+            BranchProposal::DeleteBranch { branch } => {
+                return self.delete_child(&branch, deletion.context("Missing deletion review.")??);
+            }
         };
         self.branch_action(action, reviewer)
     }
@@ -416,6 +421,13 @@ impl Session {
                 "Too many recent requests. Wait until an earlier request expires.",
             ));
         }
+        // Keep the version and any error private. Submitting a review must not reveal child IDs.
+        let deletion = match &item.action {
+            Action::Branch {
+                proposal: BranchProposal::DeleteBranch { branch },
+            } => Some(self.deletion_target(branch)),
+            _ => None,
+        };
         let id = new_id();
         let review = Review {
             id: id.clone(),
@@ -429,6 +441,7 @@ impl Session {
             review: review.clone(),
             revision: self.revision,
             variables: self.vars_generation,
+            deletion,
             expires: now + REVIEW_LIFETIME,
             turn_closed: false,
             data: None,
@@ -529,7 +542,8 @@ impl Session {
             match (&review.item.action, decision) {
                 (Action::Branch { proposal }, Decision::Allow) => {
                     // Only the reviewer receives the branch response. The agent gets the decision.
-                    let reply = self.approved_branch(proposal.clone(), reviewer);
+                    let deletion = self.guided.reviews[index].deletion.take();
+                    let reply = self.approved_branch(proposal.clone(), reviewer, deletion);
                     self.guided.reviews[index].review.decision = Some(if reply.is_ok() {
                         Decision::Allow
                     } else {

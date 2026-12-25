@@ -67,11 +67,26 @@ impl Notebook {
             Err(std::env::VarError::NotPresent) => return,
             Err(error) => panic!("Invalid TURBOBOOK_AGENT_BENCHMARK: {error}"),
         };
-        let scroll = match mode.as_str() {
-            "still" => false,
-            "scroll" => true,
-            _ => panic!("TURBOBOOK_AGENT_BENCHMARK requires still or scroll"),
-        };
+        match mode.as_str() {
+            "still" | "scroll" => Self::measure_stream(&mode, window, cx),
+            "foreground-scroll" => {
+                let weak = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    window.activate_window();
+                    cx.activate(true);
+                    // Activation is asynchronous. Let AppKit deliver the key-window event.
+                    window.on_next_frame(move |window, cx| {
+                        let _ = weak.update(cx, |_, cx| {
+                            Self::measure_stream("scroll", window, cx);
+                        });
+                    });
+                });
+            }
+            _ => panic!("TURBOBOOK_AGENT_BENCHMARK requires still, scroll or foreground-scroll"),
+        }
+    }
+
+    fn measure_stream(mode: &str, window: &Window, cx: &Context<Self>) {
         eprintln!(
             "tb-stream {:.9} {} {mode} {} {:?} {:?}",
             objc2_quartz_core::CACurrentMediaTime(),
@@ -83,7 +98,7 @@ impl Notebook {
             cx.power_mode(),
             cx.thermal_state(),
         );
-        if scroll {
+        if mode == "scroll" {
             let weak = cx.weak_entity();
             window.on_next_frame(move |window, cx| {
                 let _ = weak.update(cx, |book, cx| {

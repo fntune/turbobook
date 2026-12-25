@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
+pub const CHART_MIME: &str = "application/vnd.turbobook.chart+json";
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lifetime {
@@ -708,6 +710,15 @@ pub enum BlockAction {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct BranchDeletionVersion {
+    pub branch: String,
+    pub session: String,
+    pub revision: u64,
+    pub variables: u64,
+    pub file_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Request {
     Branch {
@@ -772,6 +783,13 @@ pub enum Request {
     Snapshot,
     BranchSnapshot {
         outputs: bool,
+    },
+    BranchCatalogChanged {
+        family: String,
+    },
+    BranchDeletionVersion,
+    StopForBranchDeletion {
+        expected: BranchDeletionVersion,
     },
     GetCell {
         id: String,
@@ -1013,6 +1031,7 @@ pub struct Event {
 #[allow(clippy::large_enum_variant)]
 pub enum Reply {
     Branch(Box<crate::branches::BranchState>),
+    BranchDeletionVersion(BranchDeletionVersion),
     BlockAccepted {
         cursor: Cursor,
         selection: Vec<String>,
@@ -1025,6 +1044,8 @@ pub enum Reply {
         run: RunState,
         pause: Option<Pause>,
         outputs: Vec<OutputPreview>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interactive_chart: Option<bool>,
     },
     NotebookCells {
         revision: u64,
