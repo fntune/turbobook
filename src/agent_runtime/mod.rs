@@ -166,6 +166,31 @@ impl TurnRecord {
     fn running(&self) -> bool {
         self.status == TurnStatus::Running
     }
+
+    fn collect_receipts(&mut self, offset: &mut u64, stage: ReceiptStage) -> Result<()> {
+        let scope = self.scope.as_ref().context("missing turn scope")?;
+        for link in read_receipts(scope, &self.id, offset)? {
+            if !self.links.contains(&link) {
+                self.links.push(link);
+            }
+        }
+        if stage == ReceiptStage::Active || self.context.policy.is_none() {
+            return Ok(());
+        }
+        // The completed receipt has the chart flag. Only recover runs whose
+        // tool stopped before it could write that receipt.
+        let started = crate::mcp::guided::started_runs(scope);
+        for link in read_receipts(&started, &self.id, &mut 0)? {
+            if !self
+                .links
+                .iter()
+                .any(|existing| existing.session == link.session && existing.run == link.run)
+            {
+                self.links.push(link);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -503,7 +528,7 @@ impl AgentRuntime {
                         false
                     }
                 };
-                if let Err(error) = work.receipts() {
+                if let Err(error) = work.receipts(ReceiptStage::Final) {
                     eprintln!("Turbobook agent action history: {error:#}");
                     history_warning.get_or_insert(HistoryWarning::ReadActions);
                 }
@@ -753,7 +778,7 @@ impl Work {
                         self.activity(label)?;
                     }
                 }
-                self.receipts()?;
+                self.receipts(ReceiptStage::Active)?;
             }
             acp::SessionUpdate::Plan { entries } => {
                 let steps = entries
@@ -783,13 +808,12 @@ impl Work {
         self.send(TurnEvent::Activity(text))
     }
 
-    fn receipts(&mut self) -> Result<()> {
-        let scope = self.turn.scope.as_ref().context("missing turn scope")?;
-        for link in read_receipts(scope, &self.turn.id, &mut self.receipt_offset)? {
-            if !self.turn.links.contains(&link) {
-                self.turn.links.push(link.clone());
-                self.send(TurnEvent::Link(link))?;
-            }
+    fn receipts(&mut self, stage: ReceiptStage) -> Result<()> {
+        let before = self.turn.links.len();
+        self.turn
+            .collect_receipts(&mut self.receipt_offset, stage)?;
+        for link in &self.turn.links[before..] {
+            self.send(TurnEvent::Link(link.clone()))?;
         }
         Ok(())
     }
@@ -908,8 +932,10 @@ fn disable_scope(scope: &Path) -> Result<()> {
     storage::remove_if_present(scope)
 }
 
-fn take_receipts(scope: &Path, turn: &str) -> Result<Vec<NotebookLink>> {
-    read_receipts(scope, turn, &mut 0)
+#[derive(PartialEq, Eq)]
+enum ReceiptStage {
+    Active,
+    Final,
 }
 
 fn read_receipts(scope: &Path, turn: &str, offset: &mut u64) -> Result<Vec<NotebookLink>> {

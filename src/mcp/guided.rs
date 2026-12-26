@@ -307,6 +307,12 @@ struct ReviewedRun {
     proceed: bool,
 }
 
+// The normal receipt stream contains completed links. Save accepted runs
+// separately so Stop and crash recovery can also find an unfinished run.
+pub(crate) fn started_runs(scope_file: &Path) -> PathBuf {
+    scope_file.with_added_extension("started")
+}
+
 fn reviewed_run(client: &Client, id: &str) -> Result<ReviewedRun> {
     let (status, pause) = client::wait_for_run_status(client, id)?;
     let Reply::RunDetails {
@@ -477,17 +483,20 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
     ) {
         return wait_for_data(&client, scope_file, &status);
     }
+    let mut link = json!({"notebook":scope.notebook,"session":session});
+    let started = started_runs(scope_file);
+    // A single approval can enqueue multiple cells. Stop may interrupt the first.
+    for run in &status.runs {
+        link["run"] = json!(run);
+        append_link(&started, &turn, &link)?;
+    }
     let mut results = vec![];
     for run in &status.runs {
-        // Preserve the link even if the session disconnects before returning details.
-        let result = reviewed_run(&client, run);
-        let interactive_chart = result.as_ref().ok().and_then(|item| item.interactive_chart);
-        append_link(
-            scope_file,
-            &turn,
-            &json!({"notebook":scope.notebook,"session":session,"run":run,"interactive_chart":interactive_chart}),
-        )?;
-        let result = result?;
+        let result = reviewed_run(&client, run)?;
+        let interactive_chart = result.interactive_chart;
+        link["run"] = json!(run);
+        link["interactive_chart"] = json!(interactive_chart);
+        append_link(scope_file, &turn, &link)?;
         let run = result.run;
         results.push(json!({
             "run":run.id, "cell":run.cell, "revision":run.revision,

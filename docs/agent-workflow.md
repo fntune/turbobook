@@ -134,7 +134,7 @@ In Explore and Live, each request to create a checkpoint or work on a branch nee
 
 For a comparison or a cell preview, supply the ID of a direct child. Only you receive the comparison, source and review token. **Preview cells** opens a review. To add the selected source to the parent, confirm the insertion separately. The new cells do not run. The agent stays in the original session and receives only the decision.
 
-**Stop** cancels the agent request. **Undo** restores the last notebook structure change, including a group of proposed cells. Check for later edits by other clients before using it. Save the restored notebook to update its file. Undo cannot reverse a file write, network request, database change or other external effect. Restart the kernel if you need to clear live variables.
+**Stop** cancels the agent request. The conversation keeps a link to each accepted run, including queued cells. A link alone does not confirm that a run finished. **Undo** restores the last notebook structure change, including a group of proposed cells. Check for later edits by other clients before using it. Save the restored notebook to update its file. Undo cannot reverse a file write, network request, database change or other external effect. Restart the kernel if you need to clear live variables.
 
 The agent receives the prompt, selected source or attachments, permitted metadata, requested previews and experiment results. Review the content before sharing it. Experiment output can contain sensitive values. Automatic checks exclude common credential names and token patterns. They cannot identify every secret. The optional runtime context includes variable metadata and SQL schema summaries. It omits variable previews.
 

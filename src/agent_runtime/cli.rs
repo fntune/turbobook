@@ -402,7 +402,7 @@ impl CliAgent {
                     work.save()?;
                     let request = params.to_string();
                     let result = control.call(params)?;
-                    work.receipts()?;
+                    work.receipts(super::ReceiptStage::Active)?;
                     work.activity(format!("{name} · Completed"))?;
                     work.save()?;
                     let operation = format!("Completed operation: {request}\nResult: {result}\n");
