@@ -20,6 +20,7 @@ class Variant(Enum):
 class Accelerator(Enum):
     NONE = "NONE"
     T4 = "T4"
+    V5E1 = "V5E1"
 
 
 class MachineShape(Enum):
@@ -114,6 +115,26 @@ def _assignment(
     )
 
 
+def test_personal_specs_use_cli_options_without_allocating(
+    worker: ModuleType, cli: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = SimpleNamespace(GPU_ACCELERATORS={"t4": Accelerator.T4}, TPU_ACCELERATORS={"v5e1": Accelerator.V5E1})
+    monkeypatch.setattr(worker, "colab_session", session, raising=False)
+    worker.google_colab.resolve_assign_shape.side_effect = [
+        MachineShape.HIGH_RAM, MachineShape.HIGH_RAM, MachineShape.STANDARD,
+    ]
+    choices = worker.api_list_specs({})["specs"]
+    assert [(item["variant"], item["accelerator"], item["shape"]) for item in choices] == [
+        ("VARIANT_CPU", "NONE", "SHAPE_STANDARD"),
+        ("VARIANT_CPU", "NONE", "SHAPE_HIGHMEM"),
+        ("VARIANT_GPU", "T4", "SHAPE_STANDARD"),
+        ("VARIANT_GPU", "T4", "SHAPE_HIGHMEM"),
+        ("VARIANT_TPU", "V5E1", "SHAPE_STANDARD"),
+    ]
+    worker._http_json.assert_not_called()
+    cli.assign.assert_not_called()
+
+
 def test_personal_runtime_list_and_exact_lookup_hide_proxy_tokens(worker: ModuleType, cli: Mock) -> None:
     listed = worker.api_list_runtimes({})["runtimes"]
     assert [runtime["name"] for runtime in listed] == ["runtimes/session-extra", "runtimes/session"]
@@ -159,7 +180,7 @@ def test_personal_creation_reports_supported_accelerators(
 
     assert str(error.value) == (
         f"Accelerator {accelerator!r} is unavailable with the personal Colab CLI. "
-        "Supported accelerators are NONE, T4."
+        "Supported accelerators are NONE, T4, V5E1."
     )
     cli.assign.assert_not_called()
     worker._http_json.assert_not_called()

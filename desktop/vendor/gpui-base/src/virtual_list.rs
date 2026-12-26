@@ -25,6 +25,9 @@ use gpui::{
 };
 use smallvec::SmallVec;
 
+type ListItems = SmallVec<[AnyElement; 32]>;
+type RenderItems = dyn Fn(Range<usize>, &mut Window, &mut App, &mut ListItems);
+
 use crate::{AxisExt, InteractiveElementExt as _};
 
 struct VirtualListScrollHandleState {
@@ -184,12 +187,18 @@ where
 {
     let id: ElementId = id.into();
     let scroll_handle = VirtualListScrollHandle::new();
-    let render_range = move |visible_range, window: &mut Window, cx: &mut App| {
+    let render_range = move |visible_range: Range<usize>,
+                             window: &mut Window,
+                             cx: &mut App,
+                             items: &mut ListItems| {
+        let count = visible_range.len();
         view.update(cx, |this, cx| {
-            f(this, visible_range, window, cx)
-                .into_iter()
-                .map(|component| component.into_any_element())
-                .collect()
+            items.extend(
+                f(this, visible_range, window, cx)
+                    .into_iter()
+                    .take(count)
+                    .map(|component| component.into_any_element()),
+            );
         })
     };
 
@@ -208,6 +217,7 @@ where
         render_items: Box::new(render_range),
         sizing_behavior: ListSizingBehavior::default(),
         item_to_measure_index: 0,
+        table_row: false,
     }
 }
 
@@ -219,11 +229,10 @@ pub struct VirtualList {
     scroll_handle: VirtualListScrollHandle,
     items_count: usize,
     item_sizes: Rc<Vec<Size<Pixels>>>,
-    render_items: Box<
-        dyn for<'a> Fn(Range<usize>, &'a mut Window, &'a mut App) -> SmallVec<[AnyElement; 64]>,
-    >,
+    render_items: Box<RenderItems>,
     sizing_behavior: ListSizingBehavior,
     item_to_measure_index: usize,
+    table_row: bool,
 }
 
 impl Styled for VirtualList {
@@ -258,7 +267,12 @@ impl VirtualList {
     pub fn with_scroll_handle(mut self, scroll_handle: &VirtualListScrollHandle) -> Self {
         self.base = div().id(self.id.clone()).size_full();
         self.scroll_handle = scroll_handle.clone();
+        self.table_row = self.axis.is_horizontal();
         self
+    }
+
+    fn has_fixed_row_height(&self) -> bool {
+        self.table_row && self.sizing_behavior == ListSizingBehavior::Auto
     }
 
     fn scroll_to_deferred_item(
@@ -322,7 +336,8 @@ impl VirtualList {
         }
 
         let item_ix = self.item_to_measure_index.min(self.items_count - 1);
-        let mut items = (self.render_items)(item_ix..item_ix + 1, window, cx);
+        let mut items = ListItems::new();
+        (self.render_items)(item_ix..item_ix + 1, window, cx, &mut items);
         let Some(mut item_to_measure) = items.pop() else {
             return Size::default();
         };
@@ -339,7 +354,7 @@ impl VirtualList {
 /// Frame state used by the [VirtualItem].
 pub struct VirtualListFrameState {
     /// Visible items to be painted.
-    items: SmallVec<[AnyElement; 32]>,
+    items: ListItems,
     size_layout: ItemSizeLayout,
 }
 
@@ -456,7 +471,13 @@ impl Element for VirtualList {
         } else {
             None
         };
-        let longest_item_size = self.measure_item(list_width, window, cx);
+        // A table row fills the fixed height assigned by its parent. The header
+        // owns the horizontal scroll range. Neither needs a cell to be measured.
+        let longest_item_size = if self.has_fixed_row_height() {
+            Size::default()
+        } else {
+            self.measure_item(list_width, window, cx)
+        };
 
         let layout_id = self.base.interactivity().request_layout(
             global_id,
@@ -635,6 +656,9 @@ impl Element for VirtualList {
         );
 
         let axis = self.axis;
+        if self.has_fixed_row_height() {
+            layout.size_layout.content_size.height = content_bounds.size.height;
+        }
 
         let mut scroll_state = self.scroll_handle.state.borrow_mut();
         scroll_state.axis = axis;
@@ -701,13 +725,35 @@ impl Element for VirtualList {
                                 ..-scroll_offset.y + content_bounds.size.height
                         }
                     };
-                    let visible_range = visible_range(item_origins, item_sizes, viewport);
+                    let mut visible_range = visible_range(item_origins, item_sizes, viewport);
+                    if self.table_row && !window.is_a11y_active() {
+                        // Update the shared scroll offset above even if the
+                        // notebook clips the entire row. Assistive technology
+                        // still receives the normal table viewport.
+                        let clip = bounds.intersect(&window.content_mask().bounds);
+                        if clip.is_empty() {
+                            return hitbox;
+                        }
 
-                    let items = (self.render_items)(visible_range.clone(), window, cx);
+                        // Table cells have fixed widths and no content can
+                        // extend past a cell. Drop trailing overdraw, but keep
+                        // two columns where possible because DataTable treats
+                        // a one-column range as an intrinsic size probe.
+                        let right = clip.right() - content_bounds.left() - scroll_offset.x;
+                        while visible_range.len() > 2
+                            && item_origins[visible_range.end - 1] >= right
+                        {
+                            visible_range.end -= 1;
+                        }
+                    }
+
+                    // Fill the frame buffer directly. Returning an inline
+                    // vector from the view update copied it for every row.
+                    (self.render_items)(visible_range.clone(), window, cx, &mut layout.items);
 
                     let content_mask = ContentMask { bounds };
                     window.with_content_mask(Some(content_mask), |window| {
-                        for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
+                        for (item, ix) in layout.items.iter_mut().zip(visible_range) {
                             let item_origin = match self.axis {
                                 Axis::Horizontal => {
                                     content_bounds.origin
@@ -732,7 +778,6 @@ impl Element for VirtualList {
 
                             item.layout_as_root(available_space, window, cx);
                             item.prepaint_at(item_origin, window, cx);
-                            layout.items.push(item);
                         }
                     });
                 }

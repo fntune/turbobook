@@ -8,12 +8,12 @@ use std::{
 };
 use turbobook::{
     agent_runtime::{
-        AdapterConfig, AgentRuntime, CliAgent, RunningTurn, ThreadStore, TurnContext, TurnEvent,
-        TurnStatus,
+        AdapterConfig, AgentRuntime, CliAgent, ProviderPhase, RunningTurn, ThreadStore,
+        TurnContext, TurnEvent, TurnStatus,
     },
     client::Client,
     guided::{Action, Mode, Policy},
-    protocol::{Lifetime, Reply, Request},
+    protocol::{Lifetime, Reply, Request, RunChange, StreamFrame},
 };
 use uuid::Uuid;
 
@@ -25,8 +25,16 @@ impl Drop for Stop {
     }
 }
 
-#[test]
-fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
+struct Fixture {
+    stop: Stop,
+    store: ThreadStore,
+    runtime: AgentRuntime,
+    adapter: AdapterConfig,
+    notebook: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+fn fixture() -> Result<Fixture> {
     let temp = tempfile::tempdir()?;
     let project = temp.path().canonicalize()?;
     let notebook = project.join("book.tb");
@@ -42,7 +50,7 @@ fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
     fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
     let adapter = AdapterConfig {
         cli: Some(CliAgent::Codex),
-        executable: exe.clone(),
+        executable: exe,
         arguments: Vec::new(),
     };
     let helper = PathBuf::from(env!("CARGO_BIN_EXE_turbobook"));
@@ -52,10 +60,30 @@ fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
         None,
         &helper,
     )?);
-    let client = &stop.0;
     let store = ThreadStore::at(&project, &project.join("state"))?;
     let runtime = AgentRuntime::new(store.clone(), helper);
+    Ok(Fixture {
+        stop,
+        store,
+        runtime,
+        adapter,
+        notebook,
+        _temp: temp,
+    })
+}
 
+#[test]
+fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
+    let Fixture {
+        stop,
+        store,
+        runtime,
+        adapter,
+        notebook,
+        _temp,
+    } = fixture()?;
+    let client = &stop.0;
+    let exe = &adapter.executable;
     for (mode, first, complete) in [
         (Mode::Ask, "Epoch ", "Epoch 6"),
         (Mode::Explore, "Proposed ", "Proposed one cell."),
@@ -79,6 +107,20 @@ fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
             false,
         )?;
         let deadline = Instant::now() + Duration::from_secs(5);
+        if mode == Mode::Explore {
+            let mut start = None;
+            for expected in [
+                ProviderPhase::Preparing { step: 1 },
+                ProviderPhase::Preparing { step: 2 },
+                ProviderPhase::Summarizing,
+            ] {
+                let TurnEvent::Provider { phase, started } = next(&turn, deadline)? else {
+                    bail!("Only provider stages and validated operations may precede the reply");
+                };
+                assert_eq!(phase, expected);
+                assert_eq!(*start.get_or_insert(started), started);
+            }
+        }
         assert!(matches!(next(&turn, deadline)?, TurnEvent::Text(text) if text == first));
         if mode == Mode::Explore {
             let Reply::Reviews(pending) = client.call(Request::PendingReviews)?.checked()? else {
@@ -113,6 +155,101 @@ fn codex_streams_ask_and_the_explore_summary() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn stop_keeps_each_accepted_run_once_and_completion_adds_chart_status() -> Result<()> {
+    for (mode, prompt, expected, chart) in [
+        (
+            Mode::Live,
+            "interrupt live batch",
+            TurnStatus::Cancelled,
+            None,
+        ),
+        (
+            Mode::Explore,
+            "interrupt experiment receipt",
+            TurnStatus::Cancelled,
+            None,
+        ),
+        (
+            Mode::Explore,
+            "completed experiment receipt",
+            TurnStatus::Complete,
+            Some(false),
+        ),
+    ] {
+        let fixture = fixture()?;
+        let client = &fixture.stop.0;
+        let mut stream = client.subscribe(None)?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let turn = fixture.runtime.start(
+            Uuid::new_v4(),
+            fixture.adapter.clone(),
+            None,
+            prompt.into(),
+            TurnContext {
+                policy: Some(Policy {
+                    mode,
+                    explore_turbo: true,
+                    live_turbo: true,
+                }),
+                notebook: Some(fixture.notebook.clone()),
+                session: Some(client.id().into()),
+                cell: Some("origin".into()),
+                revision: Some(1),
+                attachments: Vec::new(),
+            },
+            false,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            ensure!(Instant::now() < deadline, "No run started for {prompt}");
+            match stream.recv()? {
+                Some(StreamFrame::Change(change)) => {
+                    if let Some(RunChange::Upsert { run }) = change.run
+                        && run.started
+                    {
+                        break;
+                    }
+                }
+                Some(StreamFrame::Projection(snapshot)) => {
+                    if snapshot.runs.iter().any(|run| run.started) {
+                        break;
+                    }
+                }
+                Some(StreamFrame::Resumed(_)) => (),
+                None => bail!("Notebook disconnected before the run started"),
+            }
+        }
+        if expected == TurnStatus::Cancelled {
+            turn.cancel()?;
+        }
+        let mut links = Vec::new();
+        loop {
+            match next(&turn, deadline)? {
+                TurnEvent::Link(link) => links.push(link),
+                TurnEvent::Finished(status) => {
+                    assert_eq!(status, expected);
+                    break;
+                }
+                _ => (),
+            }
+        }
+        let Reply::Runs(runs) = client.call(Request::Runs)?.checked()? else {
+            bail!("Expected runs");
+        };
+        assert_eq!(runs.len(), if mode == Mode::Live { 2 } else { 1 });
+        assert_eq!(links.len(), runs.len());
+        for (link, run) in links.iter().zip(runs) {
+            assert_eq!(link.run.as_ref(), Some(&run.id));
+            assert_eq!(link.session, client.id());
+            assert_eq!(link.interactive_chart, chart);
+        }
+        let saved = fixture.store.read_saved(&turn.id)?;
+        assert_eq!(saved.turns[0].links, links);
+    }
+    Ok(())
+}
+
 fn next(turn: &RunningTurn, deadline: Instant) -> Result<TurnEvent> {
     loop {
         ensure!(
@@ -120,7 +257,12 @@ fn next(turn: &RunningTurn, deadline: Instant) -> Result<TurnEvent> {
             "Codex did not send the next event"
         );
         match turn.events.try_recv() {
-            Ok(event @ (TurnEvent::Text(_) | TurnEvent::Finished(_))) => return Ok(event),
+            Ok(
+                event @ (TurnEvent::Provider { .. }
+                | TurnEvent::Text(_)
+                | TurnEvent::Finished(_)
+                | TurnEvent::Link(_)),
+            ) => return Ok(event),
             Ok(_) => continue,
             Err(async_channel::TryRecvError::Closed) => bail!("Agent closed its event stream"),
             Err(async_channel::TryRecvError::Empty) => thread::sleep(Duration::from_millis(10)),

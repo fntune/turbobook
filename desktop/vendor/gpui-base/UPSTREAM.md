@@ -10,4 +10,18 @@ The editor exposes `laid_out_visual_rows` to report how many display rows it sha
 
 An input method can query text bounds after an edit and before prepaint. These queries use the previous layout only if its byte offset for the start of the requested row agrees with the current text.
 
+## Table previews
+
+The table sets the height of each row. The header controls horizontal scrolling. A row that shares this control can use its assigned height without measuring its first cell. The list writes the cells directly into the buffer for the current frame.
+
+The list updates the scroll position even when the notebook hides an entire row. It skips cells in hidden rows and omits extra columns beyond the right edge. This is viewport culling. Where possible, the list keeps two columns because the table treats a request for one column as a size measurement. When assistive technology is active, the list keeps the full table viewport.
+
+## Dense area charts
+
+When a chart scrolls, GPUI copies, moves and scales the vertices of its cached fill and stroke. A line with more segments than horizontal device pixels can have many vertices in one pixel. For straight segments with increasing x, the plot keeps the first and last samples, all local extrema and both edges of flat sections. A segment can skip samples only if its vertical error at each sample is at most 0.1 physical pixel. This is bounded polyline simplification.
+
+Only the drawing paths change. Tooltips, selection, zoom and the value range use every sample. The cache key includes the display scale so that moving a window to a different scale rebuilds the paths.
+
+## Compare with upstream
+
 To inspect the local changes, extract the pinned registry archive and compare the crate's `src` directory with this directory's `src`. The desktop Cargo manifest points to this checked-in copy.

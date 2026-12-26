@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     agent_runtime::{Attachment, NotebookLink, ThreadStore, TurnContext, TurnStatus},
-    agent_ui::{Project, ProjectEvent, ThreadId},
+    agent_ui::{DraftSource, Project, ProjectEvent, ThreadId},
     appearance::{Colors, PaneTab, agent_text_size},
     preferences::{Preferences, project_for_notebook},
 };
@@ -25,6 +25,8 @@ mod conversation;
 mod edits;
 mod experiments;
 mod navigator;
+mod progress;
+mod sharing;
 mod threads;
 
 use composer::Composer;
@@ -91,6 +93,8 @@ pub(super) struct AgentPanel {
     review_preview: Option<controls::ReviewPreview>,
     review_generation: u64,
     pending_draft: Option<String>,
+    draft_sources: Vec<DraftSource>,
+    output_preview: Option<sharing::OutputPreview>,
     choice: Option<crate::preferences::AdapterConfig>,
     draft: Option<Entity<TextareaState>>,
 }
@@ -232,7 +236,7 @@ fn prompt(
 
 fn status_text(status: &TurnStatus) -> String {
     match status {
-        TurnStatus::Running => "Working…".into(),
+        TurnStatus::Running => "Waiting for the agent…".into(),
         TurnStatus::Complete => "Completed".into(),
         TurnStatus::Cancelled => "Cancelled".into(),
         TurnStatus::Failed(msg) | TurnStatus::NeedsNewSession(msg) => {
@@ -549,6 +553,8 @@ impl Notebook {
         self.agents.navigator.reset();
         self.agents.composers.clear();
         self.agents.draft = None;
+        self.agents.draft_sources.clear();
+        self.agents.output_preview = None;
         self.agents.pending_draft = None;
         self.agents.conversations.clear();
         self.reset_experiment_history();
@@ -1121,7 +1127,11 @@ impl Notebook {
                 cx.notify();
                 return;
             }
-            self.enter_now(&id, false, false, window, cx);
+            if self.inherited_cell(&id) {
+                self.navigate_to_cell(self.row(&id), window, cx);
+            } else {
+                self.enter_now(&id, false, false, window, cx);
+            }
         }
         self.bind_project(window, cx);
         self.ensure_field(&id, window, cx);
@@ -1157,12 +1167,15 @@ impl Notebook {
     }
 
     fn close_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(inline) = &self.agents.inline {
+            self.clear_output_preview(inline.prompt.entity_id());
+        }
         self.agents.inline = None;
         self.focus_active_cell(window, cx);
         cx.notify();
     }
 
-    fn inline_context(&self, id: &str, selection: Option<String>) -> Option<TurnContext> {
+    fn inline_context(&self, id: &str) -> Option<TurnContext> {
         let path = self.path.as_ref()?;
         let cell = self.cell(id)?;
         let session = self.state.as_ref()?.id.clone();
@@ -1172,7 +1185,7 @@ impl Notebook {
             .append_pair("revision", &cell.revision.to_string())
             .finish();
         uri.set_fragment(Some(&fragment));
-        let mut attachments = vec![Attachment {
+        let attachments = vec![Attachment {
             uri: uri.to_string(),
             title: format!(
                 "{} · Cell {}",
@@ -1182,14 +1195,6 @@ impl Notebook {
             text: cell.source.clone(),
             session: Some(session.clone()),
         }];
-        if let Some(text) = selection {
-            attachments.push(Attachment {
-                uri: format!("{uri}&selection"),
-                title: "Selection".into(),
-                text,
-                session: Some(session.clone()),
-            });
-        }
         Some(TurnContext {
             policy: None,
             notebook: Some(path.clone()),
@@ -1284,15 +1289,13 @@ impl Notebook {
         let Some(session) = self.state.as_ref().map(|s| s.id.clone()) else {
             return;
         };
-        let mut context = self
-            .inline_context(&i.cell, None)
-            .unwrap_or_else(|| TurnContext {
-                session: Some(session.clone()),
-                notebook: self.path.clone(),
-                cell: i.revision.map(|_| i.cell.clone()),
-                revision: i.revision,
-                ..Default::default()
-            });
+        let mut context = self.inline_context(&i.cell).unwrap_or_else(|| TurnContext {
+            session: Some(session.clone()),
+            notebook: self.path.clone(),
+            cell: i.revision.map(|_| i.cell.clone()),
+            revision: i.revision,
+            ..Default::default()
+        });
         context.policy = Some(self.agent_policy(cx));
         let text_to_share = i.selection.as_ref().unwrap_or(&i.source).clone();
         let title = if i.selection.is_some() {
@@ -1311,6 +1314,11 @@ impl Notebook {
                 session: Some(session),
             });
         }
+        if let Err(reason) = self.append_output_preview(input, &mut context.attachments, cx) {
+            self.message = Some(reason.into());
+            cx.notify();
+            return;
+        }
         if self.agents.runtime_context.enabled
             && let Some(runtime_ctx) = self.runtime_and_schema_context(cx)
         {
@@ -1322,6 +1330,7 @@ impl Notebook {
         };
         match project.update(cx, |p, cx| p.start(None, config, text, context, false, cx)) {
             Ok(id) => {
+                self.clear_output_preview(input.entity_id());
                 self.message = None;
                 self.agents
                     .inline

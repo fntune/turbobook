@@ -6,7 +6,7 @@ A live run starts from a saved notebook cell. The notebook server checks its rev
 
 ## Connect the agent
 
-Use the beta.20 CLI and Mac app together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
+Use the beta.22 CLI and Mac app together. Open **Settings → Connections**. Install an agent on the computer that hosts the notebook. The Mac app detects the following commands in the user’s local bin directory, Homebrew and standard system locations.
 
 | Agent | Command | How to connect |
 | --- | --- | --- |
@@ -34,7 +34,11 @@ You can still configure a custom ACP executable and arguments. Use a trusted ada
 
 Press **⌘K** to open a temporary prompt over the notebook. It uses the selection or the current cell. Choose **Ask**, **Explore** or **Live**. Press **⌘Return** to send. To discard the draft, press **Escape** or **⌘K**, or click the notebook outside the prompt. A failed send keeps the draft open.
 
-When the server accepts the question, the prompt closes. **Turbobook Agent** opens the conversation in the side pane. Review requests, code, charts and results there. **Stop** beside the message box cancels the current request. **Show experiment** opens the experiment history. To continue later, choose the clock button for recent conversations. Use **+** to start a new conversation.
+The agent does not receive cell output by default. In **Ask**, select **Include output…** to review up to 4 KiB of text or table data. You can request the result while it is outside the visible area. Wait for the preview, check it for private values and select **Send**. Remove the preview to exclude it. If the result changes, select it again. Use **Explore** for data that does not fit in the preview.
+
+Use the paperclip to attach source from the current cell, a selection or the notebook. Use **Shift+↑** or **Shift+↓** in notebook mode to select a range. Select an attachment to check the source before you send. Share up to 12 cells and 32 KiB of source. This gives the agent the code even when it cannot open the notebook file.
+
+When the server accepts the question, the prompt closes. **Turbobook Agent** opens the conversation in the side pane. It shows the elapsed time and the current step while the agent prepares an operation, waits for approval or writes a reply. **Stop** beside the message box cancels the request. **Show experiment** opens the experiment history. To continue later, choose the clock button for recent conversations. Use **+** to start a new conversation.
 
 Replies show formatted text as it arrives. Scroll up to read an earlier message. The pane keeps your position while the agent writes. Choose **↓ Latest** in the thread header to follow the reply again. With keyboard focus in the conversation, press **End** for the same action. Code controls appear after the reply ends.
 
@@ -88,7 +92,7 @@ In the Mac app, run a cell or an Explore experiment that uses Matplotlib. Use on
 
 Each chart has its own controls. They work after the kernel stops. They do not run Python, change the file or create a new result. To keep an experiment, review its proposed source and run the saved cell.
 
-The time beside **Show experiment** is the duration of the latest experiment. It excludes the model response and your approval time. Expand the row to read the source and results. In a table, hover over a rounded number to see the captured value. Sorting and CSV export use the captured values. You can filter by the displayed or captured number.
+An interactive chart stays visible when a later experiment returns text. The time beside **Show experiment** is the duration of the latest experiment. It excludes the model response and your approval time. Expand the row to read the source and results. A pandas table includes named and non-default index columns. In a table, hover over a rounded number to see the captured value. Sorting and CSV export use the captured values. You can filter by the displayed or captured number.
 
 On a Mac, the first local Explore runtime in each notebook session prepares a list of fonts even if you do not plot data. Each new runtime receives a private copy. Matplotlib uses its bundled fonts and standard system font directories. You may need to register fonts from your home directory or a macOS profile in your plotting code. This change does not apply to Colab or Linux containers.
 
@@ -130,7 +134,7 @@ In Explore and Live, each request to create a checkpoint or work on a branch nee
 
 For a comparison or a cell preview, supply the ID of a direct child. Only you receive the comparison, source and review token. **Preview cells** opens a review. To add the selected source to the parent, confirm the insertion separately. The new cells do not run. The agent stays in the original session and receives only the decision.
 
-**Stop** cancels the agent request. **Undo** restores the last notebook structure change, including a group of proposed cells. Check for later edits by other clients before using it. Save the restored notebook to update its file. Undo cannot reverse a file write, network request, database change or other external effect. Restart the kernel if you need to clear live variables.
+**Stop** cancels the agent request. The conversation keeps a link to each accepted run, including queued cells. A link alone does not confirm that a run finished. **Undo** restores the last notebook structure change, including a group of proposed cells. Check for later edits by other clients before using it. Save the restored notebook to update its file. Undo cannot reverse a file write, network request, database change or other external effect. Restart the kernel if you need to clear live variables.
 
 The agent receives the prompt, selected source or attachments, permitted metadata, requested previews and experiment results. Review the content before sharing it. Experiment output can contain sensitive values. Automatic checks exclude common credential names and token patterns. They cannot identify every secret. The optional runtime context includes variable metadata and SQL schema summaries. It omits variable previews.
 

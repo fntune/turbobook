@@ -19,13 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SCRIPT: &str = include_str!("../runtime/turbobook_runtime/worker.py");
+const SCRIPT: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/tables.py"),
+    "\n",
+    include_str!("../runtime/turbobook_runtime/worker.py"),
+);
 const SNAPSHOT_CODEC: &str = concat!(
     include_str!("../runtime/turbobook_runtime/exploration_state.py"),
     "\n",
     include_str!("../runtime/turbobook_runtime/checkpoints.py"),
 );
-const CHARTS: &str = include_str!("../runtime/turbobook_runtime/charts.py");
+const COLAB_FORMATTERS: &str = concat!(
+    include_str!("../runtime/turbobook_runtime/tables.py"),
+    "\nregister_table_formatter(shell)\n",
+    include_str!("../runtime/turbobook_runtime/charts.py"),
+);
 const EXPLORE: &str = concat!(
     include_str!("../runtime/turbobook_runtime/exploration.py"),
     "\n",
@@ -410,7 +418,7 @@ impl Worker {
             WorkerLaunch {
                 script: crate::colab::COLAB_SCRIPT,
                 python_flags: &["-I"],
-                arguments: &[SNAPSHOT_CODEC, CHARTS],
+                arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS],
                 initial_frame: Some(connect),
                 timeout: Duration::from_secs(35),
             },

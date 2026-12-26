@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from branches_test import fork
 from mcp_test import Mcp, activate, cli, hold_turn, mcp
 from session_test import App
 from stream_test import call as session_call
@@ -164,7 +165,8 @@ def test_untitled_experiment_links_to_the_open_session(cli: App) -> None:
         exploration = agent.tool("create_exploration")["id"]
         result = agent.tool("run_experiment", request_id="answer", exploration=exploration, source="6 * 7")
         link = json.loads((cli.root / "scope.json.turn.jsonl").read_text(encoding="utf-8"))
-        assert link == {"session": session, "run": result["results"][0]["run"]}
+        assert link == {"session": session, "run": result["results"][0]["run"], "interactive_chart": False}
+        assert result["results"][0]["interactive_chart"] is False
         assert result["results"][0]["outputs"][0]["output"]["text"] == "42"
         agent.tool("close_exploration", exploration=exploration)
 
@@ -360,6 +362,35 @@ def test_managed_tools_refuse_raw_execution_and_scope_other_explorations(cli: Ap
         inactive.tool("inspect_runtime", rejects="agent turn is no longer active")
 
 
+def test_live_reports_native_chart_after_preview_limit_and_static_fallback(cli: App) -> None:
+    pytest.importorskip("matplotlib")
+    session = cli.start()["id"]
+    scope = cli.root / "scope.json"
+    _scope(cli, scope, session, "live", live_turbo=True)
+    comparison = """
+import matplotlib.pyplot as plt
+for index in range(10):
+    display(index)
+fig, ax = plt.subplots()
+ax.plot([1, 2, 3], [0.4, 0.15191152691841125, 0.3], label="Baseline")
+ax.plot([1, 2, 3], [0.3, 0.1, 0.2], label="Trial")
+ax.legend()
+plt.show()"""
+    with _managed_turn(cli, scope) as agent:
+        reply = agent.tool(
+            "propose_cells", request_id="compare", run=True, cells=[
+                {"source": comparison},
+                {"source": "plt.figure()\nplt.bar([1, 2], [0.2, 0.4])\nplt.show()"},
+            ],
+        )
+    native, static = reply["results"]
+    assert native["interactive_chart"] is True and len(native["outputs"]) == 8
+    assert static["interactive_chart"] is False
+    encoded = json.dumps(reply)
+    assert "0.15191152691841125" not in encoded
+    assert "application/vnd.turbobook.chart+json" not in encoded and "image/png" not in encoded
+
+
 @pytest.mark.parametrize("suffix", [".tb", ".ipynb"])
 def test_charts_stay_on_host_and_only_saved_cell_outputs_reopen(cli: App, suffix: str) -> None:
     pytest.importorskip("matplotlib")
@@ -388,6 +419,10 @@ plt.show()"""
         agent.tool("close_exploration", exploration=exploration)
     reply = json.dumps(experiment)
     assert mime not in reply and "image/png" not in reply and "plt.subplots" not in reply
+    assert experiment["results"][0]["interactive_chart"] is True
+    assert "0.15191152691841125" not in reply
+    receipt = json.loads((cli.root / "scope.json.turn.jsonl").read_text(encoding="utf-8"))
+    assert receipt["interactive_chart"] is True
     run, = cli.call("run", "list")
     assert run["cell"] is None and run["outcome"] == "succeeded"
     assert cli.call("cell", "list")["cells"] == []
@@ -441,6 +476,48 @@ def test_managed_branch_tools_hide_parent_and_sibling_metadata(cli: App) -> None
         assert "direct child" in error["message"]
         denied.result(timeout=10)
         assert book.call("review") == []
+
+
+@pytest.mark.parametrize("change", ["dirty", "saved", "saved_later", "reopened", "closed"])
+def test_agent_cannot_delete_a_changed_branch(cli: App, change: str) -> None:
+    session = cli.start()["id"]
+    cli.call("cell", "add", "--stdin", "--run", "--request-id", "seed", source="score = 10")
+    point, = cli.call("checkpoint", "create", "score")["checkpoints"]
+    book, branch = fork(cli, point["id"], "Trial")
+    if change == "closed":
+        cli.call("branch", "close", branch)
+    if change == "saved_later":
+        book.call("cell", "add", "--stdin", source="score += 7")
+    scope = cli.root / "branch-scope"
+    _scope(cli, scope, session, "live", live_turbo=True)
+    with ThreadPoolExecutor(1) as pool, _managed_turn(cli, scope) as agent:
+        pending = pool.submit(
+            agent.tool, "delete_branch", request_id="delete", branch=branch, rejects="rejected",
+        )
+        review = _pending_review(cli, "delete", pending)
+        if change == "reopened":
+            cli.call("branch", "close", branch)
+        if change in ("closed", "reopened"):
+            cli.call("branch", "open", branch)
+        current = book.status()["id"]
+        if change in ("dirty", "saved", "closed"):
+            book.call("cell", "add", "--stdin", source="score += 7")
+        if change in ("saved", "saved_later"):
+            book.call("save", "--revision", str(book.status()["revision"]))
+        if change == "closed":
+            cli.call("branch", "close", branch)
+        allow = ("review", review["id"], "--decision", "allow")
+        cli.call(*allow, code=2)
+        pending.result(timeout=10)
+        assert cli.call("review") == []
+        assert "already been decided" in cli.call(*allow, code=2)["message"]
+        assert book.notebook.exists()
+        if change == "closed":
+            cli.call("branch", "open", branch)
+        else:
+            assert book.status()["id"] == current
+        if change != "reopened":
+            assert book.status()["cells"][-1]["source"] == "score += 7"
 
 
 @pytest.mark.parametrize("mode", ["explore", "live"])

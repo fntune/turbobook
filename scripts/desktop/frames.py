@@ -46,6 +46,8 @@ class WorkerAcquisition:
 class Recording:
     start: float = 0
     mode: str = ""
+    foreground: bool = False
+    focus_events: list[tuple[float, bool]] = field(default_factory=list)
     active_at_start: bool = False
     power_at_start: str = ""
     thermal_at_start: str = ""
@@ -152,6 +154,9 @@ class WorkerTiming(TypedDict):
 class Report(DrawTiming):
     mode: str
     seconds: float
+    foreground_trial: bool
+    focus_losses: int
+    max_text_gap_ms: float | None
     refresh_hz: int
     power_at_start: str
     thermal_at_start: str
@@ -229,6 +234,15 @@ def read_recording(path: Path) -> Recording:
                         data.active_at_start = _window_state(active)
                         data.power_at_start = power
                         data.thermal_at_start = thermal
+                    case "tb-foreground":
+                        if values or data.mode != "scroll" or data.foreground:
+                            raise ValueError("Expected one foreground scroll interval.")
+                        data.foreground = True
+                    case "tb-focus":
+                        when, active = values
+                        data.focus_events.append(
+                            (_positive_timestamp(when), _window_state(active))
+                        )
                     case "tb-begin":
                         when, *frame_source = values
                         stamp = _positive_timestamp(when)
@@ -631,6 +645,14 @@ def _text_lags(data: Recording, arrivals: list[tuple[int, float]]) -> list[float
     return lags
 
 
+def _longest_gap(times: list[float], start: float, stop: float) -> float | None:
+    # Keep both real endpoints even when a pause crosses a measurement boundary.
+    return max(
+        (b - a for a, b in pairwise(times) if b > start and a < stop),
+        default=None,
+    )
+
+
 def summarize(data: Recording, hz: int, seconds: float) -> Report:
     """Report draw outcomes and presentation gaps for one time window."""
     if hz <= 0 or not isfinite(seconds) or seconds <= 0:
@@ -678,13 +700,30 @@ def summarize(data: Recording, hz: int, seconds: float) -> Report:
     ]
     lags = _text_lags(data, arrivals)
     warnings = []
-    if not data.active_at_start or inactive_draws or inactive_steps:
+    focus_losses = sum(
+        not active for when, active in data.focus_events if start <= when < stop
+    )
+    text_times = [when for size, when in data.received.items() if size]
+    max_text_gap = _longest_gap(text_times, start, stop)
+    if not data.active_at_start or inactive_draws or inactive_steps or focus_losses:
         warnings.append(
             "Window inactive during measurement. Exclude from foreground comparisons."
         )
     if data.mode == "scroll" and not changed_positions:
         warnings.append("No visible list movement. Use a notebook with more content.")
-    if not arrivals or arrivals[-1][1] < stop - 0.25:
+    if data.foreground:
+        if not text_times or text_times[0] > start or text_times[-1] < stop:
+            warnings.append("The reply did not span the full foreground interval.")
+        if not arrivals or max_text_gap is None or max_text_gap > 1:
+            warnings.append("No new reply text for more than one second.")
+        changes = [
+            b.timestamp for a, b in pairwise(data.steps) if a.position != b.position
+        ]
+        if not changes or changes[0] > start or changes[-1] < stop:
+            warnings.append("Notebook movement did not span the foreground interval.")
+        elif (gap := _longest_gap(changes, start, stop)) is not None and gap > 1:
+            warnings.append("No notebook movement for more than one second.")
+    elif not arrivals or arrivals[-1][1] < stop - 0.25:
         warnings.append(
             "Text stopped before the measurement ended. Check the reply duration."
         )
@@ -700,6 +739,9 @@ def summarize(data: Recording, hz: int, seconds: float) -> Report:
     return {
         "mode": data.mode,
         "seconds": seconds,
+        "foreground_trial": data.foreground,
+        "focus_losses": focus_losses,
+        "max_text_gap_ms": round(1000 * max_text_gap, 3) if max_text_gap is not None else None,
         "refresh_hz": hz,
         "power_at_start": data.power_at_start,
         "thermal_at_start": data.thermal_at_start,

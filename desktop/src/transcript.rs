@@ -33,6 +33,13 @@ pub(crate) struct Transcript {
 }
 
 impl Transcript {
+    pub(crate) fn chunks(&self) -> impl Iterator<Item = &str> {
+        self.lines
+            .iter()
+            .flat_map(|line| [line.as_ref(), "\n"])
+            .chain(std::iter::once(self.partial.as_str()))
+    }
+
     pub(crate) fn visible_height(lines: usize) -> gpui_kit::Pixels {
         px(lines.min(VISIBLE_LINES) as f32 * LINE_HEIGHT)
     }

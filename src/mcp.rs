@@ -966,6 +966,7 @@ fn result_for(reply: Reply) -> Result<Value> {
             run,
             pause,
             outputs,
+            ..
         } => {
             json!({"run":run.id,"cell":run.cell,"revision":run.revision,"detail":run,"pause":pause,"outputs":outputs})
         }
@@ -980,7 +981,15 @@ fn result_for(reply: Reply) -> Result<Value> {
 fn append_link(scope_file: &Path, turn: &str, value: &Value) -> Result<()> {
     let path = scope_file.with_added_extension(format!("{turn}.jsonl"));
     let mut link = serde_json::Map::new();
-    for key in ["notebook", "session", "cell", "revision", "edit", "run"] {
+    for key in [
+        "notebook",
+        "session",
+        "cell",
+        "revision",
+        "edit",
+        "run",
+        "interactive_chart",
+    ] {
         if !value[key].is_null() {
             link.insert(key.into(), value[key].clone());
         }

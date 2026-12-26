@@ -345,13 +345,10 @@ impl ThreadStore {
             }
         }
         if let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
-            if let Some(scope) = turn.scope.take() {
-                super::disable_scope(&scope)?;
-                for link in super::take_receipts(&scope, &turn.id)? {
-                    if !turn.links.contains(&link) {
-                        turn.links.push(link);
-                    }
-                }
+            if let Some(scope) = &turn.scope {
+                super::disable_scope(scope)?;
+                turn.collect_receipts(&mut 0, super::ReceiptStage::Final)?;
+                turn.scope = None;
             }
             turn.status = TurnStatus::Failed(
                 "The app closed before the agent finished. The prompt was not resent.".into(),

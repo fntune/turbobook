@@ -4,7 +4,8 @@ mod codex;
 mod reply;
 
 use super::{
-    AdapterConfig, Input, TurnStatus, UserError, Work, disable_scope, transport::Cancelled,
+    AdapterConfig, Input, ProviderPhase, TurnEvent, TurnStatus, UserError, Work, disable_scope,
+    transport::Cancelled,
 };
 use crate::{guided::Mode, mcp::guided, storage};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +18,7 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -333,6 +334,8 @@ impl CliAgent {
             control.check()?;
             return Ok(TurnStatus::Complete);
         }
+        // The host journal replays this same start time and phase on reconnect.
+        let started = SystemTime::now();
         let mut tools = guided::tools();
         if mode == Mode::Live {
             tools.retain(|t| {
@@ -360,8 +363,16 @@ impl CliAgent {
         );
         let results_start = prompt.len();
         let mut proposed = false;
-        for _ in 0..16 {
+        for step in 1..=16 {
             control.check()?;
+            work.send(TurnEvent::Provider {
+                phase: if proposed {
+                    ProviderPhase::Summarizing
+                } else {
+                    ProviderPhase::Preparing { step }
+                },
+                started,
+            })?;
             if proposed {
                 // No more operations are permitted. Stream only the user-facing summary.
                 let results = &prompt[results_start..];
@@ -391,7 +402,7 @@ impl CliAgent {
                     work.save()?;
                     let request = params.to_string();
                     let result = control.call(params)?;
-                    work.receipts()?;
+                    work.receipts(super::ReceiptStage::Active)?;
                     work.activity(format!("{name} · Completed"))?;
                     work.save()?;
                     let operation = format!("Completed operation: {request}\nResult: {result}\n");

@@ -662,22 +662,23 @@ enum FrameSource {
 impl FrameSource {
     fn new(window: &NSWindow) -> Self {
         if cfg!(feature = "appkit-window-display-link") {
-            let acquire_drawable_on_main = if cfg!(feature = "frame-timing") {
+            let prefetch = if cfg!(feature = "frame-timing") {
                 match std::env::var_os("TURBOBOOK_FRAME_SOURCE") {
-                    None => false,
-                    Some(value) if value == "ca" => true,
+                    None => Some(PrefetchTime::BeforeEncoding),
+                    Some(value) if value == "post-submit" => Some(PrefetchTime::AfterSubmission),
+                    Some(value) if value == "ca" => None,
                     Some(value) if value == "appkit" => return Self::AppKit(Rc::default()),
                     Some(_) => {
-                        panic!("TURBOBOOK_FRAME_SOURCE must be unset or set to ca or appkit")
+                        panic!(
+                            "TURBOBOOK_FRAME_SOURCE must be unset or set to post-submit, ca or appkit"
+                        )
                     }
                 }
             } else {
-                false
+                Some(PrefetchTime::BeforeEncoding)
             };
             if window.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
-                return Self::CoreAnimation(Rc::new(CoreAnimationFrames::new(
-                    !acquire_drawable_on_main,
-                )));
+                return Self::CoreAnimation(Rc::new(CoreAnimationFrames::new(prefetch)));
             }
             return Self::AppKit(Rc::default());
         }
@@ -699,14 +700,17 @@ struct CoreAnimationFrames {
 }
 
 impl CoreAnimationFrames {
-    fn new(acquire_drawable_in_background: bool) -> Self {
+    fn new(prefetch: Option<PrefetchTime>) -> Self {
         Self {
             link: RefCell::new(None),
             activity: Cell::new(false),
             needs_transaction: Cell::new(true),
             retry_presentation: Cell::new(false),
             waiting_for_drawable: Cell::new(false),
-            drawables: acquire_drawable_in_background.then(DrawableQueue::default),
+            drawables: prefetch.map(|when| DrawableQueue {
+                when,
+                ..Default::default()
+            }),
         }
     }
 
@@ -761,6 +765,23 @@ impl CoreAnimationFrames {
 
     fn begin_frame(&self) {
         self.activity.set(false);
+    }
+
+    fn prefetch(
+        &self,
+        window_state: &Rc<Mutex<MacWindowState>>,
+        lock: &MacWindowState,
+        when: PrefetchTime,
+    ) {
+        if let Some(queue) = &self.drawables
+            && self.link.borrow().is_some()
+            && !self.needs_transaction.get()
+            && !self.retry_presentation.get()
+            && let Some(layer) = lock.renderer.layer()
+            && let Some(job) = queue.prefetch(when)
+        {
+            acquire_drawable(window_state, lock, layer, job);
+        }
     }
 
     fn finish_presentation(&self, submitted: bool) {
@@ -895,8 +916,16 @@ enum DrawableRequest {
     Draw(AcquiredDrawable),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PrefetchTime {
+    #[default]
+    BeforeEncoding,
+    AfterSubmission,
+}
+
 #[derive(Default)]
 struct DrawableQueue {
+    when: PrefetchTime,
     state: RefCell<DrawableState>,
     current: RefCell<Option<AcquiredDrawable>>,
     delivering: Cell<bool>,
@@ -936,7 +965,10 @@ impl DrawableQueue {
         }
     }
 
-    fn prefetch(&self) -> Option<Arc<DrawableJob>> {
+    fn prefetch(&self, when: PrefetchTime) -> Option<Arc<DrawableJob>> {
+        if self.when != when {
+            return None;
+        }
         let mut state = self.state.borrow_mut();
         if matches!(*state, DrawableState::Idle) {
             let job = Arc::new(DrawableJob::default());
@@ -2648,6 +2680,12 @@ impl PlatformWindow for MacWindow {
             // Let the next native tick use the new layer size and transaction.
             let has_drawable =
                 acquired.is_some() || !queue.is_some_and(|queue| queue.delivering.get());
+            // The current surface is now owned by this draw. Ask the worker for
+            // the next one while Metal encodes this frame. Idle callbacks, resize
+            // transactions and discarded draws never start a speculative request.
+            if acquired.is_some() {
+                frames.prefetch(&self.0, &this, PrefetchTime::BeforeEncoding);
+            }
             let submitted = has_drawable && this.draw_layer(scene, acquired);
             frames.finish_presentation(submitted);
             return;
@@ -4133,14 +4171,8 @@ fn run_core_animation_frame(
     if let Some(drawables) = drawables {
         drawables.delivering.set(false);
         let used_drawable = uses_acquired_drawable && drawables.current.take().is_none();
-        if used_drawable
-            && frames.link.borrow().is_some()
-            && !frames.needs_transaction.get()
-            && !frames.retry_presentation.get()
-            && let Some(layer) = lock.renderer.layer()
-            && let Some(job) = drawables.prefetch()
-        {
-            acquire_drawable(window_state, &lock, layer, job);
+        if cfg!(feature = "frame-timing") && used_drawable {
+            frames.prefetch(window_state, &lock, PrefetchTime::AfterSubmission);
         }
     }
     frames.end_frame();
@@ -4827,7 +4859,7 @@ mod tests {
 
     #[test]
     fn missed_drawable_retries_the_pending_transaction() {
-        let frames = CoreAnimationFrames::new(true);
+        let frames = CoreAnimationFrames::new(Some(PrefetchTime::BeforeEncoding));
         assert!(frames.needs_transaction.get());
         assert!(!frames.frame_options(None).require_presentation);
 
@@ -4849,9 +4881,34 @@ mod tests {
     }
 
     #[test]
+    fn each_draw_gets_one_prefetch_at_the_selected_time() {
+        use PrefetchTime::{AfterSubmission, BeforeEncoding};
+        for when in [BeforeEncoding, AfterSubmission] {
+            let queue = DrawableQueue {
+                when,
+                ..Default::default()
+            };
+            let early = queue.prefetch(BeforeEncoding);
+            let late = queue.prefetch(AfterSubmission);
+            assert_eq!(early.is_some(), when == BeforeEncoding);
+            assert_eq!(late.is_some(), when == AfterSubmission);
+            assert!(queue.prefetch(when).is_none());
+
+            // A resize during encoding must release this request. A stale
+            // completion cannot supply a surface to the resized frame.
+            queue.discard();
+            assert!(early.or(late).unwrap().state.lock().canceled);
+            assert!(queue.finish().is_none());
+            assert!(queue.prefetch(when).is_some());
+        }
+    }
+
+    #[test]
     fn drawable_requests_keep_the_first_tick_while_acquisition_is_pending() {
         let queue = DrawableQueue::default();
-        let job = queue.prefetch().expect("idle queue must accept a prefetch");
+        let job = queue
+            .prefetch(PrefetchTime::BeforeEncoding)
+            .expect("idle queue must accept a prefetch");
         let first_signal = scheduler::Instant::now();
         let next_signal = first_signal + Duration::from_millis(8);
         assert!(matches!(
@@ -4862,7 +4919,7 @@ mod tests {
             queue.request(display_tick(next_signal)),
             DrawableRequest::Wait
         ));
-        assert!(queue.prefetch().is_none());
+        assert!(queue.prefetch(PrefetchTime::BeforeEncoding).is_none());
         let state = queue.state.borrow();
         let DrawableState::Acquiring {
             tick: Some(tick),
@@ -4888,7 +4945,7 @@ mod tests {
             queue.request(display_tick(signal)),
             DrawableRequest::Wait
         ));
-        assert!(queue.prefetch().is_none());
+        assert!(queue.prefetch(PrefetchTime::BeforeEncoding).is_none());
         assert!(queue.finish().is_none());
         assert!(matches!(
             queue.request(display_tick(signal)),

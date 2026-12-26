@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from runtime.tests.worker_source import WORKER_SOURCE
+
 
 SCRIPT = Path(__file__).parents[1] / "turbobook_runtime" / "worker.py"
 TABLE_MIME = "application/vnd.turbobook.table+json"
@@ -71,7 +73,7 @@ def session(tmp_path: Path) -> Iterator[Session]:
     connection, endpoint = socket.socketpair()
     connection.settimeout(45)
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", SCRIPT.read_text(), str(endpoint.fileno())],
+        [sys.executable, "-u", "-c", WORKER_SOURCE, str(endpoint.fileno())],
         cwd=tmp_path,
         pass_fds=(endpoint.fileno(),),
         stdin=subprocess.DEVNULL,
@@ -508,3 +510,44 @@ plt.show()""",
     assert len(outputs) == 1
     assert outputs[0]["text"] == "99"
     assert "image/png" not in outputs[0].get("data", {})
+
+
+@pytest.mark.skipif(not _can_import("pandas"), reason="pandas is optional")
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ("['Baseline', 'Label smoothing']", ["Baseline", "Label smoothing"]),
+        ("pd.RangeIndex(start=10, stop=12)", [10, 11]),
+        ("pd.RangeIndex(2, name='epoch')", [0, 1]),
+        ("pd.Index(['Baseline', 'Label smoothing'], name='loss')", ["Baseline", "Label smoothing"]),
+    ],
+)
+def test_pandas_custom_index_visible_in_both_formats(
+    session: Session, labels: str, expected: list[object],
+) -> None:
+    source = f"import pandas as pd\npd.DataFrame({{'loss': [0.3, 0.2]}}, index={labels})"
+    session.send("execute", "comparison", source=source)
+    outputs, outcome = session.collect("comparison")
+    assert outcome == "succeeded", outputs
+    data = outputs[0]["data"]
+    table = json.loads(data[TABLE_MIME])
+    assert table["total_columns"] == 2
+    assert table["rows"] == [[expected[0], 0.3], [expected[1], 0.2]]
+    assert f"{expected[0]} | 0.3" in data["text/plain"]
+    assert f"{expected[1]} | 0.2" in data["text/plain"]
+
+
+def test_colab_table_preserves_multilevel_index_and_bounds() -> None:
+    from runtime.turbobook_runtime.tables import register_table_formatter
+
+    pd = pytest.importorskip("pandas")
+    shell = pytest.importorskip("IPython.core.interactiveshell").InteractiveShell()
+    register_table_formatter(shell)
+    index = pd.MultiIndex.from_tuples([("Baseline", 6), ("Label smoothing", 8)], names=["run", "epoch"])
+    frame = pd.DataFrame([range(35), range(35)], index=index)
+    data, _ = shell.display_formatter.format(frame)
+    assert data[TABLE_MIME]["rows"][0][:3] == ["Baseline", 6, 0]
+    assert data[TABLE_MIME]["columns"][1]["name"] == "epoch"
+    assert data[TABLE_MIME]["omitted_columns"] == 5
+    assert "Label smoothing" in data["text/plain"]
+    assert frame.shape == (2, 35)

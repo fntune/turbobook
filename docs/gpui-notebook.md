@@ -45,6 +45,36 @@ The charts include 50 with four series of 4,096 points and 50 with eight series 
 
 Scroll the same distance with the pointer over the code and over the gutter. Check the final cell number in each run. Click a table or a log and repeat. The rows inside the selected output must move first. At either end, the notebook must move on the next step. Test a folded source and a wide table with horizontal input. Keep the Agent pane separate from the notebook in this test.
 
+### Scrolling during Codex replies on Mac beta.22
+
+The [foreground test](../scripts/desktop/README.md#scrolling-while-the-agent-pane-updates) used the same 10,001-cell notebooks and 85-item Ask prompt on a 120 Hz Mac. Each run used a new Codex reply. The list moved 1,200 points down and back five times during the measured ten seconds. All runs below kept focus. Text and movement began before the interval and continued after it. The results count distinct Metal presentation timestamps in the interval. Each result comes from one run. A dash means no valid comparison. The original long-log runs lost focus or did not start the measurement.
+
+| Saved results | beta.21 FPS | beta.22 FPS | beta.22 text updates | beta.22 longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| 96 charts | 89.5 | 120.0 | 120 | 8.334 ms |
+| 384 tables | 112.3 | 119.6 | 136 | 16.667 ms |
+| 96 long logs | — | 118.1 | 152 | 16.667 ms |
+| Charts with ten CPU workers | 116.2 | 119.8 | 109 | 16.666 ms |
+| Tables with ten CPU workers | 115.2 | 119.1 | 114 | 16.667 ms |
+
+The [chart renderer](../desktop/vendor/gpui-base/UPSTREAM.md#dense-area-charts) keeps the original values for interaction. For dense straight lines it omits points only within 0.1 physical pixel of vertical error and retains peaks. The four-series test used 9,264 vertices instead of 147,432. A table with one partly visible row in the 375-point test view built three cells instead of 47. The Mac renderer [requests the next surface](../desktop/vendor/gpui-pre-macos/UPSTREAM.md) while Metal encodes the current frame.
+
+Median chart submission time dropped from 2.818 ms to 0.347 ms without the extra workers. With ten workers it dropped from 1.545 ms to 0.361 ms. Table gaps longer than 12.5 ms fell from 75 to 4 without extra workers and from 48 to 9 with them.
+
+Both diagnostic builds used the revised timing interval and a separate recorder. Writing the timing log directly to disk can delay drawing. The earlier 68.3 FPS chart result did not recur with buffered recording. These trials cannot establish the cause of every earlier delay. The ten compression workers used 62.8 to 81.5 CPU seconds per run. The replies and other system work varied. Standard builds omit the timing code. A sustained 120 FPS across all workloads remains open in [FNT-522](https://linear.app/fntune/issue/FNT-522).
+
+### Scrolling during Codex replies on Mac beta.21
+
+The installed diagnostic build opened three [10,001-cell notebooks](../scripts/desktop/README.md#scrolling-while-the-agent-pane-updates). Codex received the same request for 85 test cases in Ask mode. The diagnostic moved the notebook list during the reply. It recorded the actual list position, window focus and Metal display times. These were saved results. The GPU training test ran separately.
+
+| Saved results | Time with focus, movement and text updates | Frames displayed | Text updates | FPS |
+| --- | ---: | ---: | ---: | ---: |
+| 96 charts | 9.850 s | 675 | 131 | 68.53 |
+| 384 tables | 1.819 s | 126 | 20 | 69.27 |
+| 96 long logs | 0.936 s | 105 | 9 | 112.19 |
+
+Only the chart test kept focus for ten seconds. In that interval, Metal displayed 683 distinct frames. The 95th percentile gap was 25 ms. The table and log measurements use only the focused start of each test. They cannot establish a sustained rate or rank the workloads. The 120 FPS target remains open in [FNT-522](https://linear.app/fntune/issue/FNT-522).
+
 ### Scrolling during Codex replies on Mac beta.19
 
 The older 71.2 FPS run covered 713 complete intervals between display callbacks. On average, GPUI used 7.23 ms before drawing. Metal then took 3.96 ms to supply the surface for a frame. The two stages took 11.19 ms of the 8.33 ms available at 120 Hz. In the longest 216.37 ms interval, 159.45 ms passed between submission and the next callback. Those timestamps cannot identify the cause of the delay after submission.

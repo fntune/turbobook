@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 
+from runtime.tests.worker_source import WORKER_SOURCE
+
 SCRIPT = Path(__file__).parents[1] / "turbobook_runtime" / "worker.py"
 TABLE_MIME = "application/vnd.turbobook.table+json"
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
@@ -91,7 +93,7 @@ def worker(tmp_path: Path) -> Iterator[WorkerClient]:
     connection, endpoint = socket.socketpair()
     connection.settimeout(45)
     with subprocess.Popen(
-        [sys.executable, "-u", "-c", SCRIPT.read_text(), str(endpoint.fileno())],
+        [sys.executable, "-u", "-c", WORKER_SOURCE, str(endpoint.fileno())],
         cwd=tmp_path,
         pass_fds=(endpoint.fileno(),),
         stdin=subprocess.DEVNULL,

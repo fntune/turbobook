@@ -77,6 +77,29 @@ def main() -> None:
         complete(json.dumps({"kind": "tool", "name": "run_experiment", "arguments": {}}))
         return
     if planning:
+        assert "Matplotlib" in prompt and "interactive_chart" in prompt
+        blocked = "import threading\nthreading.Event().wait(30)"
+        if "interrupt live batch" in prompt:
+            complete(json.dumps({"kind": "tool", "name": "propose_cells", "arguments": {
+                "request_id": "batch", "run": True, "cells": [{"source": blocked}, {"source": "2 + 2"}],
+            }}))
+            return
+        if "experiment receipt" in prompt:
+            if "Completed operation:" not in prompt:
+                complete(json.dumps({"kind": "tool", "name": "create_exploration", "arguments": {}}))
+                return
+            result = json.loads(prompt.rsplit("\nResult: ", 1)[1])
+            if "results" in result:
+                complete(json.dumps({"kind": "answer", "text": "Done"}))
+                return
+            source = blocked if "interrupt experiment" in prompt else "2 + 2"
+            complete(json.dumps({"kind": "tool", "name": "run_experiment", "arguments": {
+                "exploration": result["id"], "request_id": "experiment", "source": source,
+            }}))
+            return
+        if "Completed operation:" not in prompt:
+            complete(json.dumps({"kind": "tool", "name": "inspect_runtime", "arguments": {}}))
+            return
         request = json.dumps({"kind": "tool", "name": "propose_cells", "arguments": {
             "cells": [{"source": "x = 2"}], "request_id": "proposal",
         }})

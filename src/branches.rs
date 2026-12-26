@@ -3,6 +3,9 @@ use crate::protocol::Cell;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// The session's branch and checkpoint catalog must be fetched again.
+pub const CATALOG_CHANGED: &str = "branch_catalog_changed";
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum BranchRequest {

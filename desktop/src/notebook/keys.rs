@@ -64,6 +64,10 @@ impl Notebook {
         head.min(tail)..=head.max(tail)
     }
 
+    pub(crate) fn inherited_selection(&self) -> bool {
+        *self.selection().start() < self.inherited_count()
+    }
+
     pub(crate) fn cancel_cell_keys(&mut self) {
         self.pending_delete = false;
         self.pending_yank = false;
@@ -108,7 +112,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.publishing {
+        if self.publishing
+            || (!matches!(operation, BlockAction::Undo) && self.inherited_selection())
+        {
             return;
         }
         if self.has_draft() {
@@ -201,7 +207,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.rows.is_empty() || self.controls.overlay.is_some() {
+        if self.rows.is_empty() || self.controls.overlay.is_some() || self.inherited_selection() {
             return;
         }
         if self.publishing {

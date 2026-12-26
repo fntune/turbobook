@@ -109,7 +109,7 @@ impl Session {
         };
         if let Err(error) = publish() {
             let _ = storage::remove(&self.branch.frozen(&id));
-            worker.checkpoint(
+            self.worker.as_ref().expect("checkpoint worker").checkpoint(
                 &self.branch.data(),
                 &id,
                 CheckpointCommand::Delete { manifest_sha256: &manifest },
@@ -138,7 +138,9 @@ impl Session {
                     node.info.last_run = Some(id.into());
                     node.info.compute = label(&self.backend);
                     let names = node.marks.get(&cell).cloned();
-                    self.branch.write(&family)?;
+                    // Run events already update the active notebook. A marked capture below
+                    // publishes a catalog change only when the new checkpoint is committed.
+                    self.branch.persist(&family)?;
                     names
                 };
                 if self.branch.child() {

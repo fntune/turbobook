@@ -1403,6 +1403,88 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn provider_progress_keeps_stop_available_during_review(cx: &mut TestAppContext) {
+        use crate::agent_runtime::ProviderPhase;
+        use gpui_kit::base::test_support::snapshots;
+        use std::time::{Duration, SystemTime};
+        use turbobook::guided::{Action, Mode, Policy, Review, Submission};
+
+        cx.update(gpui_kit::init);
+        let (window, target) = thread_window(1, cx);
+        let project = window
+            .update(cx, |book, _, _| book.agents.project.clone().unwrap())
+            .unwrap();
+        let policy = Policy {
+            mode: Mode::Explore,
+            ..Policy::default()
+        };
+        project.update(cx, |p, cx| {
+            let mut live = LiveTurn::fixture("turn-progress", "Plot loss");
+            live.context.policy = Some(policy);
+            live.provider_started = Some(SystemTime::now() - Duration::from_secs(137));
+            live.provider_phase = Some(ProviderPhase::Preparing { step: 1 });
+            p.live.insert(target.clone(), live);
+            p.turn_changed(&target, true, cx);
+        });
+        let labels = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, win, _| {
+                    snapshots(win)
+                        .iter()
+                        .filter_map(|e| e.label().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+        let preparing = labels(cx);
+        assert!(preparing.iter().any(|s| s == "Explore · Preparing step 1"));
+        assert!(preparing.iter().any(|s| s.starts_with("2m ")));
+        assert_eq!(preparing.iter().filter(|s| *s == "Stop").count(), 1);
+
+        window
+            .update(cx, |book, _, cx| {
+                book.agents.pending_reviews.push(Review {
+                    id: "preview".into(),
+                    actor: "agent:test".into(),
+                    item: Submission {
+                        turn: "turn-progress".into(),
+                        request_id: "preview".into(),
+                        policy,
+                        anchor: None,
+                        action: Action::Preview {
+                            name: "history".into(),
+                        },
+                    },
+                    decision: None,
+                    runs: vec![],
+                    cells: vec![],
+                });
+                book.agents
+                    .detail
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |_, cx| cx.notify());
+            })
+            .unwrap();
+        let approval = labels(cx);
+        assert!(approval.iter().any(|s| s == "Waiting for your approval"));
+        assert_eq!(approval.iter().filter(|s| *s == "Stop").count(), 1);
+        project.update(cx, |p, cx| p.cancel(&target, cx));
+        assert!(labels(cx).iter().any(|s| s == "Stopping agent…"));
+        project.update(cx, |p, cx| {
+            p.live.get_mut(&target).unwrap().status = TurnStatus::Failed("Lost connection".into());
+            p.turn_changed(&target, true, cx);
+        });
+        let failed = labels(cx);
+        assert!(
+            !failed
+                .iter()
+                .any(|s| s == "Stopping agent…" || s.starts_with("2m "))
+        );
+    }
+
+    #[gpui_kit::test]
     fn stream_formats_in_place_and_waits_for_complete_code(cx: &mut TestAppContext) {
         use gpui_kit::base::test_support::snapshots;
         cx.update(gpui_kit::init);
@@ -1473,6 +1555,7 @@ mod tests {
             revision: None,
             edit: None,
             run: Some("experiment".into()),
+            interactive_chart: None,
         });
         let (window, target) = window_with_turns(px(850.), turns, cx);
         window
@@ -1620,6 +1703,7 @@ mod tests {
                         revision: Some(3),
                         edit: None,
                         run: Some("exact-run".into()),
+                        interactive_chart: None,
                     });
                     p.turn_changed(&target, true, cx);
                 });
@@ -1750,6 +1834,7 @@ mod tests {
                     revision: Some(3),
                     edit: None,
                     run: Some("run".into()),
+                    interactive_chart: None,
                 },
                 Some(origin),
             ));
@@ -1779,6 +1864,7 @@ mod tests {
                     revision: Some(3),
                     edit: None,
                     run: None,
+                    interactive_chart: None,
                 };
                 n.follow_link(link, w, cx);
                 assert!(!n.shell.pane_open);

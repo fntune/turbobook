@@ -29,7 +29,7 @@ use crate::{
     output::{Png, compact_number},
 };
 
-pub(crate) const MIME: &str = "application/vnd.turbobook.chart+json";
+pub(crate) use turbobook::protocol::CHART_MIME as MIME;
 
 #[derive(Deserialize)]
 pub(crate) struct Chart {
@@ -274,13 +274,6 @@ impl RenderOnce for ChartOutput {
                 domain: selection.domain(&self.chart),
                 selection,
                 opening: false,
-                // The component reads each x label during layout, painting and pointer movement.
-                labels: self
-                    .chart
-                    .x
-                    .iter()
-                    .map(|x| SharedString::from(compact_number(*x)))
-                    .collect(),
                 output: self,
             }
         })
@@ -293,8 +286,18 @@ struct ChartView {
     domain: (f64, f64),
     opening: bool,
     selection: Selection,
-    labels: Rc<[SharedString]>,
     output: ChartOutput,
+}
+
+// AreaChart copies its point scale for each series. Keep numeric coordinates in
+// that scale and format only the ticks it actually labels.
+#[derive(Clone, Copy, PartialEq)]
+struct Tick(f64);
+
+impl From<Tick> for SharedString {
+    fn from(value: Tick) -> Self {
+        compact_number(value.0).into()
+    }
 }
 
 fn ink(i: usize, colors: Colors) -> Hsla {
@@ -350,17 +353,16 @@ impl ChartView {
         .detach();
     }
 
-    fn plot(&self, colors: Colors) -> AreaChart<usize, SharedString, f64> {
+    fn plot(&self, colors: Colors) -> AreaChart<usize, Tick, f64> {
         let chart = self.output.chart.clone();
         let range = self.selection.range.clone();
-        let labels = self.labels.clone();
-        let hover_labels = labels.clone();
+        let axis = chart.clone();
         let title = chart.clone();
         let marker_index = self.selection.marker_label(&chart).map(|(index, _)| index);
         let mut plot = AreaChart::new(range.clone())
             .id("native-lines")
             .appear(false)
-            .x(move |i| labels[*i].clone())
+            .x(move |i| Tick(axis.x[*i]))
             .x_tick_count(range.len().min(5))
             .y_axis(true)
             .y_axis_label_placement(AxisLabelPlacement::Inside)
@@ -373,7 +375,7 @@ impl ChartView {
             })
             .y_padding(0., 0.)
             .tooltip_title(move |i| {
-                let heading = format!("{} {}", title.axis(), hover_labels[*i]);
+                let heading = format!("{} {}", title.axis(), compact_number(title.x[*i]));
                 if marker_index == Some(*i)
                     && let Some(marker) = &title.marker
                 {
@@ -488,8 +490,8 @@ impl Render for ChartView {
         let extent = format!(
             "{} {}–{}",
             chart.axis(),
-            self.labels[range.start],
-            self.labels[range.end - 1]
+            compact_number(chart.x[range.start]),
+            compact_number(chart.x[range.end - 1])
         );
         let summary = format!("{heading} · {extent}");
         let header = div()
@@ -593,8 +595,8 @@ impl Render for ChartView {
                 .text_xs()
                 .text_color(colors.muted)
                 .child(div().flex_1().min_w_0().truncate().child(note.to_owned()))
-                .child(numeric(self.labels[state.first].clone()))
-                .child(numeric(self.labels[state.second].clone())),
+                .child(numeric(Tick(chart.x[state.first]).into()))
+                .child(numeric(Tick(chart.x[state.second]).into())),
         );
         for (i, series) in chart.series.iter().enumerate() {
             let visible = state.visible[i];

@@ -695,23 +695,33 @@ impl Preview {
 
     pub(crate) fn csv_rows(&self, indices: impl IntoIterator<Item = usize>) -> String {
         let mut out = String::new();
+        self.write_csv(indices, &mut out)
+            .expect("writing to a String cannot fail");
+        out
+    }
+
+    pub(crate) fn write_csv(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+        out: &mut impl std::fmt::Write,
+    ) -> std::fmt::Result {
         for (i, col) in self.columns.iter().enumerate() {
             if i > 0 {
-                out.push(',');
+                out.write_char(',')?;
             }
-            push_csv_field(&mut out, &col.name);
+            push_csv_field(out, &col.name)?;
         }
-        out.push('\n');
+        out.write_char('\n')?;
         for index in indices {
             for (i, cell) in self.rows[index].iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.write_char(',')?;
                 }
-                push_csv_field(&mut out, cell.as_ref());
+                push_csv_field(out, cell.as_ref())?;
             }
-            out.push('\n');
+            out.write_char('\n')?;
         }
-        out
+        Ok(())
     }
 
     pub fn filtered_sorted_rows(
@@ -749,18 +759,18 @@ impl Preview {
     }
 }
 
-fn push_csv_field(out: &mut String, field: &str) {
+fn push_csv_field(out: &mut impl std::fmt::Write, field: &str) -> std::fmt::Result {
     if field.contains([',', '"', '\n', '\r']) {
-        out.push('"');
+        out.write_char('"')?;
         for ch in field.chars() {
             if ch == '"' {
-                out.push('"');
+                out.write_char('"')?;
             }
-            out.push(ch);
+            out.write_char(ch)?;
         }
-        out.push('"');
+        out.write_char('"')
     } else {
-        out.push_str(field);
+        out.write_str(field)
     }
 }
 

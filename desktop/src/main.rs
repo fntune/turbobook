@@ -283,6 +283,11 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
 type OpenNotebookCallback =
     Box<dyn FnOnce(gpui_kit::Entity<Notebook>, &mut gpui_kit::Window, &mut App)>;
 
+fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::Entity<Workspace>> {
+    let root = handle.downcast::<gpui_kit::base::Root>()?.read(cx).ok()?;
+    root.view().clone().downcast::<Workspace>().ok()
+}
+
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
@@ -294,101 +299,51 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
             return;
         }
     };
-    // First check if any open Workspace already has this notebook in a tab.
-    for handle in cx.windows() {
-        let matched =
-            handle
-                .downcast::<gpui_kit::base::Root>()
-                .and_then(|root| root.read(cx).ok())
-                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
-                .and_then(|workspace| {
-                    workspace
-                        .read(cx)
-                        .visible_tabs(cx)
-                        .into_iter()
-                        .chain(workspace.read(cx).projects(cx).into_iter().flat_map(|p| {
-                            workspace.read(cx).tabs_for_project(Some(p.as_path()), cx)
-                        }))
-                        .chain(workspace.read(cx).tabs_for_project(None, cx))
-                        .find(|tab| {
-                            !tab.remote && workspace::same_notebook_path(tab.path.as_deref(), &path)
-                        })
-                        .map(|tab| tab.id)
-                });
-        if let Some(tab_id) = matched {
-            if path.is_file() {
-                if let Err(error) = turbobook::client::record_recent(&path) {
-                    eprintln!("Turbobook recent notebooks: {error:#}");
-                }
-                refresh_recent(cx);
-            }
-            let mut then = then;
+    // A workspace can outlive its original tab. Only live tabs identify its documents.
+    let mut target_workspace = None;
+    let mut matched = false;
+    for handle in cx
+        .active_window()
+        .into_iter()
+        .chain(cx.windows().into_iter().rev())
+    {
+        let Some(workspace) = workspace_in_window(handle, cx) else {
+            continue;
+        };
+        target_workspace.get_or_insert(handle);
+        if workspace
+            .read(cx)
+            .find_notebook_by_path(&path, cx)
+            .is_some()
+        {
+            target_workspace = Some(handle);
+            matched = true;
+            break;
+        }
+    }
+    let standalone = notebook_windows(cx)
+        .find(|(handle, document)| {
+            !matched
+                && *document == Some(path.as_path())
+                && workspace_in_window(*handle, cx).is_none()
+        })
+        .map(|(handle, _)| handle);
+    if let Some(handle) = standalone {
+        focus_notebook(handle, cx);
+        if let Some(callback) = then {
             cx.defer(move |cx| {
                 let _ = handle.update(cx, |root, window, cx| {
                     if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
-                        && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
+                        && let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>()
+                        && workspace::same_notebook_path(book.read(cx).path.as_deref(), &path)
                     {
-                        workspace.update(cx, |ws, cx| ws.select_tab(tab_id, window, cx));
-                        if let Some(callback) = then.take() {
-                            let book = workspace
-                                .read(cx)
-                                .find_notebook_by_path(&path, cx)
-                                .unwrap_or_else(|| workspace.read(cx).active_notebook());
-                            callback(book, window, cx);
-                        }
-                    }
-                    window.activate_window();
-                });
-                cx.activate(true);
-            });
-            return;
-        }
-    }
-    let existing = cx
-        .global::<Documents>()
-        .windows
-        .iter()
-        .find(|(_, document)| document.as_ref() == Some(&path))
-        .map(|(handle, _)| *handle);
-    if let Some(handle) = existing {
-        focus_notebook(handle, cx);
-        if let Some(callback) = then {
-            let mut then = Some(callback);
-            cx.defer(move |cx| {
-                let _ = handle.update(cx, |root, window, cx| {
-                    if let Ok(root) = root.downcast::<gpui_kit::base::Root>() {
-                        let view = root.read(cx).view().clone();
-                        let book = if let Ok(workspace) = view.clone().downcast::<Workspace>() {
-                            workspace
-                                .read(cx)
-                                .find_notebook_by_path(&path, cx)
-                                .unwrap_or_else(|| workspace.read(cx).active_notebook())
-                        } else if let Ok(book) = view.downcast::<Notebook>() {
-                            book
-                        } else {
-                            return;
-                        };
-                        if let Some(callback) = then.take() {
-                            callback(book, window, cx);
-                        }
+                        callback(book, window, cx);
                     }
                 });
             });
         }
         return;
     }
-    // Otherwise open as a new tab in the active Workspace window if one exists.
-    let target_workspace = cx
-        .active_window()
-        .into_iter()
-        .chain(cx.windows().into_iter().rev())
-        .find(|handle| {
-            handle
-                .downcast::<gpui_kit::base::Root>()
-                .and_then(|root| root.read(cx).ok())
-                .and_then(|root| root.view().clone().downcast::<Workspace>().ok())
-                .is_some()
-        });
     if let Some(handle) = target_workspace {
         if path.is_file() {
             if let Err(error) = turbobook::client::record_recent(&path) {
@@ -405,11 +360,9 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
                     workspace.update(cx, |ws, cx| {
                         ws.open_path_in_tab(path.clone(), None, window, cx)
                     });
-                    if let Some(callback) = then.take() {
-                        let book = workspace
-                            .read(cx)
-                            .find_notebook_by_path(&path, cx)
-                            .unwrap_or_else(|| workspace.read(cx).active_notebook());
+                    if let Some(callback) = then.take()
+                        && let Some(book) = workspace.read(cx).find_notebook_by_path(&path, cx)
+                    {
                         callback(book, window, cx);
                     }
                 }
@@ -1269,6 +1222,60 @@ mod tests {
             open_notebook(alias, cx);
         });
         assert_eq!(cx.windows(), vec![window.into()]);
+    }
+
+    #[gpui_kit::test]
+    fn reopen_parent_after_its_tab_closed_in_a_branch_window(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let parent = dir.path().join("parent.tb");
+        let branch = dir.path().join("branch.tb");
+        for file in [&parent, &branch] {
+            std::fs::write(file, b"{}").unwrap();
+        }
+        let parent = parent.canonicalize().unwrap();
+        let branch = branch.canonicalize().unwrap();
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(dir.path().join("prefs.json"), cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            let handle = appearance::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| Workspace::new_offline(Some(parent.clone()), window, cx))
+            })
+            .unwrap();
+            cx.global_mut::<Documents>()
+                .windows
+                .push((handle, Some(parent.clone())));
+            handle
+        });
+        cx.update_window(handle, |root, window, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let workspace = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            workspace.update(cx, |ws, cx| {
+                let original = ws.active_notebook();
+                ws.open_path_in_tab(branch.clone(), None, window, cx);
+                ws.finish_tab_closed(&original, window, cx);
+                assert_eq!(ws.tab_count(), 1);
+            });
+        })
+        .unwrap();
+        for _ in 0..2 {
+            cx.update(|cx| open_notebook(parent.clone(), cx));
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let workspace = workspace_in_window(handle, cx).unwrap();
+                let ws = workspace.read(cx);
+                assert_eq!(ws.tab_count(), 2);
+                assert_eq!(ws.active_notebook().read(cx).path.as_ref(), Some(&parent));
+                assert!(ws.find_notebook_by_path(&branch, cx).is_some());
+            });
+        }
     }
 
     #[gpui_kit::test]

@@ -52,26 +52,52 @@ In the normal build, run the first cell with Shift+Return and wait for selection
 
 ## Scrolling while the Agent pane updates
 
+Use a new path for each fixture. Each file starts with one type of saved result and has 10,001 cells. Open the file at the top. Leave the cells unexecuted.
+
+```sh
+python3 scripts/desktop/scroll_fixture.py code.tb --workload code
+python3 scripts/desktop/scroll_fixture.py tables.tb --workload tables
+python3 scripts/desktop/scroll_fixture.py charts.tb --workload charts
+```
+
+The code fixture includes 96 saved logs of 2,048 lines. The tables fixture includes 384 tables of 100 rows and 32 columns. The charts fixture includes 96 native charts and their PNG fallbacks. The remaining cells contain short code samples.
+
 Build the optional Mac diagnostic executable from the repository root.
 
 ```sh
 cargo build --locked --release --manifest-path desktop/Cargo.toml --features agent-benchmark
 ```
 
-Use this executable in a test bundle with the matching CLI. Keep one notebook window open and use the same notebook, window size and reply for each comparison. Use a notebook with at least 1,200 points of scroll range. Launch with `TURBOBOOK_AGENT_BENCHMARK=scroll` and redirect stderr to a private log. Send one long Ask prompt. The first reply text starts five round trips in the notebook list over ten seconds. Each trip covers 1,200 points down and back. It uses the same list as a wheel event. This tests layout and presentation without relying on the timing of wheel events. For a control, use `TURBOBOOK_AGENT_BENCHMARK=still`. Let the reply finish before quitting.
+Use this executable in a test bundle with the matching CLI. Keep one notebook window open. Use the same notebook, window size and prompt for each comparison. Use a notebook with at least 1,200 points of scroll range. The diagnostic moves the same list as a wheel event. Each round trip covers 1,200 points down and back. For earlier tests, `TURBOBOOK_AGENT_BENCHMARK=scroll` starts five trips immediately at the first reply text. For a stationary control, use `TURBOBOOK_AGENT_BENCHMARK=still`.
 
-Analyze the log with the maximum refresh rate of the display. For a 120 Hz display, use the following command.
+For a full ten seconds of focused scrolling, use `TURBOBOOK_AGENT_BENCHMARK=foreground-scroll`. This diagnostic requests focus once at the first text update. It starts scrolling, allows one second for motion to begin, measures ten seconds, and continues scrolling for one more second. Keep the window in front until the motion stops. The app records changes in focus even between frames. It does not request focus again.
+
+Use `--strict` for foreground comparisons. The analyzer requires an active window throughout the interval. Actual list motion and new reply text must start before the interval and continue past its end. A gap longer than one second in either also invalidates the trial. The analyzer measures the whole gap between updates, even when one update falls outside the interval. Keep failed trials separate. Do not estimate a ten-second rate from a shorter period of focus.
+
+Keep trace file writes out of the timed interval. In one table profile, 669 of 6,675 main-thread samples were in writes. Another 114 were waiting for the diagnostic output lock. The following macOS example sends standard error to a separate process through a private pipe. That process keeps up to 16 MiB of timing records in memory until the app closes. This is buffered recording. Set `bundle` and `notebook` to the full paths of the installed diagnostic app and the test notebook.
 
 ```sh
-python3 scripts/desktop/frames.py /path/to/private.log --hz 120
+run=$(mktemp -d)
+mkfifo -m 600 "$run/frames.pipe"
+python3 scripts/desktop/record_frames.py "$run/frames.pipe" "$run/frames.log" --marker "$run/start" &
+recorder=$!
+open -n -a "$bundle" --env TURBOBOOK_AGENT_BENCHMARK=foreground-scroll \
+  --stderr "$run/frames.pipe" --args "$notebook"
 ```
 
-Keep the display setting, notebook, pane width and prompt fixed. Leave `TURBOBOOK_FRAME_SOURCE` unset to test the current renderer. On macOS 14 and later, set `TURBOBOOK_FRAME_SOURCE=ca` to acquire each Metal surface on the main thread as in beta.18. Use `TURBOBOOK_FRAME_SOURCE=appkit` for the earlier AppKit transaction path. Test each method more than once. Only diagnostic builds accept this override.
-
-To repeat a CPU load on macOS, start the following command in a second terminal after the app opens a new log and before you send the request. Choose a worker count at or below the logical CPU count. Ten workers can occupy ten cores. Use a separate file for each run.
+For a test with extra CPU work, start the workers as described below before sending the prompt. Send one long Ask prompt. After the reply finishes, quit the test app. Let the recorder close the file before analysis. Use the maximum refresh rate of the display. For a 120 Hz display, run these commands in the same terminal.
 
 ```sh
-python3 scripts/desktop/frame_load.py /path/to/private.log --workers 10 > load.json
+wait "$recorder"
+python3 scripts/desktop/frames.py "$run/frames.log" --hz 120 --strict
+```
+
+Keep the display setting, notebook, pane width and prompt fixed. Leave `TURBOBOOK_FRAME_SOURCE` unset to test the current renderer. On macOS 14 and later, set `TURBOBOOK_FRAME_SOURCE=post-submit` to request the next Metal surface after submission as in beta.21. Use `TURBOBOOK_FRAME_SOURCE=ca` to acquire each surface on the main thread as in beta.18. Use `TURBOBOOK_FRAME_SOURCE=appkit` for the earlier AppKit transaction path. Test each method more than once. Only diagnostic builds accept this override.
+
+To repeat a CPU load on macOS, start the following command after the recorder creates the start file and before you send the request. The recorder writes only the measurement start signal to that file. Choose a worker count at or below the logical CPU count. Ten workers can occupy ten cores. Use a separate directory for each run.
+
+```sh
+python3 scripts/desktop/frame_load.py "$run/start" --workers 10 > "$run/load.json" &
 ```
 
 Each worker compresses a fixed block of bytes. All workers stop after the ten-second scroll interval. The tool rejects an inactive window or an old start marker. It reports the delay until all workers started, total CPU seconds and elapsed time. Keep these values with the frame report. Compare a replay under load with an unloaded replay and record live replies separately.

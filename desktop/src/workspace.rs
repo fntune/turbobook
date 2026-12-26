@@ -28,7 +28,6 @@ pub(crate) struct TabInfo {
     pub title: String,
     pub dirty: bool,
     pub running: bool,
-    pub remote: bool,
     pub active: bool,
 }
 
@@ -648,10 +647,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn tabs_for_project(&self, project: Option<&Path>, cx: &App) -> Vec<TabInfo> {
-        self.tabs_for_project_inner(project, None, cx)
-    }
-
     pub(crate) fn tabs_for_project_for(
         &self,
         project: Option<&Path>,
@@ -659,15 +654,7 @@ impl Workspace {
         current: &Notebook,
         cx: &App,
     ) -> Vec<TabInfo> {
-        self.tabs_for_project_inner(project, Some((current_id, current)), cx)
-    }
-
-    fn tabs_for_project_inner(
-        &self,
-        project: Option<&Path>,
-        current: Option<(gpui_kit::EntityId, &Notebook)>,
-        cx: &App,
-    ) -> Vec<TabInfo> {
+        let current = Some((current_id, current));
         let active_id = self.tabs.get(self.active).map(|tab| tab.id);
         self.tabs
             .iter()
@@ -1337,7 +1324,6 @@ fn tab_info(
         title: book.tab_title(),
         dirty: book.is_dirty(),
         running: book.is_running(),
-        remote: book.remote.is_some(),
         active: active_id == Some(tab.id),
     }
 }

@@ -455,9 +455,12 @@ pub fn auth_logout(python: Option<&Path>) -> Result<Value> {
 }
 
 pub fn list_specs(python: Option<&Path>) -> Result<Vec<ColabRuntimeSpec>> {
+    #[derive(Deserialize)]
+    struct SpecList {
+        specs: Vec<ColabRuntimeSpec>,
+    }
     let data = call_colab_api(python, "list_specs", json!({}))?;
-    let specs = data.get("specs").cloned().unwrap_or_else(|| json!([]));
-    Ok(serde_json::from_value(specs)?)
+    Ok(serde_json::from_value::<SpecList>(data)?.specs)
 }
 
 pub fn list_runtimes(python: Option<&Path>) -> Result<Vec<ColabRuntime>> {

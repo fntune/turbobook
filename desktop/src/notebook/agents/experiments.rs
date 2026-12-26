@@ -9,6 +9,18 @@ pub(super) enum ResultView {
     Saved(ExperimentRef),
 }
 
+pub(super) struct Experiment {
+    pub result: ResultView,
+    pub chart: bool,
+}
+
+impl Experiment {
+    pub fn visible(&self, expanded: bool, latest: bool) -> bool {
+        // Saved runs are fetched on explicit expansion, never by opening a thread.
+        expanded || (matches!(self.result, ResultView::Live(_)) && (self.chart || latest))
+    }
+}
+
 pub(super) fn reference(
     context: &TurnContext,
     actor: &str,
@@ -413,6 +425,38 @@ mod tests {
     use serde_json::json;
     use turbobook::protocol::{Outcome, Output};
 
+    #[test]
+    fn summary_keeps_chart_runs_and_the_latest_text_result() {
+        let mut results = vec![
+            Experiment {
+                result: ResultView::Live("curves".into()),
+                chart: true,
+            },
+            Experiment {
+                result: ResultView::Live("intermediate".into()),
+                chart: false,
+            },
+            Experiment {
+                result: ResultView::Live("accuracy".into()),
+                chart: false,
+            },
+        ];
+        let visible = |runs: &[Experiment], expanded| {
+            runs.iter()
+                .enumerate()
+                .filter(|(index, run)| run.visible(expanded, *index + 1 == runs.len()))
+                .map(|(index, _)| index + 1)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&results, false), [1, 3]);
+        assert_eq!(visible(&results, true), [1, 2, 3]);
+        results.push(Experiment {
+            result: ResultView::Live("comparison".into()),
+            chart: true,
+        });
+        assert_eq!(visible(&results, false), [1, 4]);
+    }
+
     #[gpui_kit::test]
     fn saved_explore_chart_uses_the_thread_and_receipt_without_a_kernel(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -430,6 +474,7 @@ mod tests {
             revision: None,
             edit: None,
             run: Some(reference.id.clone()),
+            interactive_chart: Some(true),
         };
         let turn: TurnRecord = serde_json::from_value(json!({
             "id": "result", "actor": reference.actor, "prompt": "Plot training loss",

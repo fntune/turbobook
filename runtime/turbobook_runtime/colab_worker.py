@@ -46,6 +46,7 @@ from typing import Any, NoReturn
 if sys.flags.isolated and importlib.util.find_spec("colab_cli") is not None:
     import keyring
     from colab_cli import client as google_colab
+    from colab_cli.commands import session as colab_session
     from google.auth.exceptions import GoogleAuthError
     from google.auth.transport.requests import AuthorizedSession, Request as GoogleRequest
     from google.oauth2.credentials import Credentials
@@ -858,8 +859,21 @@ def api_auth_status(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def api_list_specs(params: dict[str, Any]) -> dict[str, Any]:
-    """List runtime specifications available to the caller."""
-    token, _ = resolve_access_token(params.get("token"))
+    """List personal CLI choices or eligible Cloud runtime specifications."""
+    token, client = _runtime_access(params)
+    if client is not None:
+        # The personal service checks capacity and quota only when assigning a runtime.
+        choices = (
+            ("VARIANT_CPU", (google_colab.Accelerator.NONE,)),
+            ("VARIANT_GPU", colab_session.GPU_ACCELERATORS.values()),
+            ("VARIANT_TPU", colab_session.TPU_ACCELERATORS.values()),
+        )
+        return {"specs": [
+            {"variant": variant, "accelerator": device.value, "shape": shape}
+            for variant, devices in choices
+            for device in devices
+            for shape in _personal_shapes(device)
+        ]}
     url = f"{_colab_api_base()}/v1beta/runtimespecs"
     data = _http_json("GET", url, headers=_colab_headers(token), secrets_to_scrub=[token])
     if not isinstance(data, dict):
@@ -886,6 +900,12 @@ def api_list_specs(params: dict[str, Any]) -> dict[str, Any]:
             spec[field] = value
         specs.append(spec)
     return {"specs": specs}
+
+
+def _personal_shapes(device: Any) -> tuple[str, ...]:
+    if google_colab.resolve_assign_shape(device, high_mem=True).name == "HIGH_RAM":
+        return ("SHAPE_STANDARD", "SHAPE_HIGHMEM")
+    return ("SHAPE_STANDARD",)
 
 
 def _runtime_access(params: dict[str, Any]) -> tuple[str, Any]:
