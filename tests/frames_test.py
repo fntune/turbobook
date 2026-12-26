@@ -9,17 +9,30 @@ from scripts.desktop.frames import main, read_recording, summarize
 
 
 @pytest.mark.parametrize(
-    ("remove", "extra", "problem"),
+    ("original", "replacement", "expected_gap", "problem"),
     [
-        ("", "", None),
-        ("", "tb-focus 5.5 false\ntb-focus 5.6 true\n", "Window inactive"),
-        ("tb-text 6.1 3 3\n", "", "reply did not span"),
-        ("tb-step 4.9 0 4 true Unknown Nominal\n", "", "movement did not span"),
-        ("tb-step 6.1 0 24 true Unknown Nominal\n", "", "movement did not span"),
+        ("", "", 900, None),
+        (
+            "tb-begin 5.7",
+            "tb-focus 5.5 false\ntb-focus 5.6 true\ntb-begin 5.7",
+            900,
+            "Window inactive",
+        ),
+        ("tb-text 6.1 3 3\n", "", 250, "reply did not span"),
+        ("tb-step 4.9 0 4 true Unknown Nominal\n", "", 900, "movement did not span"),
+        ("tb-step 6.1 0 24 true Unknown Nominal\n", "", 900, "movement did not span"),
+        ("tb-text 4.95", "tb-text 4.0", 1200, "No new reply text"),
+        ("tb-text 6.1", "tb-text 6.3", 1100, "No new reply text"),
+        ("tb-text 6.1", "tb-text 6.2", 1000, None),
+        ("tb-text 6.1 3 3", "tb-text 6.1 3 3\ntb-text 8 4 4", 900, None),
     ],
 )
 def test_foreground_scroll_requires_focus_motion_and_live_text(
-    tmp_path: Path, remove: str, extra: str, problem: str | None
+    tmp_path: Path,
+    original: str,
+    replacement: str,
+    expected_gap: int,
+    problem: str | None,
 ) -> None:
     log = tmp_path / "stream.log"
     trace = """tb-step 4.8 0 0 true Unknown Nominal
@@ -40,11 +53,11 @@ tb-begin 6.05
 tb-text 6.1 3 3
 tb-step 6.1 0 24 true Unknown Nominal
 """
-    log.write_text(trace.replace(remove, "") + extra)
+    log.write_text(trace.replace(original, replacement))
     report = summarize(read_recording(log), 120, 1)
     assert report["foreground_trial"]
-    assert report["max_text_gap_ms"] == 800
-    assert report["focus_losses"] == int(bool(extra))
+    assert report["max_text_gap_ms"] == expected_gap
+    assert report["focus_losses"] == int(problem == "Window inactive")
     if problem is None:
         assert not report["warnings"]
     else:

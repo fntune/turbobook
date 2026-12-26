@@ -645,6 +645,14 @@ def _text_lags(data: Recording, arrivals: list[tuple[int, float]]) -> list[float
     return lags
 
 
+def _longest_gap(times: list[float], start: float, stop: float) -> float | None:
+    # Keep both real endpoints even when a pause crosses a measurement boundary.
+    return max(
+        (b - a for a, b in pairwise(times) if b > start and a < stop),
+        default=None,
+    )
+
+
 def summarize(data: Recording, hz: int, seconds: float) -> Report:
     """Report draw outcomes and presentation gaps for one time window."""
     if hz <= 0 or not isfinite(seconds) or seconds <= 0:
@@ -695,8 +703,8 @@ def summarize(data: Recording, hz: int, seconds: float) -> Report:
     focus_losses = sum(
         not active for when, active in data.focus_events if start <= when < stop
     )
-    times = [start, *(when for _, when in arrivals), stop]
-    max_text_gap = max(b - a for a, b in pairwise(times)) if arrivals else None
+    text_times = [when for size, when in data.received.items() if size]
+    max_text_gap = _longest_gap(text_times, start, stop)
     if not data.active_at_start or inactive_draws or inactive_steps or focus_losses:
         warnings.append(
             "Window inactive during measurement. Exclude from foreground comparisons."
@@ -704,17 +712,16 @@ def summarize(data: Recording, hz: int, seconds: float) -> Report:
     if data.mode == "scroll" and not changed_positions:
         warnings.append("No visible list movement. Use a notebook with more content.")
     if data.foreground:
-        text_times = [when for size, when in data.received.items() if size]
         if not text_times or text_times[0] > start or text_times[-1] < stop:
             warnings.append("The reply did not span the full foreground interval.")
-        if max_text_gap is None or max_text_gap > 1:
+        if not arrivals or max_text_gap is None or max_text_gap > 1:
             warnings.append("No new reply text for more than one second.")
         changes = [
             b.timestamp for a, b in pairwise(data.steps) if a.position != b.position
         ]
         if not changes or changes[0] > start or changes[-1] < stop:
             warnings.append("Notebook movement did not span the foreground interval.")
-        elif any(b - a > 1 and b > start and a < stop for a, b in pairwise(changes)):
+        elif (gap := _longest_gap(changes, start, stop)) is not None and gap > 1:
             warnings.append("No notebook movement for more than one second.")
     elif not arrivals or arrivals[-1][1] < stop - 0.25:
         warnings.append(
