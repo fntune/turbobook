@@ -119,6 +119,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-linux-${{ matrix.arch }}
+          # Assembly may wait up to 30 days for mac-release approval. Cover the whole workflow.
+          retention-days: 35
           path: dist/turbobook-*.tar.gz
           if-no-files-found: error
 
@@ -204,6 +206,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-darwin-arm64
+          retention-days: 7
           path: dist/turbobook-*-darwin-arm64.tar.gz
           if-no-files-found: error
 
@@ -211,6 +214,8 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-app-adhoc
+          # Assembly may wait up to 30 days for mac-release approval. Cover the whole workflow.
+          retention-days: 35
           path: dist/Turbobook-*-darwin-arm64.app.zip
           if-no-files-found: error
 
@@ -254,6 +259,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: mac-app-signed
+          retention-days: 7
           path: dist/Turbobook-*-darwin-arm64.app.zip
           if-no-files-found: error
 
@@ -300,6 +306,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-darwin-arm64
+          retention-days: 7
           path: dist/turbobook-*-darwin-arm64.tar.gz
           if-no-files-found: error
 
@@ -381,6 +388,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ needs.prepare.outputs.tag }}
+          retention-days: 7
           path: |
             dist/turbobook-*.tar.gz
             dist/Turbobook-*.app.zip
