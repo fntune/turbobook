@@ -722,8 +722,22 @@ impl Client {
     }
 
     pub fn drive_sync(&self, force: bool, pull: bool) -> Result<crate::drive::DriveSyncOutcome> {
-        let Reply::DriveSynced(outcome) =
-            self.call(Request::DriveSync { force, pull })?.checked()?
+        self.drive_sync_with_options(force, pull, false)
+    }
+
+    pub fn drive_sync_with_options(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
+        let Reply::DriveSynced(outcome) = self
+            .call(Request::DriveSync {
+                force,
+                pull,
+                discard_local,
+            })?
+            .checked()?
         else {
             bail!("invalid drive sync reply");
         };

@@ -905,7 +905,11 @@ impl Tool {
                     local_path: abs,
                 }
             }
-            Self::DriveSync { force, pull, .. } => Request::DriveSync { force, pull },
+            Self::DriveSync { force, pull, .. } => Request::DriveSync {
+                force,
+                pull,
+                discard_local: false,
+            },
         })
     }
 }

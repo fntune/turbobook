@@ -1326,9 +1326,15 @@ fn execute(
                 )?;
                 print("drive_pushed", json!(report))
             }
-            DriveCommand::Sync { force, pull } => {
-                request(&connect()?, Request::DriveSync { force, pull }, false)
-            }
+            DriveCommand::Sync { force, pull } => request(
+                &connect()?,
+                Request::DriveSync {
+                    force,
+                    pull,
+                    discard_local: false,
+                },
+                false,
+            ),
         },
     }
 }

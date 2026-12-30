@@ -418,6 +418,15 @@ impl Notebook {
         self.agents.project.is_some() || self.agents.inline.is_some()
     }
 
+    pub(super) fn needs_agent_close_confirmation(&self, cx: &App) -> bool {
+        self.agents.project.as_ref().is_some_and(|project| {
+            let project = project.read(cx);
+            project.has_unsaved_hosted_replies()
+                || (!project.is_hosted()
+                    && (project.has_running_turn() || project.unprotected_store().is_some()))
+        })
+    }
+
     pub(crate) fn set_initial_project_root(&mut self, root: PathBuf) {
         self.agents.explicit_root = Some(root);
         self.agents.binding_attempted = false;
@@ -467,9 +476,15 @@ impl Notebook {
                 return;
             };
             let root = self
-                .path
-                .as_ref()
-                .and_then(|p| p.parent().map(Path::to_owned))
+                .agents
+                .explicit_root
+                .clone()
+                .filter(|r| self.path.as_ref().is_none_or(|p| p.starts_with(r)))
+                .or_else(|| {
+                    self.path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(Path::to_owned))
+                })
                 .or_else(|| client.directory().ok());
             if let Some(root) = root {
                 let project = Project::open_remote(root, remote, cx);
@@ -513,7 +528,7 @@ impl Notebook {
         }
     }
 
-    fn set_agent_project(
+    pub(crate) fn set_agent_project(
         &mut self,
         project: Option<Entity<Project>>,
         window: &mut Window,
@@ -1628,15 +1643,31 @@ impl Notebook {
             cx.notify();
             return;
         };
-        if let Some(connection) = self.remote_connection().cloned() {
-            crate::open_remote_notebook(connection, Some(path), cx);
-            return;
-        }
         let project = self
             .agents
             .project
             .as_ref()
             .map(|p| p.read(cx).root.clone());
+        if let Some(connection) = self.remote_connection().cloned() {
+            cx.defer(move |cx| {
+                crate::open_remote_notebook_then(
+                    connection,
+                    Some(path),
+                    Some(Box::new(move |book, w, cx| {
+                        book.update(cx, |n, cx| {
+                            if let Some(root) = project {
+                                n.set_initial_project_root(root);
+                                n.bind_project(w, cx);
+                            }
+                            n.agents.navigation = Some((link, origin));
+                            n.finish_agent_navigation(w, cx);
+                        });
+                    })),
+                    cx,
+                );
+            });
+            return;
+        }
         cx.defer(move |cx| {
             crate::open_notebook_then(
                 path,
@@ -2573,5 +2604,117 @@ mod tests {
                 assert_eq!(input.read(cx).value().as_ref(), "");
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_receipt_navigation_reuses_target_tab_preserves_project_and_opens_review(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::workspace::Workspace;
+        use crate::workspace_state::{RemoteTab, SavedTab, WorkspaceState};
+
+        cx.update(gpui_kit::init);
+        let connection = turbobook::hosting::SshConnection {
+            destination: "alice@remote-box".into(),
+            executable: PathBuf::from("/usr/local/bin/turbobook"),
+        };
+        let remote_root = PathBuf::from("/srv/project");
+        let origin_path = remote_root.join("origin.tb");
+        let target_path = remote_root.join("sub/target.tb");
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(origin_path.clone()),
+                    project: None,
+                    remote: Some(RemoteTab {
+                        connection: connection.clone(),
+                        session: None,
+                    }),
+                },
+                SavedTab {
+                    path: Some(target_path.clone()),
+                    project: None,
+                    remote: Some(RemoteTab {
+                        connection,
+                        session: None,
+                    }),
+                },
+            ],
+            active_tab_path: Some(origin_path.clone()),
+            ..WorkspaceState::default()
+        };
+        let thread: crate::agent_runtime::AgentThread = serde_json::from_value(serde_json::json!({
+            "id": "t-remote",
+            "title": "Remote thread",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": []
+        }))
+        .unwrap();
+        let project = cx.new(|_| Project::with_threads(remote_root.clone(), vec![thread]));
+
+        let mut workspace_entity = None;
+        let win = cx.open_window(size(px(960.), px(640.)), |w, cx| {
+            let ws = cx.new(|cx| Workspace::new_restored_offline(saved, w, cx));
+            workspace_entity = Some(ws.clone());
+            Root::new(ws, w, cx)
+        });
+        let ws = workspace_entity.unwrap();
+        win.update(cx, |_, w, cx| {
+            let origin_book = ws.read(cx).active_notebook();
+            origin_book.update(cx, |book, cx| {
+                let mut snap = crate::notebook::tests::state(1, "origin = 1");
+                snap.id = "origin-session".into();
+                snap.path = Some(origin_path.clone());
+                book.receive(snap, w, cx);
+                book.set_agent_project(Some(project.clone()), w, cx);
+                book.agents.selected = Some(ThreadId("t-remote".into()));
+                book.follow_agent_receipt(
+                    NotebookLink {
+                        session: "target-session".into(),
+                        notebook: Some(target_path.clone()),
+                        cell: Some("target-cell".into()),
+                        revision: None,
+                        edit: None,
+                        run: Some("run-42".into()),
+                        interactive_chart: None,
+                    },
+                    None,
+                    w,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Workspace switched to the target remote tab, preserved the project root, and queued navigation
+        // because the target tab has not yet received its snapshot.
+        win.update(cx, |_, w, cx| {
+            let target_book = ws.read(cx).active_notebook();
+            assert_eq!(target_book.read(cx).path.as_ref(), Some(&target_path));
+            assert_eq!(
+                target_book.read(cx).bound_project_root(cx),
+                Some(remote_root.clone())
+            );
+            assert!(target_book.read(cx).agents.navigation.is_some());
+
+            // Delivering the remote snapshot completes navigation and opens the run review pane.
+            target_book.update(cx, |book, cx| {
+                let mut snap = crate::notebook::tests::state(1, "target = 2");
+                snap.id = "target-session".into();
+                snap.path = Some(target_path.clone());
+                snap.cells[0].id = "target-cell".into();
+                book.receive(snap, w, cx);
+                book.finish_agent_navigation(w, cx);
+                assert!(book.agents.navigation.is_none());
+                let review = book.agents.review.as_ref().expect("review opened");
+                assert_eq!(review.link.run.as_deref(), Some("run-42"));
+                assert_eq!(review.origin.target, ThreadId("t-remote".into()));
+                assert!(book.shell.pane_open);
+                assert_eq!(book.shell.tab, PaneTab::Threads);
+            });
+        })
+        .unwrap();
     }
 }

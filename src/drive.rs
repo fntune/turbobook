@@ -438,6 +438,7 @@ pub(crate) fn ensure_pull_safe_on_disk(
 pub(crate) fn stage_drive_pull(
     python: Option<&Path>,
     local_path: &Path,
+    discard_local: bool,
 ) -> Result<StagedDrivePull> {
     let abs_path = storage::absolute(local_path)?;
     let manifest = load_manifest(&abs_path)?.with_context(|| {
@@ -446,7 +447,9 @@ pub(crate) fn stage_drive_pull(
             abs_path.display()
         )
     })?;
-    ensure_pull_safe_on_disk(&abs_path, &manifest)?;
+    if !discard_local {
+        ensure_pull_safe_on_disk(&abs_path, &manifest)?;
+    }
 
     // Stage into a dedicated TempDir with an `.ipynb` filename so `storage::read_notebook`
     // parses nbformat 4 and TempDir::drop always cleans up even after atomic `os.replace`.
@@ -479,8 +482,13 @@ pub(crate) fn stage_drive_pull(
     })
 }
 
-pub(crate) fn commit_drive_pull(mut staged: StagedDrivePull) -> Result<DriveSyncOutcome> {
-    ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
+pub(crate) fn commit_drive_pull(
+    mut staged: StagedDrivePull,
+    discard_local: bool,
+) -> Result<DriveSyncOutcome> {
+    if !discard_local {
+        ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
+    }
     apply_staged_pull(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
@@ -529,8 +537,8 @@ pub fn sync_notebook(
     pull: bool,
 ) -> Result<DriveSyncOutcome> {
     if pull {
-        let staged = stage_drive_pull(python, local_path)?;
-        return commit_drive_pull(staged);
+        let staged = stage_drive_pull(python, local_path, false)?;
+        return commit_drive_pull(staged, false);
     }
 
     let abs_path = storage::absolute(local_path)?;
@@ -786,7 +794,7 @@ mod tests {
             staged_ipynb,
             parsed_notebook,
         };
-        let outcome = commit_drive_pull(staged)?;
+        let outcome = commit_drive_pull(staged, false)?;
         assert_eq!(outcome.action, "pulled");
         assert!(!outcome.conflict);
         assert!(
@@ -803,7 +811,7 @@ mod tests {
             Some("warehouse")
         );
 
-        // Modifying local file on disk blocks subsequent pulls cleanly.
+        // Modifying local file on disk blocks subsequent pulls cleanly when discard_local=false.
         let updated_manifest = load_manifest(&tb_path)?.expect("updated manifest");
         let mut dirty_nb = loaded;
         dirty_nb.cells[0].source = "SELECT 99".into();
@@ -812,6 +820,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("unpushed changes"), "{err}");
+
+        // Explicit discard_local=true permits overwriting unpushed local changes on pull.
+        let discard_dir = tempfile::Builder::new()
+            .prefix("turbobook-drive-pull-discard-")
+            .tempdir()?;
+        let discard_ipynb = discard_dir.path().join("pulled.ipynb");
+        fs::write(&discard_ipynb, &remote_bytes)?;
+        let (parsed_discard, _) = storage::read_notebook(&discard_ipynb)?;
+        let staged_discard = StagedDrivePull {
+            abs_path: tb_path.clone(),
+            manifest: updated_manifest,
+            remote: DriveFileMeta {
+                id: "1AbCdEfGhIjK".into(),
+                name: "analysis.ipynb".into(),
+                modified_time: Some("2026-12-06T11:00:00Z".into()),
+                head_revision_id: Some("rev-3".into()),
+                ..DriveFileMeta::default()
+            },
+            _staging_dir: discard_dir,
+            staged_ipynb: discard_ipynb,
+            parsed_notebook: parsed_discard,
+        };
+        let discarded_outcome = commit_drive_pull(staged_discard, true)?;
+        assert_eq!(discarded_outcome.action, "pulled");
+        let (reloaded, _) = storage::read_notebook(&tb_path)?;
+        assert_eq!(reloaded.cells[0].source, "SELECT 42");
         Ok(())
     }
 }

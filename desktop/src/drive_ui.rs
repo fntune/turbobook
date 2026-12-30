@@ -303,6 +303,31 @@ impl Notebook {
         .detach();
     }
 
+    fn drive_pull_blocked_by_runs(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|s| s.active.is_some() || !s.pending.is_empty() || s.pause.is_some())
+    }
+
+    fn drive_pull_has_unsaved(&self) -> bool {
+        self.is_dirty()
+            || self
+                .state
+                .as_ref()
+                .is_some_and(|state| !state.recovered_drafts.is_empty())
+    }
+
+    fn drive_pull_has_unpushed(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.drive.as_ref().is_some_and(|drive| {
+                matches!(
+                    drive.state,
+                    DriveSyncState::Dirty | DriveSyncState::Conflict
+                )
+            })
+        })
+    }
+
     pub(crate) fn sync_notebook_with_drive(
         &mut self,
         force: bool,
@@ -315,13 +340,25 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if pull && self.is_dirty() {
+        if pull && self.drive_pull_blocked_by_runs() {
+            self.message = Some(
+                "Wait for active or queued runs to finish before pulling from Google Drive.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let has_unsaved = self.drive_pull_has_unsaved();
+        let has_unpushed = self.drive_pull_has_unpushed();
+        if pull && (has_unsaved || has_unpushed) {
+            let detail = if has_unsaved {
+                "This notebook has unsaved local edits. Pulling from Google Drive will discard your unsaved changes and replace them with the remote version."
+            } else {
+                "This notebook has local changes that have not been synced to Google Drive. Pulling from Google Drive will discard those local changes and replace them with the remote version."
+            };
             let answer = window.prompt(
                 PromptLevel::Warning,
                 "Pull from Google Drive?",
-                Some(
-                    "This notebook has unsaved local edits. Pulling from Google Drive will discard your unsaved changes and replace them with the remote version.",
-                ),
+                Some(detail),
                 &["Discard Edits and Pull", "Cancel"],
                 cx,
             );
@@ -337,8 +374,16 @@ impl Notebook {
                         cx.notify();
                         return;
                     }
+                    if this.drive_pull_blocked_by_runs() {
+                        this.message = Some(
+                            "Wait for active or queued runs to finish before pulling from Google Drive."
+                                .into(),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     this.discard_local_drafts_for_pull(window, cx);
-                    this.execute_drive_sync(force, true, window, cx);
+                    this.execute_drive_sync(force, true, true, window, cx);
                 });
             })
             .detach();
@@ -348,20 +393,21 @@ impl Notebook {
             self.publish_and_run(
                 false,
                 Box::new(move |this, window, cx| {
-                    this.execute_drive_sync(force, false, window, cx);
+                    this.execute_drive_sync(force, false, false, window, cx);
                 }),
                 window,
                 cx,
             );
             return;
         }
-        self.execute_drive_sync(force, pull, window, cx);
+        self.execute_drive_sync(force, pull, false, window, cx);
     }
 
     fn execute_drive_sync(
         &mut self,
         force: bool,
         pull: bool,
+        discard_local: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -372,7 +418,16 @@ impl Notebook {
         });
         cx.notify();
         self.request_remote(
-            move |client| request(&client, Request::DriveSync { force, pull }),
+            move |client| {
+                request(
+                    &client,
+                    Request::DriveSync {
+                        force,
+                        pull,
+                        discard_local,
+                    },
+                )
+            },
             move |this, result, _, cx| {
                 match result {
                     Ok(Reply::DriveSynced(outcome)) => {
@@ -998,6 +1053,60 @@ mod tests {
                 book.close_drive_modal(w, cx);
                 assert!(book.drive_modal.is_none());
                 assert!(book.focus.is_focused(w));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn drive_pull_helpers_detect_unsaved_unpushed_and_active_runs(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(PathBuf::from("/local/demo.tb")), cx);
+            let mut snap = crate::notebook::tests::state(1, "x = 1");
+            snap.saved_revision = 1;
+            snap.drive = Some(DriveSyncMeta {
+                file_id: "file-1".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: DriveSyncState::Synced,
+                message: None,
+            });
+            book.receive(snap, w, cx);
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                assert!(!book.drive_pull_blocked_by_runs());
+                assert!(!book.drive_pull_has_unsaved());
+                assert!(!book.drive_pull_has_unpushed());
+
+                // Conflict state triggers unpushed discard confirmation even when saved locally.
+                book.state.as_mut().unwrap().drive.as_mut().unwrap().state =
+                    DriveSyncState::Conflict;
+                assert!(book.drive_pull_has_unpushed());
+
+                // Unsaved revision triggers unsaved discard confirmation.
+                book.state.as_mut().unwrap().revision = 2;
+                assert!(book.drive_pull_has_unsaved());
+
+                // Active / queued runs block pull before discarding drafts.
+                book.state.as_mut().unwrap().pending.push("run-1".into());
+                assert!(book.drive_pull_blocked_by_runs());
+
+                // Drafts also mark unsaved for pull.
+                book.state.as_mut().unwrap().revision = 1;
+                book.state.as_mut().unwrap().pending.clear();
+                book.enter_now("cell", false, false, w, cx);
+                book.fields["cell"]
+                    .input
+                    .update(cx, |input, cx| input.set_value("x = 2", w, cx));
+                book.note_draft_public(w, cx);
+                assert!(book.drive_pull_has_unsaved());
             })
             .unwrap();
     }

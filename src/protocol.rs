@@ -884,6 +884,8 @@ pub enum Request {
         force: bool,
         #[serde(default)]
         pull: bool,
+        #[serde(default)]
+        discard_local: bool,
     },
     ClearOutputs {
         cell: Option<String>,

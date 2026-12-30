@@ -80,6 +80,7 @@ enum AsyncResult {
     DrivePull {
         actor: String,
         path: PathBuf,
+        discard_local: bool,
         expected_revision: u64,
         expected_file_hash: Option<String>,
         result: Result<crate::drive::StagedDrivePull>,
@@ -1071,7 +1072,11 @@ impl Session {
                 });
                 None
             }
-            Request::DriveSync { force, pull } => {
+            Request::DriveSync {
+                force,
+                pull,
+                discard_local,
+            } => {
                 if self.recovery.is_some() {
                     send_fault(
                         response,
@@ -1107,7 +1112,8 @@ impl Session {
                 let commands = self.commands.clone();
                 let actor_owned = actor.to_owned();
                 if *pull {
-                    if let Err(fault) = self.ensure_drive_pull_safe(&path) {
+                    let discard_local = *discard_local;
+                    if let Err(fault) = self.ensure_drive_pull_safe(&path, discard_local) {
                         send_fault(response, fault);
                         return None;
                     }
@@ -1115,10 +1121,15 @@ impl Session {
                     let expected_file_hash = self.file_hash.clone();
                     self.drive_sync_in_flight = true;
                     thread::spawn(move || {
-                        let result = crate::drive::stage_drive_pull(py_hint.as_deref(), &path);
+                        let result = crate::drive::stage_drive_pull(
+                            py_hint.as_deref(),
+                            &path,
+                            discard_local,
+                        );
                         let _ = commands.send(Message::Async(Box::new(AsyncResult::DrivePull {
                             actor: actor_owned,
                             path,
+                            discard_local,
                             expected_revision,
                             expected_file_hash,
                             result,
@@ -1333,6 +1344,7 @@ impl Session {
             AsyncResult::DrivePull {
                 actor,
                 path,
+                discard_local,
                 expected_revision,
                 expected_file_hash,
                 result,
@@ -1357,8 +1369,8 @@ impl Session {
                             "notebook changed while pulling from Google Drive; pull cancelled without overwriting local changes",
                         ));
                     }
-                    self.ensure_drive_pull_safe(&path)?;
-                    let outcome = crate::drive::commit_drive_pull(staged)?;
+                    self.ensure_drive_pull_safe(&path, discard_local)?;
+                    let outcome = crate::drive::commit_drive_pull(staged, discard_local)?;
                     self.reload_after_drive_pull(&path, outcome, &actor)
                 })()
                 .unwrap_or_else(|fault| Reply::Error {
@@ -2118,7 +2130,11 @@ impl Session {
                 remote_path,
                 local_path,
             } => self.colab_download(remote_path, local_path)?,
-            Request::DriveSync { force, pull } => self.drive_sync(force, pull, actor)?,
+            Request::DriveSync {
+                force,
+                pull,
+                discard_local,
+            } => self.drive_sync(force, pull, discard_local, actor)?,
             Request::ClearOutputs { cell } => self.clear_outputs(cell, actor)?,
             Request::RunRange {
                 scope,
@@ -2627,21 +2643,23 @@ impl Session {
         Ok(Reply::ColabTransfer(report))
     }
 
-    fn ensure_drive_pull_safe(&self, path: &Path) -> Result<(), Fault> {
-        if self.revision != self.saved {
-            return Err(Fault::conflict(
-                "save or discard unsaved notebook edits before pulling from Google Drive",
-            ));
-        }
-        if !self.drafts.is_empty() || !self.recovered_drafts.is_empty() {
-            return Err(Fault::conflict(
-                "discard or commit active editor drafts before pulling from Google Drive",
-            ));
-        }
+    fn ensure_drive_pull_safe(&self, path: &Path, discard_local: bool) -> Result<(), Fault> {
         if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
             return Err(Fault::conflict(
                 "wait for active or queued runs to finish before pulling from Google Drive",
             ));
+        }
+        if !discard_local {
+            if self.revision != self.saved {
+                return Err(Fault::conflict(
+                    "save or discard unsaved notebook edits before pulling from Google Drive",
+                ));
+            }
+            if !self.drafts.is_empty() || !self.recovered_drafts.is_empty() {
+                return Err(Fault::conflict(
+                    "discard or commit active editor drafts before pulling from Google Drive",
+                ));
+            }
         }
         if let Some(expected_hash) = self.file_hash.as_deref() {
             let bytes =
@@ -2676,6 +2694,8 @@ impl Session {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.kept.clear();
+        self.drafts.clear();
+        self.recovered_drafts.clear();
         self.loaded_output_generation = self.sequence + 1;
         self.cell_output_generations.clear();
         let _ = self.checkpoint();
@@ -2685,7 +2705,13 @@ impl Session {
         Ok(Reply::DriveSynced(outcome))
     }
 
-    fn drive_sync(&mut self, force: bool, pull: bool, actor: &str) -> Response {
+    fn drive_sync(
+        &mut self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        actor: &str,
+    ) -> Response {
         let path =
             self.config.path.clone().ok_or_else(|| {
                 Fault::conflict("save the notebook before syncing with Google Drive")
@@ -2693,9 +2719,9 @@ impl Session {
         let py_hint =
             (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.clone());
         if pull {
-            self.ensure_drive_pull_safe(&path)?;
-            let staged = crate::drive::stage_drive_pull(py_hint.as_deref(), &path)?;
-            let outcome = crate::drive::commit_drive_pull(staged)?;
+            self.ensure_drive_pull_safe(&path, discard_local)?;
+            let staged = crate::drive::stage_drive_pull(py_hint.as_deref(), &path, discard_local)?;
+            let outcome = crate::drive::commit_drive_pull(staged, discard_local)?;
             return self.reload_after_drive_pull(&path, outcome, actor);
         }
         if self.revision != self.saved {
@@ -6338,9 +6364,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         session.file_hash = Some(hash);
 
         // Clean session passes pull guard.
-        session.ensure_drive_pull_safe(&nb_path).unwrap();
+        session.ensure_drive_pull_safe(&nb_path, false).unwrap();
 
-        // Unsaved revision rejected.
+        // Unsaved revision rejected when discard_local=false, allowed when discard_local=true.
         session
             .request(
                 Request::Add {
@@ -6353,10 +6379,11 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             )
             .unwrap();
         assert!(!session.undo_stack.is_empty());
-        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
         assert!(err.message.contains("unsaved notebook edits"));
+        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
 
-        // Save to clear dirty revision, then test active draft rejection.
+        // Save to clear dirty revision, then test active draft rejection / confirmed discard.
         session
             .request(
                 Request::Save {
@@ -6377,37 +6404,58 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 source: "typing".into(),
             },
         );
-        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
         assert!(err.message.contains("drafts"));
-        session.drafts.clear();
+        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
 
-        // Recovered drafts rejected.
+        // Recovered drafts rejected when discard_local=false, allowed when discard_local=true.
         session.recovered_drafts.push(Draft {
             cell: None,
             base_revision: None,
             base: String::new(),
             source: "recovered".into(),
         });
-        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
         assert!(err.message.contains("drafts"));
-        session.recovered_drafts.clear();
+        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
 
-        // Active / pending runs rejected.
+        // Active / pending runs ALWAYS block pull, even with discard_local=true.
         session.pending.push_back("pending-run".into());
-        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        assert!(err.message.contains("active or queued runs"));
+        let err = session.ensure_drive_pull_safe(&nb_path, true).unwrap_err();
         assert!(err.message.contains("active or queued runs"));
         session.pending.clear();
 
-        // External disk change rejected.
+        // External disk change ALWAYS blocks pull, even with discard_local=true.
+        session.drafts.clear();
+        session.recovered_drafts.clear();
         let mut external = Notebook {
             cells: vec![StoredCell::new("x = 'external'".into())],
             ..Notebook::default()
         };
         storage::write_notebook(&nb_path, &mut external).unwrap();
-        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        assert_eq!(err.cause, Some(ErrorCause::FileChanged));
+        let err = session.ensure_drive_pull_safe(&nb_path, true).unwrap_err();
         assert_eq!(err.cause, Some(ErrorCause::FileChanged));
 
-        // Reload after pull updates notebook, clears undo/redo/kept, and keeps saved == revision.
+        // Reload after pull updates notebook, clears undo/redo/kept/drafts, and keeps saved == revision.
+        session.drafts.insert(
+            "editor-1".into(),
+            Draft {
+                cell: None,
+                base_revision: None,
+                base: String::new(),
+                source: "typing".into(),
+            },
+        );
+        session.recovered_drafts.push(Draft {
+            cell: None,
+            base_revision: None,
+            base: String::new(),
+            source: "recovered".into(),
+        });
         session.redo_stack.push_back(session.capture_structure());
         session.kept.insert("run-1".into(), "cell-1".into());
         let outcome = crate::drive::DriveSyncOutcome {
@@ -6435,6 +6483,8 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert!(session.undo_stack.is_empty());
         assert!(session.redo_stack.is_empty());
         assert!(session.kept.is_empty());
+        assert!(session.drafts.is_empty());
+        assert!(session.recovered_drafts.is_empty());
     }
 
     #[test]

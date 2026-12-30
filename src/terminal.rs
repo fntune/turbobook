@@ -2327,7 +2327,12 @@ impl Notebook {
         let pull = low == "pull";
         let force = low == "force";
         let before_seq = self.cursor.sequence;
-        let Reply::DriveSynced(outcome) = self.request(Request::DriveSync { force, pull })? else {
+        let Reply::DriveSynced(outcome) = self.request(Request::DriveSync {
+            force,
+            pull,
+            discard_local: false,
+        })?
+        else {
             bail!("Could not sync with Google Drive.");
         };
         self.sync_stream_until(screen, Duration::from_millis(400), |nb| {

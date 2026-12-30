@@ -5356,11 +5356,12 @@ impl Notebook {
         self.detach_agent_window(window, cx);
     }
 
-    pub(crate) fn needs_close_confirmation(&self) -> bool {
+    pub(crate) fn needs_close_confirmation(&self, cx: &App) -> bool {
         if self.closing
             || self.close_after_draft
             || self.publishing
             || !self.pending_replacements.is_empty()
+            || self.needs_agent_close_confirmation(cx)
         {
             return true;
         }

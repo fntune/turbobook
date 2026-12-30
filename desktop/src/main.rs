@@ -266,6 +266,7 @@ fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
     }
 }
 
+#[cfg_attr(feature = "mac-app-store", allow(dead_code))]
 pub(crate) fn open_remote_notebook(
     connection: turbobook::hosting::SshConnection,
     path: Option<PathBuf>,
@@ -274,14 +275,16 @@ pub(crate) fn open_remote_notebook(
     open_remote_notebook_then(connection, path, None, cx);
 }
 
-#[allow(dead_code)]
 pub(crate) fn open_remote_notebook_then(
     connection: turbobook::hosting::SshConnection,
     path: Option<PathBuf>,
     then: Option<OpenNotebookCallback>,
     cx: &mut App,
 ) {
-    if cx.global::<Documents>().windows.is_empty() {
+    if cx
+        .try_global::<Documents>()
+        .is_some_and(|docs| docs.windows.is_empty())
+    {
         open(None, cx);
     }
     let target = cx

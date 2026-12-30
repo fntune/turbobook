@@ -1235,7 +1235,7 @@ impl Workspace {
         if let Some(prompt_index) = self
             .tabs
             .iter()
-            .position(|tab| tab.notebook.read(cx).needs_close_confirmation())
+            .position(|tab| tab.notebook.read(cx).needs_close_confirmation(cx))
             && prompt_index != self.active
         {
             let chrome = self.current_chrome_state(cx);
@@ -1279,7 +1279,7 @@ impl Workspace {
         let next_index = if self.closing_window {
             self.tabs
                 .iter()
-                .position(|tab| tab.notebook.read(cx).needs_close_confirmation())
+                .position(|tab| tab.notebook.read(cx).needs_close_confirmation(cx))
                 .unwrap_or_else(|| index.min(self.tabs.len() - 1))
         } else {
             // Prefer another tab in the same project; otherwise fall back to neighbor.
@@ -1667,8 +1667,8 @@ mod tests {
                     .input
                     .update(cx, |input, cx| input.set_value("x = 2", w, cx));
             });
-            assert!(!ws.tabs[0].notebook.read(cx).needs_close_confirmation());
-            assert!(ws.tabs[1].notebook.read(cx).needs_close_confirmation());
+            assert!(!ws.tabs[0].notebook.read(cx).needs_close_confirmation(cx));
+            assert!(ws.tabs[1].notebook.read(cx).needs_close_confirmation(cx));
 
             // Starting window close switches to the dirty tab first without closing tab 0.
             assert!(!ws.ask_close_window(w, cx));
@@ -1677,6 +1677,70 @@ mod tests {
             assert!(ws.closing_window);
 
             // Cancelling close clears closing_window while both tabs remain intact.
+            ws.cancel_closing_window();
+            assert!(!ws.closing_window);
+            assert_eq!(ws.tabs.len(), 2);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ask_close_window_switches_to_tab_with_unsaved_hosted_replies_before_closing_clean_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::agent_runtime::{ThreadStore, TurnStatus};
+        use crate::agent_ui::{LiveTurn, Project, ThreadId};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let clean_path = root.join("clean.tb");
+        let hosted_path = root.join("hosted.tb");
+        fs::write(&clean_path, "{}").unwrap();
+        fs::write(&hosted_path, "{}").unwrap();
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(clean_path.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(hosted_path.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(clean_path),
+            ..WorkspaceState::default()
+        };
+        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            let mut live = LiveTurn::fixture("turn-1", "Summarize");
+            live.status = TurnStatus::Complete;
+            live.text = "unsaved hosted reply".into();
+            live.unsaved = true;
+            p.live.insert(ThreadId("hosted-thread".into()), live);
+            p.set_test_store(store);
+            p
+        });
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+        win.update(cx, |ws, w, cx| {
+            assert_eq!(ws.active, 0);
+            ws.tabs[1].notebook.update(cx, |book, cx| {
+                book.set_agent_project(Some(project.clone()), w, cx);
+            });
+            assert!(!ws.tabs[0].notebook.read(cx).needs_close_confirmation(cx));
+            assert!(ws.tabs[1].notebook.read(cx).needs_close_confirmation(cx));
+
+            assert!(!ws.ask_close_window(w, cx));
+            assert_eq!(ws.active, 1);
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(ws.closing_window);
+
             ws.cancel_closing_window();
             assert!(!ws.closing_window);
             assert_eq!(ws.tabs.len(), 2);

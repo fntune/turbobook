@@ -293,6 +293,7 @@ impl Project {
         Self::open_location(root, Some(connection), cx)
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     pub fn use_remote_fx(connection: &SshConnection, executable: &Path, cx: &mut gpui_kit::App) {
         let Some(projects) = cx.try_global::<Projects>() else {
             return;

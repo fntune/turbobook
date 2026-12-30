@@ -15,7 +15,9 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder as _,
 };
-use turbobook::branches::{BranchInfo, BranchRequest as Action, BranchState, Comparison};
+use turbobook::branches::{
+    BranchInfo, BranchRequest as Action, BranchState, CheckpointInfo, Comparison,
+};
 use turbobook::guided::{BranchProposal, Decision};
 
 enum BranchOperation {
@@ -53,6 +55,7 @@ pub(super) struct Branches {
     catalog: BranchState,
     forkable: HashSet<String>,
     downloaded_inputs: HashSet<String>,
+    pruneable_checkpoints: HashSet<String>,
     dialog: Option<Dialog>,
     pub(super) busy: bool,
     refresh: u64,
@@ -65,11 +68,14 @@ impl Branches {
         self.busy = false;
         self.fetching = false;
         self.refresh_pending = false;
+        self.pruneable_checkpoints.clear();
     }
 
     fn replace_catalog(&mut self, state: BranchState) {
         self.forkable.clear();
         self.downloaded_inputs.clear();
+        self.pruneable_checkpoints
+            .retain(|id| state.checkpoints.iter().any(|point| &point.id == id));
         let mut latest = HashMap::new();
         let mut downloaded = HashSet::new();
         for point in &state.checkpoints {
@@ -343,6 +349,10 @@ impl Notebook {
             } => Some(branch.clone()),
             _ => None,
         };
+        let delete_checkpoint = match &operation {
+            Direct(Action::DeleteCheckpoint { checkpoint }) => Some(checkpoint.clone()),
+            _ => None,
+        };
         let command = match operation {
             Direct(action) => Request::Branch { action },
             Approval { id, .. } => Request::ResolveReview {
@@ -378,6 +388,9 @@ impl Notebook {
                             .branch_error("The host did not return branch details.".into(), cx);
                     }
                     Err(error) => {
+                        if let Some(checkpoint) = delete_checkpoint {
+                            this.branches.pruneable_checkpoints.insert(checkpoint);
+                        }
                         if !background || this.branch_dialog_open() {
                             this.branch_error(format!("{error:#}"), cx);
                         }
@@ -597,6 +610,38 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             if let Ok(1) = answer.await {
                 let _ = weak.update_in(cx, |this, window, cx| this.send_branch(action, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn checkpoint_can_prune(&self, point: &CheckpointInfo) -> bool {
+        !point.available
+            || (point.colab && !self.is_colab_attached())
+            || self.branches.pruneable_checkpoints.contains(&point.id)
+    }
+
+    fn confirm_checkpoint_prune(
+        &mut self,
+        name: &str,
+        checkpoint: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove {name} from catalog?"),
+            Some(
+                "This removes the local checkpoint catalog entry without deleting remote Colab data.",
+            ),
+            &["Cancel", "Remove from catalog"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(1) = answer.await {
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.send_branch(Action::PruneCheckpoint { checkpoint }, window, cx)
+                });
             }
         })
         .detach();
@@ -1017,6 +1062,17 @@ impl Notebook {
                     .disabled(!point.available),
                 );
             }
+            if self.checkpoint_can_prune(point) {
+                let prune_id = id.clone();
+                let prune_name = name.clone();
+                line = line.child(
+                    button("prune", "Remove from catalog…")
+                        .disabled(point.pinned)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.confirm_checkpoint_prune(&prune_name, prune_id.clone(), window, cx)
+                        })),
+                );
+            }
             line = line.child(button("delete", "Delete…").disabled(point.pinned).on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.confirm_branch_delete(
@@ -1189,6 +1245,85 @@ mod tests {
             .update(cx, |book, _, _| {
                 assert!(!book.branch_dialog_open());
                 assert_eq!(book.active, "own");
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn colab_or_unavailable_checkpoints_expose_prune_from_catalog(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(940.), px(640.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(super::super::tests::state(1, "x = 1"), w, cx);
+            book
+        });
+        let local_point = CheckpointInfo {
+            id: "cp-local".into(),
+            branch: "root".into(),
+            cell: "cell".into(),
+            run: "run-1".into(),
+            created_ms: 1,
+            names: vec!["x".into()],
+            size_bytes: 64,
+            pinned: false,
+            available: true,
+            location: "Local".into(),
+            downloaded: true,
+            colab: false,
+        };
+        let colab_point = CheckpointInfo {
+            id: "cp-colab".into(),
+            location: "Colab GPU (T4)".into(),
+            downloaded: false,
+            colab: true,
+            ..local_point.clone()
+        };
+        let unavailable_local = CheckpointInfo {
+            id: "cp-missing".into(),
+            available: false,
+            ..local_point.clone()
+        };
+        window
+            .update(cx, |book, w, cx| {
+                // Local available checkpoint does not show prune until deletion fails.
+                assert!(!book.checkpoint_can_prune(&local_point));
+                // Detached Colab checkpoint and unavailable checkpoint expose prune.
+                assert!(book.checkpoint_can_prune(&colab_point));
+                assert!(book.checkpoint_can_prune(&unavailable_local));
+
+                // When attached to Colab, a healthy Colab checkpoint hides prune until delete fails.
+                book.state.as_mut().unwrap().backend = turbobook::colab::KernelBackend::Colab {
+                    runtime_name: "rt-1".into(),
+                    variant: "gpu".into(),
+                    accelerator: "T4".into(),
+                    shape: "standard".into(),
+                    label: "Colab GPU (T4)".into(),
+                    kernel_id: Some("k-1".into()),
+                };
+                assert!(!book.checkpoint_can_prune(&colab_point));
+                book.branches
+                    .pruneable_checkpoints
+                    .insert(colab_point.id.clone());
+                assert!(book.checkpoint_can_prune(&colab_point));
+
+                // Confirming prune opens the catalog-removal prompt and dispatches cleanly.
+                book.confirm_checkpoint_prune("checkpoint test", colab_point.id.clone(), w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Remove checkpoint test from catalog?"
+        );
+        cx.simulate_prompt_answer("Remove from catalog");
+        cx.run_until_parked();
+        // Unconnected notebook reports reconnect error from send_branch without panicking.
+        window
+            .update(cx, |book, _, _| {
+                assert_eq!(
+                    book.message.as_deref(),
+                    Some("Reconnect to the notebook first.")
+                );
             })
             .unwrap();
     }
