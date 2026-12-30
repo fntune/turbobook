@@ -1975,6 +1975,7 @@ mod tests {
             vars_generation: 0,
             backend: crate::colab::KernelBackend::Local,
             drive: None,
+            draft_generation: 0,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {

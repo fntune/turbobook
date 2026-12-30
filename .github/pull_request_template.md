@@ -11,7 +11,7 @@ Fixes #
 - [ ] `cargo test --locked`
 - [ ] `python -m pytest runtime/tests tests`
 - [ ] Desktop (macOS, if applicable): `cargo fmt --manifest-path desktop/Cargo.toml -- --check && cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings && cargo test --locked --manifest-path desktop/Cargo.toml`
-- [ ] VS Code extension (if applicable): `(cd integrations/vscode && pnpm install --frozen-lockfile && pnpm build)`
+- [ ] VS Code extension (if applicable): `(cd integrations/vscode && pnpm install --frozen-lockfile && pnpm build && node scripts/unit.mjs)`
 - [ ] Tested by hand in a terminal or the Mac app (say which one below)
 
 ## Notes for review

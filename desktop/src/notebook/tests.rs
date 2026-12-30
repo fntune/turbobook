@@ -44,6 +44,7 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         vars_generation: 0,
         backend: Default::default(),
         drive: None,
+        draft_generation: 0,
     }
 }
 
@@ -931,6 +932,7 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             vars_generation: 0,
                             backend: Default::default(),
                             drive: None,
+                            draft_generation: 0,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -1436,6 +1438,7 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 vars_generation: 0,
                 backend: Default::default(),
                 drive: None,
+                draft_generation: 0,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -4761,6 +4764,7 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
                     vars_generation: 0,
                     stdin_prompt,
                     drive: None,
+                    draft_generation: 0,
                 },
                 cells,
                 runs: Vec::new(),

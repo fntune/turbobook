@@ -91,7 +91,7 @@ for script in scripts/*.sh desktop/store/verify.sh; do
 done
 
 # VS Code extension
-(cd integrations/vscode && pnpm install --frozen-lockfile && pnpm build)
+(cd integrations/vscode && pnpm install --frozen-lockfile && pnpm build && node scripts/unit.mjs)
 ```
 
 ## Where things live

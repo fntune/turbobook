@@ -527,6 +527,7 @@ impl Session {
             vars_generation: self.vars_generation,
             backend: self.backend.clone(),
             drive,
+            draft_generation: self.draft_generation,
         }
     }
 
@@ -776,6 +777,7 @@ mod tests {
                 vars_generation: 0,
                 backend: crate::colab::KernelBackend::Local,
                 drive: None,
+                draft_generation: 0,
             },
             cells: vec![CellState {
                 id: "cell".into(),

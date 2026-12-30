@@ -690,11 +690,13 @@ impl Notebook {
         if !self.connected() {
             return;
         }
+        let expected_revision = self.cell(&id).map(|cell| cell.revision);
         self.command(
             Request::SetSqlMeta {
                 id,
                 connection,
                 into,
+                expected_revision,
             },
             window,
             cx,

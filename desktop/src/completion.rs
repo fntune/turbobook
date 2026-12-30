@@ -152,24 +152,25 @@ fn wait_for_versioned_diagnostics(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
-    // INTEGRATOR_WIRE: optionally switch inner condvar wait to
-    // `client.wait_for_current_version_diagnostics` once `w4-core` lands it,
-    // preserving cancellation checks between bounded slices.
     let deadline = Instant::now() + timeout;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || client.document_version() != expected_doc_version {
             return None;
         }
-        if client.document_version() != expected_doc_version {
-            return None;
-        }
-        if let Some(diags) = client.diagnostics_for_current_version() {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return (client.document_version() == expected_doc_version)
+                .then(|| client.diagnostics_for_current_version())
+                .flatten();
+        };
+        let slice = remaining.min(Duration::from_millis(50));
+        if let Some(diags) =
+            client.wait_for_current_version_diagnostics(expected_doc_version, slice)
+        {
             return Some(diags);
         }
-        let remaining = deadline.checked_duration_since(Instant::now())?;
-        let step = remaining.min(Duration::from_millis(50));
-        let next_ver = client.diagnostics_version().saturating_add(1);
-        let _ = client.wait_for_diagnostics(next_ver, step);
+        if Instant::now() >= deadline {
+            return None;
+        }
     }
 }
 

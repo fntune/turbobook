@@ -142,10 +142,14 @@ impl Session {
                 }
                 let live_rev = self.revisions[&cell.id];
                 target.revisions.insert(cell.id.clone(), live_rev);
-                cell.set_source_revision(live_rev);
+                if cell.source_revision() != live_rev {
+                    cell.set_source_revision(live_rev);
+                }
             } else {
                 if let Some(next_rev) = resolved_revs[idx] {
-                    cell.set_source_revision(next_rev);
+                    if cell.source_revision() != next_rev {
+                        cell.set_source_revision(next_rev);
+                    }
                     target.revisions.insert(cell.id.clone(), next_rev);
                 }
                 if local {

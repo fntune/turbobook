@@ -558,6 +558,8 @@ pub struct SessionState {
     pub backend: crate::colab::KernelBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<crate::drive::DriveSyncMeta>,
+    #[serde(default)]
+    pub draft_generation: u64,
 }
 
 impl SessionState {
@@ -586,7 +588,7 @@ impl SessionState {
             vars_generation: self.vars_generation,
             backend: self.backend,
             drive: self.drive,
-            draft_generation: 0,
+            draft_generation: self.draft_generation,
         }
     }
 }

@@ -429,11 +429,8 @@ fn complete_review(
 }
 
 fn lookup_accepted_review(client: &Client, id: &str) -> Result<Review> {
-    // INTEGRATOR_WIRE: When w4-core's `Request::GetReview { id }` is available,
-    // query `Request::GetReview { id: id.into() }` here so completed reviews are
-    // also retrieved directly by ID alongside pending reviews.
     let Reply::Review(review) = client
-        .call(Request::ReviewStatus { id: id.into() })?
+        .call(Request::GetReview { id: id.into() })?
         .checked()?
     else {
         bail!("Expected notebook review")
@@ -894,7 +891,7 @@ mod tests {
                             }),
                         );
                     }
-                    Request::ReviewStatus { .. } => {
+                    Request::GetReview { .. } => {
                         status_s.fetch_add(1, Ordering::SeqCst);
                         let _ = crate::client::send(
                             &mut stream,
@@ -933,6 +930,7 @@ mod tests {
                                 vars_generation: 0,
                                 backend: crate::colab::KernelBackend::Local,
                                 drive: None,
+                                draft_generation: 0,
                             },
                             cells: vec![],
                             runs: vec![],
@@ -1034,7 +1032,7 @@ mod tests {
                             }),
                         );
                     }
-                    Request::ReviewStatus { .. } => {
+                    Request::GetReview { .. } => {
                         let _ = crate::client::send(
                             &mut stream,
                             &Reply::Error {
@@ -1071,6 +1069,7 @@ mod tests {
                                 vars_generation: 0,
                                 backend: crate::colab::KernelBackend::Local,
                                 drive: None,
+                                draft_generation: 0,
                             },
                             cells: vec![],
                             runs: vec![RunState {

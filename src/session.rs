@@ -1380,7 +1380,7 @@ impl Session {
                         send_fault(response, fault);
                         return None;
                     }
-                    if let Err(fault) = self.ensure_drive_pull_safe(&path, discard_local) {
+                    if let Err(fault) = self.ensure_drive_pull_safe(&path, discard_local, actor) {
                         send_fault(response, fault);
                         return None;
                     }
@@ -1821,7 +1821,7 @@ impl Session {
                             "notebook or drafts changed while pulling from Google Drive; pull cancelled without overwriting local changes",
                         ));
                     }
-                    self.ensure_drive_pull_safe(&path, discard_local)?;
+                    self.ensure_drive_pull_safe(&path, discard_local, &actor)?;
                     let bumped_revisions =
                         self.compute_drive_pull_revisions(staged.parsed_notebook())?;
                     let committed = crate::drive::commit_drive_pull_checked_with_revisions(
@@ -3372,7 +3372,12 @@ impl Session {
         Ok(Reply::ColabTransfer(report))
     }
 
-    fn ensure_drive_pull_safe(&self, path: &Path, discard_local: bool) -> Result<(), Fault> {
+    fn ensure_drive_pull_safe(
+        &self,
+        path: &Path,
+        discard_local: bool,
+        actor: &str,
+    ) -> Result<(), Fault> {
         if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
             return Err(Fault::conflict(
                 "wait for active or queued runs to finish before pulling from Google Drive",
@@ -3389,6 +3394,10 @@ impl Session {
                     "discard or commit active editor drafts before pulling from Google Drive",
                 ));
             }
+        } else if self.drafts.keys().any(|owner| owner != actor) {
+            return Err(Fault::conflict(
+                "another editor has active drafts; save or discard them before pulling from Google Drive",
+            ));
         }
         if let Some(expected_hash) = self.file_hash.as_deref() {
             let bytes =
@@ -3517,9 +3526,12 @@ impl Session {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.kept.clear();
-        if !self.drafts.is_empty() || !self.recovered_drafts.is_empty() {
-            self.drafts.clear();
+        let mut drafts_changed = self.drafts.remove(actor).is_some();
+        if !self.recovered_drafts.is_empty() {
             self.recovered_drafts.clear();
+            drafts_changed = true;
+        }
+        if drafts_changed {
             self.draft_generation += 1;
         }
         self.loaded_output_generation = self.sequence + 1;
@@ -3556,7 +3568,7 @@ impl Session {
             (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.clone());
         if pull {
             self.verify_drive_pull_expectations(expected_revision, expected_draft_generation)?;
-            self.ensure_drive_pull_safe(&path, discard_local)?;
+            self.ensure_drive_pull_safe(&path, discard_local, actor)?;
             let staged = crate::drive::stage_drive_pull(py_hint.as_deref(), &path, discard_local)?;
             self.verify_drive_pull_expectations(expected_revision, expected_draft_generation)?;
             let bumped_revisions = self.compute_drive_pull_revisions(staged.parsed_notebook())?;
@@ -7353,7 +7365,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         session.file_hash = Some(hash);
 
         // Clean session passes pull guard.
-        session.ensure_drive_pull_safe(&nb_path, false).unwrap();
+        session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap();
 
         // Unsaved revision rejected when discard_local=false, allowed when discard_local=true.
         session
@@ -7368,9 +7382,13 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             )
             .unwrap();
         assert!(!session.undo_stack.is_empty());
-        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap_err();
         assert!(err.message.contains("unsaved notebook edits"));
-        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
+        session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-1")
+            .unwrap();
 
         // Save to clear dirty revision, then test active draft rejection / confirmed discard.
         session
@@ -7393,9 +7411,18 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 source: "typing".into(),
             },
         );
-        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap_err();
         assert!(err.message.contains("drafts"));
-        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
+        // Same editor may discard its own draft, while a different editor MUST be refused.
+        session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-1")
+            .unwrap();
+        let other_err = session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-2")
+            .unwrap_err();
+        assert!(other_err.message.contains("another editor"));
 
         // Recovered drafts rejected when discard_local=false, allowed when discard_local=true.
         session.recovered_drafts.push(Draft {
@@ -7404,15 +7431,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             base: String::new(),
             source: "recovered".into(),
         });
-        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap_err();
         assert!(err.message.contains("drafts"));
-        session.ensure_drive_pull_safe(&nb_path, true).unwrap();
+        session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-1")
+            .unwrap();
 
         // Active / pending runs ALWAYS block pull, even with discard_local=true.
         session.pending.push_back("pending-run".into());
-        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap_err();
         assert!(err.message.contains("active or queued runs"));
-        let err = session.ensure_drive_pull_safe(&nb_path, true).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-1")
+            .unwrap_err();
         assert!(err.message.contains("active or queued runs"));
         session.pending.clear();
 
@@ -7424,12 +7459,17 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             ..Notebook::default()
         };
         storage::write_notebook(&nb_path, &mut external).unwrap();
-        let err = session.ensure_drive_pull_safe(&nb_path, false).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, false, "editor-1")
+            .unwrap_err();
         assert_eq!(err.cause, Some(ErrorCause::FileChanged));
-        let err = session.ensure_drive_pull_safe(&nb_path, true).unwrap_err();
+        let err = session
+            .ensure_drive_pull_safe(&nb_path, true, "editor-1")
+            .unwrap_err();
         assert_eq!(err.cause, Some(ErrorCause::FileChanged));
 
-        // Reload after pull updates notebook, clears undo/redo/kept/drafts, and keeps saved == revision.
+        // Reload after pull updates notebook, clears undo/redo/kept and requesting actor's drafts,
+        // and keeps saved == revision.
         session.drafts.insert(
             "editor-1".into(),
             Draft {
@@ -7465,7 +7505,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         let (reloaded_nb, reloaded_hash) = storage::read_notebook(&nb_path).unwrap();
         session
-            .reload_after_drive_pull(reloaded_nb, reloaded_hash, outcome, "cli")
+            .reload_after_drive_pull(reloaded_nb, reloaded_hash, outcome, "editor-1")
             .unwrap();
         assert_eq!(session.notebook.cells.len(), 1);
         assert_eq!(session.notebook.cells[0].source, "x = 'external'");
@@ -8420,12 +8460,37 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             Some("x = 'post-confirm-draft-2'")
         );
 
-        // Positive case: when draft_generation is unchanged, discard_local=true succeeds and clears drafts.
+        // Multi-editor protection: another actor ("ed-2") cannot discard "ed-1"'s active draft even with fresh expectations.
+        let staged_other =
+            crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-2b").unwrap();
+        let (resp_tx_other, resp_rx_other) = mpsc::sync_channel(1);
+        session.drive_sync_in_flight = true;
+        session.on_async(AsyncResult::DrivePull {
+            actor: "ed-2".into(),
+            path: nb_path.clone(),
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged_other),
+            respond: resp_tx_other,
+        });
+        let Reply::Error { code, message, .. } = resp_rx_other.recv().unwrap() else {
+            panic!("expected conflict refusing cross-editor draft discard");
+        };
+        assert_eq!(code, "conflict");
+        assert!(message.contains("another editor"), "{message}");
+        assert_eq!(
+            session.drafts.get("ed-1").map(|d| d.source.as_str()),
+            Some("x = 'post-confirm-draft-2'")
+        );
+
+        // Positive case: when the draft owner ("ed-1") pulls with unchanged draft_generation, discard_local=true succeeds and clears its draft.
         let staged_ok = crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-3").unwrap();
         let (resp_tx2, resp_rx2) = mpsc::sync_channel(1);
         session.drive_sync_in_flight = true;
         session.on_async(AsyncResult::DrivePull {
-            actor: "cli".into(),
+            actor: "ed-1".into(),
             path: nb_path.clone(),
             discard_local: true,
             expected_revision: session.revision,
@@ -10948,6 +11013,40 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         assert_eq!(cause, Some(ErrorCause::NotebookChanged));
         assert!(!session.drive_sync_in_flight);
+
+        // Even with fresh expected_revision & expected_draft_generation, Editor A cannot
+        // discard Editor B's pre-existing active draft (and SessionState mirrors draft_generation).
+        assert_eq!(
+            session.state().draft_generation,
+            snap_after.draft_generation
+        );
+        let (resp_tx3, resp_rx3) = mpsc::sync_channel(1);
+        assert!(
+            session
+                .try_defer_async_request(
+                    &Request::DriveSync {
+                        force: false,
+                        pull: true,
+                        discard_local: true,
+                        expected_revision: Some(snap_after.revision),
+                        expected_draft_generation: Some(snap_after.draft_generation),
+                    },
+                    "ed-a",
+                    resp_tx3,
+                    None,
+                )
+                .is_none()
+        );
+        let Reply::Error { code, message, .. } = resp_rx3.recv().unwrap() else {
+            panic!("expected conflict preserving Editor B's draft");
+        };
+        assert_eq!(code, "conflict");
+        assert!(message.contains("another editor"), "{message}");
+        assert!(!session.drive_sync_in_flight);
+        assert_eq!(
+            session.drafts.get("ed-b").map(|d| d.source.as_str()),
+            Some("x = 'editor-b-new-draft'")
+        );
     }
 
     #[test]

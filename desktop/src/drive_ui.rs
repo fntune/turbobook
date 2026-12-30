@@ -45,7 +45,8 @@ pub(crate) struct ColabDownloadModalState {
 pub(crate) struct PendingDrivePullConfirm {
     pub path: PathBuf,
     pub revision: u64,
-    pub draft_generation: u64,
+    pub server_draft_generation: u64,
+    pub local_draft_generation: u64,
 }
 
 pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
@@ -354,12 +355,11 @@ impl Notebook {
     pub(crate) fn capture_drive_pull_confirm(&self) -> Option<PendingDrivePullConfirm> {
         let state = self.state.as_ref()?;
         let path = self.path.clone().or_else(|| state.path.clone())?;
-        // INTEGRATOR_WIRE: read `state.draft_generation` once `w4-core` adds `Snapshot.draft_generation`.
-        let draft_generation = self.local_draft_generation;
         Some(PendingDrivePullConfirm {
             path,
             revision: state.revision,
-            draft_generation,
+            server_draft_generation: state.draft_generation,
+            local_draft_generation: self.local_draft_generation,
         })
     }
 
@@ -380,9 +380,9 @@ impl Notebook {
                 "This notebook's path changed while confirming pull. Review the notebook and pull again.",
             );
         }
-        // INTEGRATOR_WIRE: also verify `state.draft_generation == expected.draft_generation`.
         if state.revision != expected.revision
-            || self.local_draft_generation != expected.draft_generation
+            || state.draft_generation != expected.server_draft_generation
+            || self.local_draft_generation != expected.local_draft_generation
         {
             return Err(
                 "This notebook changed while waiting for confirmation. Review your changes and pull again.",
@@ -502,9 +502,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // INTEGRATOR_WIRE: pass expected_revision & expected_draft_generation to Request::DriveSync
-        // using `confirm.as_ref().map(|c| c.revision)` and `confirm.as_ref().map(|c| c.draft_generation)`.
-        let _ = confirm;
+        let expected_revision = confirm.as_ref().map(|c| c.revision);
+        let expected_draft_generation = confirm.as_ref().map(|c| c.server_draft_generation);
         let pre_pull_drafts = if pull && discard_local {
             self.snapshot_local_drafts_for_pull(cx)
         } else {
@@ -524,6 +523,8 @@ impl Notebook {
                         force,
                         pull,
                         discard_local,
+                        expected_revision,
+                        expected_draft_generation,
                     },
                 )
             },
@@ -1468,8 +1469,19 @@ mod tests {
                         .is_err()
                 );
 
-                // 4. Local draft change while prompt is open rejects pull.
+                // 4. Server draft_generation change (e.g. another editor's draft_changed event) while prompt is open rejects pull.
+                let confirm_server_draft = book.capture_drive_pull_confirm().unwrap();
+                assert_eq!(confirm_server_draft.server_draft_generation, 0);
+                book.pending_drive_pull_confirm = Some(confirm_server_draft.clone());
+                book.state.as_mut().unwrap().draft_generation = 1;
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm_server_draft)
+                        .is_err()
+                );
+
+                // 5. Local draft change while prompt is open rejects pull.
                 let confirm_draft = book.capture_drive_pull_confirm().unwrap();
+                assert_eq!(confirm_draft.server_draft_generation, 1);
                 book.pending_drive_pull_confirm = Some(confirm_draft.clone());
                 book.fields["cell"].input.update(cx, |i, cx| {
                     i.set_value("x = 999", w, cx);
