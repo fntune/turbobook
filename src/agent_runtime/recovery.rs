@@ -179,6 +179,7 @@ impl ReplyRecovery {
             Err(error) if missing(&error) => {}
             Err(error) => return Err(error.into()),
         }
+        self.unsaved.lock().expect("unsaved replies").remove(id);
         Ok(())
     }
 }

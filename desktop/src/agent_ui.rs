@@ -19,6 +19,7 @@ use std::{
 };
 
 static NEXT_LIVE_STREAM: AtomicU64 = AtomicU64::new(1);
+static NEXT_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 use turbobook::hosting::SshConnection;
 
@@ -100,9 +101,17 @@ pub(crate) struct Permission {
     pub choices: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ConnectionState {
+    Connected,
+    Disconnected(String),
+    Reconnecting,
+}
+
 pub(crate) struct LiveTurn {
     pub id: Option<String>,
     pub stream: u64,
+    pub observer_generation: u64,
     pub context: TurnContext,
     // Appends leave this revision intact until another part of the turn changes.
     pub revision: u64,
@@ -115,7 +124,7 @@ pub(crate) struct LiveTurn {
     pub permissions: Vec<Permission>,
     pub status: TurnStatus,
     pub unsaved: bool,
-    disconnected: bool,
+    pub connection_state: ConnectionState,
     handle: Option<RunningTurn>,
     pub cancel_requested: bool,
 }
@@ -125,6 +134,7 @@ impl LiveTurn {
         Self {
             id: Some(id),
             stream: NEXT_LIVE_STREAM.fetch_add(1, Ordering::Relaxed),
+            observer_generation: NEXT_OBSERVER_GENERATION.fetch_add(1, Ordering::Relaxed),
             context,
             revision: 0,
             prompt,
@@ -136,10 +146,14 @@ impl LiveTurn {
             permissions: vec![],
             status: TurnStatus::Running,
             unsaved: false,
-            disconnected: false,
+            connection_state: ConnectionState::Connected,
             handle: None,
             cancel_requested: false,
         }
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool {
+        !matches!(self.connection_state, ConnectionState::Connected)
     }
 
     pub(crate) fn live_revision(&self) -> (u64, u64) {
@@ -186,7 +200,7 @@ pub(crate) struct Project {
     unsaved_replies: HashMap<(String, String), UnsavedReply>,
     pub error: Option<String>,
     pub creating: bool,
-    pending_reads: HashMap<String, String>,
+    pending_reads: HashMap<String, (String, u64)>,
     pending_changes: std::collections::HashSet<ThreadId>,
 }
 
@@ -250,9 +264,10 @@ impl Project {
 
     pub fn has_unsaved_hosted_replies(&self) -> bool {
         !self.unsaved_replies.is_empty()
-            || self.live.values().any(|turn| {
-                turn.unsaved && !turn.disconnected && turn.status != TurnStatus::Running
-            })
+            || self
+                .live
+                .values()
+                .any(|turn| turn.unsaved && turn.status != TurnStatus::Running)
     }
 
     pub fn unsaved_hosted_replies(&self) -> Vec<String> {
@@ -264,7 +279,7 @@ impl Project {
             }
         }
         for (target, turn) in &self.live {
-            if turn.unsaved && !turn.disconnected && turn.status != TurnStatus::Running {
+            if turn.unsaved && turn.status != TurnStatus::Running {
                 let key = (target.0.clone(), turn.id.clone().unwrap_or_default());
                 if seen.insert(key) {
                     replies.push(turn.text.clone());
@@ -277,7 +292,6 @@ impl Project {
     fn retain_unsaved(&mut self, target: &ThreadId) {
         if let Some(live) = self.live.get(target)
             && live.unsaved
-            && !live.disconnected
             && live.status != TurnStatus::Running
             && let Some(turn_id) = live.id.clone()
         {
@@ -305,11 +319,18 @@ impl Project {
                 !matching_saved.is_some_and(|saved| saved.status == unsaved.status)
             });
         self.live.retain(|target, live| {
+            if live.is_disconnected() && !live.unsaved {
+                let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
+                    return false;
+                };
+                let matching_saved = live
+                    .id
+                    .as_deref()
+                    .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
+                return matching_saved.is_some_and(|saved| saved.status == TurnStatus::Running);
+            }
             if live.status == TurnStatus::Running {
                 return true;
-            }
-            if live.disconnected && !live.unsaved {
-                return false;
             }
             let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
                 return live.unsaved;
@@ -487,9 +508,9 @@ impl Project {
     }
 
     fn rejoin_host_turns(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.runtime.clone() else {
+        if self.runtime.is_none() {
             return;
-        };
+        }
         let running: Vec<_> = self
             .threads
             .iter()
@@ -503,32 +524,60 @@ impl Project {
                 (!self
                     .unsaved_replies
                     .contains_key(&(thread.id.clone(), last.id.clone()))
-                    && !self
-                        .live
-                        .get(&target)
-                        .is_some_and(|turn| turn.status == TurnStatus::Running || turn.unsaved))
+                    && !self.live.get(&target).is_some_and(|live| {
+                        (live.status == TurnStatus::Running
+                            && matches!(
+                                live.connection_state,
+                                ConnectionState::Connected | ConnectionState::Reconnecting
+                            ))
+                            || live.unsaved
+                    }))
                 .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
             })
             .collect();
         for (target, turn, prompt, context) in running {
-            self.retain_unsaved(&target);
-            self.live.insert(
-                target.clone(),
-                LiveTurn::new(turn.to_string(), prompt, context),
-            );
-            let runtime = runtime.clone();
-            let job = cx.background_spawn(async move { runtime.rejoin(turn) });
-            self.watch_turn(
-                target,
-                turn,
-                false,
-                true,
-                String::new(),
-                Vec::new(),
-                job,
-                cx,
-            );
+            self.reattach_observer(&target, turn, prompt, context, cx);
         }
+    }
+
+    fn reattach_observer(
+        &mut self,
+        target: &ThreadId,
+        turn: uuid::Uuid,
+        prompt: String,
+        context: TurnContext,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            return;
+        };
+        self.retain_unsaved(target);
+        let turn_str = turn.to_string();
+        let prev_cancel = self
+            .live
+            .get(target)
+            .filter(|live| live.id.as_deref() == Some(turn_str.as_str()))
+            .is_some_and(|live| live.cancel_requested);
+        let mut live = LiveTurn::new(turn_str, prompt, context);
+        live.connection_state = ConnectionState::Reconnecting;
+        live.cancel_requested = prev_cancel;
+        let observer_generation = live.observer_generation;
+        // Supersede any delayed history reconciliation from an earlier observer instance.
+        self.pending_reads.remove(&target.0);
+        self.live.insert(target.clone(), live);
+        let job = cx.background_spawn(async move { runtime.rejoin(turn) });
+        self.watch_turn(
+            target.clone(),
+            turn,
+            observer_generation,
+            false,
+            false,
+            true,
+            String::new(),
+            Vec::new(),
+            job,
+            cx,
+        );
     }
 
     #[cfg(test)]
@@ -552,6 +601,11 @@ impl Project {
     #[cfg(test)]
     pub(crate) fn set_test_store(&mut self, store: ThreadStore) {
         self.store = Some(store);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_runtime(&mut self, runtime: Arc<AgentRuntime>) {
+        self.runtime = Some(runtime);
     }
 
     fn index_threads(&mut self) {
@@ -756,10 +810,10 @@ impl Project {
         };
         let submission = turn_id.to_string();
         self.retain_unsaved(&target);
-        self.live.insert(
-            target.clone(),
-            LiveTurn::new(submission.clone(), prompt.clone(), context.clone()),
-        );
+        let live = LiveTurn::new(submission.clone(), prompt.clone(), context.clone());
+        let observer_generation = live.observer_generation;
+        self.pending_reads.remove(&target.0);
+        self.live.insert(target.clone(), live);
         let job = cx.background_spawn(async move {
             runtime.start(turn_id, config, thread, prompt, context, fresh)
         });
@@ -768,8 +822,10 @@ impl Project {
         self.watch_turn(
             target,
             turn_id,
+            observer_generation,
             inline,
             fresh,
+            false,
             submitted_prompt,
             submitted_attachments,
             job,
@@ -783,8 +839,10 @@ impl Project {
         &self,
         target: ThreadId,
         turn_id: uuid::Uuid,
+        observer_generation: u64,
         inline: bool,
         fresh: bool,
+        rejoin: bool,
         submitted_prompt: String,
         submitted_attachments: Vec<(String, Option<String>)>,
         job: gpui_kit::Task<Result<RunningTurn>>,
@@ -799,9 +857,21 @@ impl Project {
                 Err(e) => {
                     let _ = weak.update(cx, |p, cx| {
                         let message = user_error(&e, "Could not send the message. Try again.");
-                        let matches_current = p.live.get(&target).and_then(|t| t.id.as_deref())
-                            == Some(submission.as_str());
-                        if inline {
+                        let matches_current = p.live.get(&target).is_some_and(|t| {
+                            t.id.as_deref() == Some(submission.as_str())
+                                && t.observer_generation == observer_generation
+                        });
+                        if rejoin {
+                            if matches_current
+                                && let Some(t) = p.live.get_mut(&target)
+                                && t.status == TurnStatus::Running
+                            {
+                                // Keep active remote turn Running and controllable on rejoin error;
+                                // do not mark it Failed or trigger an unbounded reload loop.
+                                t.connection_state = ConnectionState::Disconnected(message);
+                                p.turn_changed(&target, true, cx);
+                            }
+                        } else if inline {
                             if matches_current {
                                 p.live.remove(&target);
                             }
@@ -822,7 +892,12 @@ impl Project {
                             });
                             p.turn_changed(&target, true, cx);
                         } else if matches_current {
-                            p.finish(&target, TurnStatus::Failed(message), cx);
+                            p.finish(
+                                &target,
+                                observer_generation,
+                                TurnStatus::Failed(message),
+                                cx,
+                            );
                         }
                     });
                     return;
@@ -836,7 +911,7 @@ impl Project {
                     p.index_threads();
                     cx.emit(ProjectEvent::InlineSubmitted { id, error: None });
                     p.turn_changed(&target, true, cx);
-                } else if !inline && !fresh {
+                } else if !inline && !fresh && !rejoin {
                     if !submitted_attachments.is_empty() {
                         let mut changed = false;
                         let mut empty = false;
@@ -864,15 +939,18 @@ impl Project {
                         error: None,
                     });
                 }
-                if let Some(t) = p
-                    .live
-                    .get_mut(&target)
-                    .filter(|t| t.id.as_deref() == Some(submission.as_str()))
-                {
+                if let Some(t) = p.live.get_mut(&target).filter(|t| {
+                    t.id.as_deref() == Some(submission.as_str())
+                        && t.observer_generation == observer_generation
+                }) {
+                    t.connection_state = ConnectionState::Connected;
                     if t.cancel_requested {
                         let _ = running.cancel();
                     }
                     t.handle = Some(running);
+                    if rejoin {
+                        p.turn_changed(&target, true, cx);
+                    }
                 }
             });
             while let Ok(first) = events.recv().await {
@@ -882,11 +960,10 @@ impl Project {
                     .collect::<Vec<_>>();
                 if weak
                     .update(cx, |p, cx| {
-                        let Some(t) = p
-                            .live
-                            .get_mut(&target)
-                            .filter(|t| t.id.as_deref() == Some(submission.as_str()))
-                        else {
+                        let Some(t) = p.live.get_mut(&target).filter(|t| {
+                            t.id.as_deref() == Some(submission.as_str())
+                                && t.observer_generation == observer_generation
+                        }) else {
                             return true;
                         };
                         let pending = t.permissions.len();
@@ -931,11 +1008,17 @@ impl Project {
                                     p.error = Some(warning.message().into());
                                 }
                                 TurnEvent::Disconnected(reason) => {
-                                    p.observer_disconnected(&target, &submission, reason, cx);
+                                    p.observer_disconnected(
+                                        &target,
+                                        &submission,
+                                        observer_generation,
+                                        reason,
+                                        cx,
+                                    );
                                     return true;
                                 }
                                 TurnEvent::Finished(status) => {
-                                    p.finish(&target, status, cx);
+                                    p.finish(&target, observer_generation, status, cx);
                                     return true;
                                 }
                             }
@@ -959,6 +1042,7 @@ impl Project {
                 p.observer_disconnected(
                     &target,
                     &submission,
+                    observer_generation,
                     "The agent connection closed.".into(),
                     cx,
                 );
@@ -971,44 +1055,67 @@ impl Project {
         &mut self,
         target: &ThreadId,
         turn_id: &str,
+        observer_generation: u64,
         reason: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.live.get_mut(target).filter(|t| {
+            t.id.as_deref() == Some(turn_id)
+                && t.observer_generation == observer_generation
+                && t.status == TurnStatus::Running
+        }) else {
+            return;
+        };
+        // Record disconnection separately from TurnStatus so an active remote turn
+        // is NEVER falsely turned into Failed and Stop controls remain usable.
+        t.connection_state = ConnectionState::Disconnected(reason);
+        t.permissions.clear();
+        self.reload_thread(
+            target.0.clone(),
+            turn_id.to_owned(),
+            observer_generation,
+            cx,
+        );
+        self.turn_changed(target, true, cx);
+    }
+
+    fn finish(
+        &mut self,
+        target: &ThreadId,
+        observer_generation: u64,
+        status: TurnStatus,
         cx: &mut Context<Self>,
     ) {
         let Some(t) = self
             .live
             .get_mut(target)
-            .filter(|t| t.id.as_deref() == Some(turn_id))
+            .filter(|t| t.observer_generation == observer_generation)
         else {
             return;
         };
-        t.disconnected = true;
-        t.status = TurnStatus::Failed(reason);
+        t.status = status;
+        t.connection_state = ConnectionState::Connected;
         t.handle = None;
         t.permissions.clear();
-        t.cancel_requested = false;
-        self.reload_thread(target.0.clone(), turn_id.to_owned(), cx);
-        self.turn_changed(target, true, cx);
-    }
-
-    fn finish(&mut self, target: &ThreadId, status: TurnStatus, cx: &mut Context<Self>) {
-        if let Some(t) = self.live.get_mut(target) {
-            t.status = status;
-            t.handle = None;
-            t.permissions.clear();
-        }
         self.retain_unsaved(target);
         if let Some(id) = self.live.get(target).and_then(|t| t.id.clone()) {
-            self.reload_thread(target.0.clone(), id, cx);
+            self.reload_thread(target.0.clone(), id, observer_generation, cx);
         }
         self.turn_changed(target, true, cx);
     }
 
-    fn reload_thread(&mut self, thread_id: String, turn_id: String, cx: &mut Context<Self>) {
+    fn reload_thread(
+        &mut self,
+        thread_id: String,
+        turn_id: String,
+        observer_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(store) = self.store.clone() else {
             return;
         };
         self.pending_reads
-            .insert(thread_id.clone(), turn_id.clone());
+            .insert(thread_id.clone(), (turn_id.clone(), observer_generation));
         let read_id = thread_id.clone();
         // Reading without crash recovery keeps a failed final save from turning
         // the reply into a false interruption while its result is visible.
@@ -1016,11 +1123,19 @@ impl Project {
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
-                if p.pending_reads.get(&thread_id) != Some(&turn_id) {
+                if p.pending_reads.get(&thread_id) != Some(&(turn_id.clone(), observer_generation))
+                {
                     return;
                 }
                 p.pending_reads.remove(&thread_id);
                 let target = ThreadId(thread_id.clone());
+                // Reject stale responses if a replacement observer has already attached.
+                if p.live
+                    .get(&target)
+                    .is_some_and(|live| live.observer_generation != observer_generation)
+                {
+                    return;
+                }
                 match result {
                     Ok(row) => {
                         p.unsaved_replies.retain(|(tid, uid), unsaved| {
@@ -1035,26 +1150,40 @@ impl Project {
                         });
                         let mut remove_live = false;
                         let mut mark_unsaved = false;
-                        if let Some(saved) = row.turns.last().filter(|t| t.id == turn_id)
-                            && let Some(live) = p
-                                .live
-                                .get_mut(&target)
-                                .filter(|t| t.id.as_ref() == Some(&turn_id))
-                        {
-                            if saved.status == live.status
-                                || (live.disconnected
-                                    && !live.unsaved
-                                    && saved.status != TurnStatus::Running)
-                            {
-                                remove_live = true;
-                            } else if !live.disconnected {
-                                live.unsaved = true;
-                                mark_unsaved = true;
-                                p.error = Some(
-                                    crate::agent_runtime::HistoryWarning::SaveReply
-                                        .message()
-                                        .into(),
-                                );
+                        let mut reattach: Option<(uuid::Uuid, String, TurnContext)> = None;
+                        if let Some(live) = p.live.get_mut(&target).filter(|t| {
+                            t.id.as_ref() == Some(&turn_id)
+                                && t.observer_generation == observer_generation
+                        }) {
+                            let saved = row.turns.last().filter(|t| t.id == turn_id);
+                            if live.is_disconnected() && !live.unsaved {
+                                if let Some(saved) =
+                                    saved.filter(|s| s.status == TurnStatus::Running)
+                                {
+                                    if p.runtime.is_some()
+                                        && let Ok(turn_uuid) = uuid::Uuid::parse_str(&turn_id)
+                                    {
+                                        reattach = Some((
+                                            turn_uuid,
+                                            saved.prompt.clone(),
+                                            saved.context.clone(),
+                                        ));
+                                    }
+                                } else {
+                                    remove_live = true;
+                                }
+                            } else if let Some(saved) = saved {
+                                if saved.status == live.status {
+                                    remove_live = true;
+                                } else {
+                                    live.unsaved = true;
+                                    mark_unsaved = true;
+                                    p.error = Some(
+                                        crate::agent_runtime::HistoryWarning::SaveReply
+                                            .message()
+                                            .into(),
+                                    );
+                                }
                             }
                         }
                         if mark_unsaved {
@@ -1064,12 +1193,16 @@ impl Project {
                             p.live.remove(&target);
                         }
                         p.replace_thread(row);
+                        if let Some((turn_uuid, prompt, context)) = reattach {
+                            p.reattach_observer(&target, turn_uuid, prompt, context, cx);
+                        }
                     }
                     Err(e) => {
                         let mut mark_unsaved = false;
                         if let Some(live) = p.live.get_mut(&target).filter(|t| {
                             t.id.as_ref() == Some(&turn_id)
-                                && !t.disconnected
+                                && t.observer_generation == observer_generation
+                                && !t.is_disconnected()
                                 && t.status == TurnStatus::Complete
                         }) {
                             live.unsaved = true;
@@ -1170,9 +1303,10 @@ mod tests {
             let mut project = Project::with_threads(root, vec![first]);
             project.store = Some(store.clone());
             let mut reply = LiveTurn::fixture("turn-1", "Inspect");
+            let observer_gen = reply.observer_generation;
             reply.text = "42".into();
             project.live.insert(target.clone(), reply);
-            project.finish(&target, TurnStatus::Complete, cx);
+            project.finish(&target, observer_gen, TurnStatus::Complete, cx);
             project
         });
         cx.run_until_parked();
@@ -1227,10 +1361,10 @@ mod tests {
         let project = cx.new(|cx| {
             let mut project = Project::with_threads(root, rows);
             project.store = Some(store);
-            project
-                .live
-                .insert(target.clone(), LiveTurn::fixture("turn-1", "Inspect"));
-            project.finish(&target, TurnStatus::Complete, cx);
+            let live = LiveTurn::fixture("turn-1", "Inspect");
+            let observer_gen = live.observer_generation;
+            project.live.insert(target.clone(), live);
+            project.finish(&target, observer_gen, TurnStatus::Complete, cx);
             assert!(project.busy(&target));
             project
         });
@@ -1283,13 +1417,13 @@ mod tests {
                 ],
             );
             let mut stale = LiveTurn::fixture("t-stale", "Prompt");
-            stale.status = TurnStatus::Failed("The agent connection closed.".into());
-            stale.disconnected = true;
+            stale.connection_state =
+                ConnectionState::Disconnected("The agent connection closed.".into());
             p.live.insert(stale_target.clone(), stale);
 
             let mut deleted = LiveTurn::fixture("t-del", "Prompt");
-            deleted.status = TurnStatus::Failed("The agent connection closed.".into());
-            deleted.disconnected = true;
+            deleted.connection_state =
+                ConnectionState::Disconnected("The agent connection closed.".into());
             p.live.insert(deleted_target.clone(), deleted);
 
             let mut unsaved = LiveTurn::fixture("t-unsaved", "Prompt");
@@ -1374,11 +1508,13 @@ mod tests {
         let project = cx.new(|cx| {
             let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
             p.store = Some(store.clone());
-            p.live
-                .insert(target.clone(), LiveTurn::fixture(&turn_id, "Run"));
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let observer_gen = live.observer_generation;
+            p.live.insert(target.clone(), live);
             p.observer_disconnected(
                 &target,
                 &turn_id,
+                observer_gen,
                 "The agent event stream closed.".into(),
                 cx,
             );
@@ -1392,29 +1528,96 @@ mod tests {
                 "observer disconnect must never block project close"
             );
             assert!(p.unsaved_hosted_replies().is_empty());
-            assert!(
-                p.live
-                    .get(&target)
-                    .is_some_and(|t| t.disconnected && !t.unsaved)
+            let live = p.live.get(&target).expect("active remote turn stays live");
+            assert_eq!(
+                live.status,
+                TurnStatus::Running,
+                "stream disconnect must NOT turn an active remote turn into Failed"
             );
+            assert!(matches!(
+                live.connection_state,
+                ConnectionState::Disconnected(_)
+            ));
+            assert!(!live.unsaved);
         });
 
-        // Reconciling with Running clears the disconnected placeholder so rejoin can attach.
+        // Reconciling while host still reports Running keeps the active remote turn Running
+        // and automatically reattaches a fresh observer when runtime is configured.
+        // Using a local store runtime makes `rejoin` return an error synchronously without
+        // leaving any detached OS thread alive past TestAppContext teardown, AND verifies
+        // that a failed reattach keeps TurnStatus::Running + ConnectionState::Disconnected
+        // (never falsely turning an active remote turn into Failed!).
+        let rejoin_runtime = Arc::new(AgentRuntime::new(
+            store.clone(),
+            PathBuf::from("/usr/bin/false"),
+        ));
+        let prev_gen = project.read_with(cx, |p, _| p.live[&target].observer_generation);
         project.update(cx, |p, cx| {
+            p.set_test_runtime(rejoin_runtime);
             let running_row = store.read_latest(&first.id).unwrap();
             p.reconcile_saved_threads(vec![running_row], cx);
-            assert!(!p.live.contains_key(&target));
+            let live = p.live.get(&target).expect("reattached observer");
+            assert_eq!(live.status, TurnStatus::Running);
+            assert_eq!(live.connection_state, ConnectionState::Reconnecting);
+            assert!(
+                live.observer_generation > prev_gen,
+                "reconcile confirming Running must automatically reattach a new observer"
+            );
+            assert!(!p.has_unsaved_hosted_replies());
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p.live.get(&target).expect("running turn stays live");
+            assert_eq!(
+                live.status,
+                TurnStatus::Running,
+                "failed rejoin must keep TurnStatus::Running, not turn into Failed"
+            );
+            assert!(matches!(
+                live.connection_state,
+                ConnectionState::Disconnected(_)
+            ));
+            assert!(!p.has_unsaved_hosted_replies());
+        });
+
+        // Also verify automatic reattach directly from reload_thread when history confirms
+        // Running: observer_disconnected kicks off reload_thread, which reads Running from
+        // disk and calls reattach_observer (strictly advancing observer_generation while
+        // keeping TurnStatus::Running, never falsely marking Failed!).
+        let gen_before_reload = project.update(cx, |p, cx| {
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let observer_gen = live.observer_generation;
+            p.live.insert(target.clone(), live);
+            p.observer_disconnected(&target, &turn_id, observer_gen, "SSH dropped".into(), cx);
+            observer_gen
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p
+                .live
+                .get(&target)
+                .expect("reload confirming Running must keep turn live and reattach");
+            assert!(
+                live.observer_generation > gen_before_reload,
+                "reload confirming Running must automatically reattach a newer observer"
+            );
+            assert_eq!(live.status, TurnStatus::Running);
             assert!(!p.has_unsaved_hosted_replies());
         });
 
         // Disconnecting when host history already shows Complete clears cleanly too.
         write_turn("Complete", "finished on host");
         project.update(cx, |p, cx| {
-            p.live
-                .insert(target.clone(), LiveTurn::fixture(&turn_id, "Run"));
+            p.runtime = None;
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let observer_gen = live.observer_generation;
+            p.live.insert(target.clone(), live);
             p.observer_disconnected(
                 &target,
                 &turn_id,
+                observer_gen,
                 "The agent event stream closed.".into(),
                 cx,
             );
@@ -1428,6 +1631,80 @@ mod tests {
                 p.thread(&first.id).unwrap().turns[0].response,
                 "finished on host"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn delayed_history_response_from_earlier_observer_never_removes_replacement_observer(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let first = store
+            .create(
+                "Race Thread",
+                AdapterConfig {
+                    cli: None,
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let mut record = serde_json::to_value(&first).unwrap();
+        record["turns"] = serde_json::json!([{
+            "id": turn_id, "actor": "agent", "prompt": "Run", "response": "done",
+            "activity": [], "links": [], "context": { "attachments": [] }, "status": "Complete"
+        }]);
+        fs::write(
+            thread_dir.join(format!("{}.json", first.id)),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let target = ThreadId(first.id.clone());
+        let mut replacement_gen = 0;
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
+            p.store = Some(store.clone());
+
+            // Observer 1 disconnects and kicks off async reload_thread(observer_gen_1).
+            let obs1 = LiveTurn::fixture(&turn_id, "Run");
+            let gen1 = obs1.observer_generation;
+            p.live.insert(target.clone(), obs1);
+            p.observer_disconnected(&target, &turn_id, gen1, "SSH dropped".into(), cx);
+            assert_eq!(
+                p.pending_reads.get(&first.id),
+                Some(&(turn_id.clone(), gen1))
+            );
+
+            // Before obs1's async history check completes, a replacement observer (obs2)
+            // attaches for the SAME turn_id with a strictly newer observer_generation!
+            let obs2 = LiveTurn::fixture(&turn_id, "Run");
+            replacement_gen = obs2.observer_generation;
+            assert!(replacement_gen > gen1);
+            p.live.insert(target.clone(), obs2);
+            p
+        });
+
+        // Let obs1's delayed history response complete (even though disk says Complete!).
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p
+                .live
+                .get(&target)
+                .expect("delayed response from obs1 must NOT remove replacement observer obs2");
+            assert_eq!(live.observer_generation, replacement_gen);
+            assert_eq!(live.status, TurnStatus::Running);
+            assert_eq!(live.connection_state, ConnectionState::Connected);
         });
     }
 

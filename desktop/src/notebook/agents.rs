@@ -64,6 +64,14 @@ struct Inline {
     revision: Option<u64>,
     selection: Option<String>,
     pending: Option<String>,
+    pending_submission: Option<PendingSubmission>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PendingSubmission {
+    pub(super) input: gpui_kit::EntityId,
+    pub(super) prompt_version: u64,
+    pub(super) preview_version: Option<u64>,
 }
 
 #[derive(Default)]
@@ -93,8 +101,11 @@ pub(super) struct AgentPanel {
     review_preview: Option<controls::ReviewPreview>,
     review_generation: u64,
     pending_draft: Option<String>,
+    pending_draft_submission: Option<PendingSubmission>,
     pending_draft_sources: Vec<(String, Option<String>)>,
-    pending_replies: HashMap<String, gpui_kit::EntityId>,
+    pending_replies: HashMap<String, PendingSubmission>,
+    prompt_versions: HashMap<gpui_kit::EntityId, u64>,
+    next_preview_version: u64,
     draft_sources: Vec<DraftSource>,
     output_preview: Option<sharing::OutputPreview>,
     choice: Option<crate::preferences::AdapterConfig>,
@@ -212,6 +223,7 @@ fn prompt(
     cx.subscribe(&input, move |book, field, event: &InputEvent, cx| {
         match event {
             InputEvent::Change => {
+                book.bump_prompt_version(field.entity_id());
                 let next = composer::has_message(field.read(cx));
                 if next == ready {
                     return;
@@ -589,8 +601,10 @@ impl Notebook {
         self.agents.draft_sources.clear();
         self.agents.output_preview = None;
         self.agents.pending_draft = None;
+        self.agents.pending_draft_submission = None;
         self.agents.pending_draft_sources.clear();
         self.agents.pending_replies.clear();
+        self.agents.prompt_versions.clear();
         self.agents.conversations.clear();
         self.reset_experiment_history();
         self.agents.composer_thread = None;
@@ -849,6 +863,7 @@ impl Notebook {
                 if self.agents.pending_draft.as_ref() == Some(id) =>
             {
                 self.agents.pending_draft = None;
+                let pending = self.agents.pending_draft_submission.take();
                 let submitted_sources = std::mem::take(&mut self.agents.pending_draft_sources);
                 if let Some(error) = error {
                     self.message = Some(error.clone());
@@ -859,14 +874,26 @@ impl Notebook {
                         })
                     });
                     if let Some(input) = self.agents.draft.clone() {
-                        self.clear_output_preview(input.entity_id());
-                        if project
-                            .read(cx)
-                            .thread(id)
-                            .and_then(|t| t.turns.first())
-                            .is_some_and(|turn| {
-                                turn.prompt.as_str() == input.read(cx).value().as_ref()
-                            })
+                        if let Some(pending) = pending {
+                            self.clear_output_preview_if_version(
+                                pending.input,
+                                pending.preview_version,
+                            );
+                        } else {
+                            self.clear_output_preview(input.entity_id());
+                        }
+                        let version_matches = pending.is_none_or(|p| {
+                            p.input == input.entity_id()
+                                && self.prompt_version(p.input) == p.prompt_version
+                        });
+                        if version_matches
+                            && project
+                                .read(cx)
+                                .thread(id)
+                                .and_then(|t| t.turns.first())
+                                .is_some_and(|turn| {
+                                    turn.prompt.as_str() == input.read(cx).value().as_ref()
+                                })
                         {
                             let focused = input.read(cx).focus_handle(cx).is_focused(window);
                             self.agents.draft = None;
@@ -882,28 +909,41 @@ impl Notebook {
                 cx.notify();
             }
             ProjectEvent::InlineSubmitted { id, error } => {
-                let matched_prompt = self
+                let matched = self
                     .agents
                     .inline
                     .as_ref()
                     .filter(|i| i.pending.as_ref() == Some(id))
-                    .map(|i| i.prompt.entity_id());
-                if let Some(prompt_id) = matched_prompt {
+                    .map(|i| (i.prompt.entity_id(), i.pending_submission));
+                if let Some((prompt_id, pending)) = matched {
                     if let Some(error) = error {
                         if let Some(inline) = self.agents.inline.as_mut() {
                             inline.pending = None;
+                            inline.pending_submission = None;
                         }
                         self.message = Some(error.clone());
                     } else {
-                        self.clear_output_preview(prompt_id);
+                        if let Some(pending) = pending {
+                            self.clear_output_preview_if_version(
+                                pending.input,
+                                pending.preview_version,
+                            );
+                        } else {
+                            self.clear_output_preview(prompt_id);
+                        }
+                        let version_matches = pending.is_none_or(|p| {
+                            p.input == prompt_id && self.prompt_version(p.input) == p.prompt_version
+                        });
                         if let Some(inline) = self.agents.inline.as_mut() {
-                            if project
-                                .read(cx)
-                                .thread(id)
-                                .and_then(|thread| thread.turns.first())
-                                .is_some_and(|turn| {
-                                    turn.prompt.as_str() == inline.prompt.read(cx).value().as_ref()
-                                })
+                            if version_matches
+                                && project
+                                    .read(cx)
+                                    .thread(id)
+                                    .and_then(|thread| thread.turns.first())
+                                    .is_some_and(|turn| {
+                                        turn.prompt.as_str()
+                                            == inline.prompt.read(cx).value().as_ref()
+                                    })
                             {
                                 if self.active == inline.cell
                                     && inline.focus.contains_focused(window, cx)
@@ -915,6 +955,7 @@ impl Notebook {
                                 self.select_agent(ThreadId(id.clone()), window, cx);
                             } else {
                                 inline.pending = None;
+                                inline.pending_submission = None;
                             }
                         }
                     }
@@ -927,22 +968,24 @@ impl Notebook {
                 prompt,
                 error,
             } => {
-                let Some(origin_input_id) = self.agents.pending_replies.remove(submission) else {
+                let Some(pending) = self.agents.pending_replies.remove(submission) else {
                     return;
                 };
                 if let Some(error) = error {
                     self.message = Some(error.clone());
                 } else {
-                    self.clear_output_preview(origin_input_id);
+                    self.clear_output_preview_if_version(pending.input, pending.preview_version);
                     let input = if self.agents.composer_thread.as_deref() == Some(target.0.as_str())
                     {
                         self.agents.thread_prompt.clone()
                     } else {
                         self.agents.composers.get(&target.0).cloned()
                     };
-                    if let Some(input) = input.filter(|i| i.entity_id() == origin_input_id)
+                    if let Some(input) = input.filter(|i| i.entity_id() == pending.input)
+                        && self.prompt_version(pending.input) == pending.prompt_version
                         && input.read(cx).value().as_ref() == prompt.as_str()
                     {
+                        self.bump_prompt_version(pending.input);
                         input.update(cx, |state, cx| state.set_value("", window, cx));
                     }
                 }
@@ -957,7 +1000,9 @@ impl Notebook {
                 }
                 if self.agents.composer_thread.as_deref() == Some(&target.0) {
                     self.agents.composer_thread = None;
-                    self.agents.thread_prompt = None;
+                    if let Some(old) = self.agents.thread_prompt.take() {
+                        self.agents.prompt_versions.remove(&old.entity_id());
+                    }
                 }
                 if self
                     .agents
@@ -975,7 +1020,9 @@ impl Notebook {
                 {
                     self.agents.review = None;
                 }
-                self.agents.composers.remove(&target.0);
+                if let Some(old) = self.agents.composers.remove(&target.0) {
+                    self.agents.prompt_versions.remove(&old.entity_id());
+                }
                 self.agents.conversations.remove(target);
                 if let Some(origin) = origin
                     && origin.notebook == self.path
@@ -1062,6 +1109,19 @@ impl Notebook {
         }
     }
 
+    pub(super) fn bump_prompt_version(&mut self, input: gpui_kit::EntityId) {
+        let entry = self.agents.prompt_versions.entry(input).or_insert(0);
+        *entry += 1;
+    }
+
+    pub(super) fn prompt_version(&self, input: gpui_kit::EntityId) -> u64 {
+        self.agents
+            .prompt_versions
+            .get(&input)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn select_project(
         &mut self,
         folder: PathBuf,
@@ -1114,10 +1174,12 @@ impl Notebook {
         self.open_inline(id, window, cx);
         let fix_prompt = build_fix_error_prompt(summary, traceback);
         if let Some(inline) = self.agents.inline.as_ref().filter(|i| i.cell == id) {
+            let prompt_id = inline.prompt.entity_id();
             inline.prompt.update(cx, |input, cx| {
                 input.set_value(fix_prompt, window, cx);
             });
             inline.prompt.read(cx).focus_handle(cx).focus(window, cx);
+            self.bump_prompt_version(prompt_id);
             cx.notify();
         }
     }
@@ -1333,6 +1395,7 @@ impl Notebook {
                 revision: field.revision,
                 selection: (!selection.is_empty()).then_some(selection),
                 pending: None,
+                pending_submission: None,
             });
         }
         self.refresh_runtime_context(window, cx);
@@ -1510,6 +1573,12 @@ impl Notebook {
         {
             context.attachments.push(runtime_ctx);
         }
+        let input_id = input.entity_id();
+        let pending_submission = PendingSubmission {
+            input: input_id,
+            prompt_version: self.prompt_version(input_id),
+            preview_version: self.current_preview_version(input_id),
+        };
         let (Some(config), Some(project)) = (self.agent_config(cx), self.agents.project.clone())
         else {
             return;
@@ -1517,11 +1586,9 @@ impl Notebook {
         match project.update(cx, |p, cx| p.start(None, config, text, context, false, cx)) {
             Ok(id) => {
                 self.message = None;
-                self.agents
-                    .inline
-                    .as_mut()
-                    .expect("current inline prompt")
-                    .pending = Some(id)
+                let inline = self.agents.inline.as_mut().expect("current inline prompt");
+                inline.pending = Some(id);
+                inline.pending_submission = Some(pending_submission);
             }
             Err(error) => self.message = Some(error.to_string()),
         }
@@ -1829,7 +1896,15 @@ impl Notebook {
     }
 
     fn render_agent_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let pending_count = self.agents.pending_reviews.len();
+        let pending_owner = self
+            .agents
+            .pending_reviews
+            .iter()
+            .rev()
+            .find_map(|r| self.review_owner(&r.item.turn, cx));
         let review = self.agents.review.as_ref().expect("review selected");
+        let colors = Colors::from(cx);
         let mut pane = stack().p_2().min_h_0().child(
             action(
                 "back-to-thread",
@@ -1839,6 +1914,43 @@ impl Notebook {
             )
             .track_focus(&review.back),
         );
+        if pending_count > 0 {
+            let label = if pending_count == 1 {
+                "Pending proposal waiting for review".to_owned()
+            } else {
+                format!("{pending_count} pending proposals waiting for review")
+            };
+            pane = pane.child(
+                row()
+                    .id("receipt-pending-proposal-indicator")
+                    .flex_shrink_0()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(colors.stroke())
+                    .bg(colors.panel)
+                    .child(div().text_xs().text_color(colors.muted).child(label))
+                    .child(
+                        action(
+                            "receipt-open-pending-proposal",
+                            "Review proposal…",
+                            move |n, w, cx| {
+                                n.agents.review = None;
+                                if let Some(owner) = pending_owner.clone() {
+                                    n.select_agent(owner, w, cx);
+                                }
+                                n.shell.tab = PaneTab::Threads;
+                                n.shell.pane_open = true;
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                        .primary(),
+                    ),
+            );
+        }
         let name = link_name(&review.link);
         if review.link.edit.is_some() {
             pane = pane.child(format!("Applied edit · {name}"));
@@ -2593,9 +2705,15 @@ mod tests {
                 });
 
                 // Start error preserves composer text and surfaces the message.
-                book.agents
-                    .pending_replies
-                    .insert("sub-1".into(), input.entity_id());
+                let id = input.entity_id();
+                book.agents.pending_replies.insert(
+                    "sub-1".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: book.prompt_version(id),
+                        preview_version: book.current_preview_version(id),
+                    },
+                );
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
@@ -2611,12 +2729,18 @@ mod tests {
                 assert_eq!(input.read(cx).value().as_ref(), "Original prompt");
 
                 // Ack after user already typed new text preserves subsequent edits.
+                let ver_before_edit = book.prompt_version(id);
                 input.update(cx, |state, cx| {
                     state.set_value("Edited while starting", window, cx)
                 });
-                book.agents
-                    .pending_replies
-                    .insert("sub-2".into(), input.entity_id());
+                book.agents.pending_replies.insert(
+                    "sub-2".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: ver_before_edit,
+                        preview_version: book.current_preview_version(id),
+                    },
+                );
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
@@ -2630,10 +2754,15 @@ mod tests {
                 );
                 assert_eq!(input.read(cx).value().as_ref(), "Edited while starting");
 
-                // Ack matching current text clears the composer cleanly.
-                book.agents
-                    .pending_replies
-                    .insert("sub-3".into(), input.entity_id());
+                // Ack matching current text and version clears the composer cleanly.
+                book.agents.pending_replies.insert(
+                    "sub-3".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: book.prompt_version(id),
+                        preview_version: book.current_preview_version(id),
+                    },
+                );
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
@@ -2673,9 +2802,15 @@ mod tests {
                 book.select_agent(target.clone(), window, cx);
                 let input = book.ensure_thread_composer(&target.0, window, cx);
                 input.update(cx, |state, cx| state.set_value("Same prompt", window, cx));
-                book.agents
-                    .pending_replies
-                    .insert("sub-from-a".into(), input.entity_id());
+                let id = input.entity_id();
+                book.agents.pending_replies.insert(
+                    "sub-from-a".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: book.prompt_version(id),
+                        preview_version: book.current_preview_version(id),
+                    },
+                );
             })
             .unwrap();
 
@@ -2863,5 +2998,327 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delayed_submit_ack_preserves_newer_output_preview_and_recreated_prompt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let thread: crate::agent_runtime::AgentThread = serde_json::from_value(serde_json::json!({
+            "id": "t-ver",
+            "title": "Thread",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": []
+        }))
+        .unwrap();
+        let project = cx.new(|_| Project::with_threads("/proj".into(), vec![thread]));
+        let target = ThreadId("t-ver".into());
+        let window = reply_window(project.clone(), cx);
+
+        let (input, id, submitted_prompt_ver) = window
+            .update(cx, |book, window, cx| {
+                let mut snapshot = crate::notebook::tests::state(1, "print(1)");
+                snapshot.cells[0].result_revision = Some(1);
+                book.receive(snapshot, window, cx);
+                book.select_cell_command_mode("cell", window, cx);
+                book.agents.branch_policy = Some(Default::default());
+                let owner = OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    "cell".into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                book.outputs.entry(owner.clone()).or_default().append(
+                    vec![PresentedOutput::Text("1".into())],
+                    &owner,
+                    cx,
+                );
+
+                book.select_agent(target.clone(), window, cx);
+                let input = book.ensure_thread_composer(&target.0, window, cx);
+                let id = input.entity_id();
+
+                // 1. User submits prompt WITHOUT output preview, then edits prompt and recreates
+                // the EXACT same prompt text AND attaches a new output preview before ack arrives.
+                input.update(cx, |state, cx| {
+                    state.set_value("Explain this", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                (input, id, 0u64)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let submitted_prompt_ver = window
+            .update(cx, |book, window, cx| {
+                let ver = book.prompt_version(id);
+                assert!(ver > submitted_prompt_ver);
+                let submitted_preview_ver = book.current_preview_version(id);
+                assert_eq!(submitted_preview_ver, None);
+                book.agents.pending_replies.insert(
+                    "sub-recreated".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: ver,
+                        preview_version: submitted_preview_ver,
+                    },
+                );
+
+                // Recreate identical text (emits InputEvent::Change -> bumps prompt_version!)
+                // and attach a newer output preview before delayed ack arrives.
+                input.update(cx, |state, cx| {
+                    state.set_value("Something else", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                input.update(cx, |state, cx| {
+                    state.set_value("Explain this", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.toggle_output_preview(id, window, cx);
+                ver
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, window, cx| {
+                assert!(book.prompt_version(id) > submitted_prompt_ver);
+                let newer_preview_ver = book.current_preview_version(id);
+                assert!(newer_preview_ver.is_some());
+
+                // Delayed ack arrives: MUST preserve BOTH recreated prompt AND newer output preview.
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        submission: "sub-recreated".into(),
+                        prompt: "Explain this".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(input.read(cx).value().as_ref(), "Explain this");
+                assert_eq!(book.current_preview_version(id), newer_preview_ver);
+
+                // 2. Submit WITH preview v1, then toggle preview off & on again (v3) before ack.
+                let v1 = book.current_preview_version(id);
+                let p_ver = book.prompt_version(id);
+                book.agents.pending_replies.insert(
+                    "sub-preview-replaced".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: p_ver,
+                        preview_version: v1,
+                    },
+                );
+                book.toggle_output_preview(id, window, cx);
+                book.toggle_output_preview(id, window, cx);
+                let v3 = book.current_preview_version(id);
+                assert_ne!(v1, v3);
+
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        submission: "sub-preview-replaced".into(),
+                        prompt: "Explain this".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                // Prompt matched version so prompt cleared, while replaced preview v3 was preserved!
+                assert_eq!(input.read(cx).value().as_ref(), "");
+                assert_eq!(book.current_preview_version(id), v3);
+
+                // 3. Matching prompt_version + preview_version clears BOTH cleanly.
+                input.update(cx, |state, cx| {
+                    state.set_value("Final", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, window, cx| {
+                let p_final = book.prompt_version(id);
+                let v_final = book.current_preview_version(id);
+                book.agents.pending_replies.insert(
+                    "sub-match".into(),
+                    PendingSubmission {
+                        input: id,
+                        prompt_version: p_final,
+                        preview_version: v_final,
+                    },
+                );
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        submission: "sub-match".into(),
+                        prompt: "Final".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(input.read(cx).value().as_ref(), "");
+                assert_eq!(book.current_preview_version(id), None);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pending_explore_proposal_arrival_preserves_opened_receipt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let thread: crate::agent_runtime::AgentThread = serde_json::from_value(serde_json::json!({
+            "id": "t-receipt",
+            "title": "Receipt thread",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": [{
+                "id": "turn-explore",
+                "actor": "agent:codex",
+                "prompt": "Explore",
+                "response": "Proposed",
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": "Complete"
+            }]
+        }))
+        .unwrap();
+        let project = cx.new(|_| Project::with_threads("/proj".into(), vec![thread]));
+        let window = reply_window(project.clone(), cx);
+
+        window
+            .update(cx, |book, w, cx| {
+                let mut snap = crate::notebook::tests::state(1, "x = 1");
+                snap.id = "sess-1".into();
+                snap.path = Some(PathBuf::from("/proj/book.tb"));
+                book.receive(snap, w, cx);
+                book.agents.selected = Some(ThreadId("t-receipt".into()));
+                book.follow_agent_receipt(
+                    NotebookLink {
+                        session: "sess-1".into(),
+                        notebook: Some(PathBuf::from("/proj/book.tb")),
+                        cell: Some("cell".into()),
+                        revision: Some(1),
+                        edit: None,
+                        run: Some("run-receipt".into()),
+                        interactive_chart: None,
+                    },
+                    None,
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    book.agents
+                        .review
+                        .as_ref()
+                        .and_then(|r| r.link.run.as_deref()),
+                    Some("run-receipt")
+                );
+
+                // Initial pending Explore proposal list arrives on connect/refresh.
+                let proposal = turbobook::guided::Review {
+                    id: "rev-pending-1".into(),
+                    actor: "agent:codex".into(),
+                    item: turbobook::guided::Submission {
+                        turn: "turn-explore".into(),
+                        request_id: "req-explore".into(),
+                        policy: turbobook::guided::Policy {
+                            mode: turbobook::guided::Mode::Explore,
+                            explore_turbo: false,
+                            live_turbo: false,
+                        },
+                        anchor: None,
+                        action: turbobook::guided::Action::Cells {
+                            cells: vec![turbobook::guided::Candidate {
+                                cell: None,
+                                revision: None,
+                                kind: CellKind::Code,
+                                source: "y = 2".into(),
+                            }],
+                            run: false,
+                        },
+                    },
+                    decision: None,
+                    runs: vec![],
+                    cells: vec![],
+                };
+                book.apply_pending_reviews(vec![proposal], w, cx);
+
+                // The explicitly opened receipt MUST stay open, while pending proposals are tracked.
+                assert_eq!(book.agents.pending_reviews.len(), 1);
+                assert_eq!(
+                    book.agents
+                        .review
+                        .as_ref()
+                        .and_then(|r| r.link.run.as_deref()),
+                    Some("run-receipt"),
+                    "pending proposal arrival must NOT clobber an explicitly opened receipt"
+                );
+                // Rendering the receipt view with the pending-proposal indicator succeeds cleanly.
+                let _ = book.render_agent_detail(w, cx);
+                assert!(book.agents.review.is_some());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn unsaved_hosted_reply_stays_protected_even_when_observer_disconnected(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::agent_ui::{ConnectionState, LiveTurn};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
+        let target = ThreadId("hosted-oob-unsaved".into());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            let mut live = LiveTurn::fixture("turn-oob", "Summarize");
+            live.status = TurnStatus::Complete;
+            live.text = "out-of-band completed reply".into();
+            live.unsaved = true;
+            live.connection_state = ConnectionState::Disconnected("host exited".into());
+            p.live.insert(target.clone(), live);
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        assert!(project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
+        assert_eq!(
+            project.read_with(cx, |p, _| p.unsaved_hosted_replies()),
+            vec!["out-of-band completed reply"]
+        );
+
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Could not save the agent reply"
+        );
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+            Some("out-of-band completed reply".into())
+        );
+        cx.simulate_prompt_answer("Keep Open");
+        cx.run_until_parked();
+        assert!(window.update(cx, |_, _, _| ()).is_ok());
     }
 }

@@ -26,6 +26,7 @@ pub(super) enum SourceScope {
 
 pub(super) struct OutputPreview {
     input: EntityId,
+    version: u64,
     state: Result<PreviewState, &'static str>,
 }
 
@@ -277,7 +278,8 @@ impl Notebook {
                     | PresentedOutput::Markdown(value)
                     | PresentedOutput::Latex(value) => append_bounded(&mut text, value),
                     PresentedOutput::Table(table) => {
-                        partial |= table.rows.len() != table.total_rows
+                        partial |= !table.row_count_exact
+                            || table.rows.len() != table.total_rows
                             || table.columns.len() != table.total_columns
                             || table.truncated_values > 0;
                         table
@@ -313,8 +315,30 @@ impl Notebook {
             .filter(|p| p.input == input)
     }
 
+    pub(super) fn current_preview_version(&self, input: EntityId) -> Option<u64> {
+        self.preview_for(input).map(|preview| preview.version)
+    }
+
     pub(super) fn clear_output_preview(&mut self, input: EntityId) {
         if self.preview_for(input).is_some() {
+            self.agents.next_preview_version += 1;
+            self.agents.output_preview = None;
+        }
+    }
+
+    pub(super) fn clear_output_preview_if_version(
+        &mut self,
+        input: EntityId,
+        expected: Option<u64>,
+    ) {
+        let Some(expected) = expected else {
+            return;
+        };
+        if self
+            .preview_for(input)
+            .is_some_and(|preview| preview.version == expected)
+        {
+            self.agents.next_preview_version += 1;
             self.agents.output_preview = None;
         }
     }
@@ -331,6 +355,8 @@ impl Notebook {
         {
             return;
         }
+        self.agents.next_preview_version += 1;
+        let version = self.agents.next_preview_version;
         self.agents.output_preview = if self.preview_for(input).is_some() {
             None
         } else {
@@ -344,7 +370,11 @@ impl Notebook {
                 }
                 self.load_preview(target, window, cx)
             });
-            Some(OutputPreview { input, state })
+            Some(OutputPreview {
+                input,
+                version,
+                state,
+            })
         };
         cx.notify();
     }
@@ -357,6 +387,7 @@ impl Notebook {
     ) -> bool {
         let Some(OutputPreview {
             input,
+            version,
             state: Ok(PreviewState::Loading(target)),
         }) = &self.agents.output_preview
         else {
@@ -366,16 +397,22 @@ impl Notebook {
             return false;
         }
         if self.agent_policy(cx).mode != AgentMode::Ask {
+            self.agents.next_preview_version += 1;
             self.agents.output_preview = None;
             return true;
         }
         let input = *input;
+        let version = *version;
         let target = target.clone();
         let state = self
             .check_target(&target, cx)
             .and_then(|_| self.load_preview(target, window, cx));
         // Finishing the local read never sends a prompt.
-        self.agents.output_preview = Some(OutputPreview { input, state });
+        self.agents.output_preview = Some(OutputPreview {
+            input,
+            version,
+            state,
+        });
         true
     }
 
@@ -806,5 +843,101 @@ mod tests {
         assert!(text.starts_with("name\n🙂"));
         assert!(text.len() <= OUTPUT_BYTES);
         assert!(!text.contains("unshared"));
+    }
+
+    #[gpui_kit::test]
+    fn sql_truncated_101_row_preview_is_labeled_partial_while_100_exact_rows_is_complete(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let rows: Vec<serde_json::Value> = (0..100).map(|i| serde_json::json!([i])).collect();
+        let exact_100 = crate::output::Preview::parse(
+            &serde_json::json!({
+                "total_rows": 100,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "row_count_exact": true,
+                "has_more": false,
+                "columns": [{"name": "id", "dtype": "int"}],
+                "rows": rows,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let truncated_101 = crate::output::Preview::parse(
+            &serde_json::json!({
+                "total_rows": 100,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "row_count_exact": false,
+                "has_more": true,
+                "columns": [{"name": "id", "dtype": "int"}],
+                "rows": rows,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let has_more_only = crate::output::Preview::parse(
+            &serde_json::json!({
+                "total_rows": 100,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "has_more": true,
+                "columns": [{"name": "id", "dtype": "int"}],
+                "rows": rows,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let window = cx.open_window(size(px(900.), px(520.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snapshot = state(7, "SELECT id FROM t");
+            snapshot.cells[0].result_revision = Some(7);
+            book.receive(snapshot, window, cx);
+            book.select_cell_command_mode("cell", window, cx);
+            book.agents.branch_policy = Some(Default::default());
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                let input = prompt("Ask", w, cx);
+                let mut check = |generation: u64, table: crate::output::Preview| -> String {
+                    let owner = OutputOwner::Cell {
+                        id: "cell".into(),
+                        generation,
+                    };
+                    book.clear_output_preview(input.entity_id());
+                    book.cell_outputs.insert(
+                        "cell".into(),
+                        OutputRange {
+                            owner: owner.clone(),
+                            count: 1,
+                        },
+                    );
+                    book.outputs.insert(owner.clone(), LoadedOutput::default());
+                    book.outputs.get_mut(&owner).unwrap().append(
+                        vec![PresentedOutput::Table(Arc::new(table))],
+                        &owner,
+                        cx,
+                    );
+                    book.toggle_output_preview(input.entity_id(), w, cx);
+                    let mut shared = Vec::new();
+                    book.append_output_preview(&input, &mut shared, cx).unwrap();
+                    assert_eq!(shared.len(), 1);
+                    shared.pop().unwrap().title
+                };
+
+                assert_eq!(check(1, exact_100), "Cell 1 · Output · Revision 7");
+                assert_eq!(
+                    check(2, truncated_101),
+                    "Cell 1 · Partial output · Revision 7"
+                );
+                assert_eq!(
+                    check(3, has_more_only),
+                    "Cell 1 · Partial output · Revision 7"
+                );
+            })
+            .unwrap();
     }
 }

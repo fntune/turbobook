@@ -4,9 +4,10 @@ import { inspect } from "node:util";
 import * as vscode from "vscode";
 import { z } from "zod";
 import { cellIdentity, cellKind, Cli, CliError, notebookMetadata } from "./cli";
-import type { NotebookMetadata, Output, OutputPreview, RunStateResult } from "./cli";
+import type { NotebookMetadata, Output, OutputPreview, RunStateResult, StopRunResult } from "./cli";
 
 export { Cli, CliError };
+export type { StopRunResult };
 
 const scheme = "turbobook";
 const notebookType = "turbobook-session";
@@ -309,11 +310,29 @@ function pauseLabel(reason: string): string {
   }
 }
 
-interface ActiveRun {
+export interface ActiveRun {
+  readonly runId?: string;
   cancel(): Promise<void>;
+  refresh(): Promise<RunStateResult | undefined>;
+  detach(): void;
 }
 
-type ExecutionCli = Pick<Cli, "submit" | "wait" | "stopRun" | "preview">;
+type ExecutionCli = Pick<Cli, "submit" | "wait" | "preview"> & {
+  stopRun(session: string, runId: string, started?: boolean): Promise<StopRunResult | RunStateResult | void>;
+};
+
+function normalizeStopResult(result: StopRunResult | RunStateResult | void): StopRunResult {
+  if (!result) {
+    return { kind: "interrupt_acknowledged" };
+  }
+  if ("kind" in result) {
+    return result;
+  }
+  if (result.run.outcome === "canceled") {
+    return { kind: "canceled", state: result };
+  }
+  return { kind: "interrupt_acknowledged" };
+}
 
 export async function executeCell(
   cell: vscode.NotebookCell,
@@ -339,10 +358,11 @@ export async function executeCell(
   let succeeded = false;
   let cancelRequested = execution.token.isCancellationRequested;
   let activeRun: { id: string; started: boolean } | undefined;
-  let stopInFlight: Promise<RunStateResult | void> | undefined;
-  let stopSucceeded = false;
-  let confirmedStopState: RunStateResult | undefined;
-  let keepTracked = false;
+  let confirmedTerminal = false;
+  let latestState: RunStateResult | undefined;
+  let executionEnded = false;
+  let stopInFlight: Promise<StopRunResult | undefined> | undefined;
+  let observeInFlight: Promise<RunStateResult> | undefined;
   const cli = client();
 
   const notebookKey = cell.notebook.uri.toString();
@@ -353,34 +373,96 @@ export async function executeCell(
   }
 
   const untrack = () => {
-    notebookRuns?.delete(entry);
-    if (notebookRuns && notebookRuns.size === 0) {
+    notebookRuns.delete(entry);
+    // Identity-check the Set before deleting the map key so closing + reopening a
+    // notebook and starting a new run B never loses B's tracking when A completes.
+    if (notebookRuns.size === 0 && activeRuns.get(notebookKey) === notebookRuns) {
       activeRuns.delete(notebookKey);
     }
   };
 
-  const requestStop = (): Promise<void> => {
-    cancelRequested = true;
+  const validateRunIdentity = (run: RunStateResult["run"]) => {
+    if (run.cell !== identity.data.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", run);
+    }
+    if (run.revision !== identity.data.revision) {
+      throw new CliError(
+        "This cell changed in Turbobook. Refresh before running it.",
+        "source_changed",
+        run,
+      );
+    }
+  };
+
+  const markTerminal = (state: RunStateResult) => {
+    latestState = state;
+    if (state.run.outcome !== null) {
+      confirmedTerminal = true;
+      untrack();
+    }
+  };
+
+  const observeOnce = (): Promise<RunStateResult> => {
     if (!activeRun) {
-      return Promise.resolve();
+      return Promise.reject(new CliError("No active run to observe.", "other"));
+    }
+    if (confirmedTerminal && latestState) {
+      return Promise.resolve(latestState);
+    }
+    if (!observeInFlight) {
+      const target = activeRun;
+      const attempt = Promise.resolve(cli.wait(session, target.id, { expected: identity.data }))
+        .then((state) => {
+          activeRun = { id: state.run.id, started: state.run.started ?? target.started };
+          validateRunIdentity(state.run);
+          markTerminal(state);
+          return state;
+        })
+        .finally(() => {
+          if (observeInFlight === attempt) {
+            observeInFlight = undefined;
+          }
+        });
+      observeInFlight = attempt;
+    }
+    return observeInFlight;
+  };
+
+  const runStopAttempt = (): Promise<StopRunResult | undefined> => {
+    cancelRequested = true;
+    if (!activeRun || confirmedTerminal) {
+      return Promise.resolve(undefined);
     }
     if (!stopInFlight) {
       const target = activeRun;
       const attempt = Promise.resolve(cli.stopRun(session, target.id, target.started))
-        .then((result) => {
-          stopSucceeded = true;
-          if (result) {
-            confirmedStopState = result;
-          }
-          if (keepTracked) {
-            untrack();
-            keepTracked = false;
+        .then(async (rawResult) => {
+          const result = normalizeStopResult(rawResult);
+          if (result.kind === "canceled") {
+            markTerminal(result.state);
+            if (executionEnded) {
+              vscode.window.setStatusBarMessage(`Turbobook: ${outcomeLabel.canceled}`, 6500);
+            }
+          } else if (executionEnded && !confirmedTerminal) {
+            // Non-terminal interrupt_acknowledged or already_settled: NEVER drop
+            // tracking until cli.wait confirms the actual terminal outcome.
+            try {
+              const state = await observeOnce();
+              const status = state.pause
+                ? pauseLabel(state.pause.reason)
+                : state.run.outcome
+                  ? outcomeLabel[state.run.outcome]
+                  : "Run queued.";
+              vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+            } catch (waitError) {
+              onStopError?.(waitError);
+            }
           }
           return result;
         })
         .catch((error) => {
-          // Keep observing the live run on stop failure and clear stopInFlight
-          // in finally so the user can retry Stop without fabricating interruption.
+          // Keep observing and keep the run tracked on stop failure so the user
+          // can retry Stop without fabricating interruption.
           onStopError?.(error);
           return undefined;
         })
@@ -391,10 +473,33 @@ export async function executeCell(
         });
       stopInFlight = attempt;
     }
-    return stopInFlight.then(() => undefined);
+    return stopInFlight;
   };
 
-  const entry: ActiveRun = { cancel: requestStop };
+  const requestStop = (): Promise<void> => runStopAttempt().then(() => undefined);
+
+  const refreshObservation = async (): Promise<RunStateResult | undefined> => {
+    if (!activeRun || confirmedTerminal) {
+      return latestState;
+    }
+    const state = await observeOnce();
+    const status = state.pause
+      ? pauseLabel(state.pause.reason)
+      : state.run.outcome
+        ? outcomeLabel[state.run.outcome]
+        : "Run queued.";
+    vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    return state;
+  };
+
+  const entry: ActiveRun = {
+    get runId() {
+      return activeRun?.id;
+    },
+    cancel: requestStop,
+    refresh: refreshObservation,
+    detach: untrack,
+  };
   notebookRuns.add(entry);
   const cancelSubscription = execution.token.onCancellationRequested(() => {
     void requestStop();
@@ -407,47 +512,48 @@ export async function executeCell(
     }
     const submitted = await cli.submit(session, identity.data);
     activeRun = { id: submitted.run.id, started: submitted.run.started ?? false };
+    latestState = submitted;
     let finalState: RunStateResult = submitted;
-    if (submitted.run.outcome === null) {
+    if (submitted.run.outcome !== null) {
+      markTerminal(submitted);
+    } else {
       // Process pending cancellation immediately after receiving ANY non-terminal
       // run ID, including runs submitted onto a paused queue.
       if (cancelRequested) {
-        void requestStop();
+        void runStopAttempt();
       }
       if (!submitted.pause) {
-        finalState = await cli.wait(session, submitted.run.id, {
-          expected: identity.data,
-          requestId: submitted.requestId,
-        });
+        finalState = await observeOnce();
       }
     }
-    if (finalState.run.outcome === null && cancelRequested) {
-      await requestStop();
-      if (confirmedStopState) {
-        finalState = confirmedStopState;
-      } else if (stopSucceeded) {
-        finalState = await cli.wait(session, submitted.run.id, {
-          expected: identity.data,
-          requestId: submitted.requestId,
-        });
+    if (!confirmedTerminal && cancelRequested) {
+      const stopResult = await runStopAttempt();
+      if (confirmedTerminal && latestState) {
+        finalState = latestState;
+      } else if (
+        stopResult
+        && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
+      ) {
+        // Queue resumed or run transitioned out of waiting before Stop arrived:
+        // resume observation via cli.wait and keep tracking until terminal outcome.
+        finalState = await observeOnce();
       }
     } else if (stopInFlight) {
-      await stopInFlight;
+      const stopResult = await stopInFlight;
+      if (confirmedTerminal && latestState) {
+        finalState = latestState;
+      } else if (
+        !confirmedTerminal
+        && stopResult
+        && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
+      ) {
+        finalState = await observeOnce();
+      }
     }
     const { run, pause } = finalState;
-    if (run.outcome === null) {
-      // Keep tracking paused or uncancelled non-terminal runs until cancellation succeeds.
-      keepTracked = true;
-    }
-    if (run.cell !== identity.data.id) {
-      throw new CliError("Could not confirm the result for this cell.", "other", run);
-    }
-    if (run.revision !== identity.data.revision) {
-      throw new CliError(
-        "This cell changed in Turbobook. Refresh before running it.",
-        "source_changed",
-        run,
-      );
+    validateRunIdentity(run);
+    if (run.outcome !== null) {
+      markTerminal(finalState);
     }
     succeeded = run.outcome === "succeeded";
     const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
@@ -458,8 +564,11 @@ export async function executeCell(
       await execution.replaceOutput(outputs);
     }
   } finally {
+    executionEnded = true;
     cancelSubscription.dispose();
-    if (!keepTracked) {
+    // Retain run tracking from server acceptance until a confirmed terminal result
+    // (or explicit user detach) — even when BOTH Stop and observation wait fail.
+    if (!activeRun || confirmedTerminal) {
       untrack();
     }
     execution.end(succeeded, Date.now());
@@ -484,6 +593,21 @@ export function activate(context: vscode.ExtensionContext): void {
   const refresh = async (uri: vscode.Uri) => {
     try {
       await files.refresh(uri);
+      const tracked = [...(activeRuns.get(uri.toString()) ?? [])];
+      if (tracked.length > 0) {
+        const settled = await Promise.allSettled(tracked.map((run) => run.refresh()));
+        let anyTerminal = false;
+        for (const item of settled) {
+          if (item.status === "fulfilled" && item.value?.run.outcome) {
+            anyTerminal = true;
+          } else if (item.status === "rejected") {
+            void vscode.window.showErrorMessage(reportError(item.reason));
+          }
+        }
+        if (anyTerminal) {
+          await files.refresh(uri);
+        }
+      }
     } catch (error) {
       void vscode.window.showErrorMessage(reportError(error));
     }

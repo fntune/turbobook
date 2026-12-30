@@ -528,9 +528,12 @@ fn readonly_recovery_cleanup_preserves_follow_ups_and_prevents_deleted_threads_f
     assert_eq!(visible.turns[0].response, "unwritable history");
     assert_eq!(visible.turns[1].response, "next message");
     assert!(f.store.delete(&turn.id).is_err());
-    assert_eq!(f.store.list()?.len(), 1);
+    // Durable deletion tombstone prevents the deleted thread from returning even
+    // while the recovery directory is read-only.
+    assert!(f.store.list()?.is_empty());
     fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
     f.store.delete(&turn.id)?;
+    assert!(!sidecar_dir.join(format!("{}.json", turn.id)).exists());
     assert!(f.store.list()?.is_empty());
     Ok(())
 }
@@ -1006,7 +1009,14 @@ fn write_event_log(events_dir: &Path, turn_id: &str, events: &[TurnEvent]) -> Re
     for event in events {
         file.write_all(&crate::client::encode(event)?)?;
     }
-    file.sync_data()?;
+    file.sync_all()?;
+    if events.iter().any(|e| matches!(e, TurnEvent::Finished(_))) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        host::publish_done_marker_in(events_dir, turn_id, now_ms)?;
+    }
     Ok(path)
 }
 
@@ -1038,6 +1048,7 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
         context: f.context(),
         status: TurnStatus::Complete,
         scope: None,
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1053,6 +1064,7 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
         context: f.context(),
         status: TurnStatus::Running,
         scope: None,
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1130,6 +1142,7 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
         context: f.context(),
         status: TurnStatus::Complete,
         scope: None,
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1179,6 +1192,7 @@ fn abandoned_managed_turn_cancels_session_turn_but_recovered_spool_does_not() ->
             context,
             status: TurnStatus::Running,
             scope: None,
+            pending_cancel: false,
             session: None,
             inherited: false,
             notebook_branch: None,
@@ -1255,6 +1269,7 @@ fn malformed_receipt_jsonl_preserves_valid_links_and_allows_recovery_and_delete(
         context: f.context(),
         status: TurnStatus::Running,
         scope: Some(scope.clone()),
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1290,6 +1305,7 @@ fn malformed_receipt_jsonl_preserves_valid_links_and_allows_recovery_and_delete(
         context: f.context(),
         status: TurnStatus::Running,
         scope: Some(del_scope),
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1507,6 +1523,7 @@ fn transient_event_log_read_error_retains_running_turn_and_retries_recovery() ->
         context,
         status: TurnStatus::Running,
         scope: Some(scope.clone()),
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1630,6 +1647,7 @@ fn failed_scope_removal_still_cancels_abandoned_session_turn_and_preserves_both_
         context,
         status: TurnStatus::Running,
         scope: Some(bad_scope),
+        pending_cancel: false,
         session: None,
         inherited: false,
         notebook_branch: None,
@@ -1901,8 +1919,8 @@ else:
         explore_turbo: false,
     });
 
-    // Case 1: First RunDetails fails transiently; guided::call re-checks with the
-    // EXACT SAME request_id ("req-1") and completes without duplicate proposals.
+    // Case 1: First RunDetails fails transiently; after acceptance guided::call
+    // reconnects and recovers read-only without EVER calling SubmitReview again.
     let ok_turn = f.runtime().start(
         Uuid::new_v4(),
         adapter.clone(),
@@ -1912,13 +1930,10 @@ else:
         false,
     )?;
     assert_eq!(finish(&ok_turn)?.0, TurnStatus::Complete);
-    assert_eq!(
-        *submitted_ids.lock().unwrap(),
-        vec!["req-1".to_owned(), "req-1".to_owned()]
-    );
+    assert_eq!(*submitted_ids.lock().unwrap(), vec!["req-1".to_owned()]);
 
     // Case 2: Persistent RunDetails failure aborts cleanly as UncertainOutcome
-    // instead of looping back to the model to submit a duplicate req-2.
+    // instead of looping back to the model or re-submitting SubmitReview.
     submitted_ids.lock().unwrap().clear();
     fs::write(&cli_calls, "0")?;
     *mode.lock().unwrap() = "fail".into();
@@ -1933,10 +1948,7 @@ else:
     let (status, _) = finish(&failed_turn)?;
     assert!(matches!(status, TurnStatus::Failed(reason) if reason.contains("Could not confirm")));
     assert_eq!(fs::read_to_string(&cli_calls)?.trim(), "1");
-    assert_eq!(
-        *submitted_ids.lock().unwrap(),
-        vec!["req-1".to_owned(), "req-1".to_owned()]
-    );
+    assert_eq!(*submitted_ids.lock().unwrap(), vec!["req-1".to_owned()]);
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::os::unix::net::UnixStream::connect(&socket);
@@ -2129,5 +2141,335 @@ fn observe_event_log_rejects_symlinks_fifos_and_loose_permissions() -> Result<()
     let store = ThreadStore::at(&project, &data)?;
     fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755))?;
     assert!(ThreadStore::at(&project, &data).is_err());
+    Ok(())
+}
+
+#[test]
+fn delete_propagates_unreadable_and_not_a_directory_event_logs_without_cancelling_completed_proposal()
+-> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let scope = f._temp.path().join("explore-scope.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Completed explore", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:explore@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: context.clone(),
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+    let log_path = write_event_log(
+        &events_dir,
+        &turn_id,
+        &[
+            TurnEvent::Text("Proposal ready.".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+
+    // Fault 1: Event log temporarily unreadable (0o000). Delete MUST fail and MUST NOT
+    // cancel the completed Explore proposal or delete any files.
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+    assert!(f.store.delete(&thread.id).is_err());
+    assert!(session.recorded().is_empty());
+    assert!(scope.exists());
+    assert!(f.store.read_saved(&thread.id).is_ok());
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))?;
+
+    // Fault 2: events_dir replaced with a regular file -> ErrorKind::NotADirectory MUST be
+    // treated as a read error (NOT proof of an absent event log).
+    let backup_events = state.join("agent-events-backup");
+    fs::rename(&events_dir, &backup_events)?;
+    fs::write(&events_dir, b"not a directory")?;
+    let err = host::recover_turn_from_log(&events_dir, &turn_id).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotADirectory);
+    assert!(f.store.delete(&thread.id).is_err());
+    assert!(session.recorded().is_empty());
+    assert!(scope.exists());
+    fs::remove_file(&events_dir)?;
+    fs::rename(&backup_events, &events_dir)?;
+
+    // Once readable, delete inspects the event log, confirms Complete, and deletes
+    // WITHOUT cancelling the completed Explore proposal.
+    f.store.delete(&thread.id)?;
+    assert!(session.recorded().is_empty());
+    assert!(!log_path.exists());
+    assert!(f.store.list()?.is_empty());
+
+    // Conversely, when inspection confirms the event log is genuinely absent (NotFound),
+    // deleting a genuinely incomplete Running turn DOES send EndAgentTurn(cancel: true).
+    let mut incomplete = f.store.create("Incomplete explore", f.adapter.clone())?;
+    let incomplete_turn = Uuid::new_v4().to_string();
+    incomplete.turns.push(TurnRecord {
+        id: incomplete_turn.clone(),
+        actor: "agent:explore@codex".into(),
+        prompt: "Still running".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&incomplete)?;
+    f.store.delete(&incomplete.id)?;
+    let calls = session.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        crate::protocol::Request::EndAgentTurn {
+            turn: incomplete_turn,
+            cancel: true,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn transactional_delete_commits_tombstone_first_and_resumes_interrupted_cleanup() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let recovery_dir = state
+        .join("reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = recovery_dir.join(format!("{}.json", turn.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn.id));
+    assert!(recovery_file.exists());
+    assert!(primary_file.exists());
+    let log = write_event_log(
+        &events_dir,
+        &turn.id,
+        &[
+            TurnEvent::Text("unwritable history".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let done = host::done_marker_path_in(&events_dir, &turn.id)?;
+    assert!(done.exists());
+
+    // Fault 1: Tombstone write fails (thread dir 0o500) -> abort cleanly leaving ALL files intact.
+    assert!(f.store.delete(&turn.id).is_err());
+    assert!(!tombstone_file.exists());
+    assert!(primary_file.exists());
+    assert!(recovery_file.exists());
+    assert!(log.exists());
+    assert_eq!(f.store.list()?.len(), 1);
+
+    // Fault 2: Tombstone commits (thread dir 0o700), then recovery backup deletion fails
+    // (recovery dir 0o500). Tombstone stays on disk, list() hides the thread instead of
+    // resurrecting it from the recovery copy, and reads report NotFound.
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o500))?;
+    assert!(f.store.delete(&turn.id).is_err());
+    assert!(tombstone_file.exists());
+    assert!(recovery_file.exists());
+    assert!(f.store.list()?.is_empty());
+    assert!(f.store.read_saved(&turn.id).is_err());
+    assert!(f.store.read_latest(&turn.id).is_err());
+    assert!(f.store.read(&turn.id).is_err());
+
+    // Once recovery dir becomes writable again, subsequent list() resumes cleanup and
+    // removes recovery backup, primary history, event log, done marker, and tombstone.
+    fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o700))?;
+    assert!(f.store.list()?.is_empty());
+    assert!(!recovery_file.exists());
+    assert!(!primary_file.exists());
+    assert!(!log.exists());
+    assert!(!done.exists());
+    assert!(!tombstone_file.exists());
+    Ok(())
+}
+
+#[test]
+fn failed_crash_recovery_session_cancellation_is_persisted_and_retried_until_confirmed()
+-> Result<()> {
+    let fail_cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_flag = fail_cancel.clone();
+    let session = MockSession::start(move |_, _| {
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::protocol::Reply::Error {
+                code: "conflict".into(),
+                message: "session temporarily unavailable".into(),
+                cause: None,
+            }
+        } else {
+            crate::protocol::Reply::Ok
+        }
+    })?;
+    let f = Fixture::new("live")?;
+    let scope = f._temp.path().join("retry-cancel-scope.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Retry cancel", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:retry-cancel@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // Pass 1: Scope cleanup succeeds, session cancel fails -> visible status becomes Failed
+    // while pending_cancel stays persisted on disk.
+    let first = f.store.read(&thread.id)?;
+    assert!(!scope.exists());
+    assert!(matches!(first.turns[0].status, TurnStatus::Failed(_)));
+    assert!(f.store.read_saved(&thread.id)?.turns[0].pending_cancel);
+    assert_eq!(session.recorded().len(), 1);
+
+    // Pass 2: Subsequent recovery pass retries EndAgentTurn while session still refuses.
+    let second = f.store.list()?;
+    assert!(matches!(second[0].turns[0].status, TurnStatus::Failed(_)));
+    assert!(f.store.read_saved(&thread.id)?.turns[0].pending_cancel);
+    assert_eq!(session.recorded().len(), 2);
+
+    // Pass 3: Session recovers and confirms cleanup -> pending_cancel clears on disk.
+    fail_cancel.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _third = f.store.list()?;
+    assert!(!f.store.read_saved(&thread.id)?.turns[0].pending_cancel);
+    assert_eq!(session.recorded().len(), 3);
+    assert_eq!(
+        session.recorded()[2].1,
+        crate::protocol::Request::EndAgentTurn {
+            turn: turn_id,
+            cancel: true,
+        }
+    );
+
+    // Pass 4: Once confirmed, no further cancellation RPCs are sent.
+    let _fourth = f.store.read(&thread.id)?;
+    assert_eq!(session.recorded().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<()> {
+    use std::io::Write as _;
+
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    crate::storage::private_dir(&events_dir)?;
+
+    let mut thread = f.store.create("Post-fsync grace", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:test".into(),
+        prompt: "Test".into(),
+        response: "Done".into(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Complete,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // Write a `.jsonl` containing Finished WITHOUT publishing a `.done` post-fsync marker.
+    let log_path = host::events_path_in(&events_dir, &turn_id)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&log_path)?;
+    file.write_all(&crate::client::encode(&TurnEvent::Finished(
+        TurnStatus::Complete,
+    ))?)?;
+    file.sync_all()?;
+
+    // Without a `.done` post-fsync proof, even Duration::ZERO must NOT prune the log.
+    assert!(!host::log_finished_for_at_least(
+        &events_dir,
+        &turn_id,
+        Duration::ZERO
+    ));
+    f.store.prune_finished_events(&thread, Duration::ZERO);
+    assert!(log_path.exists());
+
+    // Publish `.done` with a fresh post-fsync timestamp (now): must NOT expire under 60s grace
+    // even if the log itself was created earlier (simulating a long sync_all stall).
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    host::publish_done_marker_in(&events_dir, &turn_id, now_ms)?;
+    let done_path = host::done_marker_path_in(&events_dir, &turn_id)?;
+    assert!(done_path.exists());
+    assert!(!host::log_finished_for_at_least(
+        &events_dir,
+        &turn_id,
+        Duration::from_secs(60)
+    ));
+    f.store
+        .prune_finished_events(&thread, Duration::from_secs(60));
+    assert!(log_path.exists());
+    assert!(done_path.exists());
+
+    // Once the post-fsync `.done` timestamp is >= 60s old, pruning removes BOTH `.jsonl` and `.done`.
+    host::publish_done_marker_in(&events_dir, &turn_id, now_ms.saturating_sub(61_000))?;
+    assert!(host::log_finished_for_at_least(
+        &events_dir,
+        &turn_id,
+        Duration::from_secs(60)
+    ));
+    f.store
+        .prune_finished_events(&thread, Duration::from_secs(60));
+    assert!(!log_path.exists());
+    assert!(!done_path.exists());
     Ok(())
 }

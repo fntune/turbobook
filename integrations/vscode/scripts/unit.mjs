@@ -435,7 +435,7 @@ const group = args[4];
 const op = args[5];
 if (group === "run" && op === "cancel") {
   const runId = args[6];
-  if (runId === "run-active") {
+  if (runId === "run-active" || runId === "run-settled") {
     process.stdout.write(JSON.stringify({ version: 1, type: "error", data: { code: "conflict", message: "run is not waiting" } }));
     process.exit(2);
   }
@@ -455,7 +455,39 @@ if (group === "run" && op === "cancel") {
   process.exit(0);
 }
 if (group === "run" && op === "interrupt") {
+  const runId = args[6];
+  if (runId === "run-settled") {
+    process.stdout.write(JSON.stringify({ version: 1, type: "error", data: { code: "conflict", message: "run is not active" } }));
+    process.exit(2);
+  }
   process.stdout.write(JSON.stringify({ version: 1, type: "ok" }));
+  process.exit(0);
+}
+if (group === "run" && op === "wait") {
+  const runId = args[6];
+  if (runId === "run-evicted") {
+    process.stdout.write(JSON.stringify({ version: 1, type: "error", data: { code: "not_found", message: "run not found" } }));
+    process.exit(2);
+  }
+  if (runId === "run-rev-changed") {
+    process.stdout.write(JSON.stringify({
+      version: 1,
+      type: "run_state",
+      data: {
+        run: { id: runId, cell: "changed-cell", revision: 6, started: true, outcome: "succeeded", outputs: { count: 1 } },
+        pause: null
+      }
+    }));
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({
+    version: 1,
+    type: "run_state",
+    data: {
+      run: { id: runId, cell: "c1", revision: 5, started: true, outcome: "succeeded", outputs: { count: 99 } },
+      pause: null
+    }
+  }));
   process.exit(0);
 }
 if (group === "cell" && op === "run") {
@@ -463,12 +495,11 @@ if (group === "cell" && op === "run") {
   const rev = Number(args[args.indexOf("--revision") + 1]);
   const cell = args[args.length - 1];
   const outcome = detach ? null : "succeeded";
-  const returnedRev = cell === "changed-cell" && !detach ? rev + 1 : rev;
   process.stdout.write(JSON.stringify({
     version: 1,
     type: "run_state",
     data: {
-      run: { id: "run-meta", cell, revision: returnedRev, started: !detach, outcome, outputs: { count: 99 } },
+      run: { id: "run-meta", cell, revision: rev, started: !detach, outcome, outputs: { count: 99 } },
       pause: null
     }
   }));
@@ -482,48 +513,55 @@ process.exit(4);
     const cli = new Cli(script);
     const session = "d".repeat(32);
 
-    // P2 #12: `run cancel` returning server's `run` payload validates & returns cancelled RunStateResult.
+    // P2 #12: `run cancel` returning server's `run` payload validates & returns canceled StopRunResult.
     const canceled = await cli.stopRun(session, "run-queued", false);
-    assert.ok(canceled);
-    assert.equal(canceled.run.id, "run-queued");
-    assert.equal(canceled.run.outcome, "canceled");
+    assert.equal(canceled.kind, "canceled");
+    assert.equal(canceled.state.run.id, "run-queued");
+    assert.equal(canceled.state.run.outcome, "canceled");
 
     // `run cancel` with non-canceled status fails validation.
     await assert.rejects(cli.stopRun(session, "run-bad-status", false), /Could not cancel/);
 
-    // `run cancel` returning `run_not_waiting` falls back to `run interrupt` returning `ok`.
+    // `run cancel` returning `run_not_waiting` falls back to `run interrupt` returning `interrupt_acknowledged`
+    // (explicitly non-terminal, distinct from confirmed `canceled`).
     const interrupted = await cli.stopRun(session, "run-active", false);
-    assert.equal(interrupted, undefined);
+    assert.deepEqual(interrupted, { kind: "interrupt_acknowledged" });
 
-    // P2 #14: submit() + wait() uses idempotent `cell run --metadata` (never `run wait`).
+    // `run cancel` + `run interrupt` both returning conflict -> `already_settled` (also non-terminal until wait).
+    const settled = await cli.stopRun(session, "run-settled", false);
+    assert.deepEqual(settled, { kind: "already_settled" });
+
+    // P1 #2 + Seam #4: Cli.wait MUST call `run wait <runId> --metadata` and NEVER re-invoke `cell run`.
     const submitted = await cli.submit(session, { id: "c1", revision: 5 });
-    assert.ok(submitted.requestId);
     const waited = await cli.wait(session, submitted.run.id, {
       expected: { id: "c1", revision: 5 },
-      requestId: submitted.requestId,
     });
     assert.equal(waited.run.outcome, "succeeded");
     assert.equal(waited.run.outputs.count, 99);
 
     const invocations = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    assert.ok(!invocations.some((args) => args.includes("wait")));
     const cellRuns = invocations.filter((args) => args[4] === "cell" && args[5] === "run");
-    assert.equal(cellRuns.length, 2);
-    assert.equal(
-      cellRuns[0][cellRuns[0].indexOf("--request-id") + 1],
-      cellRuns[1][cellRuns[1].indexOf("--request-id") + 1],
-    );
+    const runWaits = invocations.filter((args) => args[4] === "run" && args[5] === "wait");
+    assert.equal(cellRuns.length, 1, "Cli.wait must NEVER re-invoke `cell run`");
     assert.ok(cellRuns[0].includes("--detach"));
-    assert.ok(!cellRuns[1].includes("--detach"));
-    assert.ok(cellRuns[1].includes("--metadata"));
+    assert.equal(runWaits.length, 1);
+    assert.deepEqual(runWaits[0].slice(4), ["run", "wait", submitted.run.id, "--metadata"]);
+
+    // Evicted/expired run returns `not_found` cleanly as `run_not_found` with clear message (never re-executes cell).
+    await assert.rejects(
+      cli.wait(session, "run-evicted", { expected: { id: "c1", revision: 5 } }),
+      (err) => err instanceof CliError && err.kind === "run_not_found" && /expired|no longer available/i.test(err.message),
+    );
+    const cellRunsAfterEvicted = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l))
+      .filter((args) => args[4] === "cell" && args[5] === "run");
+    assert.equal(cellRunsAfterEvicted.length, 1, "Evicted run wait must NEVER re-invoke `cell run`");
 
     // P2 #13: Cli.wait rejects changed source revision.
-    const changedSubmit = await cli.submit(session, { id: "changed-cell", revision: 5 });
     await assert.rejects(
-      cli.wait(session, changedSubmit.run.id, {
-        expected: { id: "changed-cell", revision: 5 },
-        requestId: changedSubmit.requestId,
-      }),
+      cli.wait(session, "run-rev-changed", { expected: { id: "changed-cell", revision: 5 } }),
       (err) => err instanceof CliError && err.kind === "source_changed",
     );
   } finally {
@@ -590,9 +628,349 @@ async function testLegacyIpynbTbAndTbTbUriReopening() {
   filesTb.dispose();
 }
 
+async function testBothStopAndWaitFailureRetainTrackingForRecoveryAndRetry() {
+  const sessionId = "1".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/both-fail.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/both-fail.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller, execs } = makeController();
+  const stopErrors = [];
+  let stopCalls = 0;
+  let waitCalls = 0;
+  let rejectFirstWait;
+
+  const runPromise = executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-both-fail", cell: "cell-1", revision: 3, started: true, outcome: null, outputs: { count: 0 } },
+        pause: null,
+      }),
+      wait: async () => {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          return await new Promise((_, reject) => {
+            rejectFirstWait = reject;
+          });
+        }
+        if (waitCalls === 2) {
+          throw new CliError("Transient wait failure #2", "other");
+        }
+        return {
+          run: { id: "run-both-fail", cell: "cell-1", revision: 3, started: true, outcome: "interrupted", outputs: { count: 0 } },
+          pause: null,
+        };
+      },
+      stopRun: async () => {
+        stopCalls += 1;
+        if (stopCalls === 1) {
+          throw new CliError("Transient stop failure #1", "other");
+        }
+        return { kind: "interrupt_acknowledged" };
+      },
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+    (err) => stopErrors.push(err),
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  // Both Stop AND wait fail transiently!
+  execs[0].triggerCancel();
+  await new Promise((r) => setTimeout(r, 10));
+  rejectFirstWait(new CliError("Transient wait failure #1", "other"));
+  await assert.rejects(runPromise, /Transient wait failure #1/);
+
+  // Tracking MUST be retained after server acceptance until a confirmed terminal result.
+  assert.equal(stopCalls, 1);
+  assert.equal(waitCalls, 1);
+  assert.equal(stopErrors.length, 1);
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+  const [tracked] = [...activeRuns.get(uri.toString())];
+  assert.equal(tracked.runId, "run-both-fail");
+
+  // Retry Stop: returns non-terminal `interrupt_acknowledged`, then recovery wait #2 ALSO fails -> STILL tracked!
+  await tracked.cancel();
+  assert.equal(stopCalls, 2);
+  assert.equal(waitCalls, 2);
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+
+  // Subsequent observation recovery (refresh) observes terminal `interrupted` -> clears tracking!
+  const recovered = await tracked.refresh();
+  assert.equal(recovered?.run.outcome, "interrupted");
+  assert.equal(waitCalls, 3);
+  assert.equal(activeRuns.size, 0);
+  files.dispose();
+}
+
+async function testPausedRunInterruptAckDoesNotDropTrackingAndResumeObserves() {
+  const sessionId = "2".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/paused-ack.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/paused-ack.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller } = makeController();
+  let waitCalls = 0;
+  let resolveInterruptWait;
+
+  // Submit onto a paused queue (no immediate cancel).
+  await executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-paused-resume", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "p-1", reason: "run_failed" },
+      }),
+      wait: () => {
+        waitCalls += 1;
+        return new Promise((resolve) => {
+          resolveInterruptWait = resolve;
+        });
+      },
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+  assert.equal(waitCalls, 0);
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+
+  // Queue resumed right before user clicked Stop -> server returns non-terminal `interrupt_acknowledged`.
+  // Tracking MUST NOT be dropped on interrupt ack; observation MUST resume via `wait` until terminal!
+  const [tracked] = [...activeRuns.get(uri.toString())];
+  const cancelPromise = tracked.cancel();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(waitCalls, 1, "interrupt_acknowledged must resume observation via wait");
+  assert.equal(
+    activeRuns.get(uri.toString())?.size,
+    1,
+    "tracking MUST NOT be dropped on non-terminal interrupt_acknowledged",
+  );
+
+  // Only once server confirms terminal `interrupted` does tracking drop.
+  resolveInterruptWait({
+    run: { id: "run-paused-resume", cell: "cell-1", revision: 3, started: true, outcome: "interrupted", outputs: { count: 0 } },
+    pause: null,
+  });
+  await cancelPromise;
+  assert.equal(activeRuns.size, 0);
+
+  // Also verify a paused run whose queue resumes without Stop observes terminal completion on refresh().
+  let resumeWaitCalls = 0;
+  await executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-paused-finish", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "p-2", reason: "source_changed" },
+      }),
+      wait: async () => {
+        resumeWaitCalls += 1;
+        return {
+          run: { id: "run-paused-finish", cell: "cell-1", revision: 3, started: true, outcome: "succeeded", outputs: { count: 1 } },
+          pause: null,
+        };
+      },
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 1, outputs: [] }),
+    }),
+  );
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+  const [pausedTracked] = [...activeRuns.get(uri.toString())];
+  const resumedState = await pausedTracked.refresh();
+  assert.equal(resumeWaitCalls, 1);
+  assert.equal(resumedState?.run.outcome, "succeeded");
+  assert.equal(activeRuns.size, 0);
+  files.dispose();
+}
+
+async function testCloseReopenAndStartRunBNeverLosesTrackingWhenRunACompletes() {
+  const sessionId = "3".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/reopen.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/reopen.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller } = makeController();
+  let resolveWaitA;
+  let resolveWaitB;
+
+  const runA = executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-A", cell: "cell-1", revision: 3, started: true, outcome: null, outputs: { count: 0 } },
+        pause: null,
+      }),
+      wait: () => new Promise((resolve) => { resolveWaitA = resolve; }),
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const setA = activeRuns.get(uri.toString());
+  assert.equal(setA?.size, 1);
+
+  // User closes the notebook (onDidCloseNotebookDocument deletes the URI key) and reopens it,
+  // then starts Run B (which installs a brand-new Set `setB` under the same URI key).
+  activeRuns.delete(uri.toString());
+  const runB = executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-B", cell: "cell-1", revision: 3, started: true, outcome: null, outputs: { count: 0 } },
+        pause: null,
+      }),
+      wait: () => new Promise((resolve) => { resolveWaitB = resolve; }),
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const setB = activeRuns.get(uri.toString());
+  assert.ok(setB && setB !== setA);
+  assert.equal(setB.size, 1);
+
+  // Now Run A completes and runs its cleanup: it MUST NOT delete `setB` from `activeRuns`!
+  resolveWaitA({
+    run: { id: "run-A", cell: "cell-1", revision: 3, started: true, outcome: "succeeded", outputs: { count: 0 } },
+    pause: null,
+  });
+  await runA;
+  assert.equal(activeRuns.get(uri.toString()), setB, "Run A completion must NOT delete Run B's tracking Set");
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+  assert.equal([...activeRuns.get(uri.toString())][0].runId, "run-B");
+
+  // Completing Run B clears `setB` cleanly.
+  resolveWaitB({
+    run: { id: "run-B", cell: "cell-1", revision: 3, started: true, outcome: "succeeded", outputs: { count: 0 } },
+    pause: null,
+  });
+  await runB;
+  assert.equal(activeRuns.size, 0);
+  files.dispose();
+}
+
+async function testOverlappingRefreshOrderingHeadless() {
+  const id = "4".repeat(32);
+  const path = "/refresh-test.tb";
+  const uri = new MockUri({
+    scheme: "turbobook",
+    path: "/refresh-test.turbobook-session",
+    query: sha256(id),
+  });
+  const pending = [];
+  const files = new SessionFiles(() => ({
+    status: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  }));
+  const takeReply = () => {
+    const reply = pending.shift();
+    assert.ok(reply);
+    return reply;
+  };
+  const metadata = (revision) => ({
+    id,
+    path,
+    cells: [{ id: "cell", type: "code", revision, source: String(revision), outputs: { count: 0 } }],
+  });
+  const revision = async () =>
+    JSON.parse(Buffer.from(await files.readFile(uri)).toString()).cells[0]?.revision;
+  const changes = [];
+  const subscription = files.onDidChangeFile((events) => changes.push(...events));
+
+  try {
+    const initial = files.readFile(uri);
+    takeReply().resolve(metadata(1));
+    await initial;
+
+    const earlier = files.refresh(uri);
+    const earlierReply = takeReply();
+    const later = files.refresh(uri);
+    const laterReply = takeReply();
+    earlierReply.resolve(metadata(2));
+    await earlier;
+    assert.equal(await revision(), 2);
+    laterReply.resolve(metadata(3));
+    await later;
+    assert.equal(await revision(), 3);
+
+    // Out-of-order reply from an older refresh must NOT overwrite newer metadata.
+    const delayed = files.refresh(uri);
+    const delayedReply = takeReply();
+    const newer = files.refresh(uri);
+    takeReply().resolve(metadata(5));
+    await newer;
+    delayedReply.resolve(metadata(4));
+    await delayed;
+    assert.equal(await revision(), 5);
+
+    // A failed newer refresh must not block an earlier in-flight refresh from applying.
+    const recoverable = files.refresh(uri);
+    const recoverableReply = takeReply();
+    const failed = files.refresh(uri);
+    takeReply().reject(new Error("Could not read current metadata."));
+    await assert.rejects(failed, /Could not read current metadata/);
+    assert.equal(await revision(), 5);
+    recoverableReply.resolve(metadata(6));
+    await recoverable;
+    assert.equal(await revision(), 6);
+
+    // Refresh racing with close() + reopen readFile() must not overwrite the reopened file.
+    const closed = files.refresh(uri);
+    const closedReply = takeReply();
+    files.close(uri);
+    const reopened = files.readFile(uri);
+    takeReply().resolve(metadata(7));
+    await reopened;
+    closedReply.resolve(metadata(8));
+    await closed;
+    assert.equal(await revision(), 7);
+    assert.equal(changes.length, 4);
+    assert.ok(changes.every((event) => event.type === vscodeMock.FileChangeType.Changed && event.uri === uri));
+  } finally {
+    subscription.dispose();
+    files.dispose();
+  }
+}
+
 await testStopFailureKeepsObservingAndAllowsRetry();
 await testPausedQueueCancelDuringSubmitAndTrackingUntilCancelled();
 await testRevisionMismatchRefusesOutputs();
 await testCliCancelInterruptSchemasAndMetadataWait();
 await testLegacyIpynbTbAndTbTbUriReopening();
-process.stdout.write("VS Code unit tests passed (all 5 suites).\n");
+await testBothStopAndWaitFailureRetainTrackingForRecoveryAndRetry();
+await testPausedRunInterruptAckDoesNotDropTrackingAndResumeObserves();
+await testCloseReopenAndStartRunBNeverLosesTrackingWhenRunACompletes();
+await testOverlappingRefreshOrderingHeadless();
+process.stdout.write("VS Code unit tests passed (all 9 suites).\n");

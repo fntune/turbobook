@@ -65,6 +65,7 @@ impl ThreadStore {
                 status: TurnStatus::Complete,
                 session: None,
                 scope: None,
+                pending_cancel: false,
                 notebook_branch: Some(branch.clone()),
                 inherited: true,
             })

@@ -324,7 +324,7 @@ impl Notebook {
         );
     }
 
-    fn apply_pending_reviews(
+    pub(super) fn apply_pending_reviews(
         &mut self,
         reviews: Vec<turbobook::guided::Review>,
         window: &mut Window,
@@ -353,10 +353,15 @@ impl Notebook {
             .pending_reviews
             .iter()
             .any(|review| !previous_ids.contains(&review.id));
-        if !self.agents.pending_reviews.is_empty() && newly_arrived {
+        if !self.agents.pending_reviews.is_empty()
+            && newly_arrived
+            && self.agents.review.is_none()
+            && self.agents.navigation.is_none()
+        {
             // Never let an older pending review from another thread steal the
-            // currently selected thread. Only auto-select when no thread is
-            // selected and the pane is closed.
+            // currently selected thread, and never clobber an explicitly opened
+            // receipt (which instead displays a pending-proposal indicator until
+            // the user chooses to inspect the proposal).
             if self.agents.selected.is_none()
                 && !self.shell.pane_open
                 && let Some(owner) = self
@@ -368,7 +373,6 @@ impl Notebook {
             {
                 self.select_agent(owner, window, cx);
             } else {
-                self.agents.review = None;
                 self.shell.tab = PaneTab::Threads;
                 self.shell.pane_open = true;
                 self.persist_workspace_chrome(cx);
@@ -400,7 +404,7 @@ impl Notebook {
         })
     }
 
-    fn review_owner(&self, turn: &str, cx: &App) -> Option<ThreadId> {
+    pub(super) fn review_owner(&self, turn: &str, cx: &App) -> Option<ThreadId> {
         let project = self.agents.project.as_ref()?.read(cx);
         project
             .live

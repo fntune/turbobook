@@ -432,8 +432,17 @@ impl Notebook {
         } else {
             None
         };
-        let origin_composer_id = (!fresh)
-            .then(|| self.current_composer().map(|input| input.entity_id()))
+        let origin_submission = (!fresh)
+            .then(|| {
+                self.current_composer().map(|input| {
+                    let input_id = input.entity_id();
+                    PendingSubmission {
+                        input: input_id,
+                        prompt_version: self.prompt_version(input_id),
+                        preview_version: self.current_preview_version(input_id),
+                    }
+                })
+            })
             .flatten();
         if let Some(cell) = thread
             .and_then(|t| t.origin())
@@ -457,12 +466,13 @@ impl Notebook {
             Ok(id) if target.is_none() => {
                 self.message = None;
                 self.agents.pending_draft = Some(id);
+                self.agents.pending_draft_submission = origin_submission;
                 self.agents.pending_draft_sources = submitted_draft_sources;
             }
             Ok(submission) => {
                 self.message = None;
-                if let Some(input_id) = origin_composer_id {
-                    self.agents.pending_replies.insert(submission, input_id);
+                if let Some(pending) = origin_submission {
+                    self.agents.pending_replies.insert(submission, pending);
                 }
             }
             Err(e) => self.message = Some(e.to_string()),
@@ -1202,15 +1212,39 @@ impl Notebook {
                 ))
             }));
         let show_footer = !matches!(turn, Turn::Live(turn) if turn.status == TurnStatus::Running && turn.provider_started.is_some());
-        let status_label = if matches!(turn, Turn::Live(turn) if turn.cancel_requested && turn.status == TurnStatus::Running)
-        {
-            "Cancelling…".into()
-        } else if *status == TurnStatus::Running
-            && let Some(last) = activity.last()
-        {
-            controls::activity_caption(last).to_owned()
-        } else {
-            status_text(status)
+        let connection_disconnected = matches!(
+            turn,
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && matches!(live.connection_state, crate::agent_ui::ConnectionState::Disconnected(_))
+        );
+        let status_label = match turn {
+            Turn::Live(live) if live.cancel_requested && live.status == TurnStatus::Running => {
+                "Cancelling…".into()
+            }
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && matches!(
+                        live.connection_state,
+                        crate::agent_ui::ConnectionState::Reconnecting
+                    ) =>
+            {
+                "Reconnecting to agent…".into()
+            }
+            Turn::Live(live) if live.status == TurnStatus::Running => {
+                match &live.connection_state {
+                    crate::agent_ui::ConnectionState::Disconnected(reason) => reason.clone(),
+                    _ => activity.last().map_or_else(
+                        || status_text(status),
+                        |last| controls::activity_caption(last).to_owned(),
+                    ),
+                }
+            }
+            _ if *status == TurnStatus::Running => activity.last().map_or_else(
+                || status_text(status),
+                |last| controls::activity_caption(last).to_owned(),
+            ),
+            _ => status_text(status),
         };
         let retained_activity = (!activity.is_empty()).then(|| {
             let turn = id.clone();
@@ -1267,7 +1301,9 @@ impl Notebook {
                 })
             })
             .collect();
-        let status_color = if running {
+        let status_color = if connection_disconnected {
+            colors.warning
+        } else if running {
             colors.accent
         } else if matches!(status, TurnStatus::Failed(_)) {
             cx.theme().danger

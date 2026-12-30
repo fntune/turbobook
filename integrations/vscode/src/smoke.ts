@@ -17,6 +17,7 @@ import {
   SessionFiles,
   sessionUriForNotebook,
 } from "./extension";
+import type { ActiveRun } from "./extension";
 
 const runs = z.object({
   version: z.literal(1),
@@ -213,7 +214,7 @@ export async function verifyRefreshOrdering(): Promise<void> {
     );
 
     // Verify markup cells cannot be executed and cancellation invokes stopRun on the server run ID.
-    const activeRuns = new Map<string, Set<{ cancel(): Promise<void> }>>();
+    const activeRuns = new Map<string, Set<ActiveRun>>();
     const mockController = {
       createNotebookCellExecution: () => {
         const listeners: Array<() => void> = [];

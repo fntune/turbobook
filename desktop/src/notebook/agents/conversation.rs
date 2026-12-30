@@ -179,6 +179,7 @@ impl<'a> Turns<'a> {
             && let Some(current) = live.filter(|turn| turn.id.as_deref() == Some(last.id.as_str()))
         {
             if last.status == TurnStatus::Running
+                || (current.unsaved && current.status != last.status)
                 || (current.status == TurnStatus::Complete && current.status != last.status)
             {
                 saved = &saved[..saved.len() - 1];

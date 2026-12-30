@@ -14,7 +14,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt as _},
         net::{UnixListener, UnixStream},
         process::CommandExt,
     },
@@ -22,7 +22,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -75,6 +75,8 @@ struct StartProcess {
 #[derive(Deserialize, Serialize)]
 struct Event {
     next_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oob_seq: Option<u64>,
     data: TurnEvent,
 }
 
@@ -82,6 +84,7 @@ fn socket_path(turn: Uuid) -> Result<PathBuf> {
     Ok(client::root()?.join(format!("{}.agent", turn.simple())))
 }
 
+#[derive(Debug)]
 pub(super) struct RecoveredTurn {
     pub(super) response: String,
     pub(super) activity: Vec<String>,
@@ -106,6 +109,38 @@ pub(super) fn events_path_in(dir: &Path, turn: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{turn}.jsonl")))
 }
 
+pub(super) fn done_marker_path_in(dir: &Path, turn: &str) -> Result<PathBuf> {
+    let turn = Uuid::parse_str(turn).context("invalid agent turn ID")?;
+    Ok(dir.join(format!("{turn}.done")))
+}
+
+fn done_marker_path_for(log_path: &Path) -> Option<PathBuf> {
+    let stem = log_path.file_stem()?.to_str()?;
+    let parent = log_path.parent()?;
+    done_marker_path_in(parent, stem).ok()
+}
+
+#[cfg(any(test, feature = "agent-test-support"))]
+pub(super) fn publish_done_marker_in(dir: &Path, turn: &str, completed_at_ms: u128) -> Result<()> {
+    let done_path = done_marker_path_in(dir, turn)?;
+    write_done_marker(&done_path, completed_at_ms)
+}
+
+fn write_done_marker(done_path: &Path, completed_at_ms: u128) -> Result<()> {
+    let parent = done_path
+        .parent()
+        .context("event log done marker needs a parent directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    temp.write_all(completed_at_ms.to_string().as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(done_path)
+        .with_context(|| format!("commit {}", done_path.display()))?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 pub(super) fn recover_turn_from_log(
     dir: &Path,
     turn_id: &str,
@@ -118,9 +153,10 @@ pub(super) fn recover_turn_from_log(
     };
     let file = match open_private_event_log(dir, &path) {
         Ok(file) => file,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(None);
-        }
+        // ONLY ErrorKind::NotFound proves the event log is absent. ErrorKind::NotADirectory
+        // and all other I/O errors must propagate so callers never treat an unreadable
+        // event log as an abandoned turn.
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     let mut reader = BufReader::new(file);
@@ -168,22 +204,41 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
     if dir.as_os_str().is_empty() {
         return false;
     }
+    let Ok(done_path) = done_marker_path_in(dir, turn_id) else {
+        return false;
+    };
+    // Never treat an event log without a durable post-fsync `.done` completion proof
+    // as eligible for grace expiry. Base the grace window strictly on the timestamp
+    // recorded AFTER `sync_all()` + parent dir sync succeeded.
+    let Ok(done_file) = open_private_event_log(dir, &done_path) else {
+        return false;
+    };
+    let mut marker = String::new();
+    if done_file.take(64).read_to_string(&mut marker).is_err() {
+        return false;
+    }
+    let Ok(completed_ms) = marker.trim().parse::<u128>() else {
+        return false;
+    };
+    let completed_secs = u64::try_from(completed_ms / 1000).ok();
+    let completed_nanos = ((completed_ms % 1000) * 1_000_000) as u32;
+    let Some(completed_at) = completed_secs
+        .and_then(|secs| UNIX_EPOCH.checked_add(Duration::new(secs, completed_nanos)))
+    else {
+        return false;
+    };
+    if !SystemTime::now()
+        .duration_since(completed_at)
+        .is_ok_and(|age| age >= grace)
+    {
+        return false;
+    }
     let Ok(path) = events_path_in(dir, turn_id) else {
         return false;
     };
     let Ok(file) = open_private_event_log(dir, &path) else {
         return false;
     };
-    let is_old_enough = |f: &File| {
-        f.metadata()
-            .ok()
-            .and_then(|meta| meta.modified().ok())
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age >= grace)
-    };
-    if !is_old_enough(&file) {
-        return false;
-    }
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut has_terminal = false;
@@ -207,7 +262,7 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
             break;
         }
     }
-    has_terminal && is_old_enough(reader.get_ref())
+    has_terminal
 }
 
 fn open_private_event_log(dir: &Path, path: &Path) -> io::Result<File> {
@@ -343,6 +398,7 @@ impl Drop for SocketGuard {
 }
 
 struct Spool {
+    path: Option<PathBuf>,
     state: Mutex<SpoolState>,
     change: Condvar,
 }
@@ -351,17 +407,65 @@ struct SpoolState {
     file: File,
     end: u64,
     finished: bool,
+    oob_mode: bool,
+    oob: Vec<TurnEvent>,
+    active_observers: usize,
+    oob_drained: usize,
+}
+
+struct ObserverGuard<'a>(&'a Spool);
+
+impl<'a> ObserverGuard<'a> {
+    fn register(spool: &'a Spool) -> Self {
+        let mut state = spool.state.lock().expect("agent event state");
+        state.active_observers += 1;
+        Self(spool)
+    }
+}
+
+impl Drop for ObserverGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().expect("agent event state");
+        state.active_observers = state.active_observers.saturating_sub(1);
+        self.0.change.notify_all();
+    }
 }
 
 impl Spool {
-    fn new(file: File) -> Self {
+    fn new(file: File, path: Option<PathBuf>) -> Self {
         Self {
+            path,
             state: Mutex::new(SpoolState {
                 file,
                 end: 0,
                 finished: false,
+                oob_mode: false,
+                oob: Vec::new(),
+                active_observers: 0,
+                oob_drained: 0,
             }),
             change: Condvar::new(),
+        }
+    }
+
+    fn publish_post_fsync_marker(&self) {
+        let Some(log_path) = self.path.as_deref() else {
+            return;
+        };
+        if let Some(parent) = log_path.parent()
+            && let Err(error) = File::open(parent).and_then(|dir| dir.sync_all())
+        {
+            eprintln!("Turbobook agent event log dir sync: {error}");
+            return;
+        }
+        if let Some(done_path) = done_marker_path_for(log_path) {
+            let completed_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            if let Err(error) = write_done_marker(&done_path, completed_ms) {
+                eprintln!("Turbobook agent event log done marker: {error:#}");
+            }
         }
     }
 
@@ -372,27 +476,47 @@ impl Spool {
         if state.finished {
             return Ok(());
         }
+        if state.oob_mode {
+            state.oob.push(event);
+            if terminal {
+                state.finished = true;
+            }
+            self.change.notify_all();
+            return Ok(());
+        }
         let base = state.end;
         if let Err(error) = state.file.write_all(&bytes).and_then(|()| {
             if terminal {
-                state.file.sync_data()
+                state.file.sync_all()
             } else {
                 Ok(())
             }
         }) {
             let _ = state.file.set_len(base);
             let _ = state.file.seek(SeekFrom::Start(base));
+            // Switch to out-of-band delivery so active observers still receive
+            // every unpersisted chunk instead of silently losing the reply.
+            state.oob_mode = true;
+            state.oob.push(event);
+            if terminal {
+                state.finished = true;
+            }
+            self.change.notify_all();
             return Err(error.into());
         }
         state.end += bytes.len() as u64;
         state.finished = terminal;
+        if terminal {
+            self.publish_post_fsync_marker();
+        }
         self.change.notify_all();
         Ok(())
     }
 
     /// Fsync the durable terminal `Finished` event BEFORE writing or announcing
-    /// `RecoveredReply`, so observers never receive a recovery confirmation
-    /// before the terminal record is durable on disk.
+    /// `RecoveredReply` or publishing the post-fsync `.done` grace timestamp, so
+    /// observers never receive a recovery confirmation before the terminal record
+    /// is durable on disk and grace cleanup never begins before `sync_all()`.
     fn append_terminal(&self, status: TurnStatus, emit_recovered_warning: bool) -> Result<()> {
         let finished_bytes = client::encode(&TurnEvent::Finished(status))?;
         let recovered_bytes = emit_recovered_warning
@@ -402,11 +526,14 @@ impl Spool {
         if state.finished {
             return Ok(());
         }
+        if state.oob_mode {
+            bail!("agent event log already switched to out-of-band delivery");
+        }
         let base = state.end;
         if let Err(error) = state
             .file
             .write_all(&finished_bytes)
-            .and_then(|()| state.file.sync_data())
+            .and_then(|()| state.file.sync_all())
         {
             let _ = state.file.set_len(base);
             let _ = state.file.seek(SeekFrom::Start(base));
@@ -418,15 +545,17 @@ impl Spool {
             match state
                 .file
                 .write_all(&warning_bytes)
-                .and_then(|()| state.file.sync_data())
+                .and_then(|()| state.file.sync_all())
             {
                 Ok(()) => final_end += warning_bytes.len() as u64,
                 Err(error) => {
                     // Finished is already durable on disk; roll back only the partial
-                    // trailing warning and still expose the durable Finished event.
+                    // trailing warning, publish the post-fsync marker, and still expose
+                    // the durable Finished event.
                     let _ = state.file.set_len(after_finished);
                     let _ = state.file.seek(SeekFrom::Start(after_finished));
-                    let _ = state.file.sync_data();
+                    let _ = state.file.sync_all();
+                    self.publish_post_fsync_marker();
                     state.end = after_finished;
                     state.finished = true;
                     self.change.notify_all();
@@ -434,10 +563,50 @@ impl Spool {
                 }
             }
         }
+        self.publish_post_fsync_marker();
         state.end = final_end;
         state.finished = true;
         self.change.notify_all();
         Ok(())
+    }
+
+    /// Deliver terminal save-failure/unsaved-reply events directly over the active
+    /// observer stream when durable event-log persistence fails.
+    fn fail_terminal_oob(&self, status: TurnStatus, unsaved_reply: bool) {
+        let mut state = self.state.lock().expect("agent event state");
+        if state.finished {
+            return;
+        }
+        state.oob_mode = true;
+        if unsaved_reply {
+            state
+                .oob
+                .push(TurnEvent::HistoryWarning(HistoryWarning::SaveReply));
+        }
+        state.oob.push(TurnEvent::Finished(status));
+        state.finished = true;
+        self.change.notify_all();
+    }
+
+    fn wait_for_oob_delivery(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().expect("agent event state");
+        while state.active_observers > 0 && state.oob_drained == 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _) = self
+                .change
+                .wait_timeout(state, remaining)
+                .expect("agent event state");
+            state = next;
+        }
+    }
+
+    fn mark_oob_drained(&self) {
+        let mut state = self.state.lock().expect("agent event state");
+        state.oob_drained += 1;
+        self.change.notify_all();
     }
 
     fn finish(&self) {
@@ -446,13 +615,59 @@ impl Spool {
         self.change.notify_all();
     }
 
-    fn tail(&self, offset: u64) -> (u64, bool) {
+    fn tail(&self, offset: u64, oob_index: usize) -> (u64, Vec<TurnEvent>, bool) {
         let state = self.state.lock().expect("agent event state");
         let state = self
             .change
-            .wait_while(state, |state| state.end <= offset && !state.finished)
+            .wait_while(state, |state| {
+                state.end <= offset && state.oob.len() <= oob_index && !state.finished
+            })
             .expect("agent event state");
-        (state.end, state.finished)
+        let oob = if oob_index < state.oob.len() {
+            state.oob[oob_index..].to_vec()
+        } else {
+            Vec::new()
+        };
+        (state.end, oob, state.finished)
+    }
+}
+
+/// RAII cleanup guard installed immediately after local worker spawn so ANY
+/// subsequent error (including broken pipe on the startup ack) cancels, joins,
+/// and kills the worker process group.
+struct RunningTurnGuard {
+    turn: Option<RunningTurn>,
+    completed_normally: bool,
+    shutdown_timeout: Duration,
+}
+
+impl RunningTurnGuard {
+    fn new(turn: RunningTurn, shutdown_timeout: Duration) -> Self {
+        Self {
+            turn: Some(turn),
+            completed_normally: false,
+            shutdown_timeout,
+        }
+    }
+
+    fn turn(&self) -> &RunningTurn {
+        self.turn.as_ref().expect("running turn active")
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed_normally = true;
+    }
+}
+
+impl Drop for RunningTurnGuard {
+    fn drop(&mut self) {
+        if let Some(mut turn) = self.turn.take() {
+            if self.completed_normally {
+                turn.join_within(self.shutdown_timeout);
+            } else {
+                turn.shutdown_and_join(self.shutdown_timeout);
+            }
+        }
     }
 }
 
@@ -461,17 +676,24 @@ pub(crate) fn run_process() -> Result<()> {
         .context("missing host agent turn")?;
     let turn = packet.start.turn;
     let mut ready = io::stdout();
-    let outcome = prepare_turn(packet);
-    let (runtime, mut running, listener, _guard, log, path) = match outcome {
+    let prepared = match prepare_turn(packet) {
         Ok(outcome) => outcome,
         Err(error) => {
             checked_reply::<()>(&mut ready, Err(error))?;
             return Ok(());
         }
     };
-    checked_reply(&mut ready, Ok(running.created_thread.clone()))?;
-    let spool = Arc::new(Spool::new(log));
-    let control = running.control.clone();
+    run_prepared(turn, prepared, &mut ready)
+}
+
+fn run_prepared(turn: Uuid, prepared: Prepared, ready: &mut impl Write) -> Result<()> {
+    // Declare `_runtime` before `running` so that on ANY early return (including
+    // startup ack BrokenPipe), `running`'s Drop tears down and joins the worker
+    // BEFORE `_runtime` drops.
+    let (_runtime, mut running, listener, _guard, log, path) = prepared;
+    checked_reply(ready, Ok(running.turn().created_thread.clone()))?;
+    let spool = Arc::new(Spool::new(log, Some(path.clone())));
+    let control = running.turn().control.clone();
     let state = spool.clone();
     let control_thread = thread::spawn(move || -> Result<()> {
         for stream in listener.incoming() {
@@ -486,9 +708,10 @@ pub(crate) fn run_process() -> Result<()> {
         Ok(())
     });
     let mut save_warning = false;
+    let mut oob_terminal_error = None;
     let result = (|| -> Result<()> {
         loop {
-            let event = match running.events.recv_blocking() {
+            let event = match running.turn().events.recv_blocking() {
                 Ok(event) => event,
                 Err(_) => bail!("the agent closed before finishing"),
             };
@@ -497,29 +720,40 @@ pub(crate) fn run_process() -> Result<()> {
                 continue;
             }
             if let TurnEvent::Finished(status) = event {
-                spool.append_terminal(status, save_warning)?;
+                if let Err(error) = spool.append_terminal(status.clone(), save_warning) {
+                    eprintln!("Turbobook agent event log terminal write failed: {error:#}");
+                    spool.fail_terminal_oob(status, save_warning);
+                    spool.wait_for_oob_delivery(Duration::from_secs(3));
+                    oob_terminal_error = Some(error);
+                }
                 break;
             }
-            spool.append(event)?;
+            if let Err(error) = spool.append(event) {
+                eprintln!(
+                    "Turbobook agent event log write failed (delivering out-of-band): {error:#}"
+                );
+            }
         }
         Ok(())
     })();
     spool.finish();
-    if result.is_err() {
-        running.shutdown_and_join(Duration::from_secs(3));
-    } else {
-        running.join_within(Duration::from_secs(3));
+    if result.is_ok() {
+        running.mark_completed();
     }
-    // The process can exit as soon as all events are durable and the worker has stopped.
+    // The process can exit as soon as all events are durable/delivered and the worker stops.
     drop(running);
-    drop(runtime);
+    drop(_runtime);
     drop(control_thread);
-    result
+    match (result, oob_terminal_error) {
+        (Err(err), _) => Err(err),
+        (Ok(()), Some(err)) => Err(err),
+        (Ok(()), None) => Ok(()),
+    }
 }
 
 type Prepared = (
     AgentRuntime,
-    RunningTurn,
+    RunningTurnGuard,
     UnixListener,
     SocketGuard,
     File,
@@ -557,8 +791,9 @@ fn prepare_turn(packet: StartProcess) -> Result<Prepared> {
         .open(&path)?;
     let mut log_cleanup = FileCleanup(Some(path.clone()));
     let handle = runtime.start_local(packet.start)?;
+    let running = RunningTurnGuard::new(handle, Duration::from_secs(3));
     log_cleanup.disarm();
-    Ok((runtime, handle, listener, guard, log, path))
+    Ok((runtime, running, listener, guard, log, path))
 }
 
 fn handle_control(
@@ -616,7 +851,7 @@ pub(super) fn observe_via_handle_control_for_test(
 ) -> Result<Vec<u8>> {
     let (mut client_stream, server_stream) = UnixStream::pair()?;
     let spool_file = tempfile::tempfile()?;
-    let spool = Spool::new(spool_file);
+    let spool = Spool::new(spool_file, None);
     spool.finish();
     let (tx, _rx) = mpsc::channel();
     let path_owned = path.to_path_buf();
@@ -640,19 +875,21 @@ fn stream_events(
     if offset > file.metadata()?.len() {
         return checked_reply::<()>(output, Err(anyhow!("unknown agent event cursor")));
     }
+    let _observer = spool.map(ObserverGuard::register);
     file.seek(SeekFrom::Start(offset))?;
     checked_reply(output, Ok(()))?;
     let mut file = BufReader::new(file);
+    let mut oob_index = 0usize;
     loop {
-        let end = match spool {
+        let (end, oob_batch, finished) = match spool {
             Some(spool) => {
-                let (end, finished) = spool.tail(offset);
-                if offset >= end && finished {
+                let (end, oob_batch, finished) = spool.tail(offset, oob_index);
+                if offset >= end && oob_batch.is_empty() && finished {
                     break;
                 }
-                end
+                (end, oob_batch, finished)
             }
-            None => file.get_ref().metadata()?.len(),
+            None => (file.get_ref().metadata()?.len(), Vec::new(), true),
         };
         use std::io::{BufRead, Read};
         let mut line = Vec::new();
@@ -687,6 +924,7 @@ fn stream_events(
                             output,
                             &Event {
                                 next_offset: line_start,
+                                oob_seq: None,
                                 data: warning,
                             },
                         )?;
@@ -698,6 +936,7 @@ fn stream_events(
                     output,
                     &Event {
                         next_offset: offset,
+                        oob_seq: None,
                         data: event,
                     },
                 )?;
@@ -708,11 +947,38 @@ fn stream_events(
                 output,
                 &Event {
                     next_offset: offset,
+                    oob_seq: None,
                     data: event,
                 },
             )?;
             output.flush()?;
             line.clear();
+        }
+        if !oob_batch.is_empty() {
+            let mut saw_terminal = false;
+            for event in oob_batch {
+                let seq = oob_index as u64;
+                oob_index += 1;
+                saw_terminal |= matches!(event, TurnEvent::Finished(_));
+                client::send(
+                    output,
+                    &Event {
+                        next_offset: offset,
+                        oob_seq: Some(seq),
+                        data: event,
+                    },
+                )?;
+                output.flush()?;
+                if saw_terminal {
+                    if let Some(spool) = spool {
+                        spool.mark_oob_drained();
+                    }
+                    return Ok(());
+                }
+            }
+            if finished && let Some(spool) = spool {
+                spool.mark_oob_drained();
+            }
         }
         if spool.is_none() {
             break;
@@ -758,38 +1024,73 @@ pub(super) fn attach(
         .spawn(move || {
             let mut offset = 0;
             let mut interruptions = 0;
-            let mut saw_same_offset_warning = false;
+            let mut delivered_warning_at_offset = false;
+            let mut next_oob_seq = 0u64;
             while interruptions < 3 && !events.is_closed() {
                 let stream = transport.stream(&project, AgentCall::Observe { turn, offset });
                 match stream {
-                    Ok(mut stream) => loop {
-                        let event = client::receive::<Event>(&mut stream);
-                        let Ok(Some(event)) = event else {
-                            break;
-                        };
-                        let is_recovered_warning = matches!(
-                            event.data,
-                            TurnEvent::HistoryWarning(HistoryWarning::RecoveredReply)
-                        );
-                        if event.next_offset < offset
-                            || (event.next_offset == offset
-                                && (!is_recovered_warning || saw_same_offset_warning))
-                        {
-                            break;
+                    Ok(mut stream) => {
+                        let mut saw_same_offset_warning_in_conn = false;
+                        let mut last_conn_oob_seq: Option<u64> = None;
+                        loop {
+                            let event = client::receive::<Event>(&mut stream);
+                            let Ok(Some(event)) = event else {
+                                break;
+                            };
+                            if let Some(seq) = event.oob_seq {
+                                if event.next_offset < offset
+                                    || last_conn_oob_seq.is_some_and(|prev| seq <= prev)
+                                {
+                                    break;
+                                }
+                                last_conn_oob_seq = Some(seq);
+                                if seq < next_oob_seq {
+                                    continue;
+                                }
+                                next_oob_seq = seq + 1;
+                                let finished = matches!(event.data, TurnEvent::Finished(_));
+                                if events.send_blocking(event.data).is_err() || finished {
+                                    return;
+                                }
+                                interruptions = 0;
+                                continue;
+                            }
+                            let is_recovered_warning = matches!(
+                                event.data,
+                                TurnEvent::HistoryWarning(HistoryWarning::RecoveredReply)
+                            );
+                            if event.next_offset < offset
+                                || (event.next_offset == offset
+                                    && (!is_recovered_warning || saw_same_offset_warning_in_conn))
+                            {
+                                break;
+                            }
+                            if event.next_offset == offset {
+                                // At most one same-offset recovery warning per connection;
+                                // suppress cross-reconnect duplicates while continuing to
+                                // read the terminal Finished event. Do NOT reset `interruptions`
+                                // until the cursor actually advances so a server repeatedly
+                                // failing on the same warning cannot spin forever.
+                                saw_same_offset_warning_in_conn = true;
+                                if delivered_warning_at_offset {
+                                    continue;
+                                }
+                                delivered_warning_at_offset = true;
+                                if events.send_blocking(event.data).is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                            let finished = matches!(event.data, TurnEvent::Finished(_));
+                            offset = event.next_offset;
+                            delivered_warning_at_offset = false;
+                            saw_same_offset_warning_in_conn = false;
+                            if events.send_blocking(event.data).is_err() || finished {
+                                return;
+                            }
+                            interruptions = 0;
                         }
-                        let finished = matches!(event.data, TurnEvent::Finished(_));
-                        let next_offset = event.next_offset;
-                        if events.send_blocking(event.data).is_err() || finished {
-                            return;
-                        }
-                        if next_offset == offset {
-                            saw_same_offset_warning = true;
-                        } else {
-                            offset = next_offset;
-                            saw_same_offset_warning = false;
-                        }
-                        interruptions = 0;
-                    },
+                    }
                     Err(error) => eprintln!("Turbobook host agent events: {error:#}"),
                 }
                 interruptions += 1;
@@ -815,7 +1116,7 @@ fn reconnect_retains_provider_step_and_elapsed_origin() -> Result<()> {
     use std::time::SystemTime;
 
     let log = tempfile::NamedTempFile::new()?;
-    let spool = Spool::new(log.reopen()?);
+    let spool = Spool::new(log.reopen()?, None);
     let started = SystemTime::now() - Duration::from_secs(137);
     let observe = |offset| -> Result<Event> {
         let mut bytes = Vec::new();
@@ -868,7 +1169,7 @@ fn file_cleanup_removes_unarmed_log_and_keeps_disarmed_log() -> Result<()> {
 #[test]
 fn spool_append_terminal_fsyncs_finished_before_recovered_reply_and_streams_both() -> Result<()> {
     let log = tempfile::NamedTempFile::new()?;
-    let spool = Spool::new(log.reopen()?);
+    let spool = Spool::new(log.reopen()?, Some(log.path().to_path_buf()));
     spool.append(TurnEvent::Text("saved text".into()))?;
     spool.append_terminal(TurnStatus::Complete, true)?;
 
@@ -909,7 +1210,7 @@ fn spool_append_terminal_fsyncs_finished_before_recovered_reply_and_streams_both
     // Verify append_terminal on an unwritable fd never announces RecoveredReply.
     let ro = tempfile::NamedTempFile::new()?;
     let readonly_file = File::open(ro.path())?;
-    let bad_spool = Spool::new(readonly_file);
+    let bad_spool = Spool::new(readonly_file, Some(ro.path().to_path_buf()));
     assert!(
         bad_spool
             .append_terminal(TurnStatus::Complete, true)
@@ -927,6 +1228,304 @@ fn host_attach_emits_disconnected_event_instead_of_failed_terminal_event() -> Re
     assert!(
         matches!(event, TurnEvent::Disconnected(_)),
         "expected TurnEvent::Disconnected, got {event:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn terminal_event_log_failure_delivers_unsaved_reply_out_of_band_to_active_observer() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let events_dir = dir.path().join("agent-events");
+    crate::storage::private_dir(&events_dir)?;
+    let turn = Uuid::new_v4();
+    let log_path = events_path_in(&events_dir, &turn.to_string())?;
+    let init = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&log_path)?;
+    drop(init);
+    // Open read-only so both append() and append_terminal() fail disk persistence.
+    let readonly = File::open(&log_path)?;
+    let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+
+    let (mut client_stream, server_stream) = UnixStream::pair()?;
+    let spool_for_observer = spool.clone();
+    let path_for_observer = log_path.clone();
+    let (tx, _rx) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        handle_control(
+            server_stream,
+            turn,
+            tx,
+            &spool_for_observer,
+            &path_for_observer,
+        )
+    });
+    client::send(&mut client_stream, &TurnRequest::Observe { offset: 0 })?;
+
+    // Wait briefly for the active observer to register on the spool.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while spool.state.lock().unwrap().active_observers == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(spool.state.lock().unwrap().active_observers, 1);
+
+    // Event-log writes fail, switching to OOB and delivering Text + SaveReply + Finished.
+    assert!(
+        spool
+            .append(TurnEvent::Text("completed unsaved reply".into()))
+            .is_err()
+    );
+    assert!(spool.append_terminal(TurnStatus::Complete, true).is_err());
+    spool.fail_terminal_oob(TurnStatus::Complete, true);
+    spool.wait_for_oob_delivery(Duration::from_secs(2));
+    spool.finish();
+
+    let mut reader = BufReader::new(client_stream);
+    crate::hosting::receive_reply::<()>(&mut reader)?;
+    let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
+    let ev2: Event = client::receive(&mut reader)?.context("missing OOB SaveReply")?;
+    let ev3: Event = client::receive(&mut reader)?.context("missing OOB Finished")?;
+    assert_eq!(ev1.oob_seq, Some(0));
+    assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "completed unsaved reply"));
+    assert_eq!(ev2.oob_seq, Some(1));
+    assert!(matches!(
+        ev2.data,
+        TurnEvent::HistoryWarning(HistoryWarning::SaveReply)
+    ));
+    assert_eq!(ev3.oob_seq, Some(2));
+    assert!(matches!(
+        ev3.data,
+        TurnEvent::Finished(TurnStatus::Complete)
+    ));
+
+    observer
+        .join()
+        .map_err(|_| anyhow!("observer thread panicked"))??;
+    assert!(!done_marker_path_in(&events_dir, &turn.to_string())?.exists());
+    Ok(())
+}
+
+#[test]
+fn reconnect_deduplicates_repeated_recovery_warning_and_reads_terminal_event() -> Result<()> {
+    let mut ok_header = Vec::new();
+    checked_reply(&mut ok_header, Ok(()))?;
+    let ok_line = String::from_utf8(ok_header)?;
+
+    let dir = tempfile::tempdir()?;
+    let state_file = dir.path().join("attempts.txt");
+    let helper = dir.path().join("fake-helper");
+    fs::write(
+        &helper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+state = Path({:?})
+attempt = int(state.read_text()) if state.exists() else 0
+state.write_text(str(attempt + 1))
+
+raw = sys.stdin.readline()
+sys.stdout.write({:?})
+if attempt == 0:
+    # First connection sends text + same-offset RecoveredReply, then drops before Finished.
+    sys.stdout.write(json.dumps({{"next_offset": 20, "data": {{"Text": "saved"}}}}) + "\n")
+    sys.stdout.write(json.dumps({{"next_offset": 20, "data": {{"HistoryWarning": "RecoveredReply"}}}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+else:
+    # Second connection resumes at offset 20, repeats RecoveredReply, then sends Finished.
+    sys.stdout.write(json.dumps({{"next_offset": 20, "data": {{"HistoryWarning": "RecoveredReply"}}}}) + "\n")
+    sys.stdout.write(json.dumps({{"next_offset": 60, "data": {{"Finished": "Complete"}}}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+"#,
+            state_file.display().to_string(),
+            ok_line
+        ),
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+
+    let transport = Arc::new(AgentTransport::Local(helper));
+    let running = attach(transport, dir.path().to_path_buf(), Uuid::new_v4(), None)?;
+    let mut received = Vec::new();
+    while let Ok(ev) = running.events.recv_blocking() {
+        let done = matches!(ev, TurnEvent::Finished(_) | TurnEvent::Disconnected(_));
+        received.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert_eq!(
+        received.len(),
+        3,
+        "expected deduplicated [Text, RecoveredReply, Finished], got {received:?}"
+    );
+    assert!(matches!(received[0], TurnEvent::Text(ref t) if t == "saved"));
+    assert!(matches!(
+        received[1],
+        TurnEvent::HistoryWarning(HistoryWarning::RecoveredReply)
+    ));
+    assert!(matches!(
+        received[2],
+        TurnEvent::Finished(TurnStatus::Complete)
+    ));
+
+    // Also verify two same-offset RecoveredReply events on the SAME connection are rejected.
+    let bad_helper = dir.path().join("bad-helper");
+    fs::write(
+        &bad_helper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.readline()
+sys.stdout.write({:?})
+sys.stdout.write(json.dumps({{"next_offset": 0, "data": {{"HistoryWarning": "RecoveredReply"}}}}) + "\n")
+sys.stdout.write(json.dumps({{"next_offset": 0, "data": {{"HistoryWarning": "RecoveredReply"}}}}) + "\n")
+sys.stdout.write(json.dumps({{"next_offset": 40, "data": {{"Finished": "Complete"}}}}) + "\n")
+sys.stdout.flush()
+"#,
+            ok_line
+        ),
+    )?;
+    fs::set_permissions(&bad_helper, fs::Permissions::from_mode(0o700))?;
+    let bad_running = attach(
+        Arc::new(AgentTransport::Local(bad_helper)),
+        dir.path().to_path_buf(),
+        Uuid::new_v4(),
+        None,
+    )?;
+    let mut bad_events = Vec::new();
+    while let Ok(ev) = bad_running.events.recv_blocking() {
+        let done = matches!(ev, TurnEvent::Finished(_) | TurnEvent::Disconnected(_));
+        bad_events.push(ev);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        matches!(bad_events.last(), Some(TurnEvent::Disconnected(_))),
+        "same-connection duplicate recovery warning must be rejected, got {bad_events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_ack_broken_pipe_tears_down_worker_process_group() -> Result<()> {
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "startup ack broken pipe",
+            ))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                ErrorKind::BrokenPipe,
+                "startup ack broken pipe",
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    fs::create_dir(&project)?;
+    let state_dir = dir.path().join("state");
+    let store = ThreadStore::at(&project, &state_dir)?;
+    let runtime = AgentRuntime::new(store, PathBuf::from("/usr/bin/true"));
+
+    let exe = dir.path().join("claude");
+    let pid_file = dir.path().join("pids.json");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, time
+from pathlib import Path
+sub = subprocess.Popen(["sleep", "60"])
+target = Path({:?})
+tmp = target.with_suffix(".tmp")
+tmp.write_text(json.dumps({{"parent": os.getpid(), "child": sub.pid}}))
+os.replace(tmp, target)
+time.sleep(60)
+"#,
+            pid_file.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+
+    let turn = Uuid::new_v4();
+    let sock_path = dir.path().join(format!("{}.agent", turn.simple()));
+    let listener = UnixListener::bind(&sock_path)?;
+    let guard = SocketGuard(sock_path);
+    let log_path = dir.path().join(format!("{turn}.jsonl"));
+    let log = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&log_path)?;
+    let handle = runtime.start_local(Start {
+        turn,
+        agent: AdapterConfig {
+            cli: Some(super::CliAgent::Claude),
+            executable: exe,
+            arguments: vec![],
+        },
+        thread: None,
+        prompt: "hang forever".into(),
+        context: TurnContext {
+            policy: Some(crate::guided::Policy::default()),
+            session: Some("sess-startup-ack".into()),
+            ..TurnContext::default()
+        },
+        fresh: false,
+        hold_session: false,
+    })?;
+    let running = RunningTurnGuard::new(handle, Duration::from_secs(3));
+
+    // Wait for the spawned worker CLI and its detached grandchild to record their PIDs
+    // before failing the startup ack write with BrokenPipe.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.try_exists()? {
+        anyhow::ensure!(Instant::now() < deadline, "CLI worker did not start");
+        thread::sleep(Duration::from_millis(15));
+    }
+    let pids: serde_json::Value = serde_json::from_str(&fs::read_to_string(&pid_file)?)?;
+    let parent_pid = pids["parent"].as_i64().unwrap() as i32;
+    let child_pid = pids["child"].as_i64().unwrap() as i32;
+
+    let mut broken = BrokenPipeWriter;
+    let err = run_prepared(
+        turn,
+        (runtime, running, listener, guard, log, log_path),
+        &mut broken,
+    )
+    .unwrap_err();
+    assert!(
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::BrokenPipe)
+        }),
+        "expected BrokenPipe error, got {err:#}"
+    );
+
+    let dead = |pid: i32| unsafe { libc::kill(pid, 0) == -1 };
+    let wait_dead = Instant::now() + Duration::from_secs(2);
+    while (!dead(parent_pid) || !dead(child_pid)) && Instant::now() < wait_dead {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        dead(parent_pid),
+        "parent CLI process leaked after startup ack failure"
+    );
+    assert!(
+        dead(child_pid),
+        "grandchild process leaked after startup ack failure"
     );
     Ok(())
 }

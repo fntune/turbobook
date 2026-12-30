@@ -144,13 +144,13 @@ export type RunStateResult = {
   run: z.infer<typeof runStatus>;
   pause: z.infer<typeof pauseState>;
 };
-export type SubmittedRunResult = RunStateResult & {
-  requestId?: string;
-};
+export type StopRunResult =
+  | { kind: "canceled"; state: RunStateResult }
+  | { kind: "interrupt_acknowledged" }
+  | { kind: "already_settled" };
 export type WaitOptions = {
   signal?: AbortSignal;
   expected?: CellIdentity;
-  requestId?: string;
 };
 type CellIdentity = z.infer<typeof cellIdentity>;
 type Selection = { notebook: string } | { session: string };
@@ -159,6 +159,7 @@ export type CliErrorKind =
   | "source_changed"
   | "cell_missing"
   | "session_unavailable"
+  | "run_not_found"
   | "run_not_waiting"
   | "run_not_active"
   | "aborted"
@@ -201,7 +202,7 @@ export class Cli {
     return reply.data;
   }
 
-  async submit(session: string, { id, revision }: CellIdentity): Promise<SubmittedRunResult> {
+  async submit(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
     const requestId = randomUUID();
     const reply = await this.request(
       { session },
@@ -211,7 +212,7 @@ export class Cli {
     if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
       throw new CliError("Could not confirm the submitted run for this cell.", "other", reply.type);
     }
-    return { ...reply.data, requestId };
+    return reply.data;
   }
 
   async wait(
@@ -222,17 +223,10 @@ export class Cli {
     const options: WaitOptions = optionsOrSignal && "aborted" in optionsOrSignal
       ? { signal: optionsOrSignal }
       : (optionsOrSignal ?? {});
-    // When requestId + cell identity are known from submit(), re-invoking
-    // `cell run --metadata` with the same idempotent request_id waits using the
-    // metadata-only RunState stream without transferring full outputs (>64 MiB cap).
-    const command = options.requestId && options.expected
-      ? [
-        "cell", "run",
-        "--revision", String(options.expected.revision),
-        "--request-id", options.requestId,
-        "--metadata", "--", options.expected.id,
-      ]
-      : ["run", "wait", runId];
+    // Observe the accepted run strictly read-only via `run wait --metadata` so
+    // large outputs (>64 MiB) are never transferred and evicted runs return
+    // `not_found` instead of re-executing the cell via `cell run`.
+    const command = ["run", "wait", runId, "--metadata"];
     const reply = await this.request({ session }, command, waitResponse, { signal: options.signal });
     const result: RunStateResult = reply.type === "run_state"
       ? reply.data
@@ -269,10 +263,10 @@ export class Cli {
     return result;
   }
 
-  async stopRun(session: string, runId: string, started = false): Promise<RunStateResult | void> {
+  async stopRun(session: string, runId: string, started = false): Promise<StopRunResult> {
     const first: "cancel" | "interrupt" = started ? "interrupt" : "cancel";
     const second: "cancel" | "interrupt" = started ? "cancel" : "interrupt";
-    const call = async (op: "cancel" | "interrupt"): Promise<RunStateResult | void> => {
+    const call = async (op: "cancel" | "interrupt"): Promise<StopRunResult> => {
       if (op === "cancel") {
         const reply = await this.request({ session }, ["run", "cancel", runId], cancelResponse);
         if (reply.type !== "run" || reply.data.id !== runId || reply.data.outcome !== "canceled") {
@@ -282,21 +276,25 @@ export class Cli {
           ? reply.data.outputs.length
           : reply.data.outputs.count;
         return {
-          run: {
-            id: reply.data.id,
-            cell: reply.data.cell,
-            revision: reply.data.revision,
-            started: reply.data.started,
-            outcome: reply.data.outcome,
-            outputs: { count },
+          kind: "canceled",
+          state: {
+            run: {
+              id: reply.data.id,
+              cell: reply.data.cell,
+              revision: reply.data.revision,
+              started: reply.data.started,
+              outcome: reply.data.outcome,
+              outputs: { count },
+            },
+            pause: null,
           },
-          pause: null,
         };
       }
       const reply = await this.request({ session }, ["run", "interrupt", runId], interruptResponse);
       if (reply.type !== "ok") {
         throw new CliError("Could not interrupt the cell run.", "other", reply);
       }
+      return { kind: "interrupt_acknowledged" };
     };
     try {
       return await call(first);
@@ -311,7 +309,7 @@ export class Cli {
           retryError instanceof CliError
           && (retryError.kind === "run_not_waiting" || retryError.kind === "run_not_active")
         ) {
-          return;
+          return { kind: "already_settled" };
         }
         throw retryError;
       }
@@ -385,6 +383,13 @@ export class Cli {
         return new CliError("This cell was deleted in Turbobook. Refresh to see the current notebook.", "cell_missing", detail);
       }
     }
+    if (group === "run" && (operation === "wait" || operation === "cancel" || operation === "interrupt") && code === "not_found") {
+      return new CliError(
+        "This cell run is no longer available in the session (it may have expired). Refresh the Live Notebook to check its status.",
+        "run_not_found",
+        detail,
+      );
+    }
     if (group === "run" && operation === "cancel" && code === "conflict" && message === "run is not waiting") {
       return new CliError("This run is no longer waiting in the queue.", "run_not_waiting", detail);
     }
@@ -398,7 +403,7 @@ export class Cli {
     )) {
       return new CliError("The Python session is unavailable. Open the Live Notebook again.", "session_unavailable", detail);
     }
-    if (code === "invalid_arguments" && message.includes("--previews")) {
+    if (code === "invalid_arguments" && (message.includes("--previews") || message.includes("--metadata"))) {
       return new CliError("Update the Turbobook CLI to view this Live Notebook.", "other", detail);
     }
     return new CliError("Turbobook could not complete the request. See the Turbobook Output panel for details.", "other", detail);

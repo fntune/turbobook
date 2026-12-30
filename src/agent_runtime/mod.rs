@@ -164,6 +164,8 @@ pub struct TurnRecord {
     pub status: TurnStatus,
     pub session: Option<String>,
     scope: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_cancel: bool,
 }
 
 impl TurnRecord {
@@ -380,7 +382,15 @@ fn wait_worker_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
 impl Drop for RunningTurn {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            let _ = self.cancel();
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.thread.is_some())
+            {
+                self.shutdown_and_join(Duration::from_secs(3));
+            } else {
+                let _ = self.cancel();
+            }
         }
     }
 }
@@ -555,6 +565,7 @@ impl AgentRuntime {
             status: TurnStatus::Running,
             session: None,
             scope: Some(transport.scope()),
+            pending_cancel: false,
         };
         let (events, receiver) = async_channel::bounded(256);
         if row.turns.is_empty() && !row.title_custom && row.title == "New thread" {
