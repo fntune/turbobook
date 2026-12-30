@@ -136,6 +136,16 @@ pub(crate) fn notebook_windows(cx: &App) -> impl Iterator<Item = (AnyWindowHandl
         })
 }
 
+fn record_recent_notebook(path: &Path, cx: &App) {
+    let persistable = bookmarks::persistable_path(path, cx);
+    if !bookmarks::has_persisted_bookmark(&persistable, cx) {
+        return;
+    }
+    if let Err(error) = turbobook::client::record_recent(&persistable) {
+        eprintln!("Turbobook recent notebooks: {error:#}");
+    }
+}
+
 pub(crate) fn focus_notebook(handle: AnyWindowHandle, cx: &mut App) {
     if let Some(path) = cx
         .try_global::<Documents>()
@@ -148,9 +158,7 @@ pub(crate) fn focus_notebook(handle: AnyWindowHandle, cx: &mut App) {
         })
         .filter(|path| path.is_file())
     {
-        if let Err(error) = turbobook::client::record_recent(&path) {
-            eprintln!("Turbobook recent notebooks: {error:#}");
-        }
+        record_recent_notebook(&path, cx);
         refresh_recent(cx);
     }
     cx.defer(move |cx| {
@@ -208,12 +216,26 @@ fn workspace_window_options(cx: &mut App) -> WindowOptions {
 }
 
 fn open(path: Option<PathBuf>, cx: &mut App) {
+    open_with_launch(
+        path.map(|path| workspace::LaunchPath {
+            path,
+            scope: None,
+            explicit: false,
+        }),
+        cx,
+    );
+}
+
+fn open_with_launch(launch: Option<workspace::LaunchPath>, cx: &mut App) {
+    let recorded_path = launch.as_ref().map(|item| item.path.clone());
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new(path.clone(), window, cx))
+        cx.new(|cx| Workspace::new_with_launch(launch, window, cx))
     }) {
         Ok(handle) => {
-            cx.global_mut::<Documents>().windows.push((handle, path));
+            cx.global_mut::<Documents>()
+                .windows
+                .push((handle, recorded_path));
             cx.refresh_windows();
             cx.activate(true);
         }
@@ -222,27 +244,36 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
 }
 
 fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
-    let mut resolved_paths = Vec::with_capacity(launch_paths.len());
-    let mut launch_guards = Vec::new();
+    let mut resolved_launch = Vec::with_capacity(launch_paths.len());
     for raw in launch_paths {
-        let (raw, guard) = if raw.exists() {
+        let explicit = raw.exists();
+        let (raw, guard) = if explicit {
             bookmarks::record(&raw, cx);
             bookmarks::acquire_explicit(&raw, cx)
         } else {
             bookmarks::acquire(&raw, cx)
         };
-        if let Some(guard) = guard {
-            launch_guards.push(guard);
-        }
         match turbobook::absolute(&raw) {
             Ok(abs) => {
-                bookmarks::record(&abs, cx);
-                if abs.is_file()
-                    && let Err(error) = turbobook::client::record_recent(&abs)
-                {
-                    eprintln!("Turbobook recent notebooks: {error:#}");
+                let (abs, guard) = if explicit {
+                    bookmarks::record(&abs, cx);
+                    if abs != raw || guard.is_none() {
+                        let (resolved_abs, abs_guard) = bookmarks::acquire_explicit(&abs, cx);
+                        (resolved_abs, abs_guard.or(guard))
+                    } else {
+                        (abs, guard)
+                    }
+                } else {
+                    (abs, guard)
+                };
+                if abs.is_file() {
+                    record_recent_notebook(&abs, cx);
                 }
-                resolved_paths.push(abs);
+                resolved_launch.push(workspace::LaunchPath {
+                    path: abs,
+                    scope: guard,
+                    explicit,
+                });
             }
             Err(error) => show_file_error(
                 connection::explain(turbobook::feedback::Action::Open, &error),
@@ -250,20 +281,22 @@ fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
             ),
         }
     }
-    if !resolved_paths.is_empty() {
+    if !resolved_launch.is_empty() {
         refresh_recent(cx);
     }
     let state = workspace_state::WorkspaceState::current(cx);
-    let active_path = resolved_paths.last().cloned().or_else(|| {
-        state
-            .active_tab_path
-            .clone()
-            .filter(|_| state.active_remote.is_none())
-    });
+    let active_path = resolved_launch
+        .last()
+        .map(|item| item.path.clone())
+        .or_else(|| {
+            state
+                .active_tab_path
+                .clone()
+                .filter(|_| state.active_remote.is_none())
+        });
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
-        let _guards = launch_guards;
-        cx.new(|cx| Workspace::new_restored_with_paths(state, resolved_paths, window, cx))
+        cx.new(|cx| Workspace::new_restored_with_launch_paths(state, resolved_launch, window, cx))
     }) {
         Ok(handle) => {
             cx.global_mut::<Documents>()
@@ -328,12 +361,13 @@ pub(crate) fn open_remote_notebook_then(
     }
 }
 
+#[cfg(test)]
 fn open_notebook(path: PathBuf, cx: &mut App) {
     open_notebook_then(path, None, cx);
 }
 
 fn open_explicit_notebook(path: PathBuf, cx: &mut App) {
-    open_notebook_then_inner(path, true, None, cx);
+    open_notebook_then_inner(path, true, None, None, cx);
 }
 
 type OpenNotebookCallback =
@@ -345,16 +379,19 @@ fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::En
 }
 
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
-    open_notebook_then_inner(path, false, then, cx);
+    open_notebook_then_inner(path, false, None, then, cx);
 }
 
 fn open_notebook_then_inner(
     path: PathBuf,
     explicit: bool,
+    preacquired_guard: Option<bookmarks::ScopeGuard>,
     then: Option<OpenNotebookCallback>,
     cx: &mut App,
 ) {
-    let (path, scope_guard) = if explicit {
+    let (path, scope_guard) = if let Some(guard) = preacquired_guard {
+        (path, Some(guard))
+    } else if explicit {
         bookmarks::record(&path, cx);
         bookmarks::acquire_explicit(&path, cx)
     } else {
@@ -370,7 +407,16 @@ fn open_notebook_then_inner(
             return;
         }
     };
-    bookmarks::record(&path, cx);
+    let (path, scope_guard) = if explicit {
+        bookmarks::record(&path, cx);
+        if scope_guard.is_none() {
+            bookmarks::acquire_explicit(&path, cx)
+        } else {
+            (path, scope_guard)
+        }
+    } else {
+        (path, scope_guard)
+    };
     // A workspace can outlive its original tab. Only live tabs identify its documents.
     let mut target_workspace = None;
     let mut matched = false;
@@ -419,20 +465,26 @@ fn open_notebook_then_inner(
     }
     if let Some(handle) = target_workspace {
         if path.is_file() {
-            if let Err(error) = turbobook::client::record_recent(&path) {
-                eprintln!("Turbobook recent notebooks: {error:#}");
-            }
+            record_recent_notebook(&path, cx);
             refresh_recent(cx);
         }
         let mut then = then;
         cx.defer(move |cx| {
-            let _guard = scope_guard;
+            let mut scope_guard = scope_guard;
             let _ = handle.update(cx, |root, window, cx| {
                 if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                     && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
                 {
+                    let guard = scope_guard.take();
                     workspace.update(cx, |ws, cx| {
-                        ws.open_path_in_tab(path.clone(), None, window, cx)
+                        ws.open_path_in_tab_with_scope(
+                            path.clone(),
+                            None,
+                            guard,
+                            explicit,
+                            window,
+                            cx,
+                        )
                     });
                     if let Some(callback) = then.take()
                         && let Some(book) = workspace.read(cx).find_notebook_by_path(&path, cx)
@@ -446,8 +498,18 @@ fn open_notebook_then_inner(
         });
         return;
     }
-    open(Some(path.clone()), cx);
-    let _ = scope_guard;
+    if path.is_file() {
+        record_recent_notebook(&path, cx);
+        refresh_recent(cx);
+    }
+    open_with_launch(
+        Some(workspace::LaunchPath {
+            path: path.clone(),
+            scope: scope_guard,
+            explicit,
+        }),
+        cx,
+    );
     if let Some(callback) = then {
         let mut then = Some(callback);
         cx.defer(move |cx| {
@@ -984,7 +1046,7 @@ fn menu(cx: &mut App) {
     });
     cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.on_action(|action: &OpenRecent, cx| {
-        let (path, _guard) = bookmarks::acquire(&action.0, cx);
+        let (path, guard) = bookmarks::acquire(&action.0, cx);
         if cx
             .global::<Documents>()
             .windows
@@ -992,7 +1054,7 @@ fn menu(cx: &mut App) {
             .any(|(_, open)| open.as_ref() == Some(&path))
             || path.is_file()
         {
-            open_notebook(path, cx);
+            open_notebook_then_inner(path, false, guard, None, cx);
         } else {
             let detail = format!(
                 "{} is unavailable. Use Open Notebook to choose its current location.",
@@ -1867,5 +1929,118 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn open_recent_uses_persistable_path_and_never_persists_unbookmarked_migrated_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let _state = StateDirGuard::new(&root.join("state"));
+        let prefs_path = root.join("settings.json");
+
+        // Scenario A: single file renamed within an existing directory (`old_name.tb -> moved.tb`)
+        // while bookmark renewal fails.
+        let old_file = root.join("old_name.tb");
+        let moved_file = root.join("moved.tb");
+        std::fs::write(&moved_file, b"{}").unwrap();
+
+        // Scenario B: directory renamed (`recent_old -> recent_new`) after `recent_old/dir_nb.tb`
+        // was already recorded in Open Recent, while bookmark renewal fails.
+        let old_dir = root.join("recent_old");
+        let new_dir = root.join("recent_new");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_dir_file = old_dir.join("dir_nb.tb");
+        std::fs::write(&old_dir_file, b"{}").unwrap();
+        turbobook::client::record_recent(&old_dir_file).unwrap();
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        let moved_dir_file = new_dir.join("dir_nb.tb");
+
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            let mut harness = bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(old_file.clone(), moved_file.clone());
+            harness.register_bookmark(old_dir.clone(), new_dir.clone());
+            // Renewal fails so migrated paths live only in memory (`session_aliases`) with NO
+            // persisted bookmark on disk; Open Recent must persist via `persistable_path`!
+            harness.set_fail_all_renewals(true);
+            cx.set_global(harness);
+            appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new_offline(None, window, cx)),
+            )
+            .unwrap()
+        });
+
+        // 1. Opening moved file via OpenRecent opens `moved_file` in memory while persisting
+        // `old_file` (NOT unbookmarked `moved_file`!) in Open Recent.
+        cx.update(|cx| {
+            let (resolved, guard) = bookmarks::acquire(&old_file, cx);
+            assert_eq!(resolved, moved_file);
+            open_notebook_then_inner(resolved, false, guard, None, cx);
+        });
+        cx.run_until_parked();
+
+        let recent_after_file = turbobook::client::recent().unwrap();
+        assert!(
+            recent_after_file.contains(&old_file),
+            "Open Recent must record persistable path {old_file:?}, got {recent_after_file:?}"
+        );
+        assert!(
+            !recent_after_file.contains(&moved_file),
+            "Open Recent must NEVER persist unbookmarked migrated path {moved_file:?}"
+        );
+        cx.update_window(handle, |root_view, _, cx| {
+            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root_view
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let active_path = ws.read(cx).active_notebook().read(cx).path.clone();
+            assert!(workspace::same_notebook_path(
+                active_path.as_deref(),
+                &moved_file
+            ));
+        })
+        .unwrap();
+
+        // 2. Opening file inside renamed directory via OpenRecent opens `moved_dir_file` while
+        // keeping `old_dir_file` intact and NEVER persisting unbookmarked `moved_dir_file`!
+        cx.update(|cx| {
+            let (resolved, guard) = bookmarks::acquire(&old_dir_file, cx);
+            assert_eq!(resolved, moved_dir_file);
+            open_notebook_then_inner(resolved, false, guard, None, cx);
+        });
+        cx.run_until_parked();
+
+        let recent_after_dir = turbobook::client::recent().unwrap();
+        assert!(recent_after_dir.contains(&old_dir_file));
+        assert!(
+            !recent_after_dir.contains(&moved_dir_file),
+            "Open Recent must NEVER persist unbookmarked renamed-dir path {moved_dir_file:?}"
+        );
+
+        // 3. Completely unbookmarked file is skipped cleanly.
+        let unbookmarked_other = root.join("orphan.tb");
+        std::fs::write(&unbookmarked_other, b"{}").unwrap();
+        cx.update(|cx| {
+            record_recent_notebook(&unbookmarked_other, cx);
+        });
+        let recent_final = turbobook::client::recent().unwrap();
+        assert!(!recent_final.contains(&unbookmarked_other));
     }
 }

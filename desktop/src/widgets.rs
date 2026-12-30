@@ -300,6 +300,8 @@ pub(crate) struct WidgetHost {
     syncing: HashSet<String>,
     pending_updates: HashMap<String, Value>,
     debounce_tasks: HashMap<String, Task<()>>,
+    #[cfg(test)]
+    pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
 }
 
 impl WidgetHost {
@@ -311,6 +313,23 @@ impl WidgetHost {
         self.syncing.clear();
         self.pending_updates.clear();
         self.debounce_tasks.clear();
+    }
+
+    pub(crate) fn take_ready_pending_updates(&mut self) -> Vec<(String, Value)> {
+        let mut ready_ids: Vec<String> = self
+            .pending_updates
+            .keys()
+            .filter(|id| !self.debounce_tasks.contains_key(*id))
+            .cloned()
+            .collect();
+        ready_ids.sort();
+        let mut ready = Vec::with_capacity(ready_ids.len());
+        for id in ready_ids {
+            if let Some(value) = self.pending_updates.remove(&id) {
+                ready.push((id, value));
+            }
+        }
+        ready
     }
 
     pub(crate) fn prune_id(&mut self, widget_id: &str) {
@@ -384,6 +403,11 @@ impl WidgetHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn pending_value(&self, widget_id: &str) -> Option<&Value> {
+        self.pending_updates.get(widget_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn pending_updates_for_test_insert(
         &mut self,
         widget_id: String,
@@ -400,6 +424,47 @@ impl WidgetHost {
 }
 
 impl Notebook {
+    fn widget_transport_connected(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.connected() || self.widgets.test_connected_sink.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            self.connected()
+        }
+    }
+
+    fn dispatch_widget_update(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if let Some(sink) = &mut self.widgets.test_connected_sink {
+            sink.push((widget_id, value));
+            cx.notify();
+            return;
+        }
+        let request = widget_update_request(widget_id, value);
+        self.command(request, window, cx);
+    }
+
+    pub(crate) fn flush_pending_widget_updates(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.widget_transport_connected() {
+            return;
+        }
+        for (widget_id, value) in self.widgets.take_ready_pending_updates() {
+            self.dispatch_widget_update(widget_id, value, window, cx);
+        }
+    }
+
     pub(crate) fn schedule_widget_update(
         &mut self,
         widget_id: String,
@@ -408,24 +473,27 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         self.widgets.values.insert(widget_id.clone(), value.clone());
-        if !self.connected() {
-            cx.notify();
-            return;
-        }
         self.widgets
             .pending_updates
             .insert(widget_id.clone(), value);
+        if !self.widget_transport_connected() {
+            self.widgets.debounce_tasks.remove(&widget_id);
+            cx.notify();
+            return;
+        }
         let id = widget_id.clone();
         let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
         let task = cx.spawn_in(window, async move |weak, cx| {
             timer.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.widgets.debounce_tasks.remove(&id);
-                if let Some(pending) = this.widgets.pending_updates.remove(&id)
-                    && this.connected()
-                {
-                    let request = widget_update_request(id, pending);
-                    this.command(request, window, cx);
+                // If the session disconnected while the 80 ms debounce timer was waiting,
+                // keep the pending value so it flushes when the same session reconnects.
+                if !this.widget_transport_connected() {
+                    return;
+                }
+                if let Some(pending) = this.widgets.pending_updates.remove(&id) {
+                    this.dispatch_widget_update(id, pending, window, cx);
                 }
             });
         });
@@ -441,12 +509,12 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         self.widgets.debounce_tasks.remove(&widget_id);
-        self.widgets.pending_updates.remove(&widget_id);
         self.widgets.values.insert(widget_id.clone(), value.clone());
-        if self.connected() {
-            let request = widget_update_request(widget_id, value);
-            self.command(request, window, cx);
+        if self.widget_transport_connected() {
+            self.widgets.pending_updates.remove(&widget_id);
+            self.dispatch_widget_update(widget_id, value, window, cx);
         } else {
+            self.widgets.pending_updates.insert(widget_id, value);
             cx.notify();
         }
     }

@@ -3353,12 +3353,12 @@ impl Notebook {
                             ),
                         ),
                 );
-            if let Some((_, into_input)) = self
+            if let Some(into_input) = self
                 .sql_into_edit
                 .as_ref()
-                .filter(|(edit_id, _)| *edit_id == id)
+                .filter(|edit| edit.cell_id == id)
+                .map(|edit| edit.input.clone())
             {
-                let into_input = into_input.clone();
                 header_left = header_left.child(
                     div()
                         .flex()

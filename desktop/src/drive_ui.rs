@@ -44,9 +44,44 @@ pub(crate) struct ColabDownloadModalState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingDrivePullConfirm {
     pub path: PathBuf,
+    pub session_id: String,
     pub revision: u64,
     pub server_draft_generation: u64,
     pub local_draft_generation: u64,
+}
+
+pub(crate) fn build_drive_sync_request(
+    force: bool,
+    pull: bool,
+    discard_local: bool,
+    confirm: Option<&PendingDrivePullConfirm>,
+    fallback_path: Option<&std::path::Path>,
+    fallback_session_id: Option<&str>,
+) -> Request {
+    let expected_revision = confirm.map(|c| c.revision);
+    let expected_draft_generation = confirm.map(|c| c.server_draft_generation);
+    let sync = Request::DriveSync {
+        force,
+        pull,
+        discard_local,
+        expected_revision,
+        expected_draft_generation,
+    };
+    if let Some(confirm) = confirm {
+        Request::AtNotebook {
+            path: confirm.path.clone(),
+            expected_session: Some(confirm.session_id.clone()),
+            request: Box::new(sync),
+        }
+    } else if pull && let Some(path) = fallback_path {
+        Request::AtNotebook {
+            path: path.to_path_buf(),
+            expected_session: fallback_session_id.map(str::to_owned),
+            request: Box::new(sync),
+        }
+    } else {
+        sync
+    }
 }
 
 pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
@@ -355,8 +390,13 @@ impl Notebook {
     pub(crate) fn capture_drive_pull_confirm(&self) -> Option<PendingDrivePullConfirm> {
         let state = self.state.as_ref()?;
         let path = self.path.clone().or_else(|| state.path.clone())?;
+        let session_id = self
+            .connection_session_id()
+            .unwrap_or(state.id.as_str())
+            .to_owned();
         Some(PendingDrivePullConfirm {
             path,
+            session_id,
             revision: state.revision,
             server_draft_generation: state.draft_generation,
             local_draft_generation: self.local_draft_generation,
@@ -374,6 +414,12 @@ impl Notebook {
         let Some(state) = self.state.as_ref() else {
             return Err("Notebook session closed before pulling from Google Drive.");
         };
+        let current_session_id = self.connection_session_id().unwrap_or(state.id.as_str());
+        if current_session_id != expected.session_id {
+            return Err(
+                "This notebook's session changed while confirming pull. Review the notebook and pull again.",
+            );
+        }
         let current_path = self.path.as_deref().or(state.path.as_deref());
         if !crate::workspace::same_notebook_path(current_path, &expected.path) {
             return Err(
@@ -502,8 +548,22 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let expected_revision = confirm.as_ref().map(|c| c.revision);
-        let expected_draft_generation = confirm.as_ref().map(|c| c.server_draft_generation);
+        let fallback_path = self
+            .path
+            .clone()
+            .or_else(|| self.state.as_ref().and_then(|s| s.path.clone()));
+        let fallback_session_id = self
+            .connection_session_id()
+            .map(str::to_owned)
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        let drive_request = build_drive_sync_request(
+            force,
+            pull,
+            discard_local,
+            confirm.as_ref(),
+            fallback_path.as_deref(),
+            fallback_session_id.as_deref(),
+        );
         let pre_pull_drafts = if pull && discard_local {
             self.snapshot_local_drafts_for_pull(cx)
         } else {
@@ -516,18 +576,7 @@ impl Notebook {
         });
         cx.notify();
         self.request_remote(
-            move |client| {
-                request(
-                    &client,
-                    Request::DriveSync {
-                        force,
-                        pull,
-                        discard_local,
-                        expected_revision,
-                        expected_draft_generation,
-                    },
-                )
-            },
+            move |client| request(&client, drive_request),
             move |this, result, window, cx| {
                 this.finish_drive_sync_reply(
                     pull,
@@ -1495,6 +1544,85 @@ mod tests {
             .update(cx, |book, _, _| {
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm_draft)
+                        .is_err()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn confirmed_drive_pull_wraps_request_in_at_notebook_and_retains_all_guards(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.tb");
+        std::fs::write(&path_a, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path_a.clone()), cx);
+            let mut snap = crate::notebook::tests::state(5, "x = 1");
+            snap.id = "sess-a".into();
+            snap.path = Some(path_a.clone());
+            snap.draft_generation = 9;
+            book.receive(snap, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, _, _| {
+                let confirm = book.capture_drive_pull_confirm().unwrap();
+                assert_eq!(confirm.path, path_a);
+                assert_eq!(confirm.session_id, "sess-a");
+                assert_eq!(confirm.revision, 5);
+                assert_eq!(confirm.server_draft_generation, 9);
+
+                // Confirmed pull MUST wrap DriveSync inside Request::AtNotebook with both
+                // confirmed path and expected_session, while preserving both server counters.
+                let req = build_drive_sync_request(
+                    false,
+                    true,
+                    true,
+                    Some(&confirm),
+                    Some(&path_a),
+                    Some("sess-a"),
+                );
+                match req {
+                    Request::AtNotebook {
+                        path,
+                        expected_session,
+                        request: inner,
+                    } => {
+                        assert_eq!(path, path_a);
+                        assert_eq!(expected_session.as_deref(), Some("sess-a"));
+                        match *inner {
+                            Request::DriveSync {
+                                force,
+                                pull,
+                                discard_local,
+                                expected_revision,
+                                expected_draft_generation,
+                            } => {
+                                assert!(!force);
+                                assert!(pull);
+                                assert!(discard_local);
+                                assert_eq!(expected_revision, Some(5));
+                                assert_eq!(expected_draft_generation, Some(9));
+                            }
+                            other => panic!("expected DriveSync inside AtNotebook, got {other:?}"),
+                        }
+                    }
+                    other => {
+                        panic!("expected confirmed Drive pull wrapped in AtNotebook, got {other:?}")
+                    }
+                }
+
+                // Session change while confirmation dialog is open MUST also be rejected.
+                book.pending_drive_pull_confirm = Some(confirm.clone());
+                book.state.as_mut().unwrap().id = "sess-b".into();
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm)
                         .is_err()
                 );
             })

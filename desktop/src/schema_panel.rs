@@ -87,9 +87,8 @@ pub(crate) fn filter_tables<'a>(tables: &'a [TableSchema], query: &str) -> Vec<&
         .collect()
 }
 
-fn parse_sql_identifier_segments(table: &str) -> (Vec<String>, bool) {
+fn parse_sql_identifier_segments(table: &str) -> Vec<String> {
     let mut segments = Vec::new();
-    let mut had_quotes = false;
     let chars: Vec<char> = table.chars().collect();
     let mut i = 0;
 
@@ -114,7 +113,6 @@ fn parse_sql_identifier_segments(table: &str) -> (Vec<String>, bool) {
                 }
             }
             if closed && (j == chars.len() || chars[j] == '.') {
-                had_quotes = true;
                 segments.push(seg);
                 if j == chars.len() {
                     break;
@@ -140,25 +138,13 @@ fn parse_sql_identifier_segments(table: &str) -> (Vec<String>, bool) {
         }
     }
 
-    (segments, had_quotes)
-}
-
-fn is_plain_sql_segment(seg: &str) -> bool {
-    let mut bytes = seg.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    segments
 }
 
 pub(crate) fn preview_sql_for_table(table: &str) -> String {
-    let (segments, had_quotes) = parse_sql_identifier_segments(table);
+    let segments = parse_sql_identifier_segments(table);
     if segments.is_empty() {
         return "SELECT * FROM \"\" LIMIT 50".into();
-    }
-    if !had_quotes && segments.iter().all(|seg| is_plain_sql_segment(seg)) {
-        return format!("SELECT * FROM {} LIMIT 50", segments.join("."));
     }
     let quoted: Vec<String> = segments
         .into_iter()
@@ -687,10 +673,22 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let expected_revision = self.cell(&id).map(|cell| cell.revision);
+        self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
+    }
+
+    pub(crate) fn set_sql_meta_with_revision(
+        &mut self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+        expected_revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.connected() {
             return;
         }
-        let expected_revision = self.cell(&id).map(|cell| cell.revision);
         self.command(
             Request::SetSqlMeta {
                 id,
@@ -767,11 +765,11 @@ mod tests {
 
         assert_eq!(
             preview_sql_for_table("users"),
-            "SELECT * FROM users LIMIT 50"
+            "SELECT * FROM \"users\" LIMIT 50"
         );
         assert_eq!(
             preview_sql_for_table("public.events"),
-            "SELECT * FROM public.events LIMIT 50"
+            "SELECT * FROM \"public\".\"events\" LIMIT 50"
         );
         assert_eq!(
             preview_sql_for_table("my table"),
@@ -781,10 +779,22 @@ mod tests {
 
     #[test]
     fn preview_sql_quotes_multi_segment_table_names_individually() {
-        assert_eq!(preview_sql_for_table("t"), "SELECT * FROM t LIMIT 50");
+        assert_eq!(preview_sql_for_table("t"), "SELECT * FROM \"t\" LIMIT 50");
         assert_eq!(
             preview_sql_for_table("temp.t"),
-            "SELECT * FROM temp.t LIMIT 50"
+            "SELECT * FROM \"temp\".\"t\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("order"),
+            "SELECT * FROM \"order\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("select"),
+            "SELECT * FROM \"select\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("alpha.select"),
+            "SELECT * FROM \"alpha\".\"select\" LIMIT 50"
         );
         assert_eq!(
             preview_sql_for_table("alpha.two words"),

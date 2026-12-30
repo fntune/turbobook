@@ -270,7 +270,9 @@ impl BookmarkStore {
             (Some((pk, pe)), Some((ak, ae))) => {
                 let p_depth = Path::new(pk).components().count();
                 let a_depth = Path::new(ak).components().count();
-                if a_depth > p_depth {
+                // Prefer explicit temporary session aliases over stale persisted bookmarks
+                // at equal (or deeper) path depth.
+                if a_depth >= p_depth {
                     Some((ak.to_owned(), ae.to_owned()))
                 } else {
                     Some((pk.to_owned(), pe.to_owned()))
@@ -280,6 +282,32 @@ impl BookmarkStore {
             (None, Some((ak, ae))) => Some((ak.to_owned(), ae.to_owned())),
             (None, None) => None,
         }
+    }
+
+    fn reverse_alias_conflicts(&self, old_base: &Path, candidate: &Path) -> bool {
+        let old_depth = old_base.components().count();
+        if self.scopes.retired_overrides.contains(old_base) {
+            return true;
+        }
+        for ancestor in candidate.ancestors() {
+            if ancestor.components().count() < old_depth {
+                break;
+            }
+            if self.scopes.retired_overrides.contains(ancestor) {
+                return true;
+            }
+        }
+        let persisted_conflicts = match self.data.find_matching_key(candidate) {
+            Some((pk, _)) => {
+                let pk_path = Path::new(pk);
+                pk_path.components().count() > old_depth
+                    || !same_or_canonical_path(pk_path, old_base)
+            }
+            None => true,
+        };
+        persisted_conflicts
+            || find_matching_key_in_map(&self.session_aliases, candidate)
+                .is_some_and(|(ak, _)| Path::new(ak).components().count() >= old_depth)
     }
 
     fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
@@ -309,17 +337,27 @@ impl BookmarkStore {
         if self.matching_unpersisted_base(target).is_some() {
             return false;
         }
-        self.data.find_matching_key(target).is_some()
+        let Some((pk, _)) = self.data.find_matching_key(target) else {
+            return false;
+        };
+        let p_depth = Path::new(pk).components().count();
+        !find_matching_key_in_map(&self.session_aliases, target)
+            .is_some_and(|(ak, _)| Path::new(ak).components().count() >= p_depth)
     }
 
     fn persistable_path(&self, path: &Path) -> PathBuf {
         if let Some((new_base, old_base)) = self.matching_unpersisted_base(path) {
-            if new_base == path {
-                return old_base.to_path_buf();
+            let candidate = if new_base == path {
+                old_base.to_path_buf()
+            } else if let Ok(rel) = path.strip_prefix(new_base) {
+                old_base.join(rel)
+            } else {
+                return path.to_path_buf();
+            };
+            if self.reverse_alias_conflicts(old_base, &candidate) {
+                return path.to_path_buf();
             }
-            if let Ok(rel) = path.strip_prefix(new_base) {
-                return old_base.join(rel);
-            }
+            return candidate;
         }
         path.to_path_buf()
     }
@@ -336,8 +374,38 @@ impl BookmarkStore {
             return;
         };
         let key = canonical.to_string_lossy().into_owned();
-        let persisted = if self.data.entries.get(&key).map(String::as_str) != Some(encoded.as_str())
-        {
+        let path_key = path.to_string_lossy().into_owned();
+
+        // If replacing a previously moved path P (where P -> Q failed renewal), persist a
+        // fresh working bookmark for Q before replacing P and always drop conflicting reverse
+        // aliases so distinct tabs for Q and replacement P never collapse into one path.
+        let conflicting_targets: Vec<PathBuf> = self
+            .unpersisted_reverse
+            .iter()
+            .filter_map(|(new_base, old_base)| {
+                let conflicts = old_base == &canonical
+                    || old_base == path
+                    || same_or_canonical_path(old_base, &canonical);
+                conflicts.then(|| new_base.clone())
+            })
+            .collect();
+        let mut added_target_keys: Vec<(String, Option<String>)> = Vec::new();
+        for target in &conflicting_targets {
+            let target_key = target.to_string_lossy().into_owned();
+            if target_key == key || self.data.entries.contains_key(&target_key) {
+                continue;
+            }
+            if let Some(target_encoded) = Self::create_bookmark_base64(target)
+                .or_else(|| self.session_aliases.get(&target_key).cloned())
+            {
+                let prev = self.data.entries.insert(target_key.clone(), target_encoded);
+                added_target_keys.push((target_key, prev));
+            }
+        }
+
+        let needs_write = !added_target_keys.is_empty()
+            || self.data.entries.get(&key).map(String::as_str) != Some(encoded.as_str());
+        let persisted = if needs_write {
             let previous = self.data.entries.insert(key.clone(), encoded.clone());
             if self.persist() {
                 true
@@ -350,7 +418,20 @@ impl BookmarkStore {
                         self.data.entries.remove(&key);
                     }
                 }
-                self.session_aliases.insert(key.clone(), encoded);
+                for (target_key, prev) in added_target_keys.drain(..) {
+                    match prev {
+                        Some(old_val) => {
+                            self.data.entries.insert(target_key, old_val);
+                        }
+                        None => {
+                            self.data.entries.remove(&target_key);
+                        }
+                    }
+                }
+                self.session_aliases.insert(key.clone(), encoded.clone());
+                if path_key != key {
+                    self.session_aliases.insert(path_key.clone(), encoded);
+                }
                 false
             }
         } else {
@@ -358,9 +439,15 @@ impl BookmarkStore {
         };
         if persisted {
             self.session_aliases.remove(&key);
-            self.session_aliases.remove(path.to_string_lossy().as_ref());
+            self.session_aliases.remove(&path_key);
             self.unpersisted_reverse.remove(&canonical);
             self.unpersisted_reverse.remove(path);
+            for (target_key, _) in added_target_keys {
+                self.session_aliases.remove(&target_key);
+            }
+        }
+        for target in &conflicting_targets {
+            self.unpersisted_reverse.remove(target);
         }
     }
 
@@ -528,6 +615,7 @@ pub(crate) struct TestBookmarkHarness {
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
     fail_renewals: HashSet<PathBuf>,
     fail_all_renewals: bool,
+    fail_persist: bool,
     scopes: ScopeTable<TestScopeHandle>,
     pub(crate) starts: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     pub(crate) stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -545,6 +633,7 @@ impl TestBookmarkHarness {
             unpersisted_reverse: BTreeMap::new(),
             fail_renewals: HashSet::new(),
             fail_all_renewals: false,
+            fail_persist: false,
             scopes: ScopeTable::default(),
             starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             stops: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -562,18 +651,60 @@ impl TestBookmarkHarness {
         self.fail_all_renewals = fail;
     }
 
+    /// Force bookmark disk persistence to fail when recording new bookmarks.
+    pub(crate) fn set_fail_persist(&mut self, fail: bool) {
+        self.fail_persist = fail;
+    }
+
     /// Force bookmark renewal to fail when resolving `old_key`.
     pub(crate) fn fail_renewal_for(&mut self, old_key: PathBuf) {
         self.fail_renewals.insert(old_key);
     }
 
-    /// Mirror `BookmarkStore::record_path`: retire obsolete relocations and persist a new bookmark.
+    /// Mirror `BookmarkStore::record_path`: retire obsolete relocations, attempt to persist
+    /// any conflicting unpersisted moved target Q before replacing P, and clear conflicting
+    /// reverse aliases so Q and replacement P never collapse into one path.
     pub(crate) fn record_path(&mut self, path: &Path) {
         self.scopes.retire_relocation(path);
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if canonical != path {
             self.scopes.retire_relocation(&canonical);
         }
+        let conflicting_targets: Vec<(PathBuf, PathBuf)> = self
+            .unpersisted_reverse
+            .iter()
+            .filter_map(|(new_base, old_base)| {
+                let conflicts = old_base == &canonical
+                    || old_base == path
+                    || same_or_canonical_path(old_base, &canonical);
+                conflicts.then(|| (new_base.clone(), old_base.clone()))
+            })
+            .collect();
+
+        if self.fail_persist {
+            self.session_aliases
+                .insert(path.to_path_buf(), path.to_path_buf());
+            if canonical != path {
+                self.session_aliases
+                    .insert(canonical.clone(), canonical.clone());
+            }
+            for (target, _) in &conflicting_targets {
+                self.unpersisted_reverse.remove(target);
+            }
+            return;
+        }
+
+        for (target, old_base) in &conflicting_targets {
+            let renewal_blocked = self.fail_all_renewals
+                || self.fail_renewals.contains(old_base)
+                || self.fail_renewals.contains(target);
+            if !renewal_blocked && !self.entries.contains_key(target) {
+                self.entries.insert(target.clone(), target.clone());
+                self.session_aliases.remove(target);
+            }
+            self.unpersisted_reverse.remove(target);
+        }
+
         self.entries.insert(path.to_path_buf(), path.to_path_buf());
         if canonical != path {
             self.entries.insert(canonical.clone(), canonical.clone());
@@ -611,7 +742,7 @@ impl TestBookmarkHarness {
         let aliased = Self::find_in_map(&self.session_aliases, target);
         match (persisted, aliased) {
             (Some((pk, pr)), Some((ak, ar))) => {
-                if ak.components().count() > pk.components().count() {
+                if ak.components().count() >= pk.components().count() {
                     Some((ak, ar))
                 } else {
                     Some((pk, pr))
@@ -621,6 +752,30 @@ impl TestBookmarkHarness {
             (None, Some(a)) => Some(a),
             (None, None) => None,
         }
+    }
+
+    fn reverse_alias_conflicts(&self, old_base: &Path, candidate: &Path) -> bool {
+        let old_depth = old_base.components().count();
+        if self.scopes.retired_overrides.contains(old_base) {
+            return true;
+        }
+        for ancestor in candidate.ancestors() {
+            if ancestor.components().count() < old_depth {
+                break;
+            }
+            if self.scopes.retired_overrides.contains(ancestor) {
+                return true;
+            }
+        }
+        let persisted_conflicts = match Self::find_in_map(&self.entries, candidate) {
+            Some((pk, _)) => {
+                pk.components().count() > old_depth || !same_or_canonical_path(&pk, old_base)
+            }
+            None => true,
+        };
+        persisted_conflicts
+            || Self::find_in_map(&self.session_aliases, candidate)
+                .is_some_and(|(ak, _)| ak.components().count() >= old_depth)
     }
 
     fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
@@ -648,17 +803,27 @@ impl TestBookmarkHarness {
         if self.matching_unpersisted_base(target).is_some() {
             return false;
         }
-        Self::find_in_map(&self.entries, target).is_some()
+        let Some((pk, _)) = Self::find_in_map(&self.entries, target) else {
+            return false;
+        };
+        let p_depth = pk.components().count();
+        !Self::find_in_map(&self.session_aliases, target)
+            .is_some_and(|(ak, _)| ak.components().count() >= p_depth)
     }
 
     pub(crate) fn persistable_path(&self, path: &Path) -> PathBuf {
         if let Some((new_base, old_base)) = self.matching_unpersisted_base(path) {
-            if new_base == path {
-                return old_base.to_path_buf();
+            let candidate = if new_base == path {
+                old_base.to_path_buf()
+            } else if let Ok(rel) = path.strip_prefix(new_base) {
+                old_base.join(rel)
+            } else {
+                return path.to_path_buf();
+            };
+            if self.reverse_alias_conflicts(old_base, &candidate) {
+                return path.to_path_buf();
             }
-            if let Ok(rel) = path.strip_prefix(new_base) {
-                return old_base.join(rel);
-            }
+            return candidate;
         }
         path.to_path_buf()
     }
@@ -1048,5 +1213,92 @@ mod tests {
         assert!(guard.is_some());
         assert!(!global_fail.has_persisted_bookmark(&new_dir));
         assert_eq!(global_fail.persistable_path(&new_dir), old_dir);
+    }
+
+    #[test]
+    fn session_alias_beats_stale_persisted_bookmark_at_equal_depth_and_prevents_tab_collapse() {
+        // 1. Equal-depth session_alias MUST win over stale persisted bookmark when record_path
+        // fails disk persistence.
+        let mut harness = TestBookmarkHarness::new();
+        let path_p = PathBuf::from("/tmp/equal-depth/demo.tb");
+        let path_q = PathBuf::from("/tmp/equal-depth/moved.tb");
+        harness.register_bookmark(path_p.clone(), path_q.clone());
+        harness.set_fail_persist(true);
+
+        // User records replacement file at P, but disk persistence fails -> session_alias[P] = P.
+        harness.record_path(&path_p);
+        let (resolved, guard) = harness.acquire_explicit_test(&path_p);
+        assert_eq!(resolved, path_p);
+        assert!(
+            guard.is_some(),
+            "explicit session alias at equal depth must win over stale persisted P -> Q"
+        );
+        let (resolved_non_explicit, guard2) = harness.acquire_test(&path_p);
+        assert_eq!(resolved_non_explicit, path_p);
+        assert!(guard2.is_some());
+
+        // 2. P -> Q failed renewal, then replacement file at P is bookmarked -> Q MUST NOT save as P!
+        let mut replace_harness = TestBookmarkHarness::new();
+        replace_harness.register_bookmark(path_p.clone(), path_q.clone());
+        replace_harness.set_fail_all_renewals(true);
+        let (resolved_q, guard_q) = replace_harness.acquire_test(&path_p);
+        assert_eq!(resolved_q, path_q);
+        assert!(guard_q.is_some());
+        assert_eq!(replace_harness.persistable_path(&path_q), path_p);
+
+        // Now bookmark a replacement file at P (while Q's renewal is still blocked).
+        replace_harness.record_path(&path_p);
+        assert_eq!(replace_harness.persistable_path(&path_p), path_p);
+        assert_eq!(
+            replace_harness.persistable_path(&path_q),
+            path_q,
+            "Q must NEVER keep saving as P after replacement P is bookmarked"
+        );
+        assert_ne!(
+            replace_harness.persistable_path(&path_p),
+            replace_harness.persistable_path(&path_q)
+        );
+        assert!(!replace_harness.has_persisted_bookmark(&path_q));
+
+        // 3. When Q CAN be refreshed as P is replaced, Q gets its own persisted bookmark!
+        let mut refresh_harness = TestBookmarkHarness::new();
+        refresh_harness.register_bookmark(path_p.clone(), path_q.clone());
+        refresh_harness.fail_renewal_for(path_p.clone());
+        let (resolved_q2, _guard_q2) = refresh_harness.acquire_test(&path_p);
+        assert_eq!(resolved_q2, path_q);
+        assert_eq!(refresh_harness.persistable_path(&path_q), path_p);
+        // Clear transient failure for P, then replace P -> Q gets refreshed & persisted!
+        refresh_harness.fail_renewals.clear();
+        refresh_harness.record_path(&path_p);
+        assert!(refresh_harness.has_persisted_bookmark(&path_q));
+        assert!(refresh_harness.has_persisted_bookmark(&path_p));
+        assert_eq!(refresh_harness.persistable_path(&path_q), path_q);
+        assert_eq!(refresh_harness.persistable_path(&path_p), path_p);
+
+        // 4. Directory old_dir -> new_dir failed renewal, then replacement file old_dir/a.tb is
+        // bookmarked: new_dir/a.tb must NOT collapse onto old_dir/a.tb, while untouched sibling
+        // new_dir/b.tb still preserves old_dir/b.tb!
+        let mut dir_harness = TestBookmarkHarness::new();
+        let old_dir = PathBuf::from("/tmp/dir-collapse/old");
+        let new_dir = PathBuf::from("/tmp/dir-collapse/new");
+        dir_harness.register_bookmark(old_dir.clone(), new_dir.clone());
+        dir_harness.set_fail_all_renewals(true);
+        let (resolved_a, _) = dir_harness.acquire_test(&old_dir.join("a.tb"));
+        assert_eq!(resolved_a, new_dir.join("a.tb"));
+        dir_harness.record_path(&old_dir.join("a.tb"));
+        assert_eq!(
+            dir_harness.persistable_path(&old_dir.join("a.tb")),
+            old_dir.join("a.tb")
+        );
+        assert_eq!(
+            dir_harness.persistable_path(&new_dir.join("a.tb")),
+            new_dir.join("a.tb"),
+            "replacement file old_dir/a.tb must suppress colliding reverse alias for new_dir/a.tb"
+        );
+        assert_eq!(
+            dir_harness.persistable_path(&new_dir.join("b.tb")),
+            old_dir.join("b.tb"),
+            "non-colliding sibling new_dir/b.tb still maps to old_dir/b.tb"
+        );
     }
 }

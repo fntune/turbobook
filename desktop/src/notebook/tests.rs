@@ -2317,13 +2317,18 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
 
     let link_cells = vec![StoredCell::new_with_kind(
         CellKind::Markdown,
-        "[safe](https://example.com) [anchor](#sec) [proto](//evil.example/a) [unc](\\\\evil.example\\share) [mix](/\\evil.example/b) [js](javascript:alert(1))".into(),
+        "[safe](https://example.com) [anchor](#sec) [relok](docs/notes.html) [relbs](docs\\notes) [proto](//evil.example/a) [unc](\\\\evil.example\\share) [mix](/\\evil.example/b) [httpsbs](https://example.com/a\\b) [js](javascript:alert(1))".into(),
     )];
     let link_html = export_cells_html("Links", &link_cells);
     assert!(link_html.contains(
         "<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener noreferrer\">safe</a>"
     ));
     assert!(link_html.contains("<a href=\"#sec\" rel=\"noopener noreferrer\">anchor</a>"));
+    assert!(
+        link_html.contains("<a href=\"docs/notes.html\" rel=\"noopener noreferrer\">relok</a>")
+    );
+    assert!(!link_html.contains("href=\"docs\\notes\""));
+    assert!(!link_html.contains("href=\"https://example.com/a\\b\""));
     assert!(!link_html.contains("href=\"//evil.example"));
     assert!(!link_html.contains("href=\"\\\\evil.example"));
     assert!(!link_html.contains("href=\"/\\evil.example"));
@@ -4615,6 +4620,9 @@ fn deleting_dirty_cell_clears_unpublished_indicator_in_either_reply_order(cx: &m
             assert!(book.has_cell_draft("row-0"));
             assert!(book.has_cell_draft("row-1"));
 
+            let gen0 = book.fields["row-0"].edit_generation;
+            let gen1 = book.fields["row-1"].edit_generation;
+
             // Subscription deletes row-0 first (retaining dirty field until reply arrives).
             book.apply(
                 SessionChange {
@@ -4634,15 +4642,15 @@ fn deleting_dirty_cell_clears_unpublished_indicator_in_either_reply_order(cx: &m
             );
             assert!(book.unpublished_fields.contains("row-0"));
 
-            // Now local Delete reply arrives -> shared cleanup clears unpublished_fields & draft!
-            book.finish_delete_cell_reply("row-0", 0, false, Ok(Reply::Ok), w, cx);
+            // Now local Delete reply arrives -> edit_generation unchanged so shared cleanup clears it!
+            book.finish_delete_cell_reply("row-0", 0, false, gen0, Ok(Reply::Ok), w, cx);
             assert!(!book.fields.contains_key("row-0"));
             assert!(!book.unpublished_fields.contains("row-0"));
             assert!(!book.has_cell_draft("row-0"));
             assert!(!book.rows.contains(&"row-0".to_owned()));
 
             // Order B: local Delete reply arrives BEFORE subscription CellChange::Delete for row-1!
-            book.finish_delete_cell_reply("row-1", 0, false, Ok(Reply::Ok), w, cx);
+            book.finish_delete_cell_reply("row-1", 0, false, gen1, Ok(Reply::Ok), w, cx);
             book.apply(
                 SessionChange {
                     cursor: Cursor {
@@ -4991,4 +4999,717 @@ fn overdraw_output_protection_is_symmetric_above_and_below_viewport(cx: &mut Tes
         });
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn delayed_delete_reply_preserves_subsequent_typing_in_both_orders(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // Capture edit_generation right when Delete starts for both row-0 and row-1.
+    let (gen0, gen1) = window
+        .update(cx, |book, w, cx| {
+            let gen0 = book.fields["row-0"].edit_generation;
+            let gen1 = book.fields["row-1"].edit_generation;
+            // User types into BOTH cells AFTER confirming Delete (while Delete RPC is in flight)!
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("typed_after_delete_0", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.set_value("typed_after_delete_1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            (gen0, gen1)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_ne!(book.fields["row-0"].edit_generation, gen0);
+            assert_ne!(book.fields["row-1"].edit_generation, gen1);
+
+            // Order A: subscription CellChange::Delete arrives BEFORE delayed Delete reply Ok!
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-0".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            book.finish_delete_cell_reply("row-0", 0, false, gen0, Ok(Reply::Ok), w, cx);
+            assert!(
+                book.fields.contains_key("row-0"),
+                "Order A: delayed Delete reply must NOT erase subsequent typing"
+            );
+            assert_eq!(
+                book.fields["row-0"].input.read(cx).value(),
+                "typed_after_delete_0"
+            );
+            assert!(book.fields["row-0"].conflict.is_some());
+            assert!(book.unpublished_fields.contains("row-0"));
+            assert!(book.rows.contains(&"row-0".to_owned()));
+
+            // Order B: delayed Delete reply Ok arrives BEFORE subscription CellChange::Delete!
+            book.finish_delete_cell_reply("row-1", 1, false, gen1, Ok(Reply::Ok), w, cx);
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-1".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(
+                book.fields.contains_key("row-1"),
+                "Order B: delayed Delete reply + subscription delete must NOT erase subsequent typing"
+            );
+            assert_eq!(
+                book.fields["row-1"].input.read(cx).value(),
+                "typed_after_delete_1"
+            );
+            assert!(book.fields["row-1"].conflict.is_some());
+            assert!(book.unpublished_fields.contains("row-1"));
+            assert!(book.rows.contains(&"row-1".to_owned()));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn save_and_close_with_two_unpublished_cells_keeps_close_attempt_active(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::Quitting(false));
+    });
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(2), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // Dirty BOTH cells (row-0 active, row-1 inactive).
+    window
+        .update(cx, |book, w, cx| {
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("edited_0", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.set_value("edited_1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let attempt = window
+        .update(cx, |book, w, cx| {
+            assert!(book.has_cell_draft("row-0"));
+            assert!(book.has_cell_draft("row-1"));
+            let attempt = book.begin_close_attempt();
+
+            // Publish acknowledgement clears row-0 while row-1 is STILL unpublished!
+            let accepted_0 = AcceptedCell {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence: 2,
+                },
+                id: "row-0".into(),
+                revision: 2,
+                source: "edited_0".into(),
+            };
+            assert!(book.reconcile_publish_reply("row-0", "edited_0".into(), accepted_0, w, cx));
+            assert!(!book.has_cell_draft("row-0"));
+            assert!(book.has_cell_draft("row-1"));
+            assert!(
+                book.is_close_attempt_active(attempt),
+                "clearing published cell 1 while cell 2 remains dirty must NOT cancel Save-and-Close"
+            );
+
+            // Publish acknowledgement clears row-1 next -> close attempt STILL active!
+            let accepted_1 = AcceptedCell {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence: 3,
+                },
+                id: "row-1".into(),
+                revision: 2,
+                source: "edited_1".into(),
+            };
+            assert!(book.reconcile_publish_reply("row-1", "edited_1".into(), accepted_1, w, cx));
+            assert!(!book.has_draft());
+            assert!(book.is_close_attempt_active(attempt));
+
+            // Actual new user edit STILL cancels the active Save-and-Close attempt!
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("typed_after_save_close", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            attempt
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, _, _| {
+            assert!(
+                !book.is_close_attempt_active(attempt),
+                "new user edit during Save-and-Close must still cancel close attempt"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn delete_and_undo_reconciles_retained_conflict_and_keeps_via_edit_not_add(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::CellState;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(2), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("my_local_draft", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // 1. Another editor deletes row-0 -> retained as deleted-cell conflict (`revision == None`).
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-0".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(book.cell("row-0").is_none());
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.revision),
+                None
+            );
+
+            // 2. Another editor undoes deletion -> CellChange::Upsert restores row-0 at revision 2.
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    kind: "cell_restored".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "row_0 = 0".into(),
+                            revision: 2,
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 1,
+                                },
+                                count: 0,
+                            },
+                        },
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+
+            // Conflict MUST be reconciled with restored cell's live revision & source!
+            let conflict = book.fields["row-0"]
+                .conflict
+                .as_ref()
+                .expect("conflict remains visible for user choice");
+            assert_eq!(conflict.revision, Some(2));
+            assert_eq!(conflict.published.as_deref(), Some("row_0 = 0"));
+
+            // "Keep my edits" MUST submit CellSubmission::Edit (updating row-0 at rev 2),
+            // NEVER CellSubmission::Add (which would create a duplicate cell)!
+            let submission = book
+                .plan_resolve_draft_keep_submission("row-0", cx)
+                .expect("keep submission must be planned");
+            assert_eq!(
+                submission,
+                CellSubmission::Edit {
+                    cell: "row-0".into(),
+                    revision: 2,
+                    source: "my_local_draft".into(),
+                    run: None,
+                }
+            );
+
+            // "Use latest" adopts the restored cell instead of discarding/deleting the field!
+            book.resolve_draft("row-0", false, w, cx);
+            assert!(book.fields.contains_key("row-0"));
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "row_0 = 0");
+            assert_eq!(book.fields["row-0"].revision, Some(2));
+            assert!(book.fields["row-0"].conflict.is_none());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn activity_expired_run_fallback_is_pinned_under_cache_pressure(cx: &mut TestAppContext) {
+    use gpui_kit::base::Root;
+    use turbobook::protocol::{Actor, Outcome, Output, RunState};
+
+    cx.update(gpui_kit::init);
+    let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+    let window = cx.open_window(gpui_kit::size(px(900.), px(400.)), |w, cx| {
+        book.update(cx, |book, cx| {
+            let mut snap = many_cells(30);
+            snap.cells[0].result_revision = Some(1);
+            snap.cells[0].result_actor = Some(Actor {
+                id: "actor-1".into(),
+                kind: ActorKind::Mac,
+            });
+            book.receive(snap, w, cx);
+            let cell0_owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: cell0_owner,
+                    count: 1,
+                },
+            );
+            book.upsert_run(
+                RunState {
+                    id: "run-0".into(),
+                    cell: Some("row-0".into()),
+                    revision: Some(1),
+                    source: "row_0 = 0".into(),
+                    actor: Actor {
+                        id: "actor-1".into(),
+                        kind: ActorKind::Mac,
+                    },
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    outputs: OutputRange {
+                        owner: OutputOwner::Run { id: "run-0".into() },
+                        count: 1,
+                    },
+                    duration_ms: Some(12),
+                },
+                false,
+            );
+            // Scroll far away so row-0 is outside overdraw!
+            book.enter_now("row-25", false, false, w, cx);
+            book.scroll.scroll_to(ListOffset {
+                item_ix: 25,
+                offset_in_item: px(0.),
+            });
+        });
+        Root::new(book.clone(), w, cx)
+    });
+    cx.update_window(window.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            assert!(!book.cell_within_overdraw("row-0"));
+            book.expired_run_outputs.insert("run-0".into());
+            book.shell.selected_run = Some("run-0".into());
+            book.force_output_eviction = true;
+
+            // Put an unpinned offscreen cell output in cache pushing total > 128 MiB!
+            let victim_owner = OutputOwner::Cell {
+                id: "row-2".into(),
+                generation: 1,
+            };
+            let victim_bytes = MAX_CACHED_OUTPUT_BYTES;
+            book.outputs.insert(
+                victim_owner.clone(),
+                LoadedOutput {
+                    estimated_bytes: victim_bytes,
+                    ..Default::default()
+                },
+            );
+            book.output_lru.push_back(victim_owner.clone());
+            book.cached_output_bytes = victim_bytes;
+
+            // Hydrate and complete row-0's retained cell fallback under >128 MiB pressure.
+            let fallback_owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                fallback_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &fallback_owner,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "execute_result".into(),
+                    text: Some("fallback output".into()),
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            // Fallback MUST stay pinned and cached (while victim_owner is evicted), preventing
+            // an infinite eviction/reload loop in Activity!
+            assert!(book.output_owner_pinned(&fallback_owner, w));
+            assert!(
+                book.outputs.contains_key(&fallback_owner),
+                "displayed Activity fallback output must NOT be evicted under cache pressure"
+            );
+            assert!(
+                !book.outputs.contains_key(&victim_owner),
+                "unpinned offscreen output should be evicted instead"
+            );
+
+            // Even if fallback alone exceeds 128 MiB while displayed in Activity, it stays pinned.
+            book.outputs
+                .get_mut(&fallback_owner)
+                .unwrap()
+                .estimated_bytes = MAX_CACHED_OUTPUT_BYTES + 1024;
+            book.cached_output_bytes = MAX_CACHED_OUTPUT_BYTES + 1024;
+            book.prune_output_cache(w);
+            assert!(book.outputs.contains_key(&fallback_owner));
+
+            // Deselecting run-0 in Activity unpins the fallback so it can be evicted cleanly.
+            book.shell.selected_run = None;
+            assert!(!book.output_owner_pinned(&fallback_owner, w));
+            book.prune_output_cache(w);
+            assert!(!book.outputs.contains_key(&fallback_owner));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output, Projection, SessionState};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(2), w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_proj = |session_id: &str, seq: u64, row0_gen: u64| Projection {
+        cursor: Cursor {
+            session: session_id.into(),
+            sequence: seq,
+        },
+        state: SessionState {
+            path: None,
+            python: PathBuf::from("python3"),
+            lifetime: Lifetime::Editor,
+            revision: 1,
+            saved_revision: 1,
+            drafts: Vec::new(),
+            editor_count: 1,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            unknown_runs: Vec::new(),
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            backend: Default::default(),
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            stdin_prompt: None,
+            drive: None,
+            draft_generation: 0,
+        },
+        cells: vec![CellState {
+            id: "row-0".into(),
+            kind: CellKind::Code,
+            source: "w0".into(),
+            revision: 1,
+            result_revision: Some(1),
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: row0_gen,
+                },
+                count: 1,
+            },
+        }],
+        runs: Vec::new(),
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            let mut data = std::collections::BTreeMap::new();
+            data.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_undo",
+                    "kind": "input",
+                    "label": "Filter",
+                    "value": "init"
+                })
+                .to_string(),
+            );
+            let widget_out = PresentedOutput::prepare(Output {
+                kind: "display_data".into(),
+                data,
+                ..Default::default()
+            });
+
+            // Register w_undo on row-0 generation 1.
+            let owner_gen1 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner_gen1.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(&owner_gen1, &tok, Ok(vec![widget_out]), w, cx);
+
+            // Schedule an 80 ms debounced widget update while connected!
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.schedule_widget_update("w_undo".into(), serde_json::json!("v2"), w, cx);
+            assert!(book.widgets.has_pending_update("w_undo"));
+            assert!(book.widgets.has_debounce_task("w_undo"));
+
+            // 1. P2 #6: Same-session structural undo projection bumps row-0 generation 1 -> 2!
+            // Surviving widget w_undo and its pending 80 ms update MUST survive!
+            book.project(make_proj("test", 2, 2), w, cx);
+            assert!(
+                book.widgets.has_pending_update("w_undo"),
+                "pending 80 ms widget update must survive same-session generation bump"
+            );
+            assert!(book.widgets.has_debounce_task("w_undo"));
+            assert_eq!(
+                book.widgets.values.get("w_undo"),
+                Some(&serde_json::json!("v2"))
+            );
+
+            // 2. P2 #7: Disconnect BEFORE the 80 ms debounce timer fires!
+            book.widgets.test_connected_sink = None;
+            book.disconnect_session();
+        })
+        .unwrap();
+
+    // Advance test clock past 80 ms so the debounce timer fires WHILE disconnected!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(120));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Debounce timer fired while disconnected -> debounce task ended, yet pending
+            // value MUST still be retained (NOT dropped)!
+            assert!(!book.widgets.has_debounce_task("w_undo"));
+            assert_eq!(
+                book.widgets.pending_value("w_undo"),
+                Some(&serde_json::json!("v2")),
+                "80 ms debounce firing while disconnected must retain pending widget value"
+            );
+
+            // Reconnect to the SAME session -> projection reconciles & flushes pending update!
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.project(make_proj("test", 3, 3), w, cx);
+            assert!(!book.widgets.has_pending_update("w_undo"));
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_undo".to_owned(), serde_json::json!("v2"))][..]),
+                "reconnecting to same session must flush retained widget update"
+            );
+
+            // Also verify StreamFrame::Resumed flushes a retained update on same-session resume!
+            book.widgets.test_connected_sink = None;
+            book.schedule_widget_update("w_undo".into(), serde_json::json!("v3"), w, cx);
+            assert_eq!(
+                book.widgets.pending_value("w_undo"),
+                Some(&serde_json::json!("v3"))
+            );
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.stream_frame(
+                Ok(StreamFrame::Resumed(Cursor {
+                    session: "test".into(),
+                    sequence: 4,
+                })),
+                w,
+                cx,
+            );
+            assert!(!book.widgets.has_pending_update("w_undo"));
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_undo".to_owned(), serde_json::json!("v3"))][..])
+            );
+
+            // Different session MUST clear pending updates instead of leaking them across sessions.
+            book.widgets.test_connected_sink = None;
+            book.schedule_widget_update("w_undo".into(), serde_json::json!("v4"), w, cx);
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.project(make_proj("brand-new-session", 1, 1), w, cx);
+            assert!(!book.widgets.has_pending_update("w_undo"));
+            assert!(
+                book.widgets
+                    .test_connected_sink
+                    .as_deref()
+                    .unwrap()
+                    .is_empty()
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn sql_into_commit_skips_unchanged_and_uses_captured_revision_on_change(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = state(3, "SELECT 1");
+        snap.cells[0].kind = CellKind::Sql;
+        snap.cells[0].revision = 3;
+        snap.cells[0].sql_connection = Some("local".into());
+        snap.cells[0].sql_into = Some("df1".into());
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // 1. Start editing SQL result variable at revision 3 ("df1").
+            book.start_edit_sql_into("cell", Some("df1"), w, cx);
+            assert_eq!(
+                book.sql_into_edit.as_ref().and_then(|e| e.captured_revision),
+                Some(3)
+            );
+            assert_eq!(
+                book.sql_into_edit
+                    .as_ref()
+                    .and_then(|e| e.initial_value.as_deref()),
+                Some("df1")
+            );
+
+            // Concurrent edit arrives from another editor changing sql_into to "df2" at revision 4!
+            book.state.as_mut().unwrap().cells[0].revision = 4;
+            book.state.as_mut().unwrap().cells[0].sql_into = Some("df2".into());
+
+            // User blurs without changing the input -> MUST skip SetSqlMeta so "df2" is NOT overwritten!
+            assert_eq!(
+                book.plan_commit_sql_into("cell", cx),
+                None,
+                "unchanged SQL result-variable input must skip SetSqlMeta even after concurrent edit"
+            );
+
+            // 2. Start editing again at revision 4 ("df2"), concurrent edit bumps to revision 5,
+            // and user modifies input to "df3" -> MUST send captured revision 4 (NOT 5)!
+            book.start_edit_sql_into("cell", Some("df2"), w, cx);
+            book.state.as_mut().unwrap().cells[0].revision = 5;
+            book.state.as_mut().unwrap().cells[0].sql_into = Some("df_concurrent".into());
+            let input = book.sql_into_edit.as_ref().unwrap().input.clone();
+            input.update(cx, |state, cx| state.set_value("df3", w, cx));
+            assert_eq!(
+                book.plan_commit_sql_into("cell", cx),
+                Some(Request::SetSqlMeta {
+                    id: "cell".into(),
+                    connection: Some("local".into()),
+                    into: Some("df3".into()),
+                    expected_revision: Some(4),
+                }),
+                "modified SQL result-variable input must send captured_revision=Some(4)"
+            );
+        })
+        .unwrap();
 }

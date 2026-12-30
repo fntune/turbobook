@@ -39,6 +39,12 @@ pub(crate) struct TabInfo {
     pub active: bool,
 }
 
+pub(crate) struct LaunchPath {
+    pub path: PathBuf,
+    pub scope: Option<ScopeGuard>,
+    pub explicit: bool,
+}
+
 struct TabEntry {
     id: u64,
     notebook: Entity<Notebook>,
@@ -75,12 +81,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::build(path, true, window, cx);
+        let launch = path.map(|path| LaunchPath {
+            path,
+            scope: None,
+            explicit: false,
+        });
+        let mut this = Self::build(launch, true, window, cx);
         this.offline = true;
         this
     }
 
     #[cfg(test)]
+    pub(crate) fn new_restored_offline_with_launch_paths(
+        state: WorkspaceState,
+        launch_paths: Vec<LaunchPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build_restored(state, launch_paths, true, window, cx);
+        this.offline = true;
+        this
+    }
+
     #[cfg(test)]
     pub(crate) fn new_restored_offline_with_paths(
         state: WorkspaceState,
@@ -88,9 +110,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::build_restored(state, launch_paths, true, window, cx);
-        this.offline = true;
-        this
+        let launch = launch_paths
+            .into_iter()
+            .map(|path| LaunchPath {
+                path,
+                scope: None,
+                explicit: false,
+            })
+            .collect();
+        Self::new_restored_offline_with_launch_paths(state, launch, window, cx)
     }
 
     #[cfg(test)]
@@ -102,13 +130,17 @@ impl Workspace {
         Self::new_restored_offline_with_paths(state, Vec::new(), window, cx)
     }
 
-    pub(crate) fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(path, false, window, cx)
+    pub(crate) fn new_with_launch(
+        launch: Option<LaunchPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(launch, false, window, cx)
     }
 
-    pub(crate) fn new_restored_with_paths(
+    pub(crate) fn new_restored_with_launch_paths(
         state: WorkspaceState,
-        launch_paths: Vec<PathBuf>,
+        launch_paths: Vec<LaunchPath>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -116,7 +148,7 @@ impl Workspace {
     }
 
     fn build(
-        path: Option<PathBuf>,
+        launch: Option<LaunchPath>,
         offline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -126,9 +158,13 @@ impl Workspace {
             weak.update(cx, |this, cx| this.ask_close_window(window, cx))
                 .unwrap_or(true)
         });
-        let (path, file_scope) = match path {
-            Some(raw) => {
-                let (resolved, guard) = crate::bookmarks::acquire(&raw, cx);
+        let explicit = launch.as_ref().is_some_and(|l| l.explicit);
+        let (path, file_scope) = match launch {
+            // Preserve pre-acquired scope and explicitly selected path without running a
+            // second historical relocation lookup.
+            Some(l) if l.explicit || l.scope.is_some() => (Some(l.path), l.scope),
+            Some(l) => {
+                let (resolved, guard) = crate::bookmarks::acquire(&l.path, cx);
                 (Some(resolved), guard)
             }
             None => (None, None),
@@ -136,7 +172,11 @@ impl Workspace {
         let project = path.as_deref().and_then(|p| resolve_project(p, None, cx));
         let mut project_scope = None;
         let project = project.map(|root| {
-            let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
+            let (resolved, guard) = if explicit {
+                crate::bookmarks::acquire_explicit(&root, cx)
+            } else {
+                crate::bookmarks::acquire(&root, cx)
+            };
             project_scope = guard;
             resolved
         });
@@ -204,7 +244,7 @@ impl Workspace {
 
     fn build_restored(
         state: WorkspaceState,
-        launch_paths: Vec<PathBuf>,
+        launch_paths: Vec<LaunchPath>,
         offline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -327,19 +367,31 @@ impl Workspace {
 
         let mut requested_active: Option<usize> = None;
         let had_launch_paths = !launch_paths.is_empty();
-        for raw_path in launch_paths {
-            let (path, file_scope) = crate::bookmarks::acquire(&raw_path, cx);
+        for launch in launch_paths {
+            let explicit = launch.explicit;
+            let (path, file_scope) = if explicit || launch.scope.is_some() {
+                (launch.path, launch.scope)
+            } else {
+                crate::bookmarks::acquire(&launch.path, cx)
+            };
             if let Some(existing_idx) = tabs.iter().position(|tab| {
                 let book = tab.notebook.read(cx);
                 book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
             }) {
+                if tabs[existing_idx]._file_scope.is_none() && file_scope.is_some() {
+                    tabs[existing_idx]._file_scope = file_scope;
+                }
                 requested_active = Some(existing_idx);
                 continue;
             }
             seen_paths.push(path.clone());
             let mut project_scope = None;
             let project = resolve_project(&path, None, cx).map(|root| {
-                let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
+                let (resolved, guard) = if explicit {
+                    crate::bookmarks::acquire_explicit(&root, cx)
+                } else {
+                    crate::bookmarks::acquire(&root, cx)
+                };
                 project_scope = guard;
                 resolved
             });
@@ -1128,8 +1180,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.new_tab_with_scope(path, project, None, false, window, cx);
+    }
+
+    fn new_tab_with_scope(
+        &mut self,
+        path: Option<PathBuf>,
+        project: Option<PathBuf>,
+        preacquired_scope: Option<ScopeGuard>,
+        explicit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target_project = match (&path, project) {
-            (Some(p), explicit) => resolve_project(p, explicit.as_deref(), cx).or(explicit),
+            (Some(p), explicit_proj) => {
+                resolve_project(p, explicit_proj.as_deref(), cx).or(explicit_proj)
+            }
             (None, Some(root)) => Some(root),
             (None, None) => self.active_project.clone(),
         };
@@ -1137,7 +1203,15 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         let notebook = self.spawn_notebook(path, target_project.clone(), chrome, window, cx);
-        self.push_tab(notebook, id, target_project, window, cx);
+        self.push_tab_with_scope(
+            notebook,
+            id,
+            target_project,
+            preacquired_scope,
+            explicit,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn remove_closed_branch(
@@ -1214,12 +1288,40 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.push_tab_with_scope(notebook, id, target_project, None, false, window, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tab_with_scope(
+        &mut self,
+        notebook: Entity<Notebook>,
+        id: u64,
+        target_project: Option<PathBuf>,
+        preacquired_scope: Option<ScopeGuard>,
+        explicit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let local_path = {
             let book = notebook.read(cx);
             book.remote.is_none().then(|| book.path.clone()).flatten()
         };
-        let file_scope = Self::acquire_file_scope(local_path.as_deref(), cx);
-        let project_scope = Self::acquire_project_scope(target_project.as_deref(), cx);
+        let file_scope = if let Some(guard) = preacquired_scope {
+            Some(guard)
+        } else if explicit {
+            local_path
+                .as_deref()
+                .and_then(|p| crate::bookmarks::acquire_explicit(p, cx).1)
+        } else {
+            Self::acquire_file_scope(local_path.as_deref(), cx)
+        };
+        let project_scope = if explicit {
+            target_project
+                .as_deref()
+                .and_then(|p| crate::bookmarks::acquire_explicit(p, cx).1)
+        } else {
+            Self::acquire_project_scope(target_project.as_deref(), cx)
+        };
         let observer = cx.observe(&notebook, |this, _, cx| {
             this.sync_active_metadata(cx);
             cx.notify();
@@ -1254,15 +1356,26 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(existing_id) = self
-            .tabs
-            .iter()
-            .find(|tab| {
-                let book = tab.notebook.read(cx);
-                book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
-            })
-            .map(|tab| tab.id)
-        {
+        self.open_path_in_tab_with_scope(path, explicit_project, None, false, window, cx);
+    }
+
+    pub(crate) fn open_path_in_tab_with_scope(
+        &mut self,
+        path: PathBuf,
+        explicit_project: Option<PathBuf>,
+        preacquired_scope: Option<ScopeGuard>,
+        explicit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_idx) = self.tabs.iter().position(|tab| {
+            let book = tab.notebook.read(cx);
+            book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
+        }) {
+            if self.tabs[existing_idx]._file_scope.is_none() && preacquired_scope.is_some() {
+                self.tabs[existing_idx]._file_scope = preacquired_scope;
+            }
+            let existing_id = self.tabs[existing_idx].id;
             self.select_tab(existing_id, window, cx);
             return;
         }
@@ -1275,8 +1388,20 @@ impl Workspace {
             let chrome = self.current_chrome_state(cx);
             let id = self.next_id;
             self.next_id += 1;
-            let file_scope = Self::acquire_file_scope(Some(&path), cx);
-            let project_scope = Self::acquire_project_scope(target_project.as_deref(), cx);
+            let file_scope = if let Some(guard) = preacquired_scope {
+                Some(guard)
+            } else if explicit {
+                crate::bookmarks::acquire_explicit(&path, cx).1
+            } else {
+                Self::acquire_file_scope(Some(&path), cx)
+            };
+            let project_scope = if explicit {
+                target_project
+                    .as_deref()
+                    .and_then(|p| crate::bookmarks::acquire_explicit(p, cx).1)
+            } else {
+                Self::acquire_project_scope(target_project.as_deref(), cx)
+            };
             let notebook = self.spawn_notebook(
                 Some(path.clone()),
                 target_project.clone(),
@@ -1313,7 +1438,14 @@ impl Workspace {
             return;
         }
 
-        self.new_tab(Some(path), target_project, window, cx);
+        self.new_tab_with_scope(
+            Some(path),
+            target_project,
+            preacquired_scope,
+            explicit,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn select_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -2448,6 +2580,149 @@ mod tests {
             );
             assert!(!cx.global::<crate::Quitting>().0);
             assert!(!ws.tabs[0].notebook.read(cx).is_close_after_draft_for_test());
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn explicit_launch_path_skips_historical_relocation_and_distinct_tabs_do_not_collapse(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path_p = dir.path().join("demo.tb");
+        let path_q = dir.path().join("moved.tb");
+        fs::write(&path_p, "{}").unwrap();
+        fs::write(&path_q, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Preferences::default());
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            // Historical bookmark P -> Q whose renewal fails.
+            harness.register_bookmark(path_p.clone(), path_q.clone());
+            harness.set_fail_all_renewals(true);
+            cx.set_global(harness);
+        });
+
+        // Restored saved tab was at P (resolves to Q with failed renewal), while Finder also
+        // explicitly launches replacement file P with a pre-acquired scope guard!
+        let (launch_p, launch_guard) = cx.update(|cx| {
+            crate::bookmarks::record(&path_p, cx);
+            crate::bookmarks::acquire_explicit(&path_p, cx)
+        });
+        assert_eq!(launch_p, path_p);
+        assert!(launch_guard.is_some());
+
+        // Reset harness to simulate saved tab restoring Q first (P -> Q renewal failed), then
+        // user later bookmarking replacement file P and opening it as a second tab!
+        cx.update(|cx| {
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(path_p.clone(), path_q.clone());
+            harness.set_fail_all_renewals(true);
+            cx.set_global(harness);
+        });
+        let saved = WorkspaceState {
+            open_tabs: vec![SavedTab {
+                path: Some(path_p.clone()),
+                project: None,
+                remote: None,
+            }],
+            active_tab_path: Some(path_p.clone()),
+            ..WorkspaceState::default()
+        };
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+        win.update(cx, |ws, w, cx| {
+            // Tab 0 restored P -> Q.
+            assert_eq!(ws.tabs.len(), 1);
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &path_q
+            ));
+            // Now user bookmarks replacement file at P and opens it explicitly.
+            crate::bookmarks::record(&path_p, cx);
+            let (explicit_p, guard_p) = crate::bookmarks::acquire_explicit(&path_p, cx);
+            assert_eq!(explicit_p, path_p);
+            ws.open_path_in_tab_with_scope(explicit_p, None, guard_p, true, w, cx);
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &path_q
+            ));
+            assert!(same_notebook_path(
+                ws.tabs[1].notebook.read(cx).path.as_deref(),
+                &path_p
+            ));
+
+            // Snapshotting workspace MUST NOT collapse both tabs to path P!
+            let snap = ws.snapshot_state(cx);
+            assert_eq!(snap.open_tabs.len(), 2);
+            assert_eq!(snap.open_tabs[0].path, Some(path_q.clone()));
+            assert_eq!(snap.open_tabs[1].path, Some(path_p.clone()));
+            assert_ne!(snap.open_tabs[0].path, snap.open_tabs[1].path);
+        })
+        .unwrap();
+
+        // Also verify Workspace::new_restored_offline_with_launch_paths NEVER re-runs
+        // historical relocation on an explicit LaunchPath even when saved tabs restore a
+        // relocated folder right before the launch_paths loop!
+        let old_dir = dir.path().join("old_launch");
+        let new_dir = dir.path().join("new_launch");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let saved_sibling = new_dir.join("sibling.tb");
+        let explicit_new_at_old = old_dir.join("picked.tb");
+        let relocated_picked = new_dir.join("picked.tb");
+        fs::write(&saved_sibling, "{}").unwrap();
+        fs::write(&explicit_new_at_old, "{}").unwrap();
+        fs::write(&relocated_picked, "{}").unwrap();
+
+        let launch_item = cx.update(|cx| {
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(old_dir.clone(), new_dir.clone());
+            harness.set_fail_persist(true);
+            cx.set_global(harness);
+            crate::bookmarks::record(&explicit_new_at_old, cx);
+            let (resolved, scope) = crate::bookmarks::acquire_explicit(&explicit_new_at_old, cx);
+            assert_eq!(resolved, explicit_new_at_old);
+            LaunchPath {
+                path: resolved,
+                scope,
+                explicit: true,
+            }
+        });
+        let saved_with_relocated_sibling = WorkspaceState {
+            open_tabs: vec![SavedTab {
+                path: Some(old_dir.join("sibling.tb")),
+                project: None,
+                remote: None,
+            }],
+            ..WorkspaceState::default()
+        };
+        let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline_with_launch_paths(
+                saved_with_relocated_sibling,
+                vec![launch_item],
+                w,
+                cx,
+            )
+        });
+        win2.update(cx, |ws, _, cx| {
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &saved_sibling
+            ));
+            assert!(
+                same_notebook_path(
+                    ws.tabs[1].notebook.read(cx).path.as_deref(),
+                    &explicit_new_at_old
+                ),
+                "explicit launch path must not be redirected to relocated_picked"
+            );
+            assert!(ws.tabs[1]._file_scope.is_some());
         })
         .unwrap();
     }

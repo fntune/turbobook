@@ -113,6 +113,7 @@ pub(crate) struct Field {
     wrap_check_pending: bool,
     base: Arc<str>,
     revision: Option<u64>,
+    pub(crate) edit_generation: u64,
     pub conflict: Option<Conflict>,
     _subscription: Subscription,
 }
@@ -266,6 +267,13 @@ struct PendingCellReplacement {
     run: bool,
 }
 
+pub(crate) struct SqlIntoEdit {
+    pub cell_id: String,
+    pub input: Entity<InputState>,
+    pub initial_value: Option<String>,
+    pub captured_revision: Option<u64>,
+}
+
 pub(crate) struct Notebook {
     #[cfg(target_os = "macos")]
     input_presentation: crate::presentation::InputPresentation,
@@ -311,7 +319,7 @@ pub(crate) struct Notebook {
     pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
     pub(crate) local_draft_generation: u64,
     pub stdin_input: Option<(String, u64, Entity<InputState>)>,
-    pub sql_into_edit: Option<(String, Entity<InputState>)>,
+    pub sql_into_edit: Option<SqlIntoEdit>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
     pub rows: Vec<String>,
@@ -712,6 +720,7 @@ impl Notebook {
             Ok(StreamFrame::Resumed(_)) => {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
+                self.flush_pending_widget_updates(window, cx);
                 Some(false)
             }
             Err(error) => {
@@ -738,18 +747,17 @@ impl Notebook {
         self.activity_rows.clear();
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
-        let live_owners: HashSet<OutputOwner> = projection
+        let live_cell_owners: HashMap<&str, OutputOwner> = projection
             .cells
             .iter()
             .filter(|cell| cell.outputs.count > 0)
-            .map(|cell| cell.outputs.owner.clone())
-            .chain(
-                projection
-                    .runs
-                    .iter()
-                    .filter(|run| run.outputs.count > 0)
-                    .map(|run| run.outputs.owner.clone()),
-            )
+            .map(|cell| (cell.id.as_str(), cell.outputs.owner.clone()))
+            .collect();
+        let live_run_owners: HashSet<&OutputOwner> = projection
+            .runs
+            .iter()
+            .filter(|run| run.outputs.count > 0)
+            .map(|run| &run.outputs.owner)
             .collect();
         self.outputs.clear();
         self.output_lru.clear();
@@ -765,11 +773,26 @@ impl Notebook {
             self.controls = keys::Controls::default();
             self.variables_panel.reset();
         } else {
-            // Reconcile existing widgets by OutputOwner identity on same-session snapshots:
-            // keep live values, controls, and pending 80 ms debounced updates for widgets
-            // whose outputs are still present; remove only obsolete widgets.
+            // Reconcile surviving widgets across same-session snapshots/reloads even if a
+            // cell's OutputOwner generation changed (e.g. structural undo), updating stored
+            // cell owners to their new generation while pruning widgets whose owners vanished.
             self.widget_owners.retain(|_, owners| {
-                owners.retain(|owner| live_owners.contains(owner));
+                let mut updated = HashSet::with_capacity(owners.len());
+                for owner in owners.iter() {
+                    match owner {
+                        OutputOwner::Cell { id, .. } => {
+                            if let Some(current_owner) = live_cell_owners.get(id.as_str()) {
+                                updated.insert(current_owner.clone());
+                            }
+                        }
+                        OutputOwner::Run { .. } => {
+                            if live_run_owners.contains(owner) {
+                                updated.insert(owner.clone());
+                            }
+                        }
+                    }
+                }
+                *owners = updated;
                 !owners.is_empty()
             });
             let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
@@ -805,8 +828,11 @@ impl Notebook {
             window,
             cx,
         );
+        if !new_session {
+            self.flush_pending_widget_updates(window, cx);
+        }
         self.refresh_experiment_history(window, cx);
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         self.load_edit_index(new_session, window, cx);
         self.refresh_reviews(window, cx);
         if first {
@@ -1256,6 +1282,16 @@ impl Notebook {
         }
     }
 
+    fn activity_fallback_output_owner(&self) -> Option<OutputOwner> {
+        let run_id = self.shell.selected_run.as_deref()?;
+        if !self.is_run_output_expired(run_id) {
+            return None;
+        }
+        let cell_id = self.runs.get(run_id)?.run.cell.as_deref()?;
+        self.cell_fallback_range_for_run(cell_id, run_id)
+            .map(|range| range.owner)
+    }
+
     fn output_owner_pinned(&self, owner: &OutputOwner, window: &Window) -> bool {
         let Some(entry) = self.outputs.get(owner) else {
             return false;
@@ -1268,6 +1304,7 @@ impl Notebook {
                 self.active == *id
                     || self.cell_within_overdraw(id)
                     || self.controls.inspecting_cell(id)
+                    || self.activity_fallback_output_owner().as_ref() == Some(owner)
             }
             OutputOwner::Run { id } => {
                 if self.shell.selected_run.as_deref() == Some(id.as_str())
@@ -1569,18 +1606,44 @@ impl Notebook {
                 entry.error = Some(explain(NotebookAction::ReadOutput, &error));
             }
         }
-        for widget_id in recorded_widgets {
-            self.widget_owners
-                .entry(widget_id)
-                .or_default()
-                .insert(owner.clone());
-        }
+        let fully_loaded_cell_ok = entry.error.is_none()
+            && match owner {
+                OutputOwner::Cell { id, .. } => self
+                    .cell_outputs
+                    .get(id)
+                    .is_some_and(|range| range.owner == *owner && entry.received >= range.count),
+                OutputOwner::Run { .. } => false,
+            };
         let stream_only_in_place = all_stream
             && !was_loading
             && !had_error
             && !gained_stream_text
             && entry.error.is_none()
             && entry.values.len() == before_items;
+        let recorded_set: HashSet<&str> = recorded_widgets.iter().map(String::as_str).collect();
+        if fully_loaded_cell_ok {
+            let mut pruned_widgets = Vec::new();
+            self.widget_owners.retain(|widget_id, owners| {
+                if !recorded_set.contains(widget_id.as_str()) {
+                    owners.remove(owner);
+                }
+                if owners.is_empty() {
+                    pruned_widgets.push(widget_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for widget_id in pruned_widgets {
+                self.widgets.prune_id(&widget_id);
+            }
+        }
+        for widget_id in recorded_widgets {
+            self.widget_owners
+                .entry(widget_id)
+                .or_default()
+                .insert(owner.clone());
+        }
         let preview_changed = self.finish_output_preview(owner, window, cx);
         self.touch_output_lru(owner);
         self.prune_output_cache(window);
@@ -1606,6 +1669,13 @@ impl Notebook {
             OutputOwner::Cell { id, .. } => {
                 self.keep_position(id);
                 self.remeasure(id);
+                if let Some(run_id) = self.shell.selected_run.clone()
+                    && self.is_run_output_expired(&run_id)
+                    && self.runs.get(&run_id).and_then(|v| v.run.cell.as_deref())
+                        == Some(id.as_str())
+                {
+                    self.remeasure_activity(&run_id);
+                }
             }
             OutputOwner::Run { id } => {
                 self.hydrate_visible_stream(id, window, cx);
@@ -1686,6 +1756,16 @@ impl Notebook {
 
     pub(crate) fn connection_client(&self) -> Option<Client> {
         self.connection.as_ref().map(Connection::client)
+    }
+
+    pub(crate) fn connection_session_id(&self) -> Option<&str> {
+        self.connection.as_ref().map(Connection::session_id)
+    }
+
+    pub(crate) fn bump_field_edit_generation(&mut self, id: &str) {
+        if let Some(field) = self.fields.get_mut(id) {
+            field.edit_generation = field.edit_generation.wrapping_add(1);
+        }
     }
 
     pub(crate) fn note_draft_public(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
@@ -1826,10 +1906,15 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial = current.unwrap_or_default().to_owned();
+        let initial_value = current
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let initial_text = initial_value.clone().unwrap_or_default();
+        let captured_revision = self.cell(id).map(|cell| cell.revision);
         let entity = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(initial)
+                .default_value(initial_text)
                 .placeholder("var")
         });
         let cell_id = id.to_owned();
@@ -1845,8 +1930,36 @@ impl Notebook {
         )
         .detach();
         entity.read(cx).focus_handle(cx).focus(window, cx);
-        self.sql_into_edit = Some((id.to_owned(), entity));
+        self.sql_into_edit = Some(SqlIntoEdit {
+            cell_id: id.to_owned(),
+            input: entity,
+            initial_value,
+            captured_revision,
+        });
         cx.notify();
+    }
+
+    pub(crate) fn plan_commit_sql_into(&mut self, id: &str, cx: &App) -> Option<Request> {
+        let edit = self.sql_into_edit.take()?;
+        if edit.cell_id != id {
+            self.sql_into_edit = Some(edit);
+            return None;
+        }
+        let raw = edit.input.read(cx).value().trim().to_owned();
+        let next_into = (!raw.is_empty()).then_some(raw);
+        if next_into == edit.initial_value {
+            return None;
+        }
+        let connection = self.cell(id).and_then(|c| c.sql_connection.clone());
+        let expected_revision = edit
+            .captured_revision
+            .or_else(|| self.cell(id).map(|cell| cell.revision));
+        Some(Request::SetSqlMeta {
+            id: id.to_owned(),
+            connection,
+            into: next_into,
+            expected_revision,
+        })
     }
 
     pub(crate) fn commit_sql_into(
@@ -1855,19 +1968,14 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((editing_id, input)) = self.sql_into_edit.take() else {
-            return;
-        };
-        if editing_id != id {
-            self.sql_into_edit = Some((editing_id, input));
-            return;
-        }
-        let raw = input.read(cx).value().trim().to_owned();
-        let next_into = (!raw.is_empty()).then_some(raw);
-        let connection = self.cell(id).and_then(|c| c.sql_connection.clone());
-        let current_into = self.cell(id).and_then(|c| c.sql_into.clone());
-        if next_into != current_into {
-            self.set_sql_meta(id.to_owned(), connection, next_into, window, cx);
+        if let Some(Request::SetSqlMeta {
+            id,
+            connection,
+            into,
+            expected_revision,
+        }) = self.plan_commit_sql_into(id, cx)
+        {
+            self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
         }
         cx.notify();
     }
@@ -2216,6 +2324,7 @@ impl Notebook {
                     let Some(field) = this.fields.get_mut(&key) else {
                         return;
                     };
+                    field.edit_generation = field.edit_generation.wrapping_add(1);
                     let height_changed = std::mem::replace(&mut field.lines, lines) != lines;
                     if height_changed {
                         this.remeasure(&key);
@@ -2228,12 +2337,11 @@ impl Notebook {
                         this.note_draft(window, cx)
                     } else {
                         let was_unsaved = this.has_draft();
-                        let field_dirty = this.sync_field_dirty_flag(&key, cx);
+                        let _ = this.sync_field_dirty_flag(&key, cx);
                         this.local_draft_generation = this.local_draft_generation.wrapping_add(1);
-                        if field_dirty
-                            && (this.close_after_draft
-                                || this.pending_close
-                                || this.active_close_attempt.is_some())
+                        if this.close_after_draft
+                            || this.pending_close
+                            || this.active_close_attempt.is_some()
                         {
                             this.cancel_pending_close_deferred(cx);
                         }
@@ -2277,6 +2385,7 @@ impl Notebook {
                 wrap_check_pending: false,
                 base: source.into(),
                 revision,
+                edit_generation: 0,
                 conflict: None,
                 _subscription: subscription,
             },
@@ -2416,6 +2525,7 @@ impl Notebook {
         self.set_state(state, window, cx);
         self.reconcile_rows();
         if source_changed {
+            self.lsp.note_document_changed();
             self.agent_sources_changed(cx);
         }
     }
@@ -2439,6 +2549,17 @@ impl Notebook {
             }
         }
         let field = self.fields.get_mut(&cell.id).expect("field exists");
+        // If this field held a deleted-cell conflict (`revision == None`) and another editor
+        // undid the deletion, reconcile the conflict against the restored cell's live revision
+        // and source so "Keep my edits" updates the restored cell instead of adding a duplicate.
+        if let Some(conflict) = field.conflict.as_mut()
+            && conflict.revision.is_none()
+        {
+            conflict.published = Some(cell.source.clone());
+            conflict.revision = Some(cell.revision);
+            self.remeasure(&cell.id);
+        }
+        let field = self.fields.get_mut(&cell.id).expect("field exists");
         if (field.revision == Some(cell.revision) && field.base.as_ref() == cell.source.as_str())
             || field.dirty(&cell.id, cx)
             || field.editor.as_deref().and_then(Editor::prompt).is_some()
@@ -2452,6 +2573,7 @@ impl Notebook {
         let offset = replace_source(&field.input, &cell.source, window, cx);
         field.lines = visual_line_count(field.input.read(cx));
         field.sync_editor(&cell.source, offset);
+        self.lsp.note_document_changed();
         self.sync_field_dirty_flag(&cell.id, cx);
         self.remeasure(&cell.id);
     }
@@ -2483,7 +2605,7 @@ impl Notebook {
         if self
             .sql_into_edit
             .as_ref()
-            .is_some_and(|(editing, _)| editing == id)
+            .is_some_and(|edit| edit.cell_id == id)
         {
             self.sql_into_edit = None;
         }
@@ -2582,6 +2704,19 @@ impl Notebook {
     }
 
     fn note_draft(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.note_draft_inner(true, window, cx)
+    }
+
+    fn note_draft_sync(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.note_draft_inner(false, window, cx)
+    }
+
+    fn note_draft_inner(
+        &mut self,
+        from_user_edit: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let was_unsaved = self.has_draft();
         let active_id = self.active.clone();
         self.sync_field_dirty_flag(&active_id, cx);
@@ -2597,7 +2732,9 @@ impl Notebook {
         if self.pending_draft != next {
             self.pending_draft = next;
             self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
-            if self.has_draft()
+            // Only actual user edits cancel an active Save-and-Close attempt; publication
+            // acknowledgements clearing cell 1 while cell 2 remains dirty must NOT cancel it.
+            if from_user_edit
                 && (self.close_after_draft
                     || self.pending_close
                     || self.active_close_attempt.is_some())
@@ -3162,12 +3299,13 @@ impl Notebook {
                 let offset = replace_source(&field.input, &source, window, cx);
                 field.lines = visual_line_count(field.input.read(cx));
                 field.sync_editor(&source, offset);
+                self.lsp.note_document_changed();
             }
         } else {
             self.controls.advance = 0;
         }
         self.sync_field_dirty_flag(id, cx);
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         !keep_input
     }
 
@@ -3261,6 +3399,46 @@ impl Notebook {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn plan_resolve_draft_keep_submission(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<CellSubmission> {
+        let field = self.fields.get(id)?;
+        let conflict_revision = field
+            .conflict
+            .as_ref()
+            .and_then(|conflict| conflict.revision);
+        match conflict_revision {
+            Some(conflict_rev) => {
+                let live_cell = self.cell(id)?;
+                let conflict_published = field
+                    .conflict
+                    .as_ref()
+                    .and_then(|conflict| conflict.published.as_deref());
+                if live_cell.revision != conflict_rev
+                    || conflict_published != Some(live_cell.source.as_str())
+                {
+                    return None;
+                }
+                Some(CellSubmission::Edit {
+                    cell: id.to_owned(),
+                    revision: conflict_rev,
+                    source: field.input.read(cx).value().to_string(),
+                    run: None,
+                })
+            }
+            None if self.cell(id).is_some() => None,
+            None => Some(CellSubmission::Add {
+                kind: field.kind,
+                source: field.input.read(cx).value().to_string(),
+                index: None,
+                run: None,
+            }),
+        }
+    }
+
     pub fn resolve_draft(
         &mut self,
         id: &str,
@@ -3285,6 +3463,44 @@ impl Notebook {
             .and_then(|field| field.conflict.as_ref())
             .and_then(|conflict| conflict.revision);
         let Some(conflict_rev) = conflict_revision else {
+            // Defense-in-depth: if the cell was restored (e.g. delete + undo) while this
+            // conflict still had `revision == None`, reconcile with the live cell rather
+            // than submitting `Add` (which would create a duplicate) or discarding it.
+            if let Some(live_cell) = self.cell(id).cloned() {
+                if !take_draft {
+                    let Some(field) = self.fields.get_mut(id) else {
+                        return;
+                    };
+                    field.conflict = None;
+                    field.revision = Some(live_cell.revision);
+                    field.base = Arc::from(live_cell.source.as_str());
+                    let offset = replace_source(&field.input, &live_cell.source, window, cx);
+                    field.lines = visual_line_count(field.input.read(cx));
+                    field.sync_editor(&live_cell.source, offset);
+                    self.lsp.note_document_changed();
+                    self.message = None;
+                    self.sync_field_dirty_flag(id, cx);
+                    self.remeasure(id);
+                    if self.active == id {
+                        self.note_draft_sync(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(field) = self.fields.get_mut(id) {
+                    field.conflict = Some(Conflict {
+                        published: Some(live_cell.source),
+                        revision: Some(live_cell.revision),
+                    });
+                }
+                self.remeasure(id);
+                self.message = Some(
+                    "This cell was restored. Review the latest version before keeping your edits."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
             if take_draft {
                 let field = &self.fields[id];
                 if composing(&field.input, window, cx) {
@@ -3333,11 +3549,12 @@ impl Notebook {
             let offset = replace_source(&field.input, &source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&source, offset);
+            self.lsp.note_document_changed();
             self.message = None;
             self.sync_field_dirty_flag(id, cx);
             self.remeasure(id);
             if self.active == id {
-                self.note_draft(window, cx);
+                self.note_draft_sync(window, cx);
             }
             cx.notify();
             return;
@@ -3410,7 +3627,7 @@ impl Notebook {
             self.reconcile_rows();
         }
         self.message = None;
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         cx.notify();
     }
 
@@ -3434,7 +3651,7 @@ impl Notebook {
                 || self
                     .sql_into_edit
                     .as_ref()
-                    .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+                    .is_some_and(|edit| edit.input.read(cx).focus_handle(cx).is_focused(window))
                 || self.plot_lightbox.is_some();
         !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
     }
@@ -3730,8 +3947,10 @@ impl Notebook {
             .unwrap_or_else(|| (Arc::from(""), None));
         if let Some(field) = self.fields.get_mut(id) {
             let offset = replace_source(&field.input, &new_source, window, cx);
+            field.edit_generation = field.edit_generation.wrapping_add(1);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&new_source, offset);
+            self.lsp.note_document_changed();
         }
         let dirty = self.sync_field_dirty_flag(id, cx);
         self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
@@ -3811,7 +4030,7 @@ impl Notebook {
             }
             self.sync_field_dirty_flag(&next.id, cx);
             if self.active == next.id {
-                self.note_draft(window, cx);
+                self.note_draft_sync(window, cx);
             }
             return None;
         }
@@ -4463,7 +4682,7 @@ impl Notebook {
                 handle.focus(window, cx);
             }
         }
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         cx.notify();
     }
 
@@ -4489,7 +4708,7 @@ impl Notebook {
                     this.ensure_field(&target, window, cx);
                     this.active = target;
                     this.focus.focus(window, cx);
-                    this.note_draft(window, cx);
+                    this.note_draft_sync(window, cx);
                     cx.notify();
                 }),
                 window,
@@ -5057,28 +5276,59 @@ impl Notebook {
         }
         self.pending_delete = false;
         let row = self.row(&id);
+        let delete_edit_generation = self
+            .fields
+            .get(&id)
+            .map_or(0, |field| field.edit_generation);
         let cell = id.clone();
         self.remote(
             move |client| request(&client, Request::Delete { cell, revision }),
             move |this, result, window, cx| {
-                this.finish_delete_cell_reply(&id, row, keep_command_mode, result, window, cx);
+                this.finish_delete_cell_reply(
+                    &id,
+                    row,
+                    keep_command_mode,
+                    delete_edit_generation,
+                    result,
+                    window,
+                    cx,
+                );
             },
             window,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_delete_cell_reply(
         &mut self,
         id: &str,
         row: usize,
         keep_command_mode: bool,
+        delete_edit_generation: u64,
         result: Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(_) => {
+                // Only remove the field if no local edits occurred after Delete started;
+                // otherwise retain the newly typed edits as a deleted-cell conflict!
+                if let Some(field) = self.fields.get_mut(id)
+                    && field.edit_generation != delete_edit_generation
+                {
+                    field.revision = None;
+                    field.conflict = Some(Conflict {
+                        published: None,
+                        revision: None,
+                    });
+                    self.unpublished_fields.insert(id.to_owned());
+                    self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+                    self.reconcile_rows();
+                    self.remeasure(id);
+                    self.note_draft_sync(window, cx);
+                    return;
+                }
                 self.clear_deleted_cell_state(id);
                 if self.active == id {
                     self.active.clear();
@@ -5099,7 +5349,7 @@ impl Notebook {
                 } else {
                     self.reconcile_rows();
                 }
-                self.note_draft(window, cx);
+                self.note_draft_sync(window, cx);
             }
             Err(error) => self.message = Some(explain(NotebookAction::Delete, &error)),
         }
@@ -5731,8 +5981,10 @@ impl Notebook {
             self.message = Some(explain(NotebookAction::Edit, &error));
         }
         if let Some((source, offset, selection)) = snapshot {
+            let mut text_changed = false;
             input.update(cx, |input, cx| {
                 if input.text() != source.as_str() {
+                    text_changed = true;
                     input.replace_all(source, window, cx);
                 }
                 input.set_selected_range_with_direction(
@@ -5741,6 +5993,10 @@ impl Notebook {
                     cx,
                 );
             });
+            if text_changed {
+                self.bump_field_edit_generation(&active);
+                self.lsp.note_document_changed();
+            }
             redraw |= self.note_draft(window, cx);
             if search_open
                 && let Some(cell) = self.cell(&active).filter(|cell| {
@@ -5820,6 +6076,7 @@ impl Notebook {
             let offset = replace_source(&field.input, &source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&source, offset);
+            self.lsp.note_document_changed();
             self.sync_field_dirty_flag(&id, cx);
             self.remeasure(&id);
         }
@@ -5829,7 +6086,7 @@ impl Notebook {
         }
         self.draft_saved = None;
         self.reconcile_rows();
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
     }
 
     pub(crate) fn save_then(
@@ -6885,14 +7142,12 @@ fn render_inline_markdown_html(text: &str) -> String {
             let url = after[mid + 2..mid + 2 + close].trim();
             let is_external_http = url.starts_with("https://") || url.starts_with("http://");
             let safe_url = !url.chars().any(char::is_control)
+                && !url.contains('\\')
                 && !url.starts_with("//")
-                && !url.starts_with("\\\\")
-                && !url.starts_with("/\\")
-                && !url.starts_with("\\/")
                 && (is_external_http
                     || url.starts_with("mailto:")
                     || url.starts_with('#')
-                    || (!url.is_empty() && !url.contains(':') && !url.starts_with('\\')));
+                    || (!url.is_empty() && !url.contains(':')));
             if safe_url {
                 out.push_str("<a href=\"");
                 out.push_str(&escape_html(url));
