@@ -114,8 +114,17 @@ pub(crate) struct Field {
     base: Arc<str>,
     revision: Option<u64>,
     pub(crate) edit_generation: u64,
+    programmatic_replace_pending: usize,
+    programmatic_replace_text: Option<Arc<str>>,
     pub conflict: Option<Conflict>,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DeleteFieldSnapshot {
+    editor_entity_id: gpui_kit::EntityId,
+    text: String,
+    edit_generation: u64,
 }
 
 impl Field {
@@ -141,6 +150,20 @@ impl Field {
     fn dirty(&self, id: &str, cx: &App) -> bool {
         (!id.is_empty() && self.revision.is_none())
             || self.input.read(cx).text() != self.base.as_ref()
+    }
+
+    fn replace_source_programmatic(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> usize {
+        let (offset, changed) = replace_source_checked(&self.input, source, window, cx);
+        if changed {
+            self.programmatic_replace_pending += 1;
+            self.programmatic_replace_text = Some(Arc::from(source));
+        }
+        offset
     }
 }
 
@@ -647,6 +670,7 @@ impl Notebook {
         self.connection.take();
         self.branches.disconnected();
         self.generation += 1;
+        self.widgets.requeue_in_flight_on_disconnect();
         self.reset_experiment_history();
         self.sending_draft = false;
         self.close_after_draft = false;
@@ -924,7 +948,7 @@ impl Notebook {
                         && state.cells.get(index).is_some_and(|cell| cell.id == id)
                     {
                         state.cells.remove(index);
-                        self.retain_deleted_field(&id, cx);
+                        self.retain_deleted_field(&id, window, cx);
                         topology_changed = true;
                     }
                 }
@@ -2321,10 +2345,30 @@ impl Notebook {
                         this.input_presentation.request(window);
                     }
                     let lines = visual_line_count(input.read(cx));
+                    let is_programmatic = {
+                        let Some(field) = this.fields.get_mut(&key) else {
+                            return;
+                        };
+                        if field.programmatic_replace_pending > 0 {
+                            field.programmatic_replace_pending -= 1;
+                            let matches_expected = field
+                                .programmatic_replace_text
+                                .as_deref()
+                                .is_some_and(|expected| input.read(cx).text() == expected);
+                            if field.programmatic_replace_pending == 0 {
+                                field.programmatic_replace_text = None;
+                            }
+                            matches_expected
+                        } else {
+                            false
+                        }
+                    };
                     let Some(field) = this.fields.get_mut(&key) else {
                         return;
                     };
-                    field.edit_generation = field.edit_generation.wrapping_add(1);
+                    if !is_programmatic {
+                        field.edit_generation = field.edit_generation.wrapping_add(1);
+                    }
                     let height_changed = std::mem::replace(&mut field.lines, lines) != lines;
                     if height_changed {
                         this.remeasure(&key);
@@ -2333,7 +2377,15 @@ impl Notebook {
                     let hover_cleared = this.lsp.hover.take().is_some();
                     let popover_cleared = this.lsp.popover.take().is_some();
                     this.schedule_lsp_sync(window, cx);
-                    let draft_display_changed = if this.active == key {
+                    let draft_display_changed = if is_programmatic {
+                        if this.active == key {
+                            this.note_draft_sync(window, cx)
+                        } else {
+                            let was_unsaved = this.has_draft();
+                            let _ = this.sync_field_dirty_flag(&key, cx);
+                            this.has_draft() != was_unsaved
+                        }
+                    } else if this.active == key {
                         this.note_draft(window, cx)
                     } else {
                         let was_unsaved = this.has_draft();
@@ -2386,6 +2438,8 @@ impl Notebook {
                 base: source.into(),
                 revision,
                 edit_generation: 0,
+                programmatic_replace_pending: 0,
+                programmatic_replace_text: None,
                 conflict: None,
                 _subscription: subscription,
             },
@@ -2501,7 +2555,7 @@ impl Notebook {
             .cloned()
             .collect();
         for id in missing {
-            self.retain_deleted_field(&id, cx);
+            self.retain_deleted_field(&id, window, cx);
         }
         self.collapsed_cells
             .retain(|id| existing.contains(id.as_str()));
@@ -2570,7 +2624,7 @@ impl Notebook {
         field.base = Arc::from(cell.source.as_str());
         field.revision = Some(cell.revision);
         field.conflict = None;
-        let offset = replace_source(&field.input, &cell.source, window, cx);
+        let offset = field.replace_source_programmatic(&cell.source, window, cx);
         field.lines = visual_line_count(field.input.read(cx));
         field.sync_editor(&cell.source, offset);
         self.lsp.note_document_changed();
@@ -2611,11 +2665,16 @@ impl Notebook {
         }
     }
 
-    fn retain_deleted_field(&mut self, id: &str, cx: &App) {
+    fn retain_deleted_field(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        let is_composing = self
+            .fields
+            .get(id)
+            .map(|field| field.input.clone())
+            .is_some_and(|input| composing(&input, window, cx));
         if self
             .fields
             .get(id)
-            .is_some_and(|field| field.dirty(id, cx) || field.conflict.is_some())
+            .is_some_and(|field| field.dirty(id, cx) || field.conflict.is_some() || is_composing)
         {
             self.unpublished_fields.insert(id.to_owned());
             if let Some(field) = self.fields.get_mut(id) {
@@ -2905,7 +2964,12 @@ impl Notebook {
         .detach();
     }
 
-    fn open_recovered_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_recovered_draft(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self
             .state
             .as_ref()
@@ -2948,15 +3012,24 @@ impl Notebook {
             revision: None,
         });
         let is_markdown = field.kind == CellKind::Markdown;
-        field
-            .input
-            .update(cx, |input, cx| input.set_value(draft.source, window, cx));
+        let recovered_source = draft.source;
+        field.input.update(cx, |input, cx| {
+            input.set_value(recovered_source.clone(), window, cx);
+        });
+        field.edit_generation = field.edit_generation.wrapping_add(1);
+        field.lines = visual_line_count(field.input.read(cx));
+        let cursor = field.input.read(cx).cursor();
+        field.sync_editor(&recovered_source, cursor);
         self.active.clone_from(&id);
         self.sync_field_dirty_flag(&id, cx);
         if is_markdown {
             self.editing_markdown = Some(id.clone());
         }
         self.reconcile_rows();
+        self.remeasure(&id);
+        self.lsp.clear_popups();
+        self.lsp.invalidate_diagnostics();
+        self.schedule_lsp_sync(window, cx);
         self.enter_now(&id, true, true, window, cx);
         // Claim exactly the selected recovery text before subsequent typing can change it.
         if self.connected() {
@@ -3296,7 +3369,7 @@ impl Notebook {
         field.conflict = None;
         if !keep_input {
             if field.input.read(cx).text() != source.as_str() {
-                let offset = replace_source(&field.input, &source, window, cx);
+                let offset = field.replace_source_programmatic(&source, window, cx);
                 field.lines = visual_line_count(field.input.read(cx));
                 field.sync_editor(&source, offset);
                 self.lsp.note_document_changed();
@@ -3474,7 +3547,7 @@ impl Notebook {
                     field.conflict = None;
                     field.revision = Some(live_cell.revision);
                     field.base = Arc::from(live_cell.source.as_str());
-                    let offset = replace_source(&field.input, &live_cell.source, window, cx);
+                    let offset = field.replace_source_programmatic(&live_cell.source, window, cx);
                     field.lines = visual_line_count(field.input.read(cx));
                     field.sync_editor(&live_cell.source, offset);
                     self.lsp.note_document_changed();
@@ -3546,7 +3619,7 @@ impl Notebook {
             let (revision, source) = latest.unwrap_or((conflict_rev, published));
             field.revision = Some(revision);
             field.base = Arc::from(source.as_str());
-            let offset = replace_source(&field.input, &source, window, cx);
+            let offset = field.replace_source_programmatic(&source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&source, offset);
             self.lsp.note_document_changed();
@@ -4023,7 +4096,7 @@ impl Notebook {
                 field.revision = Some(revision);
                 field.conflict = None;
                 if field.input.read(cx).text() != resolved_source.as_str() {
-                    let offset = replace_source(&field.input, &resolved_source, window, cx);
+                    let offset = field.replace_source_programmatic(&resolved_source, window, cx);
                     field.lines = visual_line_count(field.input.read(cx));
                     field.sync_editor(&resolved_source, offset);
                 }
@@ -5264,6 +5337,18 @@ impl Notebook {
         .detach();
     }
 
+    pub(crate) fn capture_delete_field_snapshot(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<DeleteFieldSnapshot> {
+        self.fields.get(id).map(|field| DeleteFieldSnapshot {
+            editor_entity_id: field.input.entity_id(),
+            text: field.input.read(cx).value().to_string(),
+            edit_generation: field.edit_generation,
+        })
+    }
+
     pub fn delete_cell_immediate(
         &mut self,
         id: String,
@@ -5277,10 +5362,7 @@ impl Notebook {
         }
         self.pending_delete = false;
         let row = self.row(&id);
-        let delete_edit_generation = self
-            .fields
-            .get(&id)
-            .map_or(0, |field| field.edit_generation);
+        let delete_snapshot = self.capture_delete_field_snapshot(&id, cx);
         let cell = id.clone();
         self.remote(
             move |client| request(&client, Request::Delete { cell, revision }),
@@ -5288,8 +5370,9 @@ impl Notebook {
                 this.finish_delete_cell_reply(
                     &id,
                     row,
+                    revision,
                     keep_command_mode,
-                    delete_edit_generation,
+                    delete_snapshot,
                     result,
                     window,
                     cx,
@@ -5305,30 +5388,76 @@ impl Notebook {
         &mut self,
         id: &str,
         row: usize,
+        deleted_revision: u64,
         keep_command_mode: bool,
-        delete_edit_generation: u64,
+        delete_snapshot: Option<DeleteFieldSnapshot>,
         result: Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(_) => {
-                // Only remove the field if no local edits occurred after Delete started;
-                // otherwise retain the newly typed edits as a deleted-cell conflict!
-                if let Some(field) = self.fields.get_mut(id)
-                    && field.edit_generation != delete_edit_generation
-                {
-                    field.revision = None;
-                    field.conflict = Some(Conflict {
-                        published: None,
-                        revision: None,
-                    });
-                    self.unpublished_fields.insert(id.to_owned());
-                    self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
-                    self.reconcile_rows();
-                    self.remeasure(id);
-                    self.note_draft_sync(window, cx);
-                    return;
+                // Only remove the field if the same editor entity still holds the exact
+                // pre-delete text, has unchanged edit_generation, and has no active IME
+                // composition; otherwise retain local edits as a deleted-cell conflict
+                // (or ignore a stale reply targeting a replaced/restored editor).
+                if let Some(current_input) = self.fields.get(id).map(|field| field.input.clone()) {
+                    let is_composing = composing(&current_input, window, cx);
+                    let current_entity_id = current_input.entity_id();
+                    let current_text = current_input.read(cx).value();
+                    let cell_restored_newer = self
+                        .cell(id)
+                        .is_some_and(|cell| cell.revision > deleted_revision);
+                    let (retain_as_conflict, ignore_stale_reply) = match &delete_snapshot {
+                        Some(snapshot) if current_entity_id != snapshot.editor_entity_id => {
+                            if cell_restored_newer {
+                                (false, true)
+                            } else {
+                                let field = &self.fields[id];
+                                let edited = field.dirty(id, cx)
+                                    || field.edit_generation != 0
+                                    || is_composing
+                                    || current_text.as_ref() != snapshot.text.as_str();
+                                (edited, !edited)
+                            }
+                        }
+                        Some(snapshot) => {
+                            let field = &self.fields[id];
+                            let mutated = field.edit_generation != snapshot.edit_generation
+                                || current_text.as_ref() != snapshot.text.as_str()
+                                || is_composing;
+                            (mutated, false)
+                        }
+                        None => {
+                            if cell_restored_newer {
+                                (false, true)
+                            } else {
+                                let field = &self.fields[id];
+                                let mutated = field.edit_generation != 0
+                                    || field.dirty(id, cx)
+                                    || is_composing;
+                                (mutated, false)
+                            }
+                        }
+                    };
+                    if ignore_stale_reply {
+                        return;
+                    }
+                    if retain_as_conflict {
+                        if let Some(field) = self.fields.get_mut(id) {
+                            field.revision = None;
+                            field.conflict = Some(Conflict {
+                                published: None,
+                                revision: None,
+                            });
+                        }
+                        self.unpublished_fields.insert(id.to_owned());
+                        self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+                        self.reconcile_rows();
+                        self.remeasure(id);
+                        self.note_draft_sync(window, cx);
+                        return;
+                    }
                 }
                 self.clear_deleted_cell_state(id);
                 if self.active == id {
@@ -6074,7 +6203,7 @@ impl Notebook {
             };
             field.revision = revision;
             field.base = Arc::from(source.as_str());
-            let offset = replace_source(&field.input, &source, window, cx);
+            let offset = field.replace_source_programmatic(&source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&source, offset);
             self.lsp.note_document_changed();
@@ -6088,6 +6217,24 @@ impl Notebook {
         self.draft_saved = None;
         self.reconcile_rows();
         self.note_draft_sync(window, cx);
+    }
+
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    pub(crate) fn set_attached_branch_for_test(
+        &mut self,
+        branch: Option<turbobook::branches::BranchInfo>,
+    ) {
+        self.branches.attached = branch;
+    }
+
+    pub(crate) fn record_saved_notebook_bookmark_and_recent(&self, path: &Path, cx: &mut App) {
+        if self.remote.is_none() {
+            crate::bookmarks::record(path, cx);
+            if self.branch_id().is_none() && path.is_file() {
+                crate::record_recent_notebook(path, cx);
+            }
+        }
+        crate::refresh_recent(cx);
     }
 
     pub(crate) fn save_then(
@@ -6111,8 +6258,7 @@ impl Notebook {
                     move |client| request(&client, save),
                     move |this, result, window, cx| match result {
                         Ok(Reply::Saved { path, .. }) => {
-                            crate::bookmarks::record(&path, cx);
-                            crate::refresh_recent(cx);
+                            this.record_saved_notebook_bookmark_and_recent(&path, cx);
                             this.message = None;
                             after(this, path, window, cx);
                         }
@@ -6311,7 +6457,7 @@ impl Notebook {
         );
     }
 
-    fn saved(
+    pub(crate) fn saved(
         &mut self,
         result: Result<Reply>,
         close_attempt: Option<u64>,
@@ -6320,8 +6466,7 @@ impl Notebook {
     ) {
         match result {
             Ok(Reply::Saved { path, .. }) => {
-                crate::bookmarks::record(&path, cx);
-                crate::refresh_recent(cx);
+                self.record_saved_notebook_bookmark_and_recent(&path, cx);
                 self.message = None;
                 let name = path
                     .file_name()
@@ -6791,15 +6936,16 @@ fn composing(input: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> 
     })
 }
 
-fn replace_source(
+fn replace_source_checked(
     input: &Entity<EditorState>,
     source: &str,
     window: &mut Window,
     cx: &mut App,
-) -> usize {
+) -> (usize, bool) {
     input.update(cx, |input, cx| {
         let cursor = input.cursor();
-        if input.text() != source {
+        let changed = input.text() != source;
+        if changed {
             let selection = input.selected_range();
             let reversed = cursor == selection.start;
             let start = source.floor_char_boundary(selection.start.min(source.len()));
@@ -6807,8 +6953,17 @@ fn replace_source(
             input.replace_all(source.to_owned(), window, cx);
             input.set_selected_range_with_direction(start..end, reversed, cx);
         }
-        input.cursor()
+        (input.cursor(), changed)
     })
+}
+
+fn replace_source(
+    input: &Entity<EditorState>,
+    source: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> usize {
+    replace_source_checked(input, source, window, cx).0
 }
 fn editor_key(event: &KeyDownEvent) -> Option<KeyEvent> {
     let key = &event.keystroke;

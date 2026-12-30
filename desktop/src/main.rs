@@ -136,7 +136,7 @@ pub(crate) fn notebook_windows(cx: &App) -> impl Iterator<Item = (AnyWindowHandl
         })
 }
 
-fn record_recent_notebook(path: &Path, cx: &App) {
+pub(crate) fn record_recent_notebook(path: &Path, cx: &App) {
     let persistable = bookmarks::persistable_path(path, cx);
     if !bookmarks::has_persisted_bookmark(&persistable, cx) {
         return;
@@ -221,6 +221,7 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
             path,
             scope: None,
             explicit: false,
+            deferred_cold_launch: false,
         }),
         cx,
     );
@@ -244,68 +245,70 @@ fn open_with_launch(launch: Option<workspace::LaunchPath>, cx: &mut App) {
 }
 
 fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
-    let mut resolved_launch = Vec::with_capacity(launch_paths.len());
-    for raw in launch_paths {
-        let explicit = raw.exists();
-        let (raw, guard) = if explicit {
-            bookmarks::record(&raw, cx);
-            bookmarks::acquire_explicit(&raw, cx)
-        } else {
-            bookmarks::acquire(&raw, cx)
-        };
-        match turbobook::absolute(&raw) {
-            Ok(abs) => {
-                let (abs, guard) = if explicit {
-                    bookmarks::record(&abs, cx);
-                    if abs != raw || guard.is_none() {
-                        let (resolved_abs, abs_guard) = bookmarks::acquire_explicit(&abs, cx);
-                        (resolved_abs, abs_guard.or(guard))
-                    } else {
-                        (abs, guard)
-                    }
-                } else {
-                    (abs, guard)
-                };
-                if abs.is_file() {
-                    record_recent_notebook(&abs, cx);
+    let _ = open_restored_with_paths_mode(launch_paths, false, cx);
+}
+
+fn open_restored_with_paths_mode(
+    launch_paths: Vec<PathBuf>,
+    offline: bool,
+    cx: &mut App,
+) -> Option<AnyWindowHandle> {
+    let state = workspace_state::WorkspaceState::current(cx);
+    let pending_launch: Vec<workspace::LaunchPath> = launch_paths
+        .into_iter()
+        .map(workspace::LaunchPath::cold_launch)
+        .collect();
+    let options = workspace_window_options(cx);
+    let mut outcome = workspace::ColdLaunchOutcome::default();
+    let mut active_path: Option<PathBuf> = None;
+    let opened = appearance::open_window(options, cx, |window, cx| {
+        cx.new(|cx| {
+            let (ws, launch_outcome) = if offline {
+                #[cfg(test)]
+                {
+                    Workspace::new_restored_offline_with_cold_launch(
+                        state,
+                        pending_launch,
+                        window,
+                        cx,
+                    )
                 }
-                resolved_launch.push(workspace::LaunchPath {
-                    path: abs,
-                    scope: guard,
-                    explicit,
-                });
-            }
-            Err(error) => show_file_error(
-                connection::explain(turbobook::feedback::Action::Open, &error),
-                cx,
-            ),
+                #[cfg(not(test))]
+                {
+                    Workspace::new_restored_with_cold_launch(state, pending_launch, window, cx)
+                }
+            } else {
+                Workspace::new_restored_with_cold_launch(state, pending_launch, window, cx)
+            };
+            outcome = launch_outcome;
+            active_path = ws.active_local_path(cx);
+            ws
+        })
+    });
+    for abs in &outcome.opened_launch_paths {
+        if abs.is_file() {
+            record_recent_notebook(abs, cx);
         }
     }
-    if !resolved_launch.is_empty() {
+    if !outcome.opened_launch_paths.is_empty() {
         refresh_recent(cx);
     }
-    let state = workspace_state::WorkspaceState::current(cx);
-    let active_path = resolved_launch
-        .last()
-        .map(|item| item.path.clone())
-        .or_else(|| {
-            state
-                .active_tab_path
-                .clone()
-                .filter(|_| state.active_remote.is_none())
-        });
-    let options = workspace_window_options(cx);
-    match appearance::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new_restored_with_launch_paths(state, resolved_launch, window, cx))
-    }) {
+    for detail in outcome.errors {
+        show_file_error(detail, cx);
+    }
+    match opened {
         Ok(handle) => {
             cx.global_mut::<Documents>()
                 .windows
                 .push((handle, active_path));
             cx.refresh_windows();
             cx.activate(true);
+            Some(handle)
         }
-        Err(error) => eprintln!("Turbobook: {error:#}"),
+        Err(error) => {
+            eprintln!("Turbobook: {error:#}");
+            None
+        }
     }
 }
 
@@ -507,6 +510,7 @@ fn open_notebook_then_inner(
             path: path.clone(),
             scope: scope_guard,
             explicit,
+            deferred_cold_launch: false,
         }),
         cx,
     );
@@ -2042,5 +2046,274 @@ mod tests {
         });
         let recent_final = turbobook::client::recent().unwrap();
         assert!(!recent_final.contains(&unbookmarked_other));
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn cold_launch_preserves_moved_store_tab_when_replacement_file_exists_at_old_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let _state = StateDirGuard::new(&root.join("state"));
+        let prefs_path = root.join("settings.json");
+
+        let path_p = root.join("demo.tb");
+        let path_q = root.join("moved.tb");
+        std::fs::write(&path_p, b"{}").unwrap();
+        std::fs::write(&path_q, b"{}").unwrap();
+
+        // Scenario 1: P -> Q moved when renewal previously failed, saved WorkspaceState still
+        // references P, a replacement notebook was created at P, and Finder cold-launches P
+        // after writes work again!
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path.clone(), cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            let mut harness = bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(path_p.clone(), path_q.clone());
+            cx.set_global(harness);
+            cx.set_global(workspace_state::WorkspaceState {
+                open_tabs: vec![workspace_state::SavedTab {
+                    path: Some(path_p.clone()),
+                    project: None,
+                    remote: None,
+                }],
+                active_tab_path: Some(path_p.clone()),
+                ..workspace_state::WorkspaceState::default()
+            });
+            open_restored_with_paths_mode(vec![path_p.clone()], true, cx).unwrap()
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |root_view, _, cx| {
+            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root_view
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let ws = ws.read(cx);
+            assert_eq!(
+                ws.tab_count(),
+                2,
+                "cold launch at replacement path P must restore moved tab Q AND open replacement tab P"
+            );
+            assert!(ws.find_notebook_by_path(&path_q, cx).is_some());
+            assert!(ws.find_notebook_by_path(&path_p, cx).is_some());
+            assert!(workspace::same_notebook_path(
+                ws.active_notebook().read(cx).path.as_deref(),
+                &path_p
+            ));
+            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            assert!(
+                harness.has_persisted_bookmark(&path_q),
+                "moved tab Q must have its own persisted bookmark"
+            );
+            assert!(
+                harness.has_persisted_bookmark(&path_p),
+                "replacement launch path P must have its own persisted bookmark"
+            );
+            assert_eq!(harness.active_scope_count(), 2);
+            let snap = ws.snapshot_state(cx);
+            assert_eq!(snap.open_tabs.len(), 2);
+            assert_eq!(snap.open_tabs[0].path, Some(path_q.clone()));
+            assert_eq!(snap.open_tabs[1].path, Some(path_p.clone()));
+        })
+        .unwrap();
+        let recents = turbobook::client::recent().unwrap();
+        assert!(recents.contains(&path_p));
+
+        // Scenario 2: Bookmark persistence FAILS during cold launch -> BOTH Q and P still open,
+        // reverse relocation Q -> P is retained, and once persistence recovers both persist together!
+        let handle2 = cx.update(|cx| {
+            let mut harness = bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(path_p.clone(), path_q.clone());
+            harness.set_fail_persist(true);
+            cx.set_global(harness);
+            cx.set_global(workspace_state::WorkspaceState {
+                open_tabs: vec![workspace_state::SavedTab {
+                    path: Some(path_p.clone()),
+                    project: None,
+                    remote: None,
+                }],
+                active_tab_path: Some(path_p.clone()),
+                ..workspace_state::WorkspaceState::default()
+            });
+            open_restored_with_paths_mode(vec![path_p.clone()], true, cx).unwrap()
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle2, |root_view, _, cx| {
+            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root_view
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let ws = ws.read(cx);
+            assert_eq!(ws.tab_count(), 2);
+            assert!(ws.find_notebook_by_path(&path_q, cx).is_some());
+            assert!(ws.find_notebook_by_path(&path_p, cx).is_some());
+            {
+                let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+                assert_eq!(
+                    harness.unpersisted_reverse_for(&path_q),
+                    Some(path_p.as_path()),
+                    "failed persistence on cold launch must retain reverse relocation Q -> P"
+                );
+            }
+            cx.global_mut::<bookmarks::TestBookmarkHarness>()
+                .set_fail_persist(false);
+            bookmarks::record(&path_p, cx);
+            let harness = cx.global::<bookmarks::TestBookmarkHarness>();
+            assert!(harness.has_persisted_bookmark(&path_q));
+            assert!(harness.has_persisted_bookmark(&path_p));
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn store_save_as_records_local_notebook_in_open_recent_and_skips_remote_or_branch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let _state = StateDirGuard::new(&root.join("state"));
+        let prefs_path = root.join("settings.json");
+
+        let saved_as = root.join("saved_as.tb");
+        let saved_then = root.join("saved_then.tb");
+        let unpersisted = root.join("unpersisted.tb");
+        let remote_path = root.join("remote.tb");
+        std::fs::write(&saved_as, b"{}").unwrap();
+        std::fs::write(&saved_then, b"{}").unwrap();
+        std::fs::write(&unpersisted, b"{}").unwrap();
+        std::fs::write(&remote_path, b"{}").unwrap();
+
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            cx.set_global(bookmarks::TestBookmarkHarness::new());
+            cx.open_window(WindowOptions::default(), |_, cx| {
+                cx.new(|cx| Notebook::unconnected(None, cx))
+            })
+            .unwrap()
+        });
+
+        // 1. Local Save As (`Notebook::saved`): records Store bookmark, writes Open Recent, and
+        // refreshes the Open Recent menu!
+        window
+            .update(cx, |book, w, cx| {
+                book.saved(
+                    Ok(turbobook::protocol::Reply::Saved {
+                        revision: 1,
+                        path: saved_as.clone(),
+                        drafts: Vec::new(),
+                    }),
+                    None,
+                    w,
+                    cx,
+                );
+                assert!(bookmarks::has_persisted_bookmark(&saved_as, cx));
+                assert!(cx.global::<Documents>().recent.contains(&saved_as));
+            })
+            .unwrap();
+        assert!(turbobook::client::recent().unwrap().contains(&saved_as));
+
+        // 2. Shared helper used by `save_then`: also records bookmark + Open Recent + refreshes menu.
+        window
+            .update(cx, |book, _, cx| {
+                book.record_saved_notebook_bookmark_and_recent(&saved_then, cx);
+                assert!(bookmarks::has_persisted_bookmark(&saved_then, cx));
+                assert!(cx.global::<Documents>().recent.contains(&saved_then));
+            })
+            .unwrap();
+        assert!(turbobook::client::recent().unwrap().contains(&saved_then));
+
+        // 3. When Store bookmark persistence fails, Save As MUST NOT write unbookmarked path to Open Recent.
+        window
+            .update(cx, |book, w, cx| {
+                cx.global_mut::<bookmarks::TestBookmarkHarness>()
+                    .set_fail_persist(true);
+                book.saved(
+                    Ok(turbobook::protocol::Reply::Saved {
+                        revision: 2,
+                        path: unpersisted.clone(),
+                        drafts: Vec::new(),
+                    }),
+                    None,
+                    w,
+                    cx,
+                );
+                cx.global_mut::<bookmarks::TestBookmarkHarness>()
+                    .set_fail_persist(false);
+            })
+            .unwrap();
+        assert!(!turbobook::client::recent().unwrap().contains(&unpersisted));
+
+        // 4. Remote save MUST NOT record remote path in local Open Recent or local bookmarks!
+        window
+            .update(cx, |book, w, cx| {
+                book.remote = Some(workspace_state::RemoteTab {
+                    connection: turbobook::hosting::SshConnection {
+                        destination: "gpu.example".into(),
+                        executable: PathBuf::from("turbobook"),
+                    },
+                    session: Some("remote-sess".into()),
+                });
+                book.saved(
+                    Ok(turbobook::protocol::Reply::Saved {
+                        revision: 3,
+                        path: remote_path.clone(),
+                        drafts: Vec::new(),
+                    }),
+                    None,
+                    w,
+                    cx,
+                );
+                assert!(!bookmarks::has_persisted_bookmark(&remote_path, cx));
+                book.remote = None;
+            })
+            .unwrap();
+        assert!(!turbobook::client::recent().unwrap().contains(&remote_path));
+
+        // 5. Branch save MUST NOT pollute Open Recent with a private branch notebook path!
+        let branch_path = root.join("branch.tb");
+        std::fs::write(&branch_path, b"{}").unwrap();
+        window
+            .update(cx, |book, w, cx| {
+                book.set_attached_branch_for_test(Some(turbobook::branches::BranchInfo {
+                    id: "branch-1".into(),
+                    name: "exp-1".into(),
+                    parent: Some("main".into()),
+                    checkpoint: None,
+                    inherited: 0,
+                    path: Some(branch_path.clone()),
+                    session: Some("branch-sess".into()),
+                    available: true,
+                    last_run: None,
+                    compute: "local".into(),
+                }));
+                book.saved(
+                    Ok(turbobook::protocol::Reply::Saved {
+                        revision: 4,
+                        path: branch_path.clone(),
+                        drafts: Vec::new(),
+                    }),
+                    None,
+                    w,
+                    cx,
+                );
+                book.set_attached_branch_for_test(None);
+            })
+            .unwrap();
+        assert!(!turbobook::client::recent().unwrap().contains(&branch_path));
     }
 }

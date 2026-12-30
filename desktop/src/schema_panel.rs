@@ -665,6 +665,37 @@ impl Notebook {
         );
     }
 
+    pub(crate) fn plan_set_sql_connection(&self, id: &str, connection: String) -> Option<Request> {
+        let cell = self.cell(id)?;
+        if cell.kind != CellKind::Sql {
+            return None;
+        }
+        Some(Request::SetSqlMeta {
+            id: id.to_owned(),
+            connection: Some(connection),
+            into: cell.sql_into.clone(),
+            expected_revision: Some(cell.revision),
+        })
+    }
+
+    pub(crate) fn set_sql_connection(
+        &mut self,
+        id: String,
+        connection: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Request::SetSqlMeta {
+            id,
+            connection,
+            into,
+            expected_revision,
+        }) = self.plan_set_sql_connection(&id, connection)
+        {
+            self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
+        }
+    }
+
     pub(crate) fn set_sql_meta(
         &mut self,
         id: String,

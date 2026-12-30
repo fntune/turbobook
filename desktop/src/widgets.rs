@@ -268,6 +268,22 @@ pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) 
 
 const WIDGET_UPDATE_DEBOUNCE: Duration = Duration::from_millis(80);
 
+#[derive(Clone, Debug, PartialEq)]
+struct PendingWidgetUpdate {
+    value: Value,
+    seq: u64,
+}
+
+fn is_widget_transport_error(error: &anyhow::Error) -> bool {
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<turbobook::protocol::SessionRefusal>())
+    {
+        return refusal.cause == Some(turbobook::protocol::ErrorCause::Disconnected);
+    }
+    true
+}
+
 struct CachedInputWidget {
     entity: gpui_kit::Entity<InputState>,
     last_spec_value: String,
@@ -298,13 +314,27 @@ pub(crate) struct WidgetHost {
     sliders: HashMap<String, CachedSliderWidget>,
     subscriptions: HashMap<String, Subscription>,
     syncing: HashSet<String>,
-    pending_updates: HashMap<String, Value>,
+    next_update_seq: u64,
+    resume_epoch: u64,
+    pending_updates: HashMap<String, PendingWidgetUpdate>,
+    in_flight_updates: HashMap<String, PendingWidgetUpdate>,
     debounce_tasks: HashMap<String, Task<()>>,
     #[cfg(test)]
     pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
+    #[cfg(test)]
+    pub(crate) test_next_dispatch_errors: std::collections::VecDeque<anyhow::Error>,
+    #[cfg(test)]
+    pub(crate) test_defer_dispatch_errors: bool,
+    #[cfg(test)]
+    test_deferred_errors: Vec<(String, PendingWidgetUpdate, u64, anyhow::Error)>,
 }
 
 impl WidgetHost {
+    fn next_seq(&mut self) -> u64 {
+        self.next_update_seq = self.next_update_seq.wrapping_add(1).max(1);
+        self.next_update_seq
+    }
+
     pub(crate) fn clear(&mut self) {
         self.values.clear();
         self.inputs.clear();
@@ -312,10 +342,13 @@ impl WidgetHost {
         self.subscriptions.clear();
         self.syncing.clear();
         self.pending_updates.clear();
+        self.in_flight_updates.clear();
         self.debounce_tasks.clear();
+        #[cfg(test)]
+        self.test_deferred_errors.clear();
     }
 
-    pub(crate) fn take_ready_pending_updates(&mut self) -> Vec<(String, Value)> {
+    fn take_ready_pending_updates(&mut self) -> Vec<(String, PendingWidgetUpdate)> {
         let mut ready_ids: Vec<String> = self
             .pending_updates
             .keys()
@@ -325,11 +358,44 @@ impl WidgetHost {
         ready_ids.sort();
         let mut ready = Vec::with_capacity(ready_ids.len());
         for id in ready_ids {
-            if let Some(value) = self.pending_updates.remove(&id) {
-                ready.push((id, value));
+            if let Some(update) = self.pending_updates.remove(&id) {
+                ready.push((id, update));
             }
         }
         ready
+    }
+
+    fn take_in_flight_if_matching(
+        &mut self,
+        widget_id: &str,
+        seq: u64,
+    ) -> Option<PendingWidgetUpdate> {
+        let matches = self
+            .in_flight_updates
+            .get(widget_id)
+            .is_some_and(|cur| cur.seq == seq);
+        if matches {
+            self.in_flight_updates.remove(widget_id)
+        } else {
+            None
+        }
+    }
+
+    /// Move any in-flight widget updates whose RPC callbacks will be discarded by a
+    /// session generation bump back into `pending_updates` (unless superseded by a
+    /// newer queued update) so reconnecting to the same session flushes them.
+    pub(crate) fn requeue_in_flight_on_disconnect(&mut self) {
+        let in_flight: Vec<(String, PendingWidgetUpdate)> =
+            self.in_flight_updates.drain().collect();
+        for (id, update) in in_flight {
+            let superseded = self
+                .pending_updates
+                .get(&id)
+                .is_some_and(|cur| cur.seq > update.seq);
+            if !superseded {
+                self.pending_updates.insert(id, update);
+            }
+        }
     }
 
     pub(crate) fn prune_id(&mut self, widget_id: &str) {
@@ -340,6 +406,7 @@ impl WidgetHost {
         self.subscriptions.remove(&format!("slider:{widget_id}"));
         self.syncing.remove(widget_id);
         self.pending_updates.remove(widget_id);
+        self.in_flight_updates.remove(widget_id);
         self.debounce_tasks.remove(widget_id);
     }
 
@@ -354,6 +421,7 @@ impl WidgetHost {
             .chain(self.inputs.keys())
             .chain(self.sliders.keys())
             .chain(self.pending_updates.keys())
+            .chain(self.in_flight_updates.keys())
             .chain(self.debounce_tasks.keys())
         {
             if !keep.contains(id.as_str()) {
@@ -391,6 +459,11 @@ impl WidgetHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_in_flight_update(&self, widget_id: &str) -> bool {
+        self.in_flight_updates.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_debounce_task(&self, widget_id: &str) -> bool {
         self.debounce_tasks.contains_key(widget_id)
     }
@@ -404,7 +477,7 @@ impl WidgetHost {
 
     #[cfg(test)]
     pub(crate) fn pending_value(&self, widget_id: &str) -> Option<&Value> {
-        self.pending_updates.get(widget_id)
+        self.pending_updates.get(widget_id).map(|u| &u.value)
     }
 
     #[cfg(test)]
@@ -414,7 +487,9 @@ impl WidgetHost {
         value: Value,
         cx: &App,
     ) {
-        self.pending_updates.insert(widget_id.clone(), value);
+        let seq = self.next_seq();
+        self.pending_updates
+            .insert(widget_id.clone(), PendingWidgetUpdate { value, seq });
         let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
         let task = cx.background_spawn(async move {
             timer.await;
@@ -438,18 +513,138 @@ impl Notebook {
     fn dispatch_widget_update(
         &mut self,
         widget_id: String,
-        value: Value,
+        update: PendingWidgetUpdate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let dispatch_epoch = self.widgets.resume_epoch;
+        self.widgets
+            .in_flight_updates
+            .insert(widget_id.clone(), update.clone());
         #[cfg(test)]
-        if let Some(sink) = &mut self.widgets.test_connected_sink {
-            sink.push((widget_id, value));
+        if self.widgets.test_connected_sink.is_some() {
+            if let Some(error) = self.widgets.test_next_dispatch_errors.pop_front() {
+                if self.widgets.test_defer_dispatch_errors {
+                    self.widgets.test_deferred_errors.push((
+                        widget_id,
+                        update,
+                        dispatch_epoch,
+                        error,
+                    ));
+                } else {
+                    let action = turbobook::feedback::Action::for_request(&widget_update_request(
+                        widget_id.clone(),
+                        update.value.clone(),
+                    ));
+                    self.finish_widget_update_with_action(
+                        widget_id,
+                        update,
+                        dispatch_epoch,
+                        action,
+                        Err(error),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            self.widgets
+                .take_in_flight_if_matching(&widget_id, update.seq);
+            if let Some(sink) = &mut self.widgets.test_connected_sink {
+                sink.push((widget_id, update.value));
+            }
             cx.notify();
             return;
         }
-        let request = widget_update_request(widget_id, value);
-        self.command(request, window, cx);
+        let req = widget_update_request(widget_id.clone(), update.value.clone());
+        let action = turbobook::feedback::Action::for_request(&req);
+        self.request_remote(
+            move |client| crate::connection::request(&client, req),
+            move |this, result, window, cx| {
+                this.finish_widget_update_with_action(
+                    widget_id,
+                    update,
+                    dispatch_epoch,
+                    action,
+                    result,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_deferred_widget_errors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let errors = std::mem::take(&mut self.widgets.test_deferred_errors);
+        for (widget_id, update, dispatch_epoch, error) in errors {
+            let action = turbobook::feedback::Action::for_request(&widget_update_request(
+                widget_id.clone(),
+                update.value.clone(),
+            ));
+            self.finish_widget_update_with_action(
+                widget_id,
+                update,
+                dispatch_epoch,
+                action,
+                Err(error),
+                window,
+                cx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_widget_update_with_action(
+        &mut self,
+        widget_id: String,
+        update: PendingWidgetUpdate,
+        dispatch_epoch: u64,
+        action: turbobook::feedback::Action,
+        result: anyhow::Result<turbobook::protocol::Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_current = self
+            .widgets
+            .take_in_flight_if_matching(&widget_id, update.seq)
+            .is_some();
+        match result {
+            Ok(_) => {}
+            Err(error) => {
+                if is_widget_transport_error(&error) {
+                    if was_current {
+                        let superseded_by_pending = self
+                            .widgets
+                            .pending_updates
+                            .get(&widget_id)
+                            .is_some_and(|pending| pending.seq > update.seq);
+                        if !superseded_by_pending {
+                            if self.widgets.resume_epoch > dispatch_epoch
+                                && self.widget_transport_connected()
+                                && !self.widgets.debounce_tasks.contains_key(&widget_id)
+                            {
+                                // Session already resumed while the failing RPC was in flight;
+                                // retry once immediately on the resumed connection.
+                                self.dispatch_widget_update(widget_id, update, window, cx);
+                            } else {
+                                self.widgets.pending_updates.insert(widget_id, update);
+                            }
+                        }
+                    }
+                } else {
+                    self.message = Some(crate::connection::explain(action, &error));
+                }
+            }
+        }
     }
 
     pub(crate) fn flush_pending_widget_updates(
@@ -457,11 +652,12 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.widgets.resume_epoch = self.widgets.resume_epoch.wrapping_add(1);
         if !self.widget_transport_connected() {
             return;
         }
-        for (widget_id, value) in self.widgets.take_ready_pending_updates() {
-            self.dispatch_widget_update(widget_id, value, window, cx);
+        for (widget_id, update) in self.widgets.take_ready_pending_updates() {
+            self.dispatch_widget_update(widget_id, update, window, cx);
         }
     }
 
@@ -472,10 +668,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let seq = self.widgets.next_seq();
         self.widgets.values.insert(widget_id.clone(), value.clone());
         self.widgets
             .pending_updates
-            .insert(widget_id.clone(), value);
+            .insert(widget_id.clone(), PendingWidgetUpdate { value, seq });
         if !self.widget_transport_connected() {
             self.widgets.debounce_tasks.remove(&widget_id);
             cx.notify();
@@ -508,13 +705,18 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let seq = self.widgets.next_seq();
+        let update = PendingWidgetUpdate {
+            value: value.clone(),
+            seq,
+        };
         self.widgets.debounce_tasks.remove(&widget_id);
-        self.widgets.values.insert(widget_id.clone(), value.clone());
+        self.widgets.values.insert(widget_id.clone(), value);
         if self.widget_transport_connected() {
             self.widgets.pending_updates.remove(&widget_id);
-            self.dispatch_widget_update(widget_id, value, window, cx);
+            self.dispatch_widget_update(widget_id, update, window, cx);
         } else {
-            self.widgets.pending_updates.insert(widget_id, value);
+            self.widgets.pending_updates.insert(widget_id, update);
             cx.notify();
         }
     }
@@ -538,6 +740,7 @@ impl Notebook {
                         existing.last_spec_value.clone_from(value);
                         self.widgets.debounce_tasks.remove(widget_id);
                         self.widgets.pending_updates.remove(widget_id);
+                        self.widgets.in_flight_updates.remove(widget_id);
                         self.widgets
                             .values
                             .insert(widget_id.clone(), Value::String(value.clone()));
@@ -767,6 +970,7 @@ impl Notebook {
                         .remove(&format!("slider:{widget_id}"));
                     self.widgets.debounce_tasks.remove(widget_id);
                     self.widgets.pending_updates.remove(widget_id);
+                    self.widgets.in_flight_updates.remove(widget_id);
                     if old_spec.is_some_and(|prev| (prev - *value).abs() > 1e-12) {
                         self.widgets
                             .values
@@ -788,6 +992,7 @@ impl Notebook {
                         let clamped = value.clamp(*min, *max);
                         self.widgets.debounce_tasks.remove(widget_id);
                         self.widgets.pending_updates.remove(widget_id);
+                        self.widgets.in_flight_updates.remove(widget_id);
                         self.widgets
                             .values
                             .insert(widget_id.clone(), slider_json_value(clamped, *is_int));

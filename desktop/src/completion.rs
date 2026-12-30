@@ -99,25 +99,77 @@ enum DiagnosticsWaitOutcome {
     Closed,
 }
 
+struct SyncedLspClient {
+    client: LspClient,
+    synced_fingerprint: u64,
+    synced_doc_version: Option<i32>,
+}
+
+impl SyncedLspClient {
+    fn new(client: LspClient) -> Self {
+        Self {
+            client,
+            synced_fingerprint: 0,
+            synced_doc_version: None,
+        }
+    }
+
+    fn is_synced_to(&self, fingerprint: u64) -> bool {
+        self.synced_doc_version.is_some()
+            && self.synced_doc_version == Some(self.client.document_version())
+            && self.synced_fingerprint == fingerprint
+    }
+
+    fn ensure_synced(
+        &mut self,
+        fingerprint: u64,
+        cells: &[(String, String)],
+    ) -> anyhow::Result<(i32, bool)> {
+        if self.is_synced_to(fingerprint) {
+            return Ok((self.client.document_version(), false));
+        }
+        self.client.sync_cells(cells.to_vec())?;
+        let version = self.client.document_version();
+        self.synced_fingerprint = fingerprint;
+        self.synced_doc_version = Some(version);
+        Ok((version, true))
+    }
+
+    fn document_version(&self) -> i32 {
+        self.client.document_version()
+    }
+
+    fn shutdown(&mut self) -> anyhow::Result<()> {
+        self.client.shutdown()
+    }
+}
+
 struct LspSyncOutcome {
-    client: Arc<Mutex<LspClient>>,
+    client: Arc<Mutex<SyncedLspClient>>,
     synced_ok: bool,
     doc_version: i32,
     diag_status: DiagnosticsWaitOutcome,
+}
+
+#[derive(Clone)]
+struct CachedLspDocument {
+    edit_generation: u64,
+    fingerprint: u64,
+    cells: Arc<Vec<(String, String)>>,
 }
 
 struct LspFingerprintSnapshot {
     edit_generation: u64,
     fingerprint: u64,
     has_cells: bool,
-    cells: Option<Vec<(String, String)>>,
+    cells: Arc<Vec<(String, String)>>,
 }
 
 struct PreparedLspSync {
     edit_generation: u64,
-    cells: Vec<(String, String)>,
+    cells: Option<Arc<Vec<(String, String)>>>,
     fp: u64,
-    existing_client: Option<Arc<Mutex<LspClient>>>,
+    existing_client: Option<Arc<Mutex<SyncedLspClient>>>,
     needs_sync: bool,
     expected_doc_version: Option<i32>,
     root_dir: PathBuf,
@@ -135,23 +187,25 @@ struct CachedDiagnostics {
 
 #[derive(Default)]
 pub(crate) struct LspManager {
-    client: Option<Arc<Mutex<LspClient>>>,
+    client: Option<Arc<Mutex<SyncedLspClient>>>,
     backend: LspBackend,
     python: Option<PathBuf>,
     config_generation: u64,
     cancel: Arc<AtomicBool>,
     edit_generation: u64,
     edit_gen_atomic: Arc<AtomicU64>,
-    /// Cached `(edit_generation, document_fingerprint, has_python_cells)` so retries,
+    /// Cached `(edit_generation, document_fingerprint, cells)` so retries,
     /// finish checks, and interactive queries on an unchanged edit_generation never
     /// re-copy or re-hash all Python cells.
-    cached_fingerprint: Option<(u64, u64, bool)>,
+    cached_document: Option<CachedLspDocument>,
     start_attempted: bool,
     starting: bool,
-    sync_in_flight: bool,
+    doc_write_in_flight: bool,
+    diag_wait_in_flight: bool,
     sync_pending: bool,
     document_fingerprint: u64,
     synced_doc_version: Option<i32>,
+    initial_diag_wait_done_for_version: Option<i32>,
     diagnostics_fingerprint: u64,
     synced_fingerprint: u64,
     polling_fingerprint: u64,
@@ -171,13 +225,49 @@ pub(crate) struct LspManager {
     force_connected_for_test: bool,
 }
 
-fn shutdown_client_in_bg(client: Arc<Mutex<LspClient>>, cx: &App) {
+fn shutdown_client_in_bg(client: Arc<Mutex<SyncedLspClient>>, cx: &App) {
     cx.background_spawn(async move {
         if let Ok(mut guard) = client.lock() {
             let _ = guard.shutdown();
         }
     })
     .detach();
+}
+
+/// Validate `(synced_fingerprint, synced_doc_version)` under the client lock before running
+/// an interactive LSP query (`complete`, `hover`, or `definition`), synchronizing `shadow_cells`
+/// under the lock if the server's document disagrees with `shadow_fp`.
+fn run_locked_lsp_query<T>(
+    client: &Arc<Mutex<SyncedLspClient>>,
+    shadow_fp: u64,
+    shadow_cells: &[(String, String)],
+    is_stale: impl Fn() -> bool,
+    query: impl FnOnce(&LspClient) -> T,
+    default: T,
+) -> (T, Option<i32>) {
+    if is_stale() {
+        return (default, None);
+    }
+    let Ok(mut guard) = client.lock() else {
+        return (default, None);
+    };
+    if is_stale() {
+        return (default, None);
+    }
+    let mut synced_doc_version = None;
+    if !guard.is_synced_to(shadow_fp) && !shadow_cells.is_empty() {
+        match guard.ensure_synced(shadow_fp, shadow_cells) {
+            Ok((ver, true)) => {
+                synced_doc_version = Some(ver);
+            }
+            Ok((_, false)) => {}
+            Err(_) => return (default, None),
+        }
+    }
+    if is_stale() || !guard.is_synced_to(shadow_fp) {
+        return (default, synced_doc_version);
+    }
+    (query(&guard.client), synced_doc_version)
 }
 
 /// Wait for `publishDiagnostics` matching `expected_doc_version`, distinguishing
@@ -232,11 +322,15 @@ fn wait_for_versioned_diagnostics(
 }
 
 impl LspManager {
+    fn background_sync_in_flight(&self) -> bool {
+        self.doc_write_in_flight || self.diag_wait_in_flight
+    }
+
     pub(crate) fn note_document_changed(&mut self) {
         self.edit_generation = self.edit_generation.wrapping_add(1);
         self.edit_gen_atomic
             .store(self.edit_generation, Ordering::Release);
-        self.cached_fingerprint = None;
+        self.cached_document = None;
     }
 
     pub(crate) fn clear_popups(&mut self) {
@@ -266,13 +360,15 @@ impl LspManager {
         if let Some(client) = self.client.take() {
             shutdown_client_in_bg(client, cx);
         }
-        self.cached_fingerprint = None;
+        self.cached_document = None;
         self.start_attempted = false;
         self.starting = false;
-        self.sync_in_flight = false;
+        self.doc_write_in_flight = false;
+        self.diag_wait_in_flight = false;
         self.sync_pending = false;
         self.document_fingerprint = 0;
         self.synced_doc_version = None;
+        self.initial_diag_wait_done_for_version = None;
         self.diagnostics_fingerprint = 0;
         self.synced_fingerprint = 0;
         self.polling_fingerprint = 0;
@@ -555,7 +651,7 @@ impl Notebook {
             if self.lsp.backend != LspBackend::Off
                 || self.lsp.client.is_some()
                 || self.lsp.starting
-                || self.lsp.sync_in_flight
+                || self.lsp.background_sync_in_flight()
                 || self.lsp.debounce_task.is_some()
                 || self.lsp.diag_poll_task.is_some()
                 || self.lsp.active_sync_task.is_some()
@@ -578,7 +674,7 @@ impl Notebook {
         false
     }
 
-    fn install_lsp_client(&mut self, client: Arc<Mutex<LspClient>>, cx: &App) {
+    fn install_lsp_client(&mut self, client: Arc<Mutex<SyncedLspClient>>, cx: &App) {
         if let Some(old) = self.lsp.client.replace(client)
             && !Arc::ptr_eq(&old, self.lsp.client.as_ref().unwrap())
         {
@@ -597,23 +693,22 @@ impl Notebook {
         }
     }
 
-    /// Return the current `(edit_generation, fingerprint, has_cells, optional_cells)` for
-    /// Python cells, reusing the cached fingerprint when `edit_generation` is unchanged.
-    fn current_lsp_fingerprint(
-        &mut self,
-        need_cells_if_cached: bool,
-        cx: &App,
-    ) -> LspFingerprintSnapshot {
+    /// Return the current `(edit_generation, fingerprint, has_cells, cells)` for
+    /// Python cells, reusing the cached snapshot + `Arc<Vec<_>>` when `edit_generation`
+    /// is unchanged so diagnostic waits and interactive queries never rescan unchanged text.
+    fn current_lsp_fingerprint(&mut self, cx: &App) -> LspFingerprintSnapshot {
         let edit_gen = self.lsp.edit_generation;
-        if !need_cells_if_cached
-            && let Some((cached_gen, cached_fp, has_cells)) = self.lsp.cached_fingerprint
-            && cached_gen == edit_gen
+        if let Some(cached) = self
+            .lsp
+            .cached_document
+            .as_ref()
+            .filter(|cached| cached.edit_generation == edit_gen)
         {
             return LspFingerprintSnapshot {
                 edit_generation: edit_gen,
-                fingerprint: cached_fp,
-                has_cells,
-                cells: None,
+                fingerprint: cached.fingerprint,
+                has_cells: !cached.cells.is_empty(),
+                cells: Arc::clone(&cached.cells),
             };
         }
         let cells = self.collect_python_shadow_cells(cx);
@@ -623,13 +718,25 @@ impl Notebook {
         } else {
             0
         };
-        self.lsp.cached_fingerprint = Some((edit_gen, fp, has_cells));
+        let cells = Arc::new(cells);
+        self.lsp.cached_document = Some(CachedLspDocument {
+            edit_generation: edit_gen,
+            fingerprint: fp,
+            cells: Arc::clone(&cells),
+        });
         LspFingerprintSnapshot {
             edit_generation: edit_gen,
             fingerprint: fp,
             has_cells,
-            cells: Some(cells),
+            cells,
         }
+    }
+
+    #[cfg(test)]
+    fn query_needs_lsp_sync(&self, shadow_fp: u64) -> bool {
+        self.lsp.client.is_none()
+            || self.lsp.document_fingerprint != shadow_fp
+            || self.lsp.doc_write_in_flight
     }
 
     pub(crate) fn schedule_lsp_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -667,7 +774,7 @@ impl Notebook {
         {
             return None;
         }
-        if self.lsp.sync_in_flight {
+        if self.lsp.background_sync_in_flight() {
             self.lsp.sync_pending = true;
             return None;
         }
@@ -684,8 +791,8 @@ impl Notebook {
             edit_generation: edit_gen,
             fingerprint: fp,
             has_cells,
-            cells: maybe_cells,
-        } = self.current_lsp_fingerprint(false, cx);
+            cells: cached_cells,
+        } = self.current_lsp_fingerprint(cx);
         if !has_cells {
             self.lsp.cached_diagnostics = None;
             self.lsp.pending_diag_polls = 0;
@@ -723,13 +830,18 @@ impl Notebook {
                 self.lsp.pending_diag_polls = 0;
                 self.lsp.polling_fingerprint = fp;
             }
-            if self.lsp.pending_diag_polls >= MAX_DIAG_POLL_RETRIES {
-                // Silent server already reached the exact retry limit for this document.
-                return None;
+            let initial_wait_done = self.lsp.synced_doc_version.is_some()
+                && self.lsp.initial_diag_wait_done_for_version == self.lsp.synced_doc_version;
+            if initial_wait_done {
+                if self.lsp.pending_diag_polls >= MAX_DIAG_POLL_RETRIES {
+                    // Silent server already reached the exact retry limit for this document.
+                    return None;
+                }
+                // Count each actual retry when it starts so we execute exact 8 retries with
+                // zero wasted trailing timers (while allowing 1 initial wait first after a
+                // query-first sync).
+                self.lsp.pending_diag_polls += 1;
             }
-            // Count each actual retry when it starts so we execute exact 8 retries with
-            // zero wasted trailing timers.
-            self.lsp.pending_diag_polls += 1;
         } else {
             self.lsp.pending_diag_polls = 0;
             self.lsp.polling_fingerprint = fp;
@@ -737,15 +849,12 @@ impl Notebook {
         if self.lsp.diagnostics_fingerprint != fp && self.lsp.invalidate_diagnostics() {
             cx.notify();
         }
-        let cells = if needs_sync {
-            maybe_cells.unwrap_or_else(|| self.collect_python_shadow_cells(cx))
-        } else {
-            Vec::new()
-        };
+        let cells = needs_sync.then_some(cached_cells);
         if existing_client.is_none() {
             self.lsp.starting = true;
         }
-        self.lsp.sync_in_flight = true;
+        self.lsp.doc_write_in_flight = needs_sync;
+        self.lsp.diag_wait_in_flight = true;
         self.lsp.sync_pending = false;
         Some(PreparedLspSync {
             edit_generation: edit_gen,
@@ -771,7 +880,8 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.lsp.sync_in_flight = false;
+        self.lsp.doc_write_in_flight = false;
+        self.lsp.diag_wait_in_flight = false;
         self.lsp.active_sync_task = None;
         let prefs_changed = self.sync_lsp_preferences(cx);
         if self.lsp.config_generation != config_gen || self.lsp.backend == LspBackend::Off {
@@ -813,6 +923,7 @@ impl Notebook {
             self.lsp.cached_diagnostics = None;
             self.lsp.document_fingerprint = 0;
             self.lsp.synced_doc_version = None;
+            self.lsp.initial_diag_wait_done_for_version = None;
             if let Some(old) = self.lsp.client.take()
                 && !Arc::ptr_eq(&old, &client)
             {
@@ -837,6 +948,15 @@ impl Notebook {
             self.lsp.synced_doc_version = Some(doc_version);
             if version_changed {
                 self.lsp.cached_diagnostics = None;
+                if self.lsp.initial_diag_wait_done_for_version != Some(doc_version) {
+                    self.lsp.initial_diag_wait_done_for_version = None;
+                }
+            }
+            if matches!(
+                diag_status,
+                DiagnosticsWaitOutcome::Ready(_) | DiagnosticsWaitOutcome::Pending
+            ) {
+                self.lsp.initial_diag_wait_done_for_version = Some(doc_version);
             }
             if let DiagnosticsWaitOutcome::Ready(ref resolved_diags) = diag_status {
                 self.lsp.cached_diagnostics = Some(CachedDiagnostics {
@@ -916,6 +1036,7 @@ impl Notebook {
                         prepared.python,
                         prepared.root_dir,
                         prepared.existing_client,
+                        prepared.fp,
                         prepared.cells,
                         prepared.needs_sync,
                         prepared.expected_doc_version,
@@ -990,7 +1111,7 @@ impl Notebook {
         fp: u64,
         will_start_lsp: bool,
         attempted_start: bool,
-        started_client: Option<Arc<Mutex<LspClient>>>,
+        started_client: Option<Arc<Mutex<SyncedLspClient>>>,
         synced_doc_version: Option<i32>,
         window: &Window,
         cx: &mut Context<Self>,
@@ -1018,6 +1139,7 @@ impl Notebook {
             if let Some(ver) = synced_doc_version {
                 self.lsp.document_fingerprint = fp;
                 self.lsp.synced_doc_version = Some(ver);
+                self.lsp.initial_diag_wait_done_for_version = None;
                 self.lsp.cached_diagnostics = None;
                 version_advanced = true;
             }
@@ -1027,6 +1149,7 @@ impl Notebook {
         {
             self.lsp.document_fingerprint = fp;
             self.lsp.synced_doc_version = Some(ver);
+            self.lsp.initial_diag_wait_done_for_version = None;
             self.lsp.cached_diagnostics = None;
             version_advanced = true;
         }
@@ -1113,25 +1236,16 @@ impl Notebook {
             edit_generation: query_edit_gen,
             fingerprint: shadow_fp,
             has_cells: has_python_cells,
-            cells: maybe_cells,
+            cells: shadow_cells,
         } = if backend != LspBackend::Off {
-            self.current_lsp_fingerprint(false, cx)
+            self.current_lsp_fingerprint(cx)
         } else {
             LspFingerprintSnapshot {
                 edit_generation: self.lsp.edit_generation,
                 fingerprint: 0,
                 has_cells: false,
-                cells: None,
+                cells: Arc::new(Vec::new()),
             }
-        };
-        let needs_sync = has_python_cells
-            && (lsp_client.is_none()
-                || self.lsp.document_fingerprint != shadow_fp
-                || self.lsp.sync_in_flight);
-        let shadow_cells = if needs_sync {
-            maybe_cells.unwrap_or_else(|| self.collect_python_shadow_cells(cx))
-        } else {
-            Vec::new()
         };
         let will_start_lsp = backend != LspBackend::Off
             && has_python_cells
@@ -1186,7 +1300,7 @@ impl Notebook {
                                     let _ = c.shutdown();
                                     return None;
                                 }
-                                let arc = Arc::new(Mutex::new(c));
+                                let arc = Arc::new(Mutex::new(SyncedLspClient::new(c)));
                                 started_client = Some(Arc::clone(&arc));
                                 Some(arc)
                             })
@@ -1201,28 +1315,17 @@ impl Notebook {
                     },
                     None => None,
                 };
-                if let Some(client) = active_lsp
-                    && !is_stale()
-                {
-                    if let Ok(mut guard) = client.lock() {
-                        if is_stale() {
-                            Vec::new()
-                        } else {
-                            if (needs_sync || started_client.is_some())
-                                && !shadow_cells.is_empty()
-                                && guard.sync_cells(shadow_cells).is_ok()
-                            {
-                                synced_doc_version = Some(guard.document_version());
-                            }
-                            if is_stale() {
-                                Vec::new()
-                            } else {
-                                guard.complete(&cell_id_bg, line, col).unwrap_or_default()
-                            }
-                        }
-                    } else {
-                        Vec::new()
-                    }
+                if let Some(client) = active_lsp {
+                    let (items, ver) = run_locked_lsp_query(
+                        &client,
+                        shadow_fp,
+                        &shadow_cells,
+                        is_stale,
+                        |lsp| lsp.complete(&cell_id_bg, line, col).unwrap_or_default(),
+                        Vec::new(),
+                    );
+                    synced_doc_version = ver;
+                    items
                 } else {
                     Vec::new()
                 }
@@ -1339,20 +1442,12 @@ impl Notebook {
             edit_generation: query_edit_gen,
             fingerprint: shadow_fp,
             has_cells: has_python_cells,
-            cells: maybe_cells,
-        } = self.current_lsp_fingerprint(false, cx);
+            cells: shadow_cells,
+        } = self.current_lsp_fingerprint(cx);
         if !has_python_cells {
             return;
         }
         let lsp_client = self.lsp.client.clone();
-        let needs_sync = lsp_client.is_none()
-            || self.lsp.document_fingerprint != shadow_fp
-            || self.lsp.sync_in_flight;
-        let shadow_cells = if needs_sync {
-            maybe_cells.unwrap_or_else(|| self.collect_python_shadow_cells(cx))
-        } else {
-            Vec::new()
-        };
         let config_gen = self.lsp.config_generation;
         let cancel = Arc::clone(&self.lsp.cancel);
         let edit_gen_atomic = Arc::clone(&self.lsp.edit_gen_atomic);
@@ -1391,43 +1486,20 @@ impl Notebook {
                         let _ = started.shutdown();
                         return (None, None, shadow_fp, None, true);
                     }
-                    let arc = Arc::new(Mutex::new(started));
+                    let arc = Arc::new(Mutex::new(SyncedLspClient::new(started)));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
                 None => return (None, None, shadow_fp, None, false),
             };
-            let (hover, synced_doc_version) = {
-                if is_stale() {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                }
-                let Ok(mut guard) = client.lock() else {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                };
-                if is_stale() {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                }
-                let mut synced_doc_version = None;
-                if (needs_sync || started_client.is_some())
-                    && !shadow_cells.is_empty()
-                    && guard.sync_cells(shadow_cells).is_ok()
-                {
-                    synced_doc_version = Some(guard.document_version());
-                }
-                if is_stale() {
-                    return (
-                        None,
-                        started_client,
-                        shadow_fp,
-                        synced_doc_version,
-                        attempted_start,
-                    );
-                }
-                (
-                    guard.hover(&cell_id_bg, line, col).ok().flatten(),
-                    synced_doc_version,
-                )
-            };
+            let (hover, synced_doc_version) = run_locked_lsp_query(
+                &client,
+                shadow_fp,
+                &shadow_cells,
+                is_stale,
+                |lsp| lsp.hover(&cell_id_bg, line, col).ok().flatten(),
+                None,
+            );
             (
                 hover,
                 started_client,
@@ -1481,20 +1553,12 @@ impl Notebook {
             edit_generation: query_edit_gen,
             fingerprint: shadow_fp,
             has_cells: has_python_cells,
-            cells: maybe_cells,
-        } = self.current_lsp_fingerprint(false, cx);
+            cells: shadow_cells,
+        } = self.current_lsp_fingerprint(cx);
         if !has_python_cells {
             return;
         }
         let lsp_client = self.lsp.client.clone();
-        let needs_sync = lsp_client.is_none()
-            || self.lsp.document_fingerprint != shadow_fp
-            || self.lsp.sync_in_flight;
-        let shadow_cells = if needs_sync {
-            maybe_cells.unwrap_or_else(|| self.collect_python_shadow_cells(cx))
-        } else {
-            Vec::new()
-        };
         let config_gen = self.lsp.config_generation;
         let cancel = Arc::clone(&self.lsp.cancel);
         let edit_gen_atomic = Arc::clone(&self.lsp.edit_gen_atomic);
@@ -1533,43 +1597,20 @@ impl Notebook {
                         let _ = started.shutdown();
                         return (None, None, shadow_fp, None, true);
                     }
-                    let arc = Arc::new(Mutex::new(started));
+                    let arc = Arc::new(Mutex::new(SyncedLspClient::new(started)));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
                 None => return (None, None, shadow_fp, None, false),
             };
-            let (location, synced_doc_version) = {
-                if is_stale() {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                }
-                let Ok(mut guard) = client.lock() else {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                };
-                if is_stale() {
-                    return (None, started_client, shadow_fp, None, attempted_start);
-                }
-                let mut synced_doc_version = None;
-                if (needs_sync || started_client.is_some())
-                    && !shadow_cells.is_empty()
-                    && guard.sync_cells(shadow_cells).is_ok()
-                {
-                    synced_doc_version = Some(guard.document_version());
-                }
-                if is_stale() {
-                    return (
-                        None,
-                        started_client,
-                        shadow_fp,
-                        synced_doc_version,
-                        attempted_start,
-                    );
-                }
-                (
-                    guard.definition(&cell_id_bg, line, col).ok().flatten(),
-                    synced_doc_version,
-                )
-            };
+            let (location, synced_doc_version) = run_locked_lsp_query(
+                &client,
+                shadow_fp,
+                &shadow_cells,
+                is_stale,
+                |lsp| lsp.definition(&cell_id_bg, line, col).ok().flatten(),
+                None,
+            );
             (
                 location,
                 started_client,
@@ -1879,8 +1920,9 @@ fn run_lsp_background_sync(
     backend: LspBackend,
     python: Option<PathBuf>,
     root_dir: PathBuf,
-    existing_client: Option<Arc<Mutex<LspClient>>>,
-    cells: Vec<(String, String)>,
+    existing_client: Option<Arc<Mutex<SyncedLspClient>>>,
+    fp: u64,
+    cells: Option<Arc<Vec<(String, String)>>>,
     needs_sync: bool,
     expected_doc_version: Option<i32>,
     diag_timeout: Duration,
@@ -1903,7 +1945,7 @@ fn run_lsp_background_sync(
                 let _ = started.shutdown();
                 return None;
             }
-            Arc::new(Mutex::new(started))
+            Arc::new(Mutex::new(SyncedLspClient::new(started)))
         }
     };
     if cancel.load(Ordering::Acquire) {
@@ -1923,8 +1965,14 @@ fn run_lsp_background_sync(
             });
         }
         let synced_ok = if needs_sync {
-            guard.sync_cells(cells).is_ok()
+            match cells.as_deref() {
+                Some(cells) if !cells.is_empty() => guard.ensure_synced(fp, cells).is_ok(),
+                _ => guard.is_synced_to(fp),
+            }
         } else {
+            if !guard.is_synced_to(fp) {
+                return None;
+            }
             true
         };
         let doc_version = guard.document_version();
@@ -1934,7 +1982,7 @@ fn run_lsp_background_sync(
             return None;
         } else {
             let diag_status = wait_for_versioned_diagnostics(
-                &guard,
+                &guard.client,
                 doc_version,
                 diag_timeout,
                 &cancel,
@@ -2207,7 +2255,7 @@ mod tests {
         .unwrap();
     }
 
-    fn spawn_fake_lsp_client(root: &std::path::Path) -> Arc<Mutex<LspClient>> {
+    fn spawn_fake_lsp_client(root: &std::path::Path) -> Arc<Mutex<SyncedLspClient>> {
         use std::os::unix::fs::PermissionsExt as _;
         let script_path = root.join("fake_lsp.py");
         let script = r#"#!/usr/bin/env python3
@@ -2250,7 +2298,9 @@ while True:
         std::fs::set_permissions(&script_path, perms).unwrap();
         let launch =
             turbobook::lsp::LspLaunch::new(LspBackend::Ty, &script_path, Vec::<String>::new());
-        Arc::new(Mutex::new(LspClient::start(&launch, root).unwrap()))
+        Arc::new(Mutex::new(SyncedLspClient::new(
+            LspClient::start(&launch, root).unwrap(),
+        )))
     }
 
     #[gpui_kit::test]
@@ -2519,7 +2569,7 @@ while True:
                         .expect("retry tick 1..=8 must proceed");
                     assert!(!retry_prep.needs_sync, "retry tick must not resend didChange");
                     assert!(
-                        retry_prep.cells.is_empty(),
+                        retry_prep.cells.is_none(),
                         "retry tick must not copy Python cells"
                     );
                     assert_eq!(book.lsp.pending_diag_polls, expected_retry);
@@ -2549,11 +2599,11 @@ while True:
                     }
                 }
                 // All 8 retries + 9 finish calls + completion fingerprint lookup MUST add ZERO cell scans!
-                let cached = book.current_lsp_fingerprint(false, cx);
+                let cached = book.current_lsp_fingerprint(cx);
                 assert_eq!(cached.edit_generation, gen_a);
                 assert_eq!(cached.fingerprint, fp_a);
                 assert!(cached.has_cells);
-                assert!(cached.cells.is_none());
+                assert!(!cached.cells.is_empty());
                 assert_eq!(
                     book.lsp.shadow_collect_count.get(),
                     collects_after_initial,
@@ -2722,7 +2772,8 @@ while True:
                 let prep_b = book.prepare_debounced_lsp_sync(config_gen, cx).unwrap();
                 let fp_b = prep_b.fp;
                 assert_ne!(fp_b, fp_a);
-                assert!(book.lsp.sync_in_flight);
+                assert!(book.lsp.doc_write_in_flight);
+                assert!(book.lsp.diag_wait_in_flight);
 
                 // At ~375ms WHILE B's sync is still in flight, user undoes B -> A!
                 // Separate debounce timer MUST NOT abort/drop B's active sync tracking!
@@ -2730,7 +2781,7 @@ while True:
                     .input
                     .update(cx, |i, cx| i.set_value("x = doc_a", w, cx));
                 book.schedule_lsp_sync(w, cx);
-                assert!(book.lsp.sync_in_flight);
+                assert!(book.lsp.doc_write_in_flight);
                 assert!(book.lsp.debounce_task.is_some());
                 // Even if debounce fires while B is still in flight, it defers via sync_pending.
                 assert!(book.prepare_debounced_lsp_sync(config_gen, cx).is_none());
@@ -2751,7 +2802,8 @@ while True:
                     cx,
                 );
                 // Bookkeeping accurately reflects server is on doc_b (v2), NOT doc_a (v1)!
-                assert!(!book.lsp.sync_in_flight);
+                assert!(!book.lsp.doc_write_in_flight);
+                assert!(!book.lsp.diag_wait_in_flight);
                 assert_eq!(book.lsp.document_fingerprint, fp_b);
                 assert_eq!(book.lsp.synced_doc_version, Some(2));
                 assert!(book.lsp.cached_diagnostics.is_none());
@@ -2786,7 +2838,7 @@ while True:
                     .input
                     .update(cx, |i, cx| i.set_value("x = doc_c", w, cx));
                 book.schedule_lsp_sync(w, cx);
-                let snap_c = book.current_lsp_fingerprint(false, cx);
+                let snap_c = book.current_lsp_fingerprint(cx);
                 let (gen_c, fp_c) = (snap_c.edit_generation, snap_c.fingerprint);
                 book.lsp.diag_poll_task.take();
                 let fresh = book.finish_lsp_query_sync(
@@ -2862,7 +2914,7 @@ while True:
 
                 // Simulate a completion/hover/definition query that claimed `will_start_lsp = true`
                 // (`self.lsp.starting = true`) before any client started.
-                let snap_before = book.current_lsp_fingerprint(false, cx);
+                let snap_before = book.current_lsp_fingerprint(cx);
                 book.lsp.starting = true;
 
                 // Before the background task reaches `discover_lsp` / `LspClient::start`, a
@@ -2956,20 +3008,22 @@ while True:
         std::fs::set_permissions(&script_path, perms).unwrap();
         let launch =
             turbobook::lsp::LspLaunch::new(LspBackend::Ty, &script_path, Vec::<String>::new());
-        let client = Arc::new(Mutex::new(LspClient::start(&launch, dir.path()).unwrap()));
+        let client = Arc::new(Mutex::new(SyncedLspClient::new(
+            LspClient::start(&launch, dir.path()).unwrap(),
+        )));
 
         // Trigger didOpen so the fake server exits immediately; wait briefly for EOF.
         {
             let mut guard = client.lock().unwrap();
-            guard
-                .sync_cells(vec![("cell".into(), "x = 1".into())])
-                .unwrap();
+            let cells = vec![("cell".into(), "x = 1".into())];
+            let fp = fingerprint_cells(&cells);
+            guard.ensure_synced(fp, &cells).unwrap();
             std::thread::sleep(Duration::from_millis(60));
             let cancel = AtomicBool::new(false);
             let edit_gen = AtomicU64::new(1);
             let started = Instant::now();
             let outcome = wait_for_versioned_diagnostics(
-                &guard,
+                &guard.client,
                 1,
                 Duration::from_millis(400),
                 &cancel,
@@ -3002,7 +3056,7 @@ while True:
                 book.sync_lsp_preferences(cx);
                 book.install_lsp_client(Arc::clone(&client), cx);
                 let config_gen = book.lsp.config_generation;
-                let snap = book.current_lsp_fingerprint(false, cx);
+                let snap = book.current_lsp_fingerprint(cx);
                 let (edit_gen, fp) = (snap.edit_generation, snap.fingerprint);
                 book.finish_lsp_sync_result(
                     config_gen,
@@ -3107,17 +3161,22 @@ while True:
         std::fs::set_permissions(&script_path, perms).unwrap();
         let launch =
             turbobook::lsp::LspLaunch::new(LspBackend::Ty, &script_path, Vec::<String>::new());
-        let client = Arc::new(Mutex::new(LspClient::start(&launch, dir.path()).unwrap()));
+        let client = Arc::new(Mutex::new(SyncedLspClient::new(
+            LspClient::start(&launch, dir.path()).unwrap(),
+        )));
 
         // 1. Pre-cancelled background sync MUST NOT sync source or launch LSP!
         let pre_cancel = Arc::new(AtomicBool::new(true));
         let edit_gen = Arc::new(AtomicU64::new(1));
+        let bad_cells = Arc::new(vec![("c1".into(), "bad".into())]);
+        let bad_fp = fingerprint_cells(&bad_cells);
         let skipped = run_lsp_background_sync(
             LspBackend::Ty,
             None,
             dir.path().to_path_buf(),
             Some(Arc::clone(&client)),
-            vec![("c1".into(), "bad".into())],
+            bad_fp,
+            Some(Arc::clone(&bad_cells)),
             true,
             None,
             Duration::from_millis(200),
@@ -3134,12 +3193,15 @@ while True:
 
         // 1b. Superseded edit_generation MUST NOT call sync_cells with stale text!
         let stale_gen = Arc::new(AtomicU64::new(2));
+        let stale_cells = Arc::new(vec![("c1".into(), "stale".into())]);
+        let stale_fp = fingerprint_cells(&stale_cells);
         let superseded = run_lsp_background_sync(
             LspBackend::Ty,
             None,
             dir.path().to_path_buf(),
             Some(Arc::clone(&client)),
-            vec![("c1".into(), "stale".into())],
+            stale_fp,
+            Some(stale_cells),
             true,
             None,
             Duration::from_millis(200),
@@ -3161,16 +3223,18 @@ while True:
         let active_cancel = Arc::new(AtomicBool::new(false));
         {
             let mut guard = client.lock().unwrap();
-            guard.sync_cells(vec![("c1".into(), "bad".into())]).unwrap();
+            let v1_cells = vec![("c1".into(), "bad".into())];
+            let v1_fp = fingerprint_cells(&v1_cells);
+            guard.ensure_synced(v1_fp, &v1_cells).unwrap();
             assert_eq!(guard.document_version(), 1);
-            guard
-                .sync_cells(vec![("c1".into(), "x = 1".into())])
-                .unwrap();
+            let v2_cells = vec![("c1".into(), "x = 1".into())];
+            let v2_fp = fingerprint_cells(&v2_cells);
+            guard.ensure_synced(v2_fp, &v2_cells).unwrap();
             assert_eq!(guard.document_version(), 2);
 
             // Short timeout (60ms): stale v1 notification has arrived, yet version 2 is STILL pending -> Pending!
             let pending = wait_for_versioned_diagnostics(
-                &guard,
+                &guard.client,
                 2,
                 Duration::from_millis(60),
                 &active_cancel,
@@ -3185,7 +3249,7 @@ while True:
 
             // Longer timeout (500ms): version 2 confirmed-empty diagnostics arrive -> Ready(empty)!
             let confirmed = wait_for_versioned_diagnostics(
-                &guard,
+                &guard.client,
                 2,
                 Duration::from_millis(500),
                 &active_cancel,
@@ -3199,6 +3263,547 @@ while True:
             );
             let _ = guard.shutdown();
         }
+    }
+
+    fn spawn_interactive_fake_lsp_client(root: &std::path::Path) -> Arc<Mutex<SyncedLspClient>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script_path = root.join("interactive_lsp.py");
+        // Fake LSP server tracking the exact latest synced text and answering hover/definition/
+        // completion based on the currently synced shadow document contents.
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+current_uri = ""
+current_text = ""
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, _, v = line.decode("utf-8").partition(":")
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8"))
+
+def send_msg(obj):
+    raw = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {"hoverProvider": True, "definitionProvider": True, "completionProvider": {}}}})
+    elif method == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        current_uri = td["uri"]
+        current_text = td["text"]
+    elif method == "textDocument/didChange":
+        current_uri = msg["params"]["textDocument"]["uri"]
+        current_text = msg["params"]["contentChanges"][-1]["text"]
+    elif method == "textDocument/hover":
+        label = "doc_b" if "doc_b" in current_text else "doc_a"
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "markdown", "value": f"hover:{label}"}}})
+    elif method == "textDocument/definition":
+        # Shadow line 0 is `# %% cell:cell`, line 1 is cell line 0, line 2 is cell line 1.
+        target_line = 2 if "doc_b" in current_text else 1
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": msg["id"],
+            "result": {
+                "uri": current_uri,
+                "range": {
+                    "start": {"line": target_line, "character": 0},
+                    "end": {"line": target_line, "character": 3},
+                },
+            },
+        })
+    elif method == "textDocument/completion":
+        label = "sym_b" if "doc_b" in current_text else "sym_a"
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": [{"label": label}]})
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        break
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+        let launch =
+            turbobook::lsp::LspLaunch::new(LspBackend::Ty, &script_path, Vec::<String>::new());
+        Arc::new(Mutex::new(SyncedLspClient::new(
+            LspClient::start(&launch, root).unwrap(),
+        )))
+    }
+
+    #[gpui_kit::test]
+    fn lsp_query_during_diag_wait_does_zero_rescan_or_resend(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(
+                crate::notebook::tests::state(1, "doc_a = 1\nline2 = 2"),
+                w,
+                cx,
+            );
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let client = spawn_interactive_fake_lsp_client(dir.path());
+        window
+            .update(cx, |book, w, cx| {
+                book.lsp.force_connected_for_test = true;
+                book.sync_lsp_preferences(cx);
+                book.install_lsp_client(Arc::clone(&client), cx);
+                let config_gen = book.lsp.config_generation;
+
+                // Initial sync writes doc A (v1) to server and finishes Pending.
+                let prep = book.prepare_debounced_lsp_sync(config_gen, cx).unwrap();
+                let fp_a = prep.fp;
+                let cells_a = prep.cells.clone().unwrap();
+                {
+                    let mut guard = client.lock().unwrap();
+                    let (ver, did_sync) = guard.ensure_synced(fp_a, &cells_a).unwrap();
+                    assert_eq!(ver, 1);
+                    assert!(did_sync);
+                }
+                book.finish_lsp_sync_result(
+                    config_gen,
+                    prep.edit_generation,
+                    fp_a,
+                    Some(LspSyncOutcome {
+                        client: Arc::clone(&client),
+                        synced_ok: true,
+                        doc_version: 1,
+                        diag_status: DiagnosticsWaitOutcome::Pending,
+                    }),
+                    w,
+                    cx,
+                );
+
+                // Start a diagnostic-only retry wait: diag_wait_in_flight == true, doc_write_in_flight == false!
+                book.lsp.diag_poll_task.take();
+                let retry_prep = book.prepare_debounced_lsp_sync(config_gen, cx).unwrap();
+                assert!(!retry_prep.needs_sync);
+                assert!(!book.lsp.doc_write_in_flight);
+                assert!(book.lsp.diag_wait_in_flight);
+
+                let collects_before = book.lsp.shadow_collect_count.get();
+                // Interactive query (hover / completion / definition) during 400ms diagnostic wait:
+                // must reuse cached (edit_generation, fingerprint, cells) with ZERO cell rescan
+                // and ZERO redundant didChange!
+                let snap = book.current_lsp_fingerprint(cx);
+                assert_eq!(snap.fingerprint, fp_a);
+                assert!(!book.query_needs_lsp_sync(snap.fingerprint));
+                assert_eq!(
+                    book.lsp.shadow_collect_count.get(),
+                    collects_before,
+                    "query during diagnostic wait must reuse cached snapshot with zero cell rescan"
+                );
+
+                let (hover, ver_h) = run_locked_lsp_query(
+                    &client,
+                    snap.fingerprint,
+                    &snap.cells,
+                    || false,
+                    |lsp| lsp.hover("cell", 0, 0).ok().flatten(),
+                    None,
+                );
+                assert_eq!(hover.as_deref(), Some("hover:doc_a"));
+                assert_eq!(
+                    ver_h, None,
+                    "hover during diag wait must not resend didChange"
+                );
+
+                let (items, ver_c) = run_locked_lsp_query(
+                    &client,
+                    snap.fingerprint,
+                    &snap.cells,
+                    || false,
+                    |lsp| lsp.complete("cell", 0, 0).unwrap_or_default(),
+                    Vec::new(),
+                );
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].label, "sym_a");
+                assert_eq!(
+                    ver_c, None,
+                    "completion during diag wait must not resend didChange"
+                );
+
+                let (loc, ver_d) = run_locked_lsp_query(
+                    &client,
+                    snap.fingerprint,
+                    &snap.cells,
+                    || false,
+                    |lsp| lsp.definition("cell", 0, 0).ok().flatten(),
+                    None,
+                );
+                assert_eq!(
+                    loc,
+                    Some(LspLocation::Cell {
+                        cell_id: "cell".into(),
+                        line: 0,
+                        col: 0,
+                    })
+                );
+                assert_eq!(
+                    ver_d, None,
+                    "definition during diag wait must not resend didChange"
+                );
+                assert_eq!(
+                    client.lock().unwrap().document_version(),
+                    1,
+                    "unchanged queries during diag wait must perform zero resends"
+                );
+                assert_eq!(book.lsp.shadow_collect_count.get(), collects_before);
+            })
+            .unwrap();
+        let _ = client.lock().unwrap().shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn lsp_locked_client_syncs_under_lock_on_a_b_hover_undo_a_definition(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(
+                crate::notebook::tests::state(1, "doc_a = 1\nline2 = 2"),
+                w,
+                cx,
+            );
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let client = spawn_interactive_fake_lsp_client(dir.path());
+        window
+            .update(cx, |book, w, cx| {
+                book.lsp.force_connected_for_test = true;
+                book.sync_lsp_preferences(cx);
+                book.install_lsp_client(Arc::clone(&client), cx);
+                let config_gen = book.lsp.config_generation;
+
+                // 1. Sync doc A (v1) on both LspManager and locked SyncedLspClient.
+                let snap_a = book.current_lsp_fingerprint(cx);
+                {
+                    let mut guard = client.lock().unwrap();
+                    let (ver, did_sync) = guard
+                        .ensure_synced(snap_a.fingerprint, &snap_a.cells)
+                        .unwrap();
+                    assert_eq!(ver, 1);
+                    assert!(did_sync);
+                }
+                book.finish_lsp_sync_result(
+                    config_gen,
+                    snap_a.edit_generation,
+                    snap_a.fingerprint,
+                    Some(LspSyncOutcome {
+                        client: Arc::clone(&client),
+                        synced_ok: true,
+                        doc_version: 1,
+                        diag_status: DiagnosticsWaitOutcome::Ready(HashMap::new()),
+                    }),
+                    w,
+                    cx,
+                );
+                assert_eq!(book.lsp.document_fingerprint, snap_a.fingerprint);
+
+                // 2. User edits A -> B and triggers Hover on B. Hover's background task acquires
+                // the lock and syncs doc B (v2) onto the server BEFORE returning to the UI thread!
+                book.fields["cell"]
+                    .input
+                    .update(cx, |i, cx| i.set_value("doc_b = 1\nline2 = 2", w, cx));
+                book.schedule_lsp_sync(w, cx);
+                let snap_b = book.current_lsp_fingerprint(cx);
+                assert_ne!(snap_b.fingerprint, snap_a.fingerprint);
+
+                let (hover_b, ver_b) = run_locked_lsp_query(
+                    &client,
+                    snap_b.fingerprint,
+                    &snap_b.cells,
+                    || false,
+                    |lsp| lsp.hover("cell", 0, 0).ok().flatten(),
+                    None,
+                );
+                assert_eq!(hover_b.as_deref(), Some("hover:doc_b"));
+                assert_eq!(ver_b, Some(2));
+                // Notice UI thread's `book.lsp.document_fingerprint` has NOT seen Hover's reply yet!
+                assert_eq!(book.lsp.document_fingerprint, snap_a.fingerprint);
+                assert_eq!(
+                    client.lock().unwrap().synced_fingerprint,
+                    snap_b.fingerprint
+                );
+                assert_eq!(client.lock().unwrap().synced_doc_version, Some(2));
+
+                // 3. Before Hover's UI callback lands, user undoes B -> A and triggers Go to Definition!
+                book.fields["cell"]
+                    .input
+                    .update(cx, |i, cx| i.set_value("doc_a = 1\nline2 = 2", w, cx));
+                book.schedule_lsp_sync(w, cx);
+                let snap_a2 = book.current_lsp_fingerprint(cx);
+                assert_eq!(snap_a2.fingerprint, snap_a.fingerprint);
+                // UI-thread fingerprint looks matching (`fp_a == fp_a`), yet locked client holds `fp_b`!
+                assert!(!book.query_needs_lsp_sync(snap_a2.fingerprint));
+
+                // Under the lock, `run_locked_lsp_query` MUST detect `guard.synced_fingerprint (fp_b) != fp_a`,
+                // synchronize doc A (v3) first, and return doc A's definition (line 0, NOT stale line 1)!
+                let (def_a, ver_a) = run_locked_lsp_query(
+                    &client,
+                    snap_a2.fingerprint,
+                    &snap_a2.cells,
+                    || false,
+                    |lsp| lsp.definition("cell", 0, 0).ok().flatten(),
+                    None,
+                );
+                assert_eq!(
+                    ver_a,
+                    Some(3),
+                    "definition must resync doc A under the lock"
+                );
+                assert_eq!(
+                    def_a,
+                    Some(LspLocation::Cell {
+                        cell_id: "cell".into(),
+                        line: 0,
+                        col: 0,
+                    }),
+                    "definition must read freshly synced doc A (line 0), not stale doc B (line 1)"
+                );
+                assert_eq!(
+                    client.lock().unwrap().synced_fingerprint,
+                    snap_a.fingerprint
+                );
+                assert_eq!(client.lock().unwrap().synced_doc_version, Some(3));
+            })
+            .unwrap();
+        let _ = client.lock().unwrap().shutdown();
+    }
+
+    #[gpui_kit::test]
+    fn lsp_query_first_sync_performs_one_initial_wait_plus_eight_full_retries(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(
+                crate::notebook::tests::state(1, "x = silent_query_first"),
+                w,
+                cx,
+            );
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let client = spawn_fake_lsp_client(dir.path());
+        window
+            .update(cx, |book, w, cx| {
+                book.lsp.force_connected_for_test = true;
+                book.sync_lsp_preferences(cx);
+                let config_gen = book.lsp.config_generation;
+                let snap = book.current_lsp_fingerprint(cx);
+
+                // Query-first sync (hover/completion/definition) starts LSP and syncs v1 WITHOUT
+                // having performed any diagnostic wait yet!
+                let fresh = book.finish_lsp_query_sync(
+                    config_gen,
+                    snap.edit_generation,
+                    snap.fingerprint,
+                    true,
+                    true,
+                    Some(Arc::clone(&client)),
+                    Some(1),
+                    w,
+                    cx,
+                );
+                assert!(fresh);
+                assert_eq!(book.lsp.synced_doc_version, Some(1));
+                assert_eq!(book.lsp.initial_diag_wait_done_for_version, None);
+                assert_eq!(book.lsp.pending_diag_polls, 0);
+                assert!(book.lsp.diag_poll_task.is_some());
+
+                // Wait #0 (initial diagnostic wait): MUST NOT increment `pending_diag_polls`!
+                book.lsp.diag_poll_task.take();
+                let initial_wait = book
+                    .prepare_debounced_lsp_sync(config_gen, cx)
+                    .expect("initial diagnostic wait after query-first sync must run");
+                assert!(!initial_wait.needs_sync);
+                assert!(!book.lsp.doc_write_in_flight);
+                assert!(book.lsp.diag_wait_in_flight);
+                assert_eq!(
+                    book.lsp.pending_diag_polls, 0,
+                    "initial diagnostic wait must not consume retry #1"
+                );
+                book.finish_lsp_sync_result(
+                    config_gen,
+                    snap.edit_generation,
+                    snap.fingerprint,
+                    Some(LspSyncOutcome {
+                        client: Arc::clone(&client),
+                        synced_ok: true,
+                        doc_version: 1,
+                        diag_status: DiagnosticsWaitOutcome::Pending,
+                    }),
+                    w,
+                    cx,
+                );
+                assert_eq!(book.lsp.initial_diag_wait_done_for_version, Some(1));
+                assert_eq!(book.lsp.pending_diag_polls, 0);
+                assert!(book.lsp.diag_poll_task.is_some());
+
+                // Retries 1..=8: all 8 full retries must execute, then stop with NO 9th timer!
+                for expected_retry in 1..=MAX_DIAG_POLL_RETRIES {
+                    book.lsp.diag_poll_task.take();
+                    let retry = book
+                        .prepare_debounced_lsp_sync(config_gen, cx)
+                        .expect("query-first sync must get all 8 full retries after initial wait");
+                    assert!(!retry.needs_sync);
+                    assert_eq!(book.lsp.pending_diag_polls, expected_retry);
+                    book.finish_lsp_sync_result(
+                        config_gen,
+                        snap.edit_generation,
+                        snap.fingerprint,
+                        Some(LspSyncOutcome {
+                            client: Arc::clone(&client),
+                            synced_ok: true,
+                            doc_version: 1,
+                            diag_status: DiagnosticsWaitOutcome::Pending,
+                        }),
+                        w,
+                        cx,
+                    );
+                    if expected_retry < MAX_DIAG_POLL_RETRIES {
+                        assert!(book.lsp.diag_poll_task.is_some());
+                    } else {
+                        assert!(book.lsp.diag_poll_task.is_none());
+                    }
+                }
+                assert!(book.prepare_debounced_lsp_sync(config_gen, cx).is_none());
+                assert_eq!(book.lsp.pending_diag_polls, MAX_DIAG_POLL_RETRIES);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn recovered_draft_bumps_edit_generations_invalidates_lsp_cache_and_schedules_sync(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snap = crate::notebook::tests::state(1, "x = old_broken");
+            snap.recovered_drafts = vec![turbobook::protocol::Draft {
+                cell: Some("cell".into()),
+                base_revision: Some(1),
+                base: "x = old_broken".into(),
+                source: "x = recovered_ok".into(),
+            }];
+            book.receive(snap, w, cx);
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let client = spawn_fake_lsp_client(dir.path());
+        window
+            .update(cx, |book, w, cx| {
+                book.lsp.force_connected_for_test = true;
+                book.sync_lsp_preferences(cx);
+                book.install_lsp_client(Arc::clone(&client), cx);
+                let config_gen = book.lsp.config_generation;
+
+                let old_snap = book.current_lsp_fingerprint(cx);
+                let old_field_gen = book.fields["cell"].edit_generation;
+                let old_lsp_gen = book.lsp.edit_generation;
+                let mut old_diags = HashMap::new();
+                old_diags.insert(
+                    "cell".into(),
+                    vec![LspDiagnostic {
+                        line: 0,
+                        col: 4,
+                        end_line: 0,
+                        end_col: 14,
+                        severity: LspSeverity::Error,
+                        code: None,
+                        source: Some("ty".into()),
+                        message: "Undefined `old_broken`".into(),
+                    }],
+                );
+                book.finish_lsp_sync_result(
+                    config_gen,
+                    old_snap.edit_generation,
+                    old_snap.fingerprint,
+                    Some(LspSyncOutcome {
+                        client: Arc::clone(&client),
+                        synced_ok: true,
+                        doc_version: 1,
+                        diag_status: DiagnosticsWaitOutcome::Ready(old_diags),
+                    }),
+                    w,
+                    cx,
+                );
+                assert_eq!(book.lsp.diagnostics.get("cell").map(Vec::len), Some(1));
+                assert!(book.lsp.cached_document.is_some());
+
+                // Open recovered draft (which replaces source via `set_value`, emitting no `InputEvent::Change`).
+                let draft = book.state.as_ref().unwrap().recovered_drafts[0].clone();
+                book.open_recovered_draft(draft, w, cx);
+
+                assert_eq!(
+                    book.fields["cell"].input.read(cx).value(),
+                    "x = recovered_ok"
+                );
+                assert_ne!(
+                    book.fields["cell"].edit_generation, old_field_gen,
+                    "recovery must bump field.edit_generation"
+                );
+                assert_ne!(
+                    book.lsp.edit_generation, old_lsp_gen,
+                    "recovery must bump lsp.edit_generation"
+                );
+                assert!(
+                    book.lsp.cached_document.is_none(),
+                    "recovery must invalidate cached LSP fingerprint snapshot"
+                );
+                assert!(
+                    book.lsp.diagnostics.is_empty(),
+                    "recovery must clear stale pre-recovery diagnostics immediately"
+                );
+                assert!(
+                    book.lsp.debounce_task.is_some(),
+                    "recovery must schedule LSP synchronization immediately"
+                );
+
+                // Subsequent LSP sync MUST compute the new fingerprint and send recovered source!
+                let new_snap = book.current_lsp_fingerprint(cx);
+                assert_ne!(new_snap.fingerprint, old_snap.fingerprint);
+                assert_eq!(new_snap.cells[0].1, "x = recovered_ok");
+                let prep = book
+                    .prepare_debounced_lsp_sync(config_gen, cx)
+                    .expect("LSP sync must proceed for recovered edits");
+                assert!(prep.needs_sync);
+                assert_eq!(prep.fp, new_snap.fingerprint);
+            })
+            .unwrap();
     }
 
     #[test]

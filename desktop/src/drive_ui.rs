@@ -556,6 +556,10 @@ impl Notebook {
             .connection_session_id()
             .map(str::to_owned)
             .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        let expected_session_id = confirm
+            .as_ref()
+            .map(|c| c.session_id.clone())
+            .or_else(|| fallback_session_id.clone());
         let drive_request = build_drive_sync_request(
             force,
             pull,
@@ -575,12 +579,20 @@ impl Notebook {
             "Syncing with Google Drive…".into()
         });
         cx.notify();
+        // INTEGRATOR_WIRE: Once `Reply::DriveSyncCommittedWithError { .. }` lands from w6-core,
+        // `request(&client, drive_request)` calls `.checked()` which maps that variant to `Err`.
+        // Preserve it before `.checked()`:
+        //   move |client| match client.call(drive_request)? {
+        //       reply @ Reply::DriveSyncCommittedWithError { .. } => Ok(reply),
+        //       other => other.checked(),
+        //   }
         self.request_remote(
             move |client| request(&client, drive_request),
             move |this, result, window, cx| {
                 this.finish_drive_sync_reply(
                     pull,
                     discard_local,
+                    expected_session_id.as_deref(),
                     &pre_pull_drafts,
                     result,
                     window,
@@ -592,10 +604,12 @@ impl Notebook {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_drive_sync_reply(
         &mut self,
         pull: bool,
         discard_local: bool,
+        expected_session_id: Option<&str>,
         pre_pull_drafts: &std::collections::HashMap<String, String>,
         result: anyhow::Result<Reply>,
         window: &mut Window,
@@ -624,13 +638,79 @@ impl Notebook {
                     format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
                 });
             }
+            // INTEGRATOR_WIRE: Hook up `Reply::DriveSyncCommittedWithError { outcome, message }`
+            // from w6-core here in 3 lines:
+            // Ok(Reply::DriveSyncCommittedWithError { outcome, message }) => {
+            //     self.finish_drive_sync_committed_with_error(
+            //         outcome,
+            //         message,
+            //         pull && discard_local,
+            //         expected_session_id,
+            //         pre_pull_drafts,
+            //         window,
+            //         cx,
+            //     );
+            //     return;
+            // }
             Ok(_) => {
+                let _ = expected_session_id;
                 self.message = Some("Unexpected Drive sync response.".into());
             }
             Err(err) => {
                 self.message = Some(format!("Google Drive sync failed: {err:#}"));
             }
         }
+        cx.notify();
+    }
+
+    /// Reconcile a Drive pull that committed and reloaded on disk while manifest persistence
+    /// or post-replace directory fsync failed (`Reply::DriveSyncCommittedWithError`).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn finish_drive_sync_committed_with_error(
+        &mut self,
+        outcome: turbobook::drive::DriveSyncOutcome,
+        message: String,
+        discarded_drafts: bool,
+        expected_session_id: Option<&str>,
+        pre_pull_drafts: &std::collections::HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
+            self.message = Some(
+                "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let current_session = self
+            .connection_session_id()
+            .or_else(|| self.state.as_ref().map(|s| s.id.as_str()));
+        if let Some(expected) = expected_session_id
+            && current_session != Some(expected)
+        {
+            self.message = Some(
+                "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if discarded_drafts && !outcome.conflict {
+            self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
+        }
+        if let Some(state) = &mut self.state {
+            state.drive = Some(outcome.drive.clone());
+        }
+        self.message = Some(if message.trim().is_empty() {
+            format!(
+                "Google Drive pull saved {}, but sync metadata could not be finalized.",
+                outcome.drive.name
+            )
+        } else {
+            message
+        });
         cx.notify();
     }
 
@@ -1431,6 +1511,7 @@ mod tests {
                 book.finish_drive_sync_reply(
                     true,
                     true,
+                    None,
                     &pre_pull,
                     Ok(Reply::DriveSynced(outcome)),
                     w,
@@ -1624,6 +1705,162 @@ mod tests {
                 assert!(
                     book.verify_and_consume_drive_pull_confirm(&confirm)
                         .is_err()
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn finish_drive_sync_committed_with_error_reconciles_drafts_status_and_guards(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::DriveSyncOutcome;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.tb");
+        let path_b = dir.path().join("b.tb");
+        std::fs::write(&path_a, "{}").unwrap();
+        std::fs::write(&path_b, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path_a.clone()), cx);
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-a".into();
+            snap.path = Some(path_a.clone());
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book.ensure_field("row-1", w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        // Dirty both cells before confirming pull.
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("pre_confirm_draft_0", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.fields["row-1"].input.update(cx, |i, cx| {
+                    i.set_value("pre_confirm_draft_1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let unsynced_drive = DriveSyncMeta {
+            file_id: "file-a".into(),
+            name: "a.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Dirty,
+            message: Some("manifest write failed".into()),
+        };
+
+        window
+            .update(cx, |book, w, cx| {
+                let pre_pull = book.snapshot_local_drafts_for_pull(cx);
+                assert_eq!(
+                    pre_pull.get("row-0").map(String::as_str),
+                    Some("pre_confirm_draft_0")
+                );
+                assert_eq!(
+                    pre_pull.get("row-1").map(String::as_str),
+                    Some("pre_confirm_draft_1")
+                );
+
+                // User types new text in row-1 AFTER confirming pull (must be preserved!).
+                book.fields["row-1"].input.update(cx, |i, cx| {
+                    i.set_value("typed_after_confirm_1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+
+                // Simulate pulled notebook reloaded on server with new sources.
+                book.state.as_mut().unwrap().cells[0].revision = 2;
+                book.state.as_mut().unwrap().cells[0].source = "pulled_row_0 = 10".into();
+                book.state.as_mut().unwrap().cells[1].revision = 2;
+                book.state.as_mut().unwrap().cells[1].source = "pulled_row_1 = 20".into();
+
+                // 1. Wrong notebook path is ignored without discarding drafts or updating Drive meta.
+                book.finish_drive_sync_committed_with_error(
+                    DriveSyncOutcome {
+                        action: "pulled".into(),
+                        conflict: false,
+                        local_path: path_b.clone(),
+                        drive: unsynced_drive.clone(),
+                        remote: None,
+                    },
+                    "manifest failed".into(),
+                    true,
+                    Some("sess-a"),
+                    &pre_pull,
+                    w,
+                    cx,
+                );
+                assert!(book.state.as_ref().unwrap().drive.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "pre_confirm_draft_0"
+                );
+
+                // 2. Wrong session identity is ignored without discarding drafts or updating Drive meta.
+                book.finish_drive_sync_committed_with_error(
+                    DriveSyncOutcome {
+                        action: "pulled".into(),
+                        conflict: false,
+                        local_path: path_a.clone(),
+                        drive: unsynced_drive.clone(),
+                        remote: None,
+                    },
+                    "manifest failed".into(),
+                    true,
+                    Some("sess-stale"),
+                    &pre_pull,
+                    w,
+                    cx,
+                );
+                assert!(book.state.as_ref().unwrap().drive.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "pre_confirm_draft_0"
+                );
+
+                // 3. Matching path + session discards pre-confirmation row-0 draft, preserves
+                // post-confirmation row-1 edits, applies unsynced Drive status, and shows warning!
+                book.finish_drive_sync_committed_with_error(
+                    DriveSyncOutcome {
+                        action: "pulled".into(),
+                        conflict: false,
+                        local_path: path_a.clone(),
+                        drive: unsynced_drive.clone(),
+                        remote: None,
+                    },
+                    "Drive pull saved on disk, but manifest update failed.".into(),
+                    true,
+                    Some("sess-a"),
+                    &pre_pull,
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "pulled_row_0 = 10"
+                );
+                assert_eq!(
+                    book.fields["row-1"].input.read(cx).value(),
+                    "typed_after_confirm_1"
+                );
+                assert_eq!(
+                    book.state.as_ref().unwrap().drive.as_ref().map(|d| d.state),
+                    Some(DriveSyncState::Dirty)
+                );
+                assert_eq!(
+                    book.message.as_deref(),
+                    Some("Drive pull saved on disk, but manifest update failed.")
                 );
             })
             .unwrap();

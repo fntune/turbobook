@@ -43,6 +43,24 @@ pub(crate) struct LaunchPath {
     pub path: PathBuf,
     pub scope: Option<ScopeGuard>,
     pub explicit: bool,
+    pub deferred_cold_launch: bool,
+}
+
+impl LaunchPath {
+    pub(crate) fn cold_launch(path: PathBuf) -> Self {
+        Self {
+            path,
+            scope: None,
+            explicit: false,
+            deferred_cold_launch: true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ColdLaunchOutcome {
+    pub opened_launch_paths: Vec<PathBuf>,
+    pub errors: Vec<String>,
 }
 
 struct TabEntry {
@@ -85,6 +103,7 @@ impl Workspace {
             path,
             scope: None,
             explicit: false,
+            deferred_cold_launch: false,
         });
         let mut this = Self::build(launch, true, window, cx);
         this.offline = true;
@@ -98,9 +117,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::build_restored(state, launch_paths, true, window, cx);
+        let (mut this, _) = Self::build_restored(state, launch_paths, true, window, cx);
         this.offline = true;
         this
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_restored_offline_with_cold_launch(
+        state: WorkspaceState,
+        launch_paths: Vec<LaunchPath>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Self, ColdLaunchOutcome) {
+        let (mut this, outcome) = Self::build_restored(state, launch_paths, true, window, cx);
+        this.offline = true;
+        (this, outcome)
     }
 
     #[cfg(test)]
@@ -116,6 +147,7 @@ impl Workspace {
                 path,
                 scope: None,
                 explicit: false,
+                deferred_cold_launch: false,
             })
             .collect();
         Self::new_restored_offline_with_launch_paths(state, launch, window, cx)
@@ -138,12 +170,12 @@ impl Workspace {
         Self::build(launch, false, window, cx)
     }
 
-    pub(crate) fn new_restored_with_launch_paths(
+    pub(crate) fn new_restored_with_cold_launch(
         state: WorkspaceState,
         launch_paths: Vec<LaunchPath>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
+    ) -> (Self, ColdLaunchOutcome) {
         Self::build_restored(state, launch_paths, false, window, cx)
     }
 
@@ -248,7 +280,7 @@ impl Workspace {
         offline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Self {
+    ) -> (Self, ColdLaunchOutcome) {
         let state = state.normalized();
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
@@ -269,7 +301,11 @@ impl Workspace {
         let mut next_id = 1_u64;
         let mut last_tab_by_project = HashMap::new();
         let mut any_migrated = false;
+        let mut outcome = ColdLaunchOutcome::default();
 
+        // Resolve ALL saved workspace tabs, projects, active/collapsed state, and remembered
+        // project folders BEFORE recording any explicit cold-launch paths. Otherwise an explicit
+        // launch at a reused path P overwrites the saved bookmark P -> Q before Q is resolved!
         for saved in &state.open_tabs {
             if let Some(remote) = &saved.remote {
                 let id = next_id;
@@ -365,14 +401,100 @@ impl Workspace {
             });
         }
 
+        let resolved_state_active_project = state.active_project.as_ref().and_then(|dir| {
+            let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
+            if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                any_migrated = true;
+            }
+            resolved.is_dir().then_some((resolved, guard))
+        });
+
+        let resolved_active_tab_path = state.active_tab_path.as_ref().map(|target| {
+            if state.active_remote.is_some() {
+                target.clone()
+            } else {
+                let remapped = crate::bookmarks::remap(target, cx);
+                if remapped != *target && crate::bookmarks::has_persisted_bookmark(&remapped, cx) {
+                    any_migrated = true;
+                }
+                remapped
+            }
+        });
+
+        let mut retained_saved_scopes: Vec<ScopeGuard> = Vec::new();
+        let collapsed_projects: HashSet<PathBuf> = state
+            .collapsed_projects
+            .into_iter()
+            .map(|dir| {
+                let (resolved, guard) = crate::bookmarks::acquire(&dir, cx);
+                if resolved != dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                    any_migrated = true;
+                }
+                if let Some(guard) = guard {
+                    retained_saved_scopes.push(guard);
+                }
+                resolved
+            })
+            .filter(|dir| dir.is_dir())
+            .collect();
+
+        for raw_root in Preferences::current(cx).project_folders {
+            let (resolved, guard) = crate::bookmarks::acquire(&raw_root, cx);
+            if resolved != raw_root && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                any_migrated = true;
+                if let Err(error) =
+                    Preferences::current(cx).replace_project(&raw_root, &resolved, cx)
+                {
+                    eprintln!("Turbobook project bookmark migration: {error:#}");
+                }
+            }
+            if let Some(guard) = guard {
+                retained_saved_scopes.push(guard);
+            }
+        }
+
         let mut requested_active: Option<usize> = None;
         let had_launch_paths = !launch_paths.is_empty();
         for launch in launch_paths {
-            let explicit = launch.explicit;
-            let (path, file_scope) = if explicit || launch.scope.is_some() {
-                (launch.path, launch.scope)
+            let (path, file_scope, explicit) = if launch.deferred_cold_launch {
+                let raw = launch.path;
+                let explicit = raw.exists();
+                let (raw, guard) = if explicit {
+                    crate::bookmarks::record(&raw, cx);
+                    crate::bookmarks::acquire_explicit(&raw, cx)
+                } else {
+                    crate::bookmarks::acquire(&raw, cx)
+                };
+                match turbobook::absolute(&raw) {
+                    Ok(abs) => {
+                        let (abs, guard) = if explicit {
+                            crate::bookmarks::record(&abs, cx);
+                            if abs != raw || guard.is_none() {
+                                let (resolved_abs, abs_guard) =
+                                    crate::bookmarks::acquire_explicit(&abs, cx);
+                                (resolved_abs, abs_guard.or(guard))
+                            } else {
+                                (abs, guard)
+                            }
+                        } else {
+                            (abs, guard)
+                        };
+                        outcome.opened_launch_paths.push(abs.clone());
+                        (abs, guard, explicit)
+                    }
+                    Err(error) => {
+                        outcome.errors.push(crate::connection::explain(
+                            turbobook::feedback::Action::Open,
+                            &error,
+                        ));
+                        continue;
+                    }
+                }
+            } else if launch.explicit || launch.scope.is_some() {
+                (launch.path, launch.scope, launch.explicit)
             } else {
-                crate::bookmarks::acquire(&launch.path, cx)
+                let (resolved, guard) = crate::bookmarks::acquire(&launch.path, cx);
+                (resolved, guard, false)
             };
             if let Some(existing_idx) = tabs.iter().position(|tab| {
                 let book = tab.notebook.read(cx);
@@ -423,14 +545,6 @@ impl Workspace {
             requested_active = Some(tabs.len() - 1);
         }
 
-        let resolved_state_active_project = state.active_project.as_ref().and_then(|dir| {
-            let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
-            if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                any_migrated = true;
-            }
-            resolved.is_dir().then_some((resolved, guard))
-        });
-
         if tabs.is_empty() {
             let (fallback_project, fallback_project_scope) = match &resolved_state_active_project {
                 Some((dir, guard)) => (Some(dir.clone()), guard.clone()),
@@ -463,18 +577,6 @@ impl Workspace {
             });
         }
 
-        let resolved_active_tab_path = state.active_tab_path.as_ref().map(|target| {
-            if state.active_remote.is_some() {
-                target.clone()
-            } else {
-                let remapped = crate::bookmarks::remap(target, cx);
-                if remapped != *target && crate::bookmarks::has_persisted_bookmark(&remapped, cx) {
-                    any_migrated = true;
-                }
-                remapped
-            }
-        });
-
         let active = requested_active.unwrap_or_else(|| {
             tabs.iter()
                 .position(|tab| {
@@ -502,19 +604,6 @@ impl Workspace {
         });
         last_tab_by_project.insert(active_project.clone(), tabs[active].id);
 
-        let collapsed_projects: HashSet<PathBuf> = state
-            .collapsed_projects
-            .into_iter()
-            .map(|dir| {
-                let (resolved, _guard) = crate::bookmarks::acquire(&dir, cx);
-                if resolved != dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                    any_migrated = true;
-                }
-                resolved
-            })
-            .filter(|dir| dir.is_dir())
-            .collect();
-
         let mut this = Self {
             tabs,
             active,
@@ -529,11 +618,12 @@ impl Workspace {
             offline,
         };
         let projects_migrated = this.ensure_project_bookmarks(cx);
+        drop(retained_saved_scopes);
         if (had_launch_paths || any_migrated || projects_migrated) && !offline {
             this.persist_state(cx);
         }
         this.update_window_title(window, cx);
-        this
+        (this, outcome)
     }
 
     fn create_tab_notebook(
@@ -666,6 +756,11 @@ impl Workspace {
 
     pub(crate) fn active_notebook(&self) -> Entity<Notebook> {
         self.tabs[self.active].notebook.clone()
+    }
+
+    pub(crate) fn active_local_path(&self, cx: &App) -> Option<PathBuf> {
+        let book = self.tabs.get(self.active)?.notebook.read(cx);
+        book.remote.is_none().then(|| book.path.clone()).flatten()
     }
 
     pub(crate) fn active_project(&self) -> Option<&Path> {
@@ -2691,6 +2786,7 @@ mod tests {
                 path: resolved,
                 scope,
                 explicit: true,
+                deferred_cold_launch: false,
             }
         });
         let saved_with_relocated_sibling = WorkspaceState {

@@ -3286,7 +3286,6 @@ impl Notebook {
         if is_sql && !inherited {
             let active_conn = sql_connection.clone().unwrap_or_else(|| "local".to_owned());
             let sql_cell_id = id.clone();
-            let current_into_for_conn = sql_into.clone();
             let weak_sql = cx.weak_entity();
             header_left = header_left
                 .child(
@@ -3328,7 +3327,6 @@ impl Notebook {
                                         let is_cur = *name == active_conn;
                                         let cid = sql_cell_id.clone();
                                         let conn_val = name.clone();
-                                        let into_val = current_into_for_conn.clone();
                                         let wk = weak_sql.clone();
                                         menu.item(
                                             PopupMenuItem::new(if is_cur {
@@ -3338,10 +3336,9 @@ impl Notebook {
                                             })
                                             .on_click(move |_, window, cx| {
                                                 let _ = wk.update(cx, |this, cx| {
-                                                    this.set_sql_meta(
+                                                    this.set_sql_connection(
                                                         cid.clone(),
-                                                        Some(conn_val.clone()),
-                                                        into_val.clone(),
+                                                        conn_val.clone(),
                                                         window,
                                                         cx,
                                                     );

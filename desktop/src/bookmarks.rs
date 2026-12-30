@@ -445,9 +445,9 @@ impl BookmarkStore {
             for (target_key, _) in added_target_keys {
                 self.session_aliases.remove(&target_key);
             }
-        }
-        for target in &conflicting_targets {
-            self.unpersisted_reverse.remove(target);
+            for target in &conflicting_targets {
+                self.unpersisted_reverse.remove(target);
+            }
         }
     }
 
@@ -688,9 +688,6 @@ impl TestBookmarkHarness {
                 self.session_aliases
                     .insert(canonical.clone(), canonical.clone());
             }
-            for (target, _) in &conflicting_targets {
-                self.unpersisted_reverse.remove(target);
-            }
             return;
         }
 
@@ -717,6 +714,10 @@ impl TestBookmarkHarness {
 
     pub(crate) fn active_scope_count(&self) -> usize {
         self.scopes.active_count()
+    }
+
+    pub(crate) fn unpersisted_reverse_for(&self, resolved: &Path) -> Option<&Path> {
+        self.unpersisted_reverse.get(resolved).map(PathBuf::as_path)
     }
 
     pub(crate) fn remap_only(&self, path: &Path) -> PathBuf {
@@ -879,6 +880,7 @@ impl TestBookmarkHarness {
             self.scopes
                 .record_relocation(matched_key.clone(), resolved_base.clone());
             let renewal_failed = self.fail_all_renewals
+                || self.fail_persist
                 || self.fail_renewals.contains(&matched_key)
                 || self
                     .unpersisted_reverse
@@ -1300,5 +1302,43 @@ mod tests {
             old_dir.join("b.tb"),
             "non-colliding sibling new_dir/b.tb still maps to old_dir/b.tb"
         );
+    }
+
+    #[test]
+    fn record_path_retains_reverse_relocation_when_persistence_fails() {
+        let mut harness = TestBookmarkHarness::new();
+        let path_p = PathBuf::from("/tmp/persist-fail/demo.tb");
+        let path_q = PathBuf::from("/tmp/persist-fail/moved.tb");
+        harness.register_bookmark(path_p.clone(), path_q.clone());
+        harness.set_fail_persist(true);
+
+        // Saved tab P resolves to Q while persistence fails -> unpersisted_reverse[Q] = P.
+        let (resolved_q, guard_q) = harness.acquire_test(&path_p);
+        assert_eq!(resolved_q, path_q);
+        assert!(guard_q.is_some());
+        assert_eq!(
+            harness.unpersisted_reverse_for(&path_q),
+            Some(path_p.as_path())
+        );
+
+        // Recording replacement P while persistence STILL fails must NOT drop Q -> P!
+        harness.record_path(&path_p);
+        assert_eq!(
+            harness.unpersisted_reverse_for(&path_q),
+            Some(path_p.as_path()),
+            "reverse relocation Q -> P must be retained when bookmark persistence fails"
+        );
+        assert!(!harness.has_persisted_bookmark(&path_q));
+        assert!(!harness.has_persisted_bookmark(&path_p));
+        let (resolved_p, guard_p) = harness.acquire_explicit_test(&path_p);
+        assert_eq!(resolved_p, path_p);
+        assert!(guard_p.is_some());
+
+        // Once persistence works again and P is recorded, BOTH Q and P get persisted together!
+        harness.set_fail_persist(false);
+        harness.record_path(&path_p);
+        assert!(harness.has_persisted_bookmark(&path_q));
+        assert!(harness.has_persisted_bookmark(&path_p));
+        assert_eq!(harness.unpersisted_reverse_for(&path_q), None);
     }
 }
