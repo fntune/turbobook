@@ -2305,8 +2305,25 @@ fn cell_collapse_yank_paste_split_merge_and_export_ergonomics(cx: &mut TestAppCo
     assert!(md.contains("# Demo\nHello <world>\n\n```python\nx = 42\nprint(x)\n```"));
 
     let html = export_cells_html("Demo", &cells);
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
+    ));
     assert!(html.contains("border-radius:0"));
     assert!(html.contains("&lt;world&gt;"));
+
+    let link_cells = vec![StoredCell::new_with_kind(
+        CellKind::Markdown,
+        "[safe](https://example.com) [anchor](#sec) [proto](//evil.example/a) [unc](\\\\evil.example\\share) [mix](/\\evil.example/b) [js](javascript:alert(1))".into(),
+    )];
+    let link_html = export_cells_html("Links", &link_cells);
+    assert!(link_html.contains(
+        "<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener noreferrer\">safe</a>"
+    ));
+    assert!(link_html.contains("<a href=\"#sec\" rel=\"noopener noreferrer\">anchor</a>"));
+    assert!(!link_html.contains("href=\"//evil.example"));
+    assert!(!link_html.contains("href=\"\\\\evil.example"));
+    assert!(!link_html.contains("href=\"/\\evil.example"));
+    assert!(!link_html.contains("href=\"javascript:"));
 
     let ipynb_bytes = turbobook::ipynb::build_ipynb_bytes(&ExportNotebook {
         cells,
@@ -3014,10 +3031,15 @@ fn export_ipynb_and_html_include_outputs_metadata_and_empty_cell_draft(cx: &mut 
     assert_eq!(ipynb["cells"][2]["source"][0], "unsaved = 42");
 
     let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
+    ));
     assert!(html.contains("<h1>Report</h1>"));
     assert!(html.contains("<strong>bold</strong>"));
     assert!(html.contains("<code>code</code>"));
-    assert!(html.contains("<a href=\"https://example.com\">ok</a>"));
+    assert!(html.contains(
+        "<a href=\"https://example.com\" target=\"_blank\" rel=\"noopener noreferrer\">ok</a>"
+    ));
     assert!(!html.contains("href=\"javascript:"));
     assert!(html.contains("[7]"));
     assert!(html.contains("hello"));

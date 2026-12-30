@@ -310,6 +310,7 @@ fn export_html(notebook: &Notebook) -> String {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;">
 <title>{title}</title>
 <style>
 *, *::before, *::after {{ box-sizing: border-box; border-radius: 0; }}
@@ -954,6 +955,9 @@ mod tests {
         let nb = sample_notebook();
         let html = export_notebook(&nb, ExportFormat::Html)?;
         assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
+        ));
         assert!(html.contains("border-radius: 0;"));
         assert!(html.contains("<h1>Sales Report</h1>"));
         assert!(html.contains("<strong>bold</strong>"));

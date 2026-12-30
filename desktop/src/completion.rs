@@ -1065,7 +1065,12 @@ impl Notebook {
                     }
                     Some(LspLocation::External { path, line, col }) => {
                         #[cfg(not(feature = "mac-app-store"))]
-                        let _ = std::process::Command::new("open").arg(&path).spawn();
+                        if is_safe_external_definition_path(&path) {
+                            let _ = std::process::Command::new("open")
+                                .arg("--")
+                                .arg(&path)
+                                .spawn();
+                        }
                         this.message = Some(format!(
                             "Definition: {}:{}:{}",
                             path.display(),
@@ -1327,6 +1332,48 @@ impl Notebook {
                 .into_any_element(),
         )
     }
+}
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+const BLOCKED_EXTERNAL_OPEN_EXTENSIONS: &[&str] = &[
+    "app",
+    "command",
+    "sh",
+    "bash",
+    "zsh",
+    "tool",
+    "action",
+    "workflow",
+    "scpt",
+    "applescript",
+    "pkg",
+    "mpkg",
+    "dmg",
+    "terminal",
+    "inetloc",
+    "webloc",
+    "fileloc",
+    "url",
+];
+
+#[cfg(any(test, not(feature = "mac-app-store")))]
+fn is_safe_external_definition_path(path: &std::path::Path) -> bool {
+    if !path.is_absolute() || path.is_dir() {
+        return false;
+    }
+    if path
+        .to_str()
+        .is_some_and(|s| s.is_empty() || s.chars().any(char::is_control))
+    {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if BLOCKED_EXTERNAL_OPEN_EXTENSIONS.contains(&lower.as_str()) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1769,5 +1816,36 @@ while True:
                 assert_eq!(book.lsp.diagnostics_version, 2);
             })
             .unwrap();
+    }
+
+    #[test]
+    fn external_definition_open_guard_blocks_executables_flags_and_dirs() {
+        use std::path::Path;
+        assert!(is_safe_external_definition_path(Path::new(
+            "/usr/local/lib/python3.12/site-packages/pkg/mod.py"
+        )));
+        assert!(is_safe_external_definition_path(Path::new(
+            "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/os.pyi"
+        )));
+
+        for blocked in [
+            "/tmp/evil.command",
+            "/tmp/Evil.COMMAND",
+            "/Applications/Evil.app",
+            "/tmp/run.sh",
+            "/tmp/script.tool",
+            "/tmp/link.webloc",
+            "-a",
+            "relative/mod.py",
+            "/tmp/bad\n.py",
+        ] {
+            assert!(
+                !is_safe_external_definition_path(Path::new(blocked)),
+                "expected external open guard to reject {blocked:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_safe_external_definition_path(dir.path()));
     }
 }

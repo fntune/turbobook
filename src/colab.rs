@@ -251,6 +251,31 @@ pub fn normalize_runtime_name(name: &str) -> String {
     }
 }
 
+/// Strictly validate and normalize a Colab runtime resource name to `^runtimes/[A-Za-z0-9._~:-]+$`,
+/// rejecting `.` / `..`, path traversal, query/fragment delimiters, whitespace, and control chars.
+pub fn validate_runtime_name(name: &str) -> Result<String> {
+    ensure!(
+        !name.is_empty() && !name.chars().any(|ch| ch.is_whitespace() || ch.is_control()),
+        "invalid Colab runtime name"
+    );
+    let stripped = name.strip_prefix("/runtimes/").map_or(name, |_| &name[1..]);
+    let normalized = if stripped.starts_with("runtimes/") {
+        stripped.to_owned()
+    } else {
+        format!("runtimes/{stripped}")
+    };
+    let id = normalized
+        .strip_prefix("runtimes/")
+        .filter(|id| {
+            !matches!(*id, "" | "." | "..")
+                && id.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':')
+                })
+        })
+        .with_context(|| format!("invalid Colab runtime name: {name:?}"))?;
+    Ok(format!("runtimes/{id}"))
+}
+
 pub fn format_backend_label(variant: &str, accelerator: &str, shape: &str) -> String {
     let high_mem = shape.eq_ignore_ascii_case("SHAPE_HIGHMEM")
         || shape.eq_ignore_ascii_case("HIGHMEM")
@@ -343,6 +368,11 @@ pub fn config_dir() -> Result<PathBuf> {
 }
 
 pub fn import_oauth_client_json(source_path: &Path) -> Result<PathBuf> {
+    let dir = config_dir()?;
+    import_oauth_client_json_to(source_path, &dir)
+}
+
+fn import_oauth_client_json_to(source_path: &Path, dir: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(source_path)
         .with_context(|| format!("read OAuth client JSON from {}", source_path.display()))?;
     let parsed: Value = serde_json::from_str(&raw).context("parse Google OAuth client JSON")?;
@@ -357,11 +387,27 @@ pub fn import_oauth_client_json(source_path: &Path) -> Result<PathBuf> {
         .context("OAuth client JSON is missing installed.client_id or client_id")?;
     ensure!(!client_id.is_empty(), "invalid OAuth client_id");
 
-    let dir = config_dir()?;
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir)?;
     let dest = dir.join("google-oauth.json");
-    crate::storage::write_atomic(&dest, raw.as_bytes())?;
-    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".google-oauth.")
+        .tempfile_in(dir)?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| {
+            format!(
+                "set private permissions on temp OAuth client JSON for {}",
+                dest.display()
+            )
+        })?;
+    tmp.write_all(raw.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(&dest)
+        .map_err(|err| err.error)
+        .with_context(|| format!("replace {}", dest.display()))?;
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set private permissions on {}", dest.display()))?;
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
     Ok(dest)
 }
 
@@ -482,8 +528,9 @@ pub fn call_colab_api_with_timeout(
 }
 
 fn kill_process_group(pgid: Option<libc::pid_t>) {
-    if let Some(pgid) = pgid {
-        // SAFETY: child was spawned in its own process group (`process_group(0)`).
+    if let Some(pgid) = pgid.filter(|&pgid| pgid > 0) {
+        // SAFETY: child was spawned in its own process group (`process_group(0)`),
+        // and `pgid > 0` ensures `-pgid` only targets that process group.
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
@@ -821,13 +868,7 @@ pub(crate) fn allocate_runtime_with_timeout(
 }
 
 fn allocation_name(name: &str) -> Option<String> {
-    let name = normalize_runtime_name(name);
-    let id = name.strip_prefix("runtimes/")?;
-    (!matches!(id, "" | "." | "..")
-        && id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':')
-        }))
-    .then_some(name)
+    validate_runtime_name(name).ok()
 }
 
 pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRuntime> {
@@ -839,11 +880,12 @@ pub(crate) fn get_runtime_with_timeout(
     runtime_name: &str,
     timeout: Duration,
 ) -> Result<ColabRuntime> {
+    let normalized = validate_runtime_name(runtime_name)?;
     let data = call_colab_api_with_timeout(
         python,
         "get_runtime",
         json!({
-            "runtime_name": normalize_runtime_name(runtime_name),
+            "runtime_name": normalized,
         }),
         timeout,
     )?;
@@ -866,7 +908,7 @@ pub fn is_runtime_not_found(error: &anyhow::Error) -> bool {
 }
 
 pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<String> {
-    let normalized = normalize_runtime_name(runtime_name);
+    let normalized = validate_runtime_name(runtime_name)?;
     let data = call_colab_api(
         python,
         "delete_runtime",
@@ -887,6 +929,7 @@ pub fn upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<ColabTransferReport> {
+    let normalized = validate_runtime_name(runtime_name)?;
     let abs_local = crate::storage::absolute(local_path)?;
     ensure!(
         abs_local.is_file(),
@@ -897,7 +940,7 @@ pub fn upload_file(
         python,
         "upload_file",
         json!({
-            "runtime_name": normalize_runtime_name(runtime_name),
+            "runtime_name": normalized,
             "local_path": abs_local.to_string_lossy(),
             "remote_path": remote_path,
         }),
@@ -920,12 +963,13 @@ pub fn download_file(
     remote_path: &str,
     local_path: &Path,
 ) -> Result<ColabTransferReport> {
+    let normalized = validate_runtime_name(runtime_name)?;
     let abs_local = crate::storage::absolute(local_path)?;
     let data = call_colab_api(
         python,
         "download_file",
         json!({
-            "runtime_name": normalize_runtime_name(runtime_name),
+            "runtime_name": normalized,
             "remote_path": remote_path,
             "local_path": abs_local.to_string_lossy(),
         }),
@@ -1227,5 +1271,80 @@ mod tests {
         // Transfer bridge timeouts must cover Python lookup + 120s transfer (>= 150s).
         assert!(default_timeout_for_action("upload_file") >= Duration::from_secs(150));
         assert!(default_timeout_for_action("download_file") >= Duration::from_secs(150));
+    }
+
+    #[test]
+    fn validate_runtime_name_blocks_traversal_query_fragment_and_control_chars() -> Result<()> {
+        assert_eq!(validate_runtime_name("abc123")?, "runtimes/abc123");
+        assert_eq!(validate_runtime_name("runtimes/abc123")?, "runtimes/abc123");
+        assert_eq!(
+            validate_runtime_name("/runtimes/abc123")?,
+            "runtimes/abc123"
+        );
+        assert_eq!(
+            validate_runtime_name("runtimes/rt-42_v1.2~a:b")?,
+            "runtimes/rt-42_v1.2~a:b"
+        );
+
+        let dir = tempfile::tempdir()?;
+        let dummy_file = dir.path().join("payload.bin");
+        fs::write(&dummy_file, b"hi")?;
+        let out_file = dir.path().join("out.bin");
+
+        for invalid in [
+            "",
+            " ",
+            ".",
+            "..",
+            "runtimes/",
+            "runtimes/.",
+            "runtimes/..",
+            "../other",
+            "runtimes/../other",
+            "runtimes/a/b",
+            "a/b",
+            "//runtimes/abc123",
+            "/abc123",
+            "runtimes/abc?foo=bar",
+            "abc?foo=bar",
+            "runtimes/abc#frag",
+            "abc#frag",
+            "runtimes/abc def",
+            "runtimes/abc\n",
+            "runtimes/abc\x00",
+            "runtimes/abc%2f..",
+        ] {
+            assert!(
+                validate_runtime_name(invalid).is_err(),
+                "expected invalid runtime name to fail: {invalid:?}"
+            );
+            assert!(get_runtime(None, invalid).is_err());
+            assert!(delete_runtime(None, invalid).is_err());
+            assert!(upload_file(None, invalid, &dummy_file, "remote.bin").is_err());
+            assert!(download_file(None, invalid, "remote.bin", &out_file).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn import_oauth_client_json_enforces_0600_even_over_loose_existing_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("client.json");
+        fs::write(
+            &src,
+            r#"{"installed":{"client_id":"123.apps.googleusercontent.com","client_secret":"top-secret"}}"#,
+        )?;
+        let cfg = dir.path().join("cfg");
+        fs::create_dir_all(&cfg)?;
+        let existing = cfg.join("google-oauth.json");
+        fs::write(&existing, "{}")?;
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644))?;
+
+        let dest = import_oauth_client_json_to(&src, &cfg)?;
+        assert_eq!(dest, existing);
+        let mode = fs::symlink_metadata(&dest)?.mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(fs::read_to_string(&dest)?.contains("top-secret"));
+        Ok(())
     }
 }

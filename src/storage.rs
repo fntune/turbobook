@@ -422,7 +422,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
             ensure!(
                 metadata.is_dir()
                     && metadata.mode() & 0o077 == 0
-                    && metadata.uid() == unsafe { libc::getuid() },
+                    && metadata.uid() == unsafe { libc::geteuid() },
                 "insecure runtime directory {}",
                 path.display()
             );

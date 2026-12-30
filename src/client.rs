@@ -1247,7 +1247,7 @@ fn probe_python_with_deadline(
         let _ = stdout_tx.send(res);
     });
     let kill_pg = |pgid: Option<libc::pid_t>, child: &mut std::process::Child| {
-        if let Some(pgid) = pgid {
+        if let Some(pgid) = pgid.filter(|&pgid| pgid > 0) {
             unsafe {
                 libc::kill(-pgid, libc::SIGKILL);
             }
@@ -1275,7 +1275,7 @@ fn probe_python_with_deadline(
             res?
         }
         Err(_) => {
-            if let Some(pgid) = pgid {
+            if let Some(pgid) = pgid.filter(|&pgid| pgid > 0) {
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
                 }

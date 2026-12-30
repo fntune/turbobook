@@ -1566,5 +1566,119 @@ def test_colab_schema_truncation_missing_marker_and_oversized_stdin_prompt() -> 
         assert frame is not None and len(frame) < colab_worker.MAX_FRAME_BYTES
 
 
+def test_runtime_name_validation_blocks_traversal_and_query_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http_called: list[str] = []
+
+    def fail_http(*args: Any, **kwargs: Any) -> Any:
+        http_called.append(str(args))
+        raise AssertionError(f"HTTP request must not be issued for invalid runtime_name: {args}")
+
+    monkeypatch.setattr(colab_worker, "_http_json", fail_http)
+    monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "test-tok")
+
+    assert colab_worker._valid_runtime_name("abc123") == "runtimes/abc123"
+    assert colab_worker._valid_runtime_name("runtimes/rt-1_2.3~4:5") == "runtimes/rt-1_2.3~4:5"
+    assert colab_worker._valid_runtime_name("/runtimes/abc123") == "runtimes/abc123"
+
+    for bad in [
+        "",
+        " ",
+        ".",
+        "..",
+        "runtimes/.",
+        "runtimes/..",
+        "../other",
+        "runtimes/../other",
+        "runtimes/a/b",
+        "a/b",
+        "//runtimes/abc",
+        "/abc",
+        "runtimes/abc?foo=bar",
+        "abc?foo=bar",
+        "runtimes/abc#frag",
+        "abc#frag",
+        "runtimes/abc def",
+        "runtimes/abc\n",
+        "runtimes/abc%2f..",
+        None,
+    ]:
+        with pytest.raises(ValueError):
+            colab_worker.api_get_runtime({"runtime_name": bad})
+        with pytest.raises(ValueError):
+            colab_worker.api_delete_runtime({"runtime_name": bad})
+    assert http_called == []
+
+
+def test_inspect_vars_uses_last_marker_and_kernel_id_is_url_quoted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock()
+
+        # 1. Spoofed __TB_VARS__ printed by a hostile __repr__ before the real trailing line.
+        def send_spoofed_vars(raw_msg: str) -> None:
+            mid = json.loads(raw_msg)["header"]["msg_id"]
+            spoof = '__TB_VARS__[{"name":"spoofed","type_name":"Evil"}]\n'
+            real = '__TB_VARS__[{"name":"real_var","type_name":"int","preview":"42"}]\n'
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "stream"},
+                "parent_header": {"msg_id": mid},
+                "content": {"text": spoof + real},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "execute_reply"},
+                "parent_header": {"msg_id": mid},
+                "content": {"status": "ok"},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "status"},
+                "parent_header": {"msg_id": mid},
+                "content": {"execution_state": "idle"},
+            })
+
+        bridge.ws.send_text.side_effect = send_spoofed_vars
+        bridge._handle_inspect_vars("vars-1")
+        ev = bridge.events.get_nowait()
+        assert ev is not None and ev["event"] == "variables"
+        assert [v["name"] for v in ev["variables"]] == ["real_var"]
+
+        # 2. Special characters in kernel_id are percent-encoded in restart, channels, interrupt, delete URLs.
+        bridge._set_proxy_conn("https://proxy.example/base", "ptok", None)
+        bridge.kernel_id = "../evil?a=1#frag"
+        expected_quoted = "..%2Fevil%3Fa%3D1%23frag"
+
+        seen_http: list[tuple[str, str]] = []
+        seen_ws: list[str] = []
+
+        def fake_http(method: str, url: str, **kwargs: Any) -> dict[str, Any]:
+            seen_http.append((method, url))
+            return {}
+
+        class FakeWS:
+            def __init__(self, url: str, **kwargs: Any) -> None:
+                seen_ws.append(url)
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(colab_worker, "_http_json", fake_http)
+        monkeypatch.setattr(colab_worker, "_WebSocketClient", FakeWS)
+
+        bridge._open_kernel_and_ws(restart=True)
+        bridge._handle_interrupt()
+        bridge._delete_exploration_kernel("../evil?a=1#frag")
+
+        assert seen_http == [
+            ("POST", f"https://proxy.example/base/api/kernels/{expected_quoted}/restart"),
+            ("POST", f"https://proxy.example/base/api/kernels/{expected_quoted}/interrupt"),
+            ("DELETE", f"https://proxy.example/base/api/kernels/{expected_quoted}"),
+        ]
+        assert len(seen_ws) == 1
+        assert f"/api/kernels/{expected_quoted}/channels?" in seen_ws[0]
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -329,6 +329,7 @@ impl NotebookRuntime for Worker {
                 kernel_id,
                 ..
             } => {
+                let runtime_name = crate::colab::validate_runtime_name(runtime_name)?;
                 let connect = serde_json::json!({
                     "command": "connect",
                     "runtime_name": runtime_name,
@@ -844,7 +845,11 @@ impl Drop for Worker {
         }
         if !exited {
             // The child leads its own group and stays unreaped until after this signal.
-            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+            if let Ok(pgid) = libc::pid_t::try_from(self.child.id())
+                && pgid > 0
+            {
+                unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            }
             let _ = self.child.wait();
         }
         if let Some(reader) = self.reader.take() {

@@ -416,7 +416,9 @@ fn run_password_cmd(conn_name: &str, cmd: &str, timeout: Duration) -> Result<Str
             Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
-                    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+                    if let Ok(pgid) = libc::pid_t::try_from(child.id())
+                        && pgid > 0
+                    {
                         // SAFETY: child was spawned in its own process group (`process_group(0)`).
                         unsafe {
                             libc::kill(-pgid, libc::SIGKILL);

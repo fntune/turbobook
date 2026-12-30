@@ -2034,3 +2034,100 @@ else:
     );
     Ok(())
 }
+
+#[test]
+fn observe_event_log_rejects_symlinks_fifos_and_loose_permissions() -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, os::unix::fs::symlink};
+
+    let temp = tempfile::tempdir()?;
+    let events_dir = temp.path().join("agent-events");
+    fs::create_dir(&events_dir)?;
+    fs::set_permissions(&events_dir, fs::Permissions::from_mode(0o700))?;
+
+    let secret = temp.path().join("secret.txt");
+    fs::write(&secret, b"secret-contents\n")?;
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+
+    // 1. Symlink at observe path must be rejected (O_NOFOLLOW) on both bridge & handle_control.
+    let sym_turn = Uuid::new_v4();
+    let sym_log = events_dir.join(format!("{sym_turn}.jsonl"));
+    symlink(&secret, &sym_log)?;
+
+    let mut bridge_out = Vec::new();
+    host::observe_event_log_in(&events_dir, sym_turn, 0, &mut bridge_out)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(bridge_out.as_slice())).is_err(),
+        "bridge observe must reject symlink event logs"
+    );
+    assert!(!String::from_utf8_lossy(&bridge_out).contains("secret-contents"));
+
+    let ctrl_out = host::observe_via_handle_control_for_test(sym_turn, &sym_log, 0)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(ctrl_out.as_slice())).is_err(),
+        "handle_control observe must reject symlink event logs"
+    );
+    assert!(!String::from_utf8_lossy(&ctrl_out).contains("secret-contents"));
+
+    // 2. Loose-permission (0o644) event log must be rejected by privacy validation.
+    let loose_turn = Uuid::new_v4();
+    let loose_log = write_event_log(
+        &events_dir,
+        &loose_turn.to_string(),
+        &[TurnEvent::Finished(TurnStatus::Complete)],
+    )?;
+    fs::set_permissions(&loose_log, fs::Permissions::from_mode(0o644))?;
+
+    let mut loose_bridge = Vec::new();
+    host::observe_event_log_in(&events_dir, loose_turn, 0, &mut loose_bridge)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(loose_bridge.as_slice())).is_err(),
+        "bridge observe must reject non-private event logs"
+    );
+    let loose_ctrl = host::observe_via_handle_control_for_test(loose_turn, &loose_log, 0)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(loose_ctrl.as_slice())).is_err(),
+        "handle_control observe must reject non-private event logs"
+    );
+
+    // 3. FIFO at observe path must fail non-blocking (O_NONBLOCK + is_file check) without hanging.
+    let fifo_turn = Uuid::new_v4();
+    let fifo_log = events_dir.join(format!("{fifo_turn}.jsonl"));
+    let c_fifo = CString::new(fifo_log.as_os_str().as_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let mut fifo_bridge = Vec::new();
+    host::observe_event_log_in(&events_dir, fifo_turn, 0, &mut fifo_bridge)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(fifo_bridge.as_slice())).is_err(),
+        "bridge observe must reject FIFO event logs without blocking"
+    );
+    let fifo_ctrl = host::observe_via_handle_control_for_test(fifo_turn, &fifo_log, 0)?;
+    assert!(
+        crate::hosting::receive_reply::<()>(&mut BufReader::new(fifo_ctrl.as_slice())).is_err(),
+        "handle_control observe must reject FIFO event logs without blocking"
+    );
+
+    // 4. Private regular event log (0o600) succeeds on bridge observe.
+    let ok_turn = Uuid::new_v4();
+    write_event_log(
+        &events_dir,
+        &ok_turn.to_string(),
+        &[
+            TurnEvent::Text("hello".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let mut ok_bridge = Vec::new();
+    host::observe_event_log_in(&events_dir, ok_turn, 0, &mut ok_bridge)?;
+    crate::hosting::receive_reply::<()>(&mut BufReader::new(ok_bridge.as_slice()))?;
+    assert!(String::from_utf8_lossy(&ok_bridge).contains("hello"));
+
+    // 5. ThreadStore::at enforces private permissions (0o700) and euid ownership.
+    let project = temp.path().join("proj");
+    fs::create_dir(&project)?;
+    let data = temp.path().join("data");
+    let store = ThreadStore::at(&project, &data)?;
+    fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o755))?;
+    assert!(ThreadStore::at(&project, &data).is_err());
+    Ok(())
+}

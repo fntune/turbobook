@@ -1147,11 +1147,23 @@ def api_create_runtime(params: dict[str, Any]) -> dict[str, Any]:
     return {"runtime": runtime, "created": status == HTTPStatus.CREATED}
 
 
+_RT_RE = re.compile(r"runtimes/[A-Za-z0-9._~:-]+")
+
+
+def _valid_runtime_name(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("Invalid Colab runtime_name")
+    name = raw[1:] if raw.startswith("/runtimes/") else raw
+    if not name.startswith("runtimes/"):
+        name = f"runtimes/{name}"
+    if not _RT_RE.fullmatch(name) or name in ("runtimes/.", "runtimes/.."):
+        raise ValueError(f"Invalid Colab runtime_name: {raw!r}")
+    return name
+
+
 def api_get_runtime(params: dict[str, Any], *, include_token: bool = False) -> dict[str, Any]:
+    runtime_name = _valid_runtime_name(params.get("runtime_name"))
     token, client = _runtime_access(params)
-    runtime_name = str(params["runtime_name"]).lstrip("/")
-    if not runtime_name.startswith("runtimes/"):
-        runtime_name = f"runtimes/{runtime_name}"
     if client is not None:
         data = _cli_runtime(_cli_assignment(client, runtime_name))
     else:
@@ -1163,10 +1175,8 @@ def api_get_runtime(params: dict[str, Any], *, include_token: bool = False) -> d
 
 
 def api_delete_runtime(params: dict[str, Any]) -> dict[str, Any]:
+    runtime_name = _valid_runtime_name(params.get("runtime_name"))
     token, client = _runtime_access(params)
-    runtime_name = str(params["runtime_name"]).lstrip("/")
-    if not runtime_name.startswith("runtimes/"):
-        runtime_name = f"runtimes/{runtime_name}"
     if client is not None:
         client.unassign(_cli_assignment(client, runtime_name).endpoint)
     else:
@@ -1854,7 +1864,7 @@ class _ColabKernelBridge:
             try:
                 _http_json(
                     "POST",
-                    f"{conn.url}/api/kernels/{self.kernel_id}/restart",
+                    f"{conn.url}/api/kernels/{urllib.parse.quote(self.kernel_id, safe='')}/restart",
                     headers=_proxy_headers(conn.token),
                     timeout=20.0,
                     secrets_to_scrub=self._secrets(conn.token),
@@ -1877,7 +1887,7 @@ class _ColabKernelBridge:
                     "colab-client-agent": "turbobook",
                 }
             )
-            ws_url = f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{self.kernel_id}/channels?{qs}"
+            ws_url = f"{ws_scheme}://{parsed.netloc}{base_path}/api/kernels/{urllib.parse.quote(self.kernel_id, safe='')}/channels?{qs}"
             return _WebSocketClient(
                 ws_url, headers=_proxy_headers(conn.token), timeout=KERNEL_CHANNEL_TIMEOUT
             )
@@ -2286,7 +2296,7 @@ class _ColabKernelBridge:
         secrets = self._secrets(conn.token)
         try:
             _http_json(
-                "DELETE", f"{url}/{kernel_id}", headers=headers,
+                "DELETE", f"{url}/{urllib.parse.quote(kernel_id, safe='')}", headers=headers,
                 timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT,
                 secrets_to_scrub=secrets,
             )
@@ -2514,7 +2524,7 @@ print("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))
         try:
             _http_json(
                 "POST",
-                f"{conn.url}/api/kernels/{self.kernel_id}/interrupt",
+                f"{conn.url}/api/kernels/{urllib.parse.quote(self.kernel_id, safe='')}/interrupt",
                 headers=_proxy_headers(conn.token),
                 timeout=10.0,
                 secrets_to_scrub=self._secrets(conn.token),
@@ -2539,7 +2549,7 @@ print("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))
         variables: list[dict[str, Any]] = []
         try:
             out = self._silent_exec(_REMOTE_VARS_CODE, timeout=6.0)
-            for line in out.splitlines():
+            for line in reversed(out.splitlines()):
                 if line.startswith("__TB_VARS__"):
                     variables = json.loads(line[len("__TB_VARS__") :])
                     break

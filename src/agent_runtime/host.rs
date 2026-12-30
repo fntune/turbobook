@@ -116,18 +116,13 @@ pub(super) fn recover_turn_from_log(
     let Ok(path) = events_path_in(dir, turn_id) else {
         return Ok(None);
     };
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    {
+    let file = match open_private_event_log(dir, &path) {
         Ok(file) => file,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(None);
         }
         Err(error) => return Err(error),
     };
-    validate_private_event_log(dir, &file)?;
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut response = String::new();
@@ -176,16 +171,9 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
     let Ok(path) = events_path_in(dir, turn_id) else {
         return false;
     };
-    let Ok(file) = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-    else {
+    let Ok(file) = open_private_event_log(dir, &path) else {
         return false;
     };
-    if validate_private_event_log(dir, &file).is_err() {
-        return false;
-    }
     let is_old_enough = |f: &File| {
         f.metadata()
             .ok()
@@ -220,6 +208,15 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
         }
     }
     has_terminal && is_old_enough(reader.get_ref())
+}
+
+fn open_private_event_log(dir: &Path, path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    validate_private_event_log(dir, &file)?;
+    Ok(file)
 }
 
 fn validate_private_event_log(dir: &Path, file: &File) -> io::Result<()> {
@@ -270,6 +267,20 @@ pub(crate) fn handle(project: PathBuf, request: AgentCall, output: &mut impl Wri
     }
 }
 
+pub(super) fn observe_event_log_in(
+    dir: &Path,
+    turn: Uuid,
+    offset: u64,
+    output: &mut impl Write,
+) -> Result<()> {
+    let path = dir.join(format!("{turn}.jsonl"));
+    match open_private_event_log(dir, &path) {
+        Ok(file) => stream_events(file, output, offset, None)?,
+        Err(error) => checked_reply::<()>(output, Err(error.into()))?,
+    }
+    Ok(())
+}
+
 fn bridge(turn: Uuid, request: TurnRequest, output: &mut impl Write) -> Result<()> {
     match UnixStream::connect(socket_path(turn)?) {
         Ok(mut stream) => {
@@ -282,10 +293,8 @@ fn bridge(turn: Uuid, request: TurnRequest, output: &mut impl Write) -> Result<(
         }
         Err(error) => {
             if let TurnRequest::Observe { offset } = request {
-                match File::open(events_path(turn)?) {
-                    Ok(file) => stream_events(file, output, offset, None)?,
-                    Err(error) => checked_reply::<()>(output, Err(error.into()))?,
-                }
+                let dir = events_dir()?;
+                observe_event_log_in(&dir, turn, offset, output)?;
             } else {
                 checked_reply::<()>(output, Err(error).context("the agent turn already ended"))?;
             }
@@ -566,7 +575,13 @@ fn handle_control(
     };
     match request {
         TurnRequest::Observe { offset } => {
-            stream_events(File::open(path)?, &mut stream, offset, Some(spool))
+            let dir = path
+                .parent()
+                .context("agent event log path missing parent directory")?;
+            match open_private_event_log(dir, path) {
+                Ok(file) => stream_events(file, &mut stream, offset, Some(spool)),
+                Err(error) => checked_reply::<()>(&mut stream, Err(error.into())),
+            }
         }
         TurnRequest::Control(command) => {
             let (input, answered) = match command {
@@ -591,6 +606,29 @@ fn handle_control(
             checked_reply(&mut stream, result)
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn observe_via_handle_control_for_test(
+    turn: Uuid,
+    path: &Path,
+    offset: u64,
+) -> Result<Vec<u8>> {
+    let (mut client_stream, server_stream) = UnixStream::pair()?;
+    let spool_file = tempfile::tempfile()?;
+    let spool = Spool::new(spool_file);
+    spool.finish();
+    let (tx, _rx) = mpsc::channel();
+    let path_owned = path.to_path_buf();
+    let server =
+        thread::spawn(move || handle_control(server_stream, turn, tx, &spool, &path_owned));
+    client::send(&mut client_stream, &TurnRequest::Observe { offset })?;
+    let mut bytes = Vec::new();
+    client_stream.read_to_end(&mut bytes)?;
+    server
+        .join()
+        .map_err(|_| anyhow!("handle_control test thread panicked"))??;
+    Ok(bytes)
 }
 
 fn stream_events(

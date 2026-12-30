@@ -15,7 +15,9 @@ use gpui_kit::{
     div, px,
 };
 use turbobook::{
-    drive::{DriveFileMeta, DriveSyncMeta, DriveSyncState, parse_drive_file_id},
+    drive::{
+        DriveFileMeta, DriveSyncMeta, DriveSyncState, parse_drive_file_id, sanitize_web_view_link,
+    },
     protocol::{Reply, Request},
 };
 
@@ -585,6 +587,19 @@ impl Notebook {
         .detach();
     }
 
+    pub(crate) fn open_drive_web_link(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(safe_url) = sanitize_web_view_link(url) else {
+            self.message = Some(
+                "Blocked unsafe Google Drive link (only https:// Google Drive, Colab, or Docs URLs are allowed)."
+                    .into(),
+            );
+            cx.notify();
+            return false;
+        };
+        cx.open_url(&safe_url);
+        true
+    }
+
     pub(crate) fn render_drive_badge(
         &self,
         colors: Colors,
@@ -673,9 +688,12 @@ impl Notebook {
                         )
                         .separator();
                     if let Some(url) = web_url.clone() {
+                        let w_open = weak.clone();
                         menu = menu.item(PopupMenuItem::new("Open in Colab Web").on_click(
                             move |_, _, cx| {
-                                cx.open_url(&url);
+                                let _ = w_open.update(cx, |this, cx| {
+                                    this.open_drive_web_link(&url, cx);
+                                });
                             },
                         ));
                     }
@@ -1135,5 +1153,61 @@ mod tests {
                 assert!(book.drive_pull_has_unsaved());
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn open_drive_web_link_blocks_unsafe_urls_and_allows_google_https(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(PathBuf::from("/local/demo.tb")), cx);
+            book.receive(crate::notebook::tests::state(1, "x = 1"), w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        for evil in [
+            "file:///tmp/evil.command",
+            "javascript:alert(1)",
+            "smb://attacker.example/share/payload.app",
+            "http://colab.research.google.com/drive/1AbCdEfGhIjK",
+            "https://evil.example/drive/1AbCdEfGhIjK",
+        ] {
+            window
+                .update(cx, |book, _, cx| {
+                    book.message = None;
+                    assert!(
+                        !book.open_drive_web_link(evil, cx),
+                        "expected unsafe link to be rejected: {evil}"
+                    );
+                    assert!(
+                        book.message
+                            .as_deref()
+                            .is_some_and(|m| m.contains("Blocked unsafe Google Drive link")),
+                        "expected error status for {evil}, got {:?}",
+                        book.message
+                    );
+                })
+                .unwrap();
+            assert_eq!(cx.opened_url(), None, "must not open unsafe url {evil}");
+        }
+
+        for safe in [
+            "https://colab.research.google.com/drive/1AbCdEfGhIjK",
+            "https://drive.google.com/file/d/1AbCdEfGhIjK/view",
+        ] {
+            window
+                .update(cx, |book, _, cx| {
+                    book.message = None;
+                    assert!(
+                        book.open_drive_web_link(safe, cx),
+                        "expected safe link to be allowed: {safe}"
+                    );
+                    assert_eq!(book.message, None);
+                })
+                .unwrap();
+            assert_eq!(cx.opened_url().as_deref(), Some(safe));
+        }
     }
 }

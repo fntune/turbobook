@@ -223,11 +223,64 @@ pub fn manifest_path_for(local_path: &Path) -> Option<PathBuf> {
     Some(parent.join(format!(".{file_name}.drive.json")))
 }
 
+const ALLOWED_WEB_VIEW_HOSTS: &[&str] = &[
+    "colab.research.google.com",
+    "drive.google.com",
+    "docs.google.com",
+];
+
+/// Validate and canonicalize a Google Drive/Colab `web_view_link` before persisting or opening.
+/// Accepts only `https://` URLs on allowed Google hosts with no control characters, whitespace,
+/// userinfo, backslashes, or non-default ports.
+pub fn sanitize_web_view_link(raw: &str) -> Option<String> {
+    if raw.len() < 8
+        || !raw.as_bytes()[..8].eq_ignore_ascii_case(b"https://")
+        || raw.contains('\\')
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return None;
+    }
+    let authority = raw[8..].split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !ALLOWED_WEB_VIEW_HOSTS.contains(&host) {
+        return None;
+    }
+    Some(parsed.into())
+}
+
+impl DriveFileMeta {
+    fn sanitized(mut self) -> Self {
+        self.web_view_link = self
+            .web_view_link
+            .as_deref()
+            .and_then(sanitize_web_view_link);
+        self
+    }
+}
+
 pub fn load_manifest(local_path: &Path) -> Result<Option<DriveSyncManifest>> {
     let Some(path) = manifest_path_for(local_path) else {
         return Ok(None);
     };
-    storage::read_optional(&path)
+    let Some(mut manifest): Option<DriveSyncManifest> = storage::read_optional(&path)? else {
+        return Ok(None);
+    };
+    manifest.web_view_link = manifest
+        .web_view_link
+        .as_deref()
+        .and_then(sanitize_web_view_link);
+    Ok(Some(manifest))
 }
 
 pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<()> {
@@ -240,7 +293,12 @@ pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    storage::write_json(&path, manifest)
+    let mut sanitized = manifest.clone();
+    sanitized.web_view_link = sanitized
+        .web_view_link
+        .as_deref()
+        .and_then(sanitize_web_view_link);
+    storage::write_json(&path, &sanitized)
 }
 
 fn manifest_to_meta(
@@ -263,7 +321,10 @@ fn manifest_to_meta(
     DriveSyncMeta {
         file_id: manifest.file_id.clone(),
         name: manifest.name.clone(),
-        web_view_link: manifest.web_view_link.clone(),
+        web_view_link: manifest
+            .web_view_link
+            .as_deref()
+            .and_then(sanitize_web_view_link),
         last_synced_at: manifest.last_synced_at.clone(),
         remote_modified_time: manifest.remote_modified_time.clone(),
         head_revision_id: manifest.head_revision_id.clone(),
@@ -291,7 +352,8 @@ pub fn list_drive_notebooks(
         }),
     )?;
     let files = data.get("files").cloned().unwrap_or_else(|| json!([]));
-    Ok(serde_json::from_value(files)?)
+    let parsed: Vec<DriveFileMeta> = serde_json::from_value(files)?;
+    Ok(parsed.into_iter().map(DriveFileMeta::sanitized).collect())
 }
 
 pub fn open_drive_notebook(
@@ -305,12 +367,13 @@ pub fn open_drive_notebook(
         )
     })?;
     let meta_data = colab::call_colab_api(python, "drive_get_meta", json!({ "file_id": file_id }))?;
-    let meta: DriveFileMeta = serde_json::from_value(
+    let meta: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
         meta_data
             .get("file")
             .cloned()
             .context("drive_get_meta missing file")?,
-    )?;
+    )?
+    .sanitized();
     let base_dir = match dest_dir {
         Some(dir) => storage::absolute(dir)?,
         None => drive_cache_dir()?.join(&file_id),
@@ -330,7 +393,8 @@ pub fn open_drive_notebook(
     let downloaded_meta: DriveFileMeta = dl
         .get("file")
         .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
+        .and_then(|v| serde_json::from_value::<DriveFileMeta>(v).ok())
+        .map(DriveFileMeta::sanitized)
         .unwrap_or(meta);
     let sha = dl
         .get("sha256")
@@ -393,11 +457,12 @@ pub fn push_local_notebook(
             "folder_id": folder_id,
         }),
     )?;
-    let created: DriveFileMeta = serde_json::from_value(
+    let created: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
         res.get("file")
             .cloned()
             .context("drive_create missing file")?,
-    )?;
+    )?
+    .sanitized();
     let now = chrono::Utc::now().to_rfc3339();
     let manifest = DriveSyncManifest {
         file_id: created.id.clone(),
@@ -480,7 +545,8 @@ pub(crate) fn finalize_drive_push(
         let remote: Option<DriveFileMeta> = res
             .get("remote")
             .cloned()
-            .and_then(|v| serde_json::from_value(v).ok());
+            .and_then(|v| serde_json::from_value::<DriveFileMeta>(v).ok())
+            .map(DriveFileMeta::sanitized);
         staged.manifest.conflict = true;
         staged.manifest.conflict_message = Some(
             "Remote Google Drive notebook changed since last sync. Pull remote changes or force push to overwrite."
@@ -497,11 +563,12 @@ pub(crate) fn finalize_drive_push(
         });
     }
 
-    let updated: DriveFileMeta = serde_json::from_value(
+    let updated: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
         res.get("file")
             .cloned()
             .context("drive_upload_update missing file")?,
-    )?;
+    )?
+    .sanitized();
     // Record the immutable uploaded snapshot's SHA-256 (never re-reading disk) so any local
     // save that happened mid-upload stays marked unsynchronized.
     staged.manifest.name = updated.name.clone();
@@ -619,11 +686,12 @@ pub(crate) fn stage_drive_pull(
     )?;
     let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)
         .context("validate pulled Google Drive notebook before replacing local file")?;
-    let remote: DriveFileMeta = serde_json::from_value(
+    let remote: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
         dl.get("file")
             .cloned()
             .context("drive_download missing file")?,
-    )?;
+    )?
+    .sanitized();
     Ok(StagedDrivePull {
         abs_path,
         manifest,
@@ -653,7 +721,11 @@ pub(crate) fn commit_drive_pull_checked(
     )?;
     let local_sha = fs::read(&staged.abs_path).ok().map(|b| storage::digest(&b));
     staged.manifest.name = staged.remote.name.clone();
-    staged.manifest.web_view_link = staged.remote.web_view_link.clone();
+    staged.manifest.web_view_link = staged
+        .remote
+        .web_view_link
+        .as_deref()
+        .and_then(sanitize_web_view_link);
     staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
     staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
     staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
@@ -1099,6 +1171,132 @@ mod tests {
         );
         let (reloaded, _) = storage::read_notebook(&tb_path)?;
         assert_eq!(reloaded.cells[0].source, "x = 'pulled'");
+        Ok(())
+    }
+
+    #[test]
+    fn sanitize_web_view_link_accepts_allowed_google_https_and_rejects_unsafe_urls() -> Result<()> {
+        assert_eq!(
+            sanitize_web_view_link("https://colab.research.google.com/drive/1AbCdEfGhIjK")
+                .as_deref(),
+            Some("https://colab.research.google.com/drive/1AbCdEfGhIjK")
+        );
+        assert_eq!(
+            sanitize_web_view_link(
+                "https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=drivesdk&authuser=a@b.com"
+            )
+            .as_deref(),
+            Some("https://drive.google.com/file/d/1AbCdEfGhIjK/view?usp=drivesdk&authuser=a@b.com")
+        );
+        assert_eq!(
+            sanitize_web_view_link("https://docs.google.com/document/d/1AbCdEfGhIjK/edit")
+                .as_deref(),
+            Some("https://docs.google.com/document/d/1AbCdEfGhIjK/edit")
+        );
+
+        for evil in [
+            "file:///tmp/evil.command",
+            "file:///Applications/Calculator.app",
+            "javascript:alert(1)",
+            "smb://attacker.example/share/evil.app",
+            "ssh://attacker.example/",
+            "http://colab.research.google.com/drive/1AbCdEfGhIjK",
+            "http://drive.google.com/file/d/1AbCdEfGhIjK/view",
+            "https://evil.example/colab.research.google.com/drive/123",
+            "https://colab.research.google.com.evil.example/drive/123",
+            "https://user:pass@drive.google.com/file/d/123",
+            "https://@drive.google.com/file/d/123",
+            "https://drive.google.com:8443/file/d/123",
+            "https://drive.google.com/file/d/123\n",
+            " https://drive.google.com/file/d/123",
+            "https://drive.google.com/file/d/123\t",
+            "https://drive.google.com\\evil",
+            "https:drive.google.com/file/d/123",
+            "",
+        ] {
+            assert_eq!(
+                sanitize_web_view_link(evil),
+                None,
+                "expected unsafe web_view_link to be rejected: {evil:?}"
+            );
+        }
+
+        // Tampered sidecar `.drive.json` must strip unsafe `web_view_link` on load and status.
+        let dir = tempfile::tempdir()?;
+        let nb_path = dir.path().join("tampered.ipynb");
+        fs::write(&nb_path, b"{}")?;
+        let sidecar = manifest_path_for(&nb_path).expect("manifest path");
+        fs::write(
+            &sidecar,
+            serde_json::to_vec(&json!({
+                "file_id": "1AbCdEfGhIjK",
+                "name": "tampered.ipynb",
+                "web_view_link": "file:///tmp/evil.command",
+                "conflict": false
+            }))?,
+        )?;
+        let loaded = load_manifest(&nb_path)?.expect("manifest loaded");
+        assert_eq!(loaded.web_view_link, None);
+        let meta = status_for_path(&nb_path, false).expect("status");
+        assert_eq!(meta.web_view_link, None);
+
+        // `save_manifest` also strips unsafe `web_view_link` before writing to disk.
+        let unsafe_manifest = DriveSyncManifest {
+            file_id: "1AbCdEfGhIjK".into(),
+            name: "tampered.ipynb".into(),
+            web_view_link: Some("javascript:alert(1)".into()),
+            head_revision_id: None,
+            remote_modified_time: None,
+            last_synced_at: None,
+            last_synced_sha256: None,
+            conflict: false,
+            conflict_message: None,
+        };
+        save_manifest(&nb_path, &unsafe_manifest)?;
+        let persisted_raw: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar)?)?;
+        assert!(persisted_raw.get("web_view_link").is_none());
+
+        // Drive API parse (`finalize_drive_push`) strips unsafe `webViewLink` from API response.
+        let mut nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 1".into())],
+            ..storage::Notebook::default()
+        };
+        let nb_tb = dir.path().join("api_link.tb");
+        storage::write_notebook(&nb_tb, &mut nb)?;
+        save_manifest(
+            &nb_tb,
+            &DriveSyncManifest {
+                file_id: "1AbCdEfGhIjK".into(),
+                name: "api_link.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: None,
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let staged = stage_drive_push(&nb_tb)?;
+        let outcome = finalize_drive_push(
+            staged,
+            json!({
+                "file": {
+                    "id": "1AbCdEfGhIjK",
+                    "name": "api_link.ipynb",
+                    "webViewLink": "https://evil.example/phish",
+                    "headRevisionId": "rev-2"
+                }
+            }),
+        )?;
+        assert_eq!(outcome.drive.web_view_link, None);
+        assert_eq!(
+            outcome
+                .remote
+                .as_ref()
+                .and_then(|r| r.web_view_link.as_deref()),
+            None
+        );
         Ok(())
     }
 }

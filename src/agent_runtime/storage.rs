@@ -130,7 +130,9 @@ impl ThreadStore {
             .create(&dir)?;
         let metadata = fs::symlink_metadata(&dir)?;
         ensure!(
-            metadata.is_dir() && metadata.mode() & 0o077 == 0,
+            metadata.is_dir()
+                && metadata.mode() & 0o077 == 0
+                && metadata.uid() == unsafe { libc::geteuid() },
             "The thread folder must be private."
         );
         Ok(Self {

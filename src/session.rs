@@ -1315,6 +1315,12 @@ impl Session {
                     );
                     return None;
                 }
+                if let crate::colab::KernelTarget::ColabExisting { runtime_name } = target
+                    && let Err(error) = crate::colab::validate_runtime_name(runtime_name)
+                {
+                    send_fault(response, Fault::invalid(format!("{error:#}")));
+                    return None;
+                }
                 if let Err(error) = self.ensure_python_verified() {
                     send_fault(response, error.into());
                     return None;
@@ -2950,6 +2956,8 @@ impl Session {
                 crate::colab::KernelBackend::Local
             }
             crate::colab::KernelTarget::ColabExisting { runtime_name } => {
+                let runtime_name = crate::colab::validate_runtime_name(&runtime_name)
+                    .map_err(|error| Fault::invalid(format!("{error:#}")))?;
                 let rt = crate::colab::get_runtime(py_hint, &runtime_name)?;
                 rt.to_backend()
             }
@@ -9420,5 +9428,45 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         assert!(empty_reply.tables.is_empty());
         assert_eq!(session.load_schema_cache("local").unwrap(), Some(good));
+    }
+
+    #[test]
+    fn switch_backend_colab_existing_rejects_invalid_runtime_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+
+        for bad in [
+            "../other",
+            "runtimes/../other",
+            "runtimes/abc?foo=bar",
+            "runtimes/abc#frag",
+            "runtimes/a/b",
+        ] {
+            let target = crate::colab::KernelTarget::ColabExisting {
+                runtime_name: bad.into(),
+            };
+            let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+            assert!(
+                session
+                    .try_defer_async_request(
+                        &Request::SwitchBackend {
+                            target: target.clone(),
+                        },
+                        "cli",
+                        resp_tx,
+                    )
+                    .is_none(),
+                "expected invalid runtime_name {bad:?} to be rejected synchronously"
+            );
+            assert!(
+                matches!(resp_rx.recv().unwrap(), Reply::Error { ref code, .. } if code == "invalid"),
+                "expected invalid fault for {bad:?}"
+            );
+            assert!(!session.switch_backend_in_flight);
+
+            let err = session.switch_backend(target, "cli").unwrap_err();
+            assert_eq!(err.code, "invalid");
+        }
     }
 }
