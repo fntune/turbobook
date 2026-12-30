@@ -32,6 +32,8 @@ enum PendingOpKind {
 struct PendingPointOp {
     kind: PendingOpKind,
     session: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unresolved: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,6 +54,12 @@ fn session_socket_alive(session_root: &Path, session_id: &str) -> bool {
 }
 
 impl Point {
+    fn is_unresolved_delete(&self) -> bool {
+        self.pending_op
+            .as_ref()
+            .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.unresolved)
+    }
+
     fn active_pending_op(
         &self,
         session_root: &Path,
@@ -59,6 +67,9 @@ impl Point {
         active_ops: &HashMap<String, PendingOpKind>,
     ) -> Option<PendingOpKind> {
         let op = self.pending_op.as_ref()?;
+        if op.unresolved && op.kind == PendingOpKind::Deleting {
+            return Some(PendingOpKind::Deleting);
+        }
         let alive = if current_session == Some(op.session.as_str()) {
             active_ops.get(&self.info.id) == Some(&op.kind)
         } else {
@@ -572,7 +583,7 @@ impl Session {
         Ok(())
     }
 
-    fn branch_state(&self, managed: bool) -> Result<BranchState> {
+    pub(in crate::session) fn branch_state(&self, managed: bool) -> Result<BranchState> {
         let mut state = BranchState {
             current: self.branch.id.clone(),
             notice: self.branch.notice.clone(),
@@ -700,7 +711,11 @@ impl Session {
             ListCheckpoints | ListBranches => unreachable!(),
             CreateCheckpoint { names } => {
                 self.idle()?;
-                self.capture_inputs(&names)?;
+                if let checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(detail) =
+                    self.capture_inputs(&names)?
+                {
+                    return Err(Fault::from(anyhow::anyhow!("{detail}")));
+                }
             }
             MarkCheckpoint { cell, names } => {
                 self.idle()?;
@@ -825,7 +840,7 @@ impl Session {
             .filter(|cell| cell.kind.is_executable())
     }
 
-    fn idle(&self) -> Result<(), Fault> {
+    pub(in crate::session) fn idle(&self) -> Result<(), Fault> {
         if self.active.is_some()
             || !self.pending.is_empty()
             || self.pause.is_some()

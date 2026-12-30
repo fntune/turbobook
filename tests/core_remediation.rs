@@ -467,3 +467,167 @@ fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() 
         &[],
     );
 }
+
+#[test]
+fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
+    use std::io::Write;
+
+    let temp = tempfile::Builder::new()
+        .prefix("tb-del-undo-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("work");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let started = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["session", "start"],
+        &[],
+    );
+    assert!(
+        started.status.success(),
+        "session start failed: {}",
+        combined_output(&started)
+    );
+    let session_id = serde_json::from_slice::<Value>(&started.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let run_stdin = |args: &[&str], input: &str| {
+        let mut cmd = Command::new(turbobook_bin());
+        cmd.current_dir(&work_dir)
+            .env("TURBOBOOK_RUNTIME_DIR", &runtime_dir)
+            .env("XDG_STATE_HOME", &state_dir)
+            .env("TURBOBOOK_ANALYTICS", "0")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Add cell (rev 1) -> Edit cell (rev 2) -> Delete cell -> Undo -> must come back at rev 3!
+    let add_out = run_stdin(
+        &["--session", &session_id, "cell", "add", "--stdin"],
+        "x = 1\n",
+    );
+    assert!(add_out.status.success(), "{}", combined_output(&add_out));
+    let cell_id = serde_json::from_slice::<Value>(&add_out.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let edit_out = run_stdin(
+        &[
+            "--session",
+            &session_id,
+            "cell",
+            "edit",
+            "--revision",
+            "1",
+            "--stdin",
+            "--",
+            &cell_id,
+        ],
+        "x = 2\n",
+    );
+    assert!(edit_out.status.success(), "{}", combined_output(&edit_out));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&edit_out.stdout).unwrap()["data"]["revision"],
+        2
+    );
+
+    let del_out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--session",
+            &session_id,
+            "cell",
+            "delete",
+            "--revision",
+            "2",
+            "--",
+            &cell_id,
+        ],
+        &[],
+    );
+    assert!(del_out.status.success(), "{}", combined_output(&del_out));
+
+    let undo_out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "cell", "undo"],
+        &[],
+    );
+    assert!(undo_out.status.success(), "{}", combined_output(&undo_out));
+    let undo_json: Value = serde_json::from_slice(&undo_out.stdout).unwrap();
+    assert_eq!(undo_json["data"]["cells"][0]["id"], cell_id);
+    assert_eq!(undo_json["data"]["cells"][0]["revision"], 3);
+
+    // Stale `cell edit --revision 2` AND stale `cell run --revision 2` MUST BOTH fail with cell_changed!
+    let stale_edit = run_stdin(
+        &[
+            "--session",
+            &session_id,
+            "cell",
+            "edit",
+            "--revision",
+            "2",
+            "--stdin",
+            "--",
+            &cell_id,
+        ],
+        "x = 999\n",
+    );
+    assert!(!stale_edit.status.success());
+    let stale_edit_json: Value = serde_json::from_slice(&stale_edit.stdout).unwrap();
+    assert_eq!(stale_edit_json["data"]["cause"], "cell_changed");
+
+    let stale_run = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--session",
+            &session_id,
+            "cell",
+            "run",
+            "--revision",
+            "2",
+            "--request-id",
+            "stale-cli-run-2",
+            "--",
+            &cell_id,
+        ],
+        &[],
+    );
+    assert!(!stale_run.status.success());
+    let stale_run_json: Value = serde_json::from_slice(&stale_run.stdout).unwrap();
+    assert_eq!(stale_run_json["data"]["cause"], "cell_changed");
+
+    let _ = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "session", "stop", "--force"],
+        &[],
+    );
+}

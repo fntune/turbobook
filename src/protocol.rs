@@ -911,6 +911,8 @@ pub enum Request {
         scope: RunScope,
         cell: Option<String>,
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_cells: Option<Vec<(String, u64)>>,
     },
     MoveCell {
         cell: String,
@@ -1221,6 +1223,23 @@ mod tests {
                 path: None,
                 overwrite: false,
                 strip_outputs: false,
+            }
+        );
+
+        let legacy_range = json!({
+            "command": "run_range",
+            "scope": "above",
+            "cell": "c2",
+            "request_id": "req-1"
+        });
+        let parsed_range: Request = serde_json::from_value(legacy_range).unwrap();
+        assert_eq!(
+            parsed_range,
+            Request::RunRange {
+                scope: RunScope::Above,
+                cell: Some("c2".into()),
+                request_id: "req-1".into(),
+                expected_cells: None,
             }
         );
     }

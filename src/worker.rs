@@ -526,6 +526,23 @@ impl Worker {
         script: &str,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
+        Self::start_with_script_deadline(
+            python,
+            cwd,
+            script,
+            Instant::now() + Duration::from_secs(8),
+            sink,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_script_deadline(
+        python: &Path,
+        cwd: &Path,
+        script: &str,
+        deadline: Instant,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
         Self::start_internal(
             python,
             cwd,
@@ -534,10 +551,15 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[],
                 initial_frame: None,
-                deadline: Instant::now() + Duration::from_secs(8),
+                deadline,
             },
             sink,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_shutdown_timeout_for_test(&mut self, timeout: Duration) {
+        self.shutdown_timeout = timeout;
     }
 
     fn start_internal(
@@ -581,6 +603,17 @@ impl Worker {
         let (checkpoint_tx, checkpoints) = std::sync::mpsc::channel();
         let sync_checkpoints = Arc::new(Mutex::new(HashSet::new()));
         let reader_sync_checkpoints = sync_checkpoints.clone();
+        // Keep `shutdown_timeout` at ZERO while startup is still pending so a startup timeout
+        // never blocks an extra 40s in `Drop` past the caller's deadline; promote to the
+        // graceful shutdown timeout only once `Incoming::Ready` succeeds.
+        let ready_shutdown_timeout = if launch.initial_frame.is_some() {
+            // The Colab worker may need the delayed kernel ID to release it.
+            Duration::from_secs(40)
+        } else if !launch.arguments.is_empty() {
+            Duration::from_secs(4)
+        } else {
+            Duration::ZERO
+        };
         let mut worker = Self {
             checkpoints,
             sync_checkpoints,
@@ -588,14 +621,7 @@ impl Worker {
             socket,
             reader: None,
             last_run: None,
-            shutdown_timeout: if launch.initial_frame.is_some() {
-                // The Colab worker may need the delayed kernel ID to release it.
-                Duration::from_secs(40)
-            } else if !launch.arguments.is_empty() {
-                Duration::from_secs(4)
-            } else {
-                Duration::ZERO
-            },
+            shutdown_timeout: Duration::ZERO,
             info: WorkerInfo {
                 pid: child_pid,
                 python_version: None,
@@ -606,30 +632,14 @@ impl Worker {
         };
 
         if let Some(frame_value) = launch.initial_frame {
-            let write_remaining = launch.deadline.saturating_duration_since(Instant::now());
-            anyhow::ensure!(
-                !write_remaining.is_zero(),
-                "Colab worker startup timed out before sending connect command"
-            );
-            worker
-                .socket
-                .set_write_timeout(Some(write_remaining.min(Duration::from_secs(5))))?;
             let mut frame = serde_json::to_vec(frame_value)?;
             frame.push(b'\n');
-            (&worker.socket)
-                .write_all(&frame)
+            write_all_with_deadline(&worker.socket, &frame, launch.deadline)
                 .context("send initial connect command to Colab worker")?;
         }
 
         let mut reader = BufReader::new(worker.socket.try_clone()?);
-        let read_remaining = launch.deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(
-            !read_remaining.is_zero(),
-            "wait for Python at {} to start timed out",
-            python.display()
-        );
-        worker.socket.set_read_timeout(Some(read_remaining))?;
-        match read_message(&mut reader)
+        match read_message_with_deadline(&mut reader, launch.deadline)
             .with_context(|| format!("wait for Python at {} to start", python.display()))?
         {
             Incoming::Ready {
@@ -656,6 +666,7 @@ impl Worker {
             Incoming::StartupError { message } => bail!("{message}"),
             _ => bail!("Python worker did not send a startup message"),
         }
+        worker.shutdown_timeout = ready_shutdown_timeout;
         worker.socket.set_read_timeout(None)?;
         worker
             .socket
@@ -844,6 +855,76 @@ impl Worker {
             .write_all(&frame)
             .context("send command to Python")
     }
+}
+
+fn write_all_with_deadline(socket: &UnixStream, mut buf: &[u8], deadline: Instant) -> Result<()> {
+    while !buf.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !remaining.is_zero(),
+            "Python worker startup write timed out"
+        );
+        socket.set_write_timeout(Some(remaining.min(Duration::from_secs(5))))?;
+        match (&*socket).write(buf) {
+            Ok(0) => bail!("Python worker disconnected during startup write"),
+            Ok(n) => buf = &buf[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                bail!("Python worker startup write timed out");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_message_with_deadline(
+    reader: &mut BufReader<UnixStream>,
+    deadline: Instant,
+) -> Result<Incoming> {
+    let mut frame = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "Python worker startup timed out");
+        reader.get_ref().set_read_timeout(Some(remaining))?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                bail!("Python worker startup timed out");
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if chunk.is_empty() {
+            bail!("Python worker disconnected");
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if (frame.len() + take) as u64 > MAX_FRAME {
+                bail!("invalid Python event frame");
+            }
+            frame.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        if (frame.len() + chunk.len()) as u64 > MAX_FRAME {
+            bail!("invalid Python event frame");
+        }
+        frame.extend_from_slice(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
+    serde_json::from_slice(&frame).context("decode Python event")
 }
 
 fn read_message(reader: &mut impl BufRead) -> Result<Incoming> {
@@ -1084,6 +1165,65 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             }
             other => bail!("unexpected event: {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn trickle_partial_startup_frame_cannot_extend_single_absolute_deadline() -> Result<()> {
+        let trickle_script = r#"
+import socket, sys, time
+
+payload = b'{"event":"ready","version":2,"pid":123,"python_version":"3.12.0","rss_bytes":1024}\n'
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    for byte in payload:
+        sock.sendall(bytes([byte]))
+        time.sleep(0.05)
+"#;
+        let cwd = tempfile::tempdir()?;
+        let python = crate::client::resolve_python(None, cwd.path())?;
+        let (sender, _receiver) = mpsc::channel();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(300);
+        let err = Worker::start_with_script_deadline(
+            &python,
+            cwd.path(),
+            trickle_script,
+            deadline,
+            sender,
+        )
+        .err()
+        .expect("trickle startup frame must time out at the single absolute deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "trickle partial startup frame stretched deadline to {elapsed:?}"
+        );
+
+        // Also verify ready + immediate follow-up event in one packet preserves buffered bytes!
+        let coalesced_script = r#"
+import json, os, socket, sys
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    combined = (
+        json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024})
+        + "\n"
+        + json.dumps({"event": "variables", "request_id": "v-coalesced", "variables": []})
+        + "\n"
+    ).encode("utf-8")
+    sock.sendall(combined)
+    with sock.makefile("rb") as ch:
+        ch.readline()
+"#;
+        let (tx2, rx2) = mpsc::channel();
+        let _worker = Worker::start_with_script(&python, cwd.path(), coalesced_script, tx2)?;
+        assert!(matches!(
+            rx2.recv_timeout(Duration::from_secs(5))?,
+            WorkerEvent::Variables { request_id, .. } if request_id == "v-coalesced"
+        ));
         Ok(())
     }
 }

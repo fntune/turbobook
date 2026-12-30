@@ -7,6 +7,11 @@ struct CaptureReceipt {
     size_bytes: u64,
 }
 
+pub(in crate::session) enum CaptureCommitOutcome {
+    Committed,
+    CommittedWithDurabilityWarning(String),
+}
+
 pub(in crate::session) struct PendingCapture {
     pub(in crate::session) checkpoint_id: String,
     pub(in crate::session) cell: String,
@@ -171,7 +176,7 @@ impl Session {
         pending: &PendingCapture,
         receipt: Value,
         async_cleanup: bool,
-    ) -> Result<(), Fault> {
+    ) -> Result<CaptureCommitOutcome, Fault> {
         if receipt["checkpoint_id"] != pending.checkpoint_id {
             return Err(anyhow::anyhow!("checkpoint reply ID mismatch").into());
         }
@@ -255,7 +260,7 @@ impl Session {
                         pending.checkpoint_id
                     );
                     self.branch.report(&detail);
-                    return Err(Fault::from(anyhow::anyhow!("{detail}")));
+                    return Ok(CaptureCommitOutcome::CommittedWithDurabilityWarning(detail));
                 }
                 Err(reconcile_err) => {
                     let detail = format!(
@@ -307,10 +312,13 @@ impl Session {
             return Err(error.into());
         }
         self.branch.notice = None;
-        Ok(())
+        Ok(CaptureCommitOutcome::Committed)
     }
 
-    pub(super) fn capture_inputs(&mut self, names: &[String]) -> Result<(), Fault> {
+    pub(in crate::session) fn capture_inputs(
+        &mut self,
+        names: &[String],
+    ) -> Result<CaptureCommitOutcome, Fault> {
         let (pending, remaining) = self.prepare_capture(names, None)?;
         let worker = self
             .worker
@@ -386,12 +394,21 @@ impl Session {
         } else {
             self.commit_capture(&pending, result, true)
         };
-        // Separate catalog commit outcome from display-refresh errors so a successfully created
-        // checkpoint never marks the approved review as rejected.
+        // Separate confirmed catalog commit (even with a post-persist durability warning) from
+        // pre-commit failure or display-refresh errors so a committed checkpoint records Allow.
         if let Some((review_id, reviewer)) = pending.review {
             self.finalize_deferred_branch_review(&review_id, &reviewer, committed.is_ok());
         }
-        let reply = committed.and_then(|()| Ok(Reply::Branch(Box::new(self.branch_state(false)?))));
+        let reply = match committed {
+            Ok(CaptureCommitOutcome::Committed) => self
+                .branch_state(false)
+                .map(|state| Reply::Branch(Box::new(state)))
+                .map_err(Fault::from),
+            Ok(CaptureCommitOutcome::CommittedWithDurabilityWarning(detail)) => {
+                Err(Fault::from(anyhow::anyhow!("{detail}")))
+            }
+            Err(fault) => Err(fault),
+        };
         reply.unwrap_or_else(fault_to_reply)
     }
 
@@ -562,6 +579,7 @@ impl Session {
             .pending_op = Some(PendingPointOp {
             kind: PendingOpKind::Downloading,
             session: self.config.id.clone(),
+            unresolved: false,
         });
         self.branch.persist(&family)?;
         self.branch
@@ -675,10 +693,9 @@ impl Session {
         let _lock = self.branch.transaction()?;
         let mut family = self.branch.read()?;
         if let Some(point) = family.points.iter_mut().find(|p| p.info.id == id)
-            && point
-                .pending_op
-                .as_ref()
-                .is_some_and(|op| op.kind == kind && op.session == self.config.id)
+            && point.pending_op.as_ref().is_some_and(|op| {
+                op.kind == kind && (op.session == self.config.id || op.unresolved)
+            })
         {
             point.pending_op = None;
             if kind == PendingOpKind::Downloading && !self.branch.data().join(id).exists() {
@@ -694,6 +711,26 @@ impl Session {
             self.branch.report(format!(
                 "Could not clear pending checkpoint state for {id}: {error:#}"
             ));
+        }
+    }
+
+    /// Clear a non-unresolved pending delete, OR keep a previously persisted unresolved delete
+    /// blocking `pin` and `branch` when a detached probe or reconnect failed to confirm remote state.
+    fn clear_or_preserve_unresolved_delete(&mut self, id: &str) {
+        let still_unresolved = (|| -> Result<bool> {
+            let _lock = self.branch.transaction()?;
+            let family = self.branch.read()?;
+            Ok(family
+                .points
+                .iter()
+                .find(|p| p.info.id == id)
+                .is_some_and(Point::is_unresolved_delete))
+        })()
+        .unwrap_or(false);
+        if still_unresolved {
+            self.branch.mark_unresolved_delete(id);
+        } else {
+            self.clear_pending_op(id, PendingOpKind::Deleting);
         }
     }
 
@@ -724,8 +761,9 @@ impl Session {
                 Some(&self.config.id),
                 &self.branch.active_point_ops,
             );
+            let was_unresolved = point.is_unresolved_delete();
             let retrying_unresolved_delete = active_op == Some(PendingOpKind::Deleting)
-                && self.branch.is_unresolved_delete(id)
+                && (self.branch.is_unresolved_delete(id) || was_unresolved)
                 && !self.has_live_delete_rpc_for(id);
             if active_op.is_some() && !retrying_unresolved_delete {
                 return Err(Fault::conflict(
@@ -770,9 +808,13 @@ impl Session {
                 .pending_op = Some(PendingPointOp {
                 kind: PendingOpKind::Deleting,
                 session: self.config.id.clone(),
+                unresolved: was_unresolved,
             });
             self.branch.persist(&family)?;
             self.branch.set_active_point_op(id, PendingOpKind::Deleting);
+            if was_unresolved {
+                self.branch.mark_unresolved_delete(id);
+            }
             (true, remote_runtime, manifest)
         };
         debug_assert!(is_colab);
@@ -903,7 +945,7 @@ impl Session {
             &self.branch.active_point_ops,
         );
         let pruning_unresolved_delete = active_op == Some(PendingOpKind::Deleting)
-            && self.branch.is_unresolved_delete(id)
+            && (self.branch.is_unresolved_delete(id) || point.is_unresolved_delete())
             && !self.has_live_delete_rpc_for(id);
         if active_op.is_some() && !pruning_unresolved_delete {
             return Err(Fault::conflict(
@@ -955,13 +997,13 @@ impl Session {
                 self.commit_delete(checkpoint_id, notice)
             }
             crate::colab::RuntimeProbe::Found(_) => {
-                self.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+                self.clear_or_preserve_unresolved_delete(checkpoint_id);
                 Err(Fault::conflict(format!(
                     "Attach the original Colab runtime to delete this checkpoint. {PRUNE_PERMANENT_DELETE_HINT}"
                 )))
             }
             crate::colab::RuntimeProbe::AmbiguousError(error) => {
-                self.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+                self.clear_or_preserve_unresolved_delete(checkpoint_id);
                 Err(Fault::conflict(format!(
                     "Attach the original Colab runtime to delete this checkpoint (could not verify runtime '{runtime_name}': {error}). {PRUNE_PERMANENT_DELETE_HINT}"
                 )))
@@ -1079,7 +1121,7 @@ impl Session {
                                     .map_err(Fault::from)
                             })
                         {
-                            self.clear_pending_op(checkpoint, PendingOpKind::Deleting);
+                            self.clear_or_preserve_unresolved_delete(checkpoint);
                             return Err(error);
                         }
                         Ok(Some(DeferredBranchOp::WorkerRpc {
@@ -1096,13 +1138,13 @@ impl Session {
                         py_hint,
                     } => {
                         if let Err(error) = self.ensure_python_verified() {
-                            self.clear_pending_op(checkpoint, PendingOpKind::Deleting);
+                            self.clear_or_preserve_unresolved_delete(checkpoint);
                             return Err(error.into());
                         }
                         let restore_inputs = match self.branch.restore_inputs_spec() {
                             Ok(spec) => spec,
                             Err(error) => {
-                                self.clear_pending_op(checkpoint, PendingOpKind::Deleting);
+                                self.clear_or_preserve_unresolved_delete(checkpoint);
                                 return Err(error.into());
                             }
                         };
@@ -1152,7 +1194,7 @@ impl Session {
                 session.abort_download(checkpoint_id);
             }
             PendingReconnectCheckpoint::Delete { checkpoint_id, .. } => {
-                session.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+                session.clear_or_preserve_unresolved_delete(checkpoint_id);
             }
         };
         if self.stop {
@@ -1318,7 +1360,7 @@ impl Session {
                                     .unwrap_or_else(fault_to_reply)
                             }
                             _ => {
-                                self.clear_pending_op(&checkpoint_id, PendingOpKind::Deleting);
+                                self.clear_or_preserve_unresolved_delete(&checkpoint_id);
                                 fault_to_reply(Fault::conflict(format!(
                                     "Could not reconnect to Colab runtime '{runtime_name}' to delete checkpoint {checkpoint_id}: {error:#}. {PRUNE_PERMANENT_DELETE_HINT}"
                                 )))
@@ -1405,15 +1447,39 @@ impl Session {
         checkpoint_id: &str,
         message: String,
     ) -> Reply {
-        // Keep the checkpoint in an unresolved `Deleting` state (blocking pin & branch)
-        // until the worker confirms the deletion outcome, reconciliation verifies remote state,
-        // or the user explicitly prunes with `--prune`.
+        // Persist the unresolved `Deleting` state in `family.json` independently of this
+        // session's live socket so reopening the notebook continues blocking `pin` and `branch`
+        // until remote state is confirmed by reconciliation/worker or explicitly pruned.
         self.branch.mark_unresolved_delete(checkpoint_id);
-        self.branch.report(&message);
+        let persist_err = (|| -> Result<()> {
+            let _lock = self.branch.transaction()?;
+            let mut family = self.branch.read()?;
+            if let Some(point) = family
+                .points
+                .iter_mut()
+                .find(|p| p.info.id == checkpoint_id)
+            {
+                point.pending_op = Some(PendingPointOp {
+                    kind: PendingOpKind::Deleting,
+                    session: self.config.id.clone(),
+                    unresolved: true,
+                });
+                self.branch.write(&family)?;
+            }
+            Ok(())
+        })()
+        .err();
+        let reported = match persist_err {
+            Some(err) => {
+                format!("{message} (warning: failed to persist unresolved deletion state: {err:#})")
+            }
+            None => message.clone(),
+        };
+        self.branch.report(&reported);
         Reply::Error {
             code: "unavailable".into(),
             cause: Some(ErrorCause::Disconnected),
-            message,
+            message: reported,
         }
     }
 
@@ -1498,7 +1564,7 @@ impl Session {
                         ));
                         return self.commit_delete(id, notice);
                     }
-                    self.clear_pending_op(id, PendingOpKind::Deleting);
+                    self.clear_or_preserve_unresolved_delete(id);
                     return Err(Fault::conflict(format!(
                         "Could not reconnect to Colab runtime '{runtime_name}' to delete checkpoint {id}: {error:#}. {PRUNE_PERMANENT_DELETE_HINT}"
                     )));

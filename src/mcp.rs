@@ -748,6 +748,7 @@ impl Tool {
                 scope: RunScope::All,
                 cell: None,
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::RunAbove {
                 cell, request_id, ..
@@ -755,6 +756,7 @@ impl Tool {
                 scope: RunScope::Above,
                 cell: Some(cell),
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::RunBelow {
                 cell, request_id, ..
@@ -762,6 +764,7 @@ impl Tool {
                 scope: RunScope::Below,
                 cell: Some(cell),
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::MoveCell {
                 cell,

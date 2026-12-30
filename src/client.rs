@@ -1178,11 +1178,14 @@ pub(crate) fn resolve_python_with_version(
     resolve_python_with_version_deadline(python, cwd, Instant::now() + Duration::from_secs(15))
 }
 
-fn resolve_python_with_version_deadline(
+pub(crate) fn resolve_python_with_version_deadline(
     python: Option<&Path>,
     cwd: &Path,
     deadline: Instant,
 ) -> Result<(String, PathBuf)> {
+    if Instant::now() >= deadline {
+        bail!("Python interpreter discovery timed out");
+    }
     if let Some(python) = python {
         return probe_python_with_deadline(&resolve_relative(python, cwd)?, cwd, deadline);
     }
@@ -1194,6 +1197,9 @@ fn resolve_python_with_version_deadline(
         if let Ok(found) = probe_python_with_deadline(&candidate, cwd, per_probe) {
             return Ok(found);
         }
+    }
+    if Instant::now() >= deadline {
+        bail!("Python interpreter discovery timed out");
     }
     bail!(
         "Python 3.12 or later is required. Select an interpreter or activate a virtual environment."

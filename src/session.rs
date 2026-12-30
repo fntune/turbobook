@@ -122,6 +122,7 @@ struct PreparedBackendSwitch {
     worker: Worker,
     rx: Receiver<WorkerEvent>,
     allocation: Option<crate::colab::OwnedColabAllocation>,
+    discovered_python: Option<(String, PathBuf)>,
 }
 
 enum AsyncResult {
@@ -145,7 +146,13 @@ enum AsyncResult {
         actor: String,
         deadline: Instant,
         result: Result<PreparedBackendSwitch>,
+        deferred_cleanup: Option<(Option<Worker>, Option<crate::colab::OwnedColabAllocation>)>,
         respond: SyncSender<Reply>,
+    },
+    ColabReleaseFinished {
+        actor: String,
+        runtime_name: Option<String>,
+        result: Result<Option<String>>,
     },
     ColabCheckpointDeleteProbe {
         checkpoint_id: String,
@@ -384,6 +391,7 @@ struct Session {
     drive: Option<crate::drive::DriveSyncMeta>,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
     expired_checkpoints: HashMap<String, ExpiredCheckpointOp>,
+    retiring_worker_generations: HashSet<u64>,
     checkpoint_probe_in_flight: bool,
     checkpoint_reconnect_in_flight: bool,
     switch_backend_in_flight: bool,
@@ -391,6 +399,7 @@ struct Session {
     switch_backend_task: Option<JoinHandle<()>>,
     switch_backend_deadline: Option<Instant>,
     background_release_tasks: Vec<JoinHandle<()>>,
+    last_colab_cleanup: Option<String>,
     drive_sync_in_flight: bool,
     guided: AgentState,
     review_outcomes: ReviewOutcomeStore,
@@ -448,6 +457,14 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
 }
 
 fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<()> {
+    handle_connection_with_switch_timeout(stream, incoming, None)
+}
+
+fn handle_connection_with_switch_timeout(
+    stream: UnixStream,
+    incoming: &Sender<Message>,
+    colab_switch_timeout_override: Option<Duration>,
+) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream);
@@ -469,16 +486,24 @@ fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<(
     let (timeout, operation_deadline) = match inner_req {
         Request::SwitchBackend {
             target: crate::colab::KernelTarget::ColabNew { .. },
-        } => (
-            BACKEND_SWITCH_COLAB_NEW_TIMEOUT + Duration::from_secs(5),
-            Some(Instant::now() + BACKEND_SWITCH_COLAB_NEW_TIMEOUT),
-        ),
+        } => {
+            let op_timeout =
+                colab_switch_timeout_override.unwrap_or(BACKEND_SWITCH_COLAB_NEW_TIMEOUT);
+            let recv_margin = colab_switch_timeout_override
+                .map(|d| d.min(Duration::from_millis(250)))
+                .unwrap_or(Duration::from_secs(5));
+            (op_timeout + recv_margin, Some(Instant::now() + op_timeout))
+        }
         Request::SwitchBackend {
             target: crate::colab::KernelTarget::ColabExisting { .. },
-        } => (
-            BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT + Duration::from_secs(5),
-            Some(Instant::now() + BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT),
-        ),
+        } => {
+            let op_timeout =
+                colab_switch_timeout_override.unwrap_or(BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT);
+            let recv_margin = colab_switch_timeout_override
+                .map(|d| d.min(Duration::from_millis(250)))
+                .unwrap_or(Duration::from_secs(5));
+            (op_timeout + recv_margin, Some(Instant::now() + op_timeout))
+        }
         Request::SwitchBackend {
             target: crate::colab::KernelTarget::Sandbox,
         } => (
@@ -540,11 +565,14 @@ fn read_at(path: Option<&Path>) -> Result<(Notebook, Option<String>)> {
 }
 
 fn recovery_path(config: &Config, path: Option<&Path>) -> Result<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    let key = path
-        .map(|path| storage::digest(path.as_os_str().as_bytes()))
-        .unwrap_or_else(|| config.id.clone());
-    Ok(storage::recovery_dir()?.join(format!("{key}.json")))
+    if let Some(path) = path {
+        return storage::recovery_path_for_notebook(path);
+    }
+    Ok(storage::recovery_dir()?.join(format!("{}.json", config.id)))
+}
+
+fn session_records_recent_paths() -> bool {
+    !cfg!(all(target_os = "macos", feature = "mac-app-store"))
 }
 
 impl Session {
@@ -579,7 +607,8 @@ impl Session {
         {
             unknown_runs.push(run);
         }
-        if !branch.child()
+        if session_records_recent_paths()
+            && !branch.child()
             && file_hash.is_some()
             && let Some(path) = &config.path
         {
@@ -649,6 +678,7 @@ impl Session {
             drive,
             pending_worker_rpcs: HashMap::new(),
             expired_checkpoints: HashMap::new(),
+            retiring_worker_generations: HashSet::new(),
             checkpoint_probe_in_flight: false,
             checkpoint_reconnect_in_flight: false,
             switch_backend_in_flight: false,
@@ -656,6 +686,7 @@ impl Session {
             switch_backend_task: None,
             switch_backend_deadline: None,
             background_release_tasks: Vec::new(),
+            last_colab_cleanup: None,
             drive_sync_in_flight: false,
             guided: AgentState::default(),
             review_outcomes: ReviewOutcomeStore::default(),
@@ -754,6 +785,10 @@ impl Session {
         // allocation) and all active release/old-worker threads finish cleanly before process exit.
         drop(commands);
         self.join_background_tasks();
+        // After all retiring worker background tasks have joined (confirming process exit),
+        // finish any remaining expired-checkpoint local cleanup.
+        self.retiring_worker_generations.clear();
+        self.reconcile_expired_checkpoints(None);
     }
 
     fn spawn_tracked_background_task(&mut self, task: impl FnOnce() + Send + 'static) {
@@ -1470,10 +1505,6 @@ impl Session {
                     send_fault(response, Fault::invalid(format!("{error:#}")));
                     return None;
                 }
-                if let Err(error) = self.ensure_python_verified() {
-                    send_fault(response, error.into());
-                    return None;
-                }
                 let switch_timeout = match target {
                     crate::colab::KernelTarget::ColabNew { .. } => BACKEND_SWITCH_COLAB_NEW_TIMEOUT,
                     crate::colab::KernelTarget::ColabExisting { .. } => {
@@ -1485,7 +1516,9 @@ impl Session {
                 let deadline = request_deadline.unwrap_or_else(|| Instant::now() + switch_timeout);
                 let cancel = Arc::new(AtomicBool::new(false));
                 let thread_cancel = cancel.clone();
-                let python = self.config.python.clone();
+                let python_verified = self.python_verified;
+                let explicit_python = self.config.explicit_python.clone();
+                let initial_python = self.config.python.clone();
                 let cwd = self.config.cwd.clone();
                 let child = self.branch.child();
                 let current_runtime = self.backend.runtime_name().map(str::to_owned);
@@ -1496,7 +1529,21 @@ impl Session {
                 self.switch_backend_cancel = Some(cancel);
                 self.switch_backend_deadline = Some(deadline);
                 let handle = thread::spawn(move || {
+                    let mut deferred_cleanup: Option<(
+                        Option<Worker>,
+                        Option<crate::colab::OwnedColabAllocation>,
+                    )> = None;
                     let result = (|| -> Result<PreparedBackendSwitch> {
+                        let (python, discovered_python) = if python_verified {
+                            (initial_python, None)
+                        } else {
+                            let (version, resolved) = client::resolve_python_with_version_deadline(
+                                explicit_python.as_deref(),
+                                &cwd,
+                                deadline,
+                            )?;
+                            (resolved.clone(), Some((version, resolved)))
+                        };
                         let py_hint_owned =
                             (!python.as_os_str().is_empty()).then_some(python.clone());
                         let py_hint = py_hint_owned.as_deref();
@@ -1561,16 +1608,13 @@ impl Session {
                         }
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() {
-                            let timeout_err = anyhow::anyhow!(
-                                "backend switch timed out after {switch_timeout:?}"
-                            );
-                            return Err(match allocation {
-                                Some(owned) => owned.startup_failed(timeout_err),
-                                None => timeout_err,
-                            });
+                            if let Some(owned) = allocation.take() {
+                                deferred_cleanup = Some((None, Some(owned)));
+                            }
+                            anyhow::bail!("backend switch timed out after {switch_timeout:?}");
                         }
                         let (tx, rx) = mpsc::channel();
-                        let worker = Worker::launch_with_deadline(
+                        let worker = match Worker::launch_with_deadline(
                             &python,
                             &cwd,
                             &next_backend,
@@ -1578,11 +1622,24 @@ impl Session {
                             child,
                             deadline,
                             tx,
-                        )
-                        .map_err(|error| match allocation.take() {
-                            Some(owned) => owned.startup_failed(error),
-                            None => error,
-                        })?;
+                        ) {
+                            Ok(worker) => worker,
+                            Err(error) => {
+                                if let Some(owned) = allocation.take() {
+                                    // Defer cleanup to a tracked background thread when near/at
+                                    // the switch deadline so the client gets its reply in time.
+                                    if Instant::now() >= deadline
+                                        || deadline.saturating_duration_since(Instant::now())
+                                            < Duration::from_secs(35)
+                                    {
+                                        deferred_cleanup = Some((None, Some(owned)));
+                                        return Err(error);
+                                    }
+                                    return Err(owned.startup_failed(error));
+                                }
+                                return Err(error);
+                            }
+                        };
                         if thread_cancel.load(Ordering::SeqCst) {
                             drop(worker);
                             if let Some(owned) = allocation {
@@ -1591,20 +1648,15 @@ impl Session {
                             anyhow::bail!("session is closing");
                         }
                         if Instant::now() >= deadline {
-                            drop(worker);
-                            let timeout_err = anyhow::anyhow!(
-                                "backend switch timed out after {switch_timeout:?}"
-                            );
-                            return Err(match allocation {
-                                Some(owned) => owned.startup_failed(timeout_err),
-                                None => timeout_err,
-                            });
+                            deferred_cleanup = Some((Some(worker), allocation.take()));
+                            anyhow::bail!("backend switch timed out after {switch_timeout:?}");
                         }
                         Ok(PreparedBackendSwitch {
                             backend: next_backend,
                             worker,
                             rx,
                             allocation,
+                            discovered_python,
                         })
                     })();
                     // If `commands.send` fails because the session exited, dropping the returned
@@ -1614,6 +1666,7 @@ impl Session {
                         actor: actor_owned,
                         deadline,
                         result,
+                        deferred_cleanup,
                         respond: response,
                     })));
                 });
@@ -1829,16 +1882,24 @@ impl Session {
                         discard_local,
                         &bumped_revisions,
                     )?;
+                    let post_commit_error = match (committed.durability_error, committed.manifest_error) {
+                        (Some(err), _) => Some(err.context(
+                            "notebook was replaced and reloaded from Google Drive, but directory durability sync failed",
+                        )),
+                        (None, Some(err)) => Some(err.context(
+                            "notebook was replaced and reloaded from Google Drive, but saving the local Drive sync manifest failed",
+                        )),
+                        (None, None) => None,
+                    };
                     let reloaded = self.reload_after_drive_pull(
                         committed.notebook,
                         committed.written_sha256,
                         committed.outcome,
+                        post_commit_error.as_ref().map(|err| format!("{err:#}")),
                         &actor,
                     )?;
-                    if let Some(manifest_error) = committed.manifest_error {
-                        return Err(Fault::from(manifest_error.context(
-                            "notebook was replaced and reloaded from Google Drive, but saving the local Drive sync manifest failed",
-                        )));
+                    if let Some(err) = post_commit_error {
+                        return Err(Fault::from(err));
                     }
                     Ok(reloaded)
                 })()
@@ -1884,6 +1945,7 @@ impl Session {
                 actor,
                 deadline,
                 result,
+                deferred_cleanup,
                 respond,
             } => {
                 self.switch_backend_in_flight = false;
@@ -1924,41 +1986,21 @@ impl Session {
                                 message,
                             });
                         } else if Instant::now() >= deadline {
-                            // Spawn a tracked background release thread (joined on shutdown) and
-                            // report release status ONLY AFTER deletion outcome is confirmed!
-                            self.spawn_tracked_background_task(move || {
-                                drop(prepared.worker);
-                                let message = if let Some(alloc) = prepared.allocation.take() {
-                                    let name = alloc.runtime_name().map(str::to_owned);
-                                    match alloc.release() {
-                                        Ok(Some(deleted)) => format!(
-                                            "backend switch timed out before installing the worker; confirmed deletion of newly allocated Colab runtime {deleted}."
-                                        ),
-                                        Ok(None) => match name {
-                                            Some(name) => format!(
-                                                "backend switch timed out before installing the worker. Colab returned runtime {name} without confirmation of a new allocation. To stop it after you verify ownership, run `turbobook colab stop {name}`."
-                                            ),
-                                            None => "backend switch timed out before installing the worker.".into(),
-                                        },
-                                        Err(cleanup) => match name {
-                                            Some(name) => format!(
-                                                "backend switch timed out before installing the worker, and releasing Colab runtime {name} failed ({cleanup:#}). Runtime {name} may still be active; to stop it manually, run `turbobook colab stop {name}`."
-                                            ),
-                                            None => format!(
-                                                "backend switch timed out before installing the worker, and Colab runtime cleanup failed ({cleanup:#})."
-                                            ),
-                                        },
-                                    }
-                                } else {
-                                    "backend switch timed out before installing the worker.".into()
-                                };
-                                let _ = respond.send(Reply::Error {
-                                    cause: None,
-                                    code: "session_error".into(),
-                                    message,
-                                });
-                            });
+                            let alloc = prepared.allocation.take();
+                            self.send_immediate_colab_timeout_and_spawn_release(
+                                &actor,
+                                "backend switch timed out before installing the worker",
+                                Some(prepared.worker),
+                                alloc,
+                                respond,
+                            );
                         } else {
+                            if let Some((version, resolved)) = prepared.discovered_python.take() {
+                                self.config.python = resolved;
+                                self.python_version = Some(version);
+                                self.python_verified = true;
+                                let _ = self.persist_config();
+                            }
                             let reply = self.finish_backend_switch(
                                 prepared.backend,
                                 Some((prepared.worker, Some(prepared.rx))),
@@ -1971,15 +2013,64 @@ impl Session {
                         }
                     }
                     Err(error) => {
-                        let fault = Fault::from(error);
-                        let _ = respond.send(Reply::Error {
-                            cause: fault.cause,
-                            code: fault.code.into(),
-                            message: fault.message,
-                        });
+                        if let Some((worker, alloc)) = deferred_cleanup {
+                            self.send_immediate_colab_timeout_and_spawn_release(
+                                &actor,
+                                &format!("{error:#}"),
+                                worker,
+                                alloc,
+                                respond,
+                            );
+                        } else {
+                            let fault = Fault::from(error);
+                            let _ = respond.send(Reply::Error {
+                                cause: fault.cause,
+                                code: fault.code.into(),
+                                message: fault.message,
+                            });
+                        }
                     }
                 }
             }
+            AsyncResult::ColabReleaseFinished {
+                actor,
+                runtime_name,
+                result,
+            } => match result {
+                Ok(Some(deleted)) => {
+                    let detail = format!(
+                        "Background cleanup confirmed deletion of timed-out Colab runtime {deleted}."
+                    );
+                    self.last_colab_cleanup = Some(detail.clone());
+                    self.emit(
+                        "colab_cleanup_completed",
+                        None,
+                        Some(&actor),
+                        Some(Output {
+                            kind: "stream".into(),
+                            name: Some("stdout".into()),
+                            text: Some(detail),
+                            ..Default::default()
+                        }),
+                    );
+                }
+                Ok(None) => {}
+                Err(cleanup) => {
+                    let detail = match runtime_name {
+                        Some(name) => format!(
+                            "Background cleanup of Colab runtime {name} failed ({cleanup:#}). Runtime {name} may still be active; to stop it manually, run `turbobook colab stop {name}`."
+                        ),
+                        None => format!("Background Colab runtime cleanup failed ({cleanup:#})."),
+                    };
+                    self.last_colab_cleanup = Some(detail.clone());
+                    self.emit(
+                        "colab_cleanup_failed",
+                        None,
+                        Some(&actor),
+                        Some(error_output(&detail)),
+                    );
+                }
+            },
             AsyncResult::ColabCheckpointDeleteProbe {
                 checkpoint_id,
                 runtime_name,
@@ -2009,9 +2100,58 @@ impl Session {
                 );
             }
             AsyncResult::OldWorkerExited { generation } => {
+                self.retiring_worker_generations.remove(&generation);
                 self.reconcile_expired_checkpoints(Some(generation));
             }
         }
+    }
+
+    fn send_immediate_colab_timeout_and_spawn_release(
+        &mut self,
+        actor: &str,
+        reason: &str,
+        worker: Option<Worker>,
+        alloc: Option<crate::colab::OwnedColabAllocation>,
+        respond: SyncSender<Reply>,
+    ) {
+        let runtime_name = alloc
+            .as_ref()
+            .and_then(|a| a.runtime_name().map(str::to_owned));
+        let is_created = alloc
+            .as_ref()
+            .is_some_and(crate::colab::OwnedColabAllocation::is_created);
+        let message = match runtime_name.as_deref() {
+            Some(name) if is_created => format!(
+                "{reason}; cleanup pending for newly allocated Colab runtime {name}. If cleanup fails or you need to stop it manually, run `turbobook colab stop {name}`."
+            ),
+            Some(name) => format!(
+                "{reason}. Colab returned runtime {name} without confirmation of a new allocation (cleanup pending). To stop it after you verify ownership, run `turbobook colab stop {name}`."
+            ),
+            None => format!("{reason}."),
+        };
+        // Reply IMMEDIATELY within the original client request deadline, before dropping the
+        // worker or running remote deletion in the tracked background release task!
+        let _ = respond.send(Reply::Error {
+            cause: None,
+            code: "session_error".into(),
+            message,
+        });
+        let commands = self.commands.clone();
+        let actor_owned = actor.to_owned();
+        self.spawn_tracked_background_task(move || {
+            drop(worker);
+            let result = match alloc {
+                Some(alloc) => alloc.release(),
+                None => Ok(None),
+            };
+            let _ = commands.send(Message::Async(Box::new(
+                AsyncResult::ColabReleaseFinished {
+                    actor: actor_owned,
+                    runtime_name,
+                    result,
+                },
+            )));
+        });
     }
 
     fn send_empty_worker_rpc(
@@ -2138,8 +2278,10 @@ impl Session {
             .expired_checkpoints
             .iter()
             .filter(|(_, op)| {
+                let worker_gen = op.worker_generation();
                 !matches!(op, ExpiredCheckpointOp::Delete { .. })
-                    && max_generation.is_none_or(|max_gen| op.worker_generation() <= max_gen)
+                    && !self.retiring_worker_generations.contains(&worker_gen)
+                    && max_generation.is_none_or(|max_gen| worker_gen <= max_gen)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -2169,8 +2311,10 @@ impl Session {
         // exited worker), while intentionally preserving `PendingOpKind::Deleting` /
         // `branch.unresolved_deletes` so pin & branch remain blocked until reconciled or pruned!
         self.expired_checkpoints.retain(|_, op| {
+            let worker_gen = op.worker_generation();
             !(matches!(op, ExpiredCheckpointOp::Delete { .. })
-                && max_generation.is_none_or(|max_gen| op.worker_generation() <= max_gen))
+                && !self.retiring_worker_generations.contains(&worker_gen)
+                && max_generation.is_none_or(|max_gen| worker_gen <= max_gen))
         });
     }
 
@@ -2364,8 +2508,9 @@ impl Session {
                 return Err(Fault::invalid("exploration requires a worker connection"));
             }
             Request::SubmitReview { item } => return self.submit_review(item, actor),
-            Request::ReviewStatus { id } => Reply::Review(self.guided.review(&id)?.clone()),
-            Request::GetReview { id } => return self.get_review(&id),
+            Request::ReviewStatus { id } | Request::GetReview { id } => {
+                return self.get_review(&id);
+            }
             Request::ReviewedData { id } => return self.guided.reviewed_data(&id, actor),
             Request::PendingReviews => Reply::Reviews(self.guided.pending()),
             Request::ResolveReview { id, decision } => {
@@ -2838,7 +2983,8 @@ impl Session {
                 scope,
                 cell,
                 request_id,
-            } => self.run_range(scope, cell, request_id, actor)?,
+                expected_cells,
+            } => self.run_range(scope, cell, request_id, expected_cells, actor)?,
             Request::MoveCell {
                 cell,
                 revision,
@@ -3255,6 +3401,7 @@ impl Session {
         // a slow Colab kernel never stalls the committed switch response; reconcile old-generation
         // expired checkpoint files once the old worker has completely exited.
         if let Some(old_worker) = old_worker {
+            self.retiring_worker_generations.insert(old_generation);
             let commands = self.commands.clone();
             self.spawn_tracked_background_task(move || {
                 drop(old_worker);
@@ -3383,13 +3530,18 @@ impl Session {
                 "wait for active or queued runs to finish before pulling from Google Drive",
             ));
         }
+        if !self.recovered_drafts.is_empty() {
+            return Err(Fault::conflict(
+                "resolve recovered drafts before pulling from Google Drive",
+            ));
+        }
         if !discard_local {
             if self.revision != self.saved {
                 return Err(Fault::conflict(
                     "save or discard unsaved notebook edits before pulling from Google Drive",
                 ));
             }
-            if !self.drafts.is_empty() || !self.recovered_drafts.is_empty() {
+            if !self.drafts.is_empty() {
                 return Err(Fault::conflict(
                     "discard or commit active editor drafts before pulling from Google Drive",
                 ));
@@ -3510,6 +3662,7 @@ impl Session {
         notebook: Notebook,
         hash: String,
         outcome: crate::drive::DriveSyncOutcome,
+        sync_failure: Option<String>,
         actor: &str,
     ) -> Response {
         self.revisions = notebook
@@ -3526,12 +3679,7 @@ impl Session {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.kept.clear();
-        let mut drafts_changed = self.drafts.remove(actor).is_some();
-        if !self.recovered_drafts.is_empty() {
-            self.recovered_drafts.clear();
-            drafts_changed = true;
-        }
-        if drafts_changed {
+        if self.drafts.remove(actor).is_some() {
             self.draft_generation += 1;
         }
         self.loaded_output_generation = self.sequence + 1;
@@ -3546,7 +3694,16 @@ impl Session {
             );
         }
         self.drive = Some(outcome.drive.clone());
-        self.emit("drive_synced", None, Some(actor), None);
+        if let Some(failure) = sync_failure {
+            self.emit(
+                "drive_sync_failed",
+                None,
+                Some(actor),
+                Some(error_output(&failure)),
+            );
+        } else {
+            self.emit("drive_synced", None, Some(actor), None);
+        }
         self.replay.invalidate();
         Ok(Reply::DriveSynced(outcome))
     }
@@ -3577,16 +3734,24 @@ impl Session {
                 discard_local,
                 &bumped_revisions,
             )?;
+            let post_commit_error = match (committed.durability_error, committed.manifest_error) {
+                (Some(err), _) => Some(err.context(
+                    "notebook was replaced and reloaded from Google Drive, but directory durability sync failed",
+                )),
+                (None, Some(err)) => Some(err.context(
+                    "notebook was replaced and reloaded from Google Drive, but saving the local Drive sync manifest failed",
+                )),
+                (None, None) => None,
+            };
             let reloaded = self.reload_after_drive_pull(
                 committed.notebook,
                 committed.written_sha256,
                 committed.outcome,
+                post_commit_error.as_ref().map(|err| format!("{err:#}")),
                 actor,
             )?;
-            if let Some(manifest_error) = committed.manifest_error {
-                return Err(Fault::from(manifest_error.context(
-                    "notebook was replaced and reloaded from Google Drive, but saving the local Drive sync manifest failed",
-                )));
+            if let Some(err) = post_commit_error {
+                return Err(Fault::from(err));
             }
             return Ok(reloaded);
         }
@@ -3670,6 +3835,7 @@ impl Session {
         scope: RunScope,
         cell: Option<String>,
         request_id: String,
+        expected_cells: Option<Vec<(String, u64)>>,
         actor: &str,
     ) -> Response {
         if request_id.is_empty() || request_id.len() > 256 {
@@ -3679,6 +3845,7 @@ impl Session {
             scope,
             cell: cell.clone(),
             request_id: request_id.clone(),
+            expected_cells: expected_cells.clone(),
         };
         if self.requests.contains_key(&request_id) {
             return Err(Fault::conflict(
@@ -3729,6 +3896,18 @@ impl Session {
                 pos..self.notebook.cells.len()
             }
         };
+        if let Some(expected) = expected_cells.as_ref() {
+            let actual: Vec<(String, u64)> = self.notebook.cells[range.clone()]
+                .iter()
+                .map(|c| (c.id.clone(), self.revisions[&c.id]))
+                .collect();
+            if actual != *expected {
+                return Err(Fault::changed(
+                    ErrorCause::NotebookChanged,
+                    "The cells in this run range changed before execution; review the cells and try again.",
+                ));
+            }
+        }
         self.queue_range(
             range.start.max(self.branch.inherited).min(range.end)..range.end,
             request_id,
@@ -4143,13 +4322,16 @@ impl Session {
         if self.notebook.cells[index].kind != CellKind::Sql {
             return Err(Fault::invalid("SQL metadata requires a SQL cell"));
         }
-        let old_meta = self.notebook.cells[index].meta.clone();
-        self.notebook.cells[index].set_sql_connection(connection);
-        self.notebook.cells[index].set_sql_into(into);
-        if self.notebook.cells[index].meta == old_meta {
+        let mut candidate = self.notebook.cells[index].clone();
+        candidate.set_sql_connection(connection);
+        candidate.set_sql_into(into);
+        if candidate.meta == self.notebook.cells[index].meta {
             return Ok(Reply::Cell(self.cell_view(&self.notebook.cells[index])));
         }
+        // Validate revision bump BEFORE mutating cell metadata so u64::MAX overflow leaves
+        // `sql_connection` and `sql_into` completely untouched!
         let next_revision = self.bump_revision_value(&id, old_revision)?;
+        let old_meta = std::mem::replace(&mut self.notebook.cells[index].meta, candidate.meta);
         self.notebook.cells[index].set_source_revision(next_revision);
         self.revisions.insert(id.clone(), next_revision);
         self.revision += 1;
@@ -4799,7 +4981,11 @@ impl Session {
                         self.handle_expired_checkpoint_event(expired, result, error);
                     }
                 }
-                WorkerEvent::Disconnected(_) => {
+                WorkerEvent::Disconnected(_)
+                    // Never remove expired-checkpoint cleanup records while a retiring worker
+                    // process is still alive (socket shutdown happens before child exit!).
+                    if !self.retiring_worker_generations.contains(&generation) =>
+                {
                     self.reconcile_expired_checkpoints(Some(generation));
                 }
                 _ => {}
@@ -5271,9 +5457,9 @@ impl Session {
             ));
         }
         let destination_recovery = recovery_path(&self.config, Some(&path))?;
-        let _registry = changed_path
-            .then(|| client::registry_lock(&self.config.root))
-            .transpose()?;
+        // Serialize ALL saves (in-place and Save As) against `drive::open_drive_notebook` and
+        // `Client::open` using the shared registry lock.
+        let _registry = client::registry_lock(&self.config.root)?;
         if changed_path && client::lookup(&self.config.root, &path)?.is_some() {
             return Err(Fault::changed(
                 ErrorCause::DestinationOpen,
@@ -5409,7 +5595,7 @@ impl Session {
                 Some(error_output(&format!("{error:#}"))),
             );
         }
-        if !self.branch.child() {
+        if session_records_recent_paths() && !self.branch.child() {
             let _ = storage::add_recent(&path);
         }
         self.drive = crate::drive::status_for_path(&path, false);
@@ -6513,11 +6699,22 @@ mod tests {
             .unwrap();
         assert_eq!(session.structure_key(), all[2..]);
         session.request(undo.clone(), "mac").unwrap();
-        assert_eq!(session.structure_key(), all);
+        // Restoring deleted cells strictly advances their revisions (1 -> 2) while leaving
+        // untouched cell 2 at rev 1 so stale rev-1 mutations cannot hit resurrected cells.
+        let expected_after_delete_undo =
+            vec![(all[0].0.clone(), 2), (all[1].0.clone(), 2), all[2].clone()];
+        assert_eq!(session.structure_key(), expected_after_delete_undo);
+        assert!(
+            session
+                .request(edit(selected.clone(), BlockAction::Delete), "mac")
+                .is_err(),
+            "stale rev-1 block selection must be rejected after delete+undo"
+        );
+        let selected_v2 = expected_after_delete_undo[..2].to_vec();
         session
             .request(
                 edit(
-                    selected.clone(),
+                    selected_v2.clone(),
                     BlockAction::Paste {
                         above: false,
                         cells: vec![
@@ -6532,16 +6729,19 @@ mod tests {
         assert_eq!(session.notebook.cells[2].source, "note");
         assert_eq!(session.notebook.cells[3].source, "new");
         session.request(undo, "mac").unwrap();
-        assert_eq!(session.structure_key(), all);
+        assert_eq!(session.structure_key(), expected_after_delete_undo);
         session
             .request(
-                edit(selected.clone(), BlockAction::Convert { to: CellKind::Sql }),
+                edit(
+                    selected_v2.clone(),
+                    BlockAction::Convert { to: CellKind::Sql },
+                ),
                 "mac",
             )
             .unwrap();
         assert!(
             session
-                .request(edit(selected, BlockAction::Delete), "mac")
+                .request(edit(selected_v2, BlockAction::Delete), "mac")
                 .is_err()
         );
         assert_eq!(session.notebook.cells.len(), 3);
@@ -7424,7 +7624,8 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             .unwrap_err();
         assert!(other_err.message.contains("another editor"));
 
-        // Recovered drafts rejected when discard_local=false, allowed when discard_local=true.
+        // Unclaimed recovered drafts ALWAYS block pull (even with discard_local=true) until
+        // explicitly resolved.
         session.recovered_drafts.push(Draft {
             cell: None,
             base_revision: None,
@@ -7434,10 +7635,11 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let err = session
             .ensure_drive_pull_safe(&nb_path, false, "editor-1")
             .unwrap_err();
-        assert!(err.message.contains("drafts"));
-        session
+        assert!(err.message.contains("recovered drafts"));
+        let err = session
             .ensure_drive_pull_safe(&nb_path, true, "editor-1")
-            .unwrap();
+            .unwrap_err();
+        assert!(err.message.contains("recovered drafts"));
 
         // Active / pending runs ALWAYS block pull, even with discard_local=true.
         session.pending.push_back("pending-run".into());
@@ -7505,7 +7707,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         let (reloaded_nb, reloaded_hash) = storage::read_notebook(&nb_path).unwrap();
         session
-            .reload_after_drive_pull(reloaded_nb, reloaded_hash, outcome, "editor-1")
+            .reload_after_drive_pull(reloaded_nb, reloaded_hash, outcome, None, "editor-1")
             .unwrap();
         assert_eq!(session.notebook.cells.len(), 1);
         assert_eq!(session.notebook.cells[0].source, "x = 'external'");
@@ -7514,7 +7716,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert!(session.redo_stack.is_empty());
         assert!(session.kept.is_empty());
         assert!(session.drafts.is_empty());
-        assert!(session.recovered_drafts.is_empty());
+        // Unclaimed recovered drafts are NEVER unconditionally cleared by reload_after_drive_pull!
+        assert_eq!(session.recovered_drafts.len(), 1);
+        assert_eq!(session.recovered_drafts[0].source, "recovered");
     }
 
     #[test]
@@ -8630,6 +8834,37 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert_eq!(session.notebook.cells[0].source, "x = 'after_pull'");
         let (_, disk_hash) = storage::read_notebook(&nb_path).unwrap();
         assert_eq!(session.file_hash.as_deref(), Some(disk_hash.as_str()));
+        // Drive sync status MUST NOT be fabricated as `Synced` and MUST NOT emit `drive_synced`!
+        let drive_meta = session
+            .snapshot()
+            .drive
+            .expect("drive status present after manifest failure");
+        assert_ne!(
+            drive_meta.state,
+            crate::drive::DriveSyncState::Synced,
+            "failed manifest write must never fabricate Synced status: {drive_meta:?}"
+        );
+        assert!(
+            drive_meta
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("manifest failed")),
+            "expected failure message in drive status: {drive_meta:?}"
+        );
+        assert!(
+            !session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "drive_synced"),
+            "must NOT publish successful drive_synced event when manifest write fails"
+        );
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "drive_sync_failed"),
+            "expected drive_sync_failed event"
+        );
         // Subsequent Save succeeds cleanly instead of failing with FileChanged.
         session
             .request(
@@ -8915,7 +9150,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     worker,
                     rx: wrx,
                     allocation: Some(alloc),
+                    discovered_python: None,
                 }),
+                deferred_cleanup: None,
                 respond: resp_tx,
             });
             let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
@@ -8928,9 +9165,10 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             assert!(!session.backend.is_colab());
         }
 
-        // 2. Expired deadline rejects late installation, tracks release thread, and confirms deletion.
+        // 2. Expired deadline rejects late installation immediately with cleanup pending +
+        // manual stop command, tracks release thread, and publishes final cleanup result!
         {
-            let (tx, _rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
             let mut session = dummy_session_with(dir.path(), None, tx);
             let (wtx, wrx) = mpsc::channel();
             let worker = Worker::start(&real_py, dir.path(), wtx).unwrap();
@@ -8947,7 +9185,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     worker,
                     rx: wrx,
                     allocation: Some(alloc),
+                    discovered_python: None,
                 }),
+                deferred_cleanup: None,
                 respond: resp_tx,
             });
             let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
@@ -8955,12 +9195,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             };
             assert!(
                 message.contains("timed out")
-                    && message.contains("confirmed deletion")
-                    && message.contains("runtimes/paid-on-deadline"),
+                    && message.contains("cleanup pending")
+                    && message.contains("runtimes/paid-on-deadline")
+                    && message.contains("turbobook colab stop runtimes/paid-on-deadline"),
                 "{message}"
             );
             assert!(!session.backend.is_colab());
             session.join_background_tasks();
+            if let Ok(Message::Async(res)) = rx.recv_timeout(Duration::from_secs(2)) {
+                session.on_async(*res);
+            }
+            assert!(
+                session
+                    .events
+                    .iter()
+                    .any(|e| e.event.kind == "colab_cleanup_completed"),
+                "expected colab_cleanup_completed event after background release"
+            );
         }
 
         // 3. Unread BackendSwitched dropped when channel closes releases confirmed allocation.
@@ -8976,6 +9227,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 worker,
                 rx: wrx,
                 allocation: Some(alloc),
+                discovered_python: None,
             };
             drop(prepared);
         }
@@ -10491,10 +10743,12 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             kernel_id: None,
         };
 
-        // 1. Release failure MUST NOT report false success; it must wait for the release result
-        // and preserve the runtime ID + `turbobook colab stop <id>` manual instructions.
+        // 1. Slow background release MUST NOT delay the timeout reply past the client deadline!
+        // The timeout reply arrives IMMEDIATELY with `runtime_name`, `cleanup pending`, and
+        // `turbobook colab stop <id>`, and once the slow release fails, the session records &
+        // publishes `colab_cleanup_failed` preserving manual stop instructions!
         {
-            let (tx, _rx) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
             let mut session = dummy_session_with(dir.path(), None, tx);
             let (wtx, wrx) = mpsc::channel();
             let worker = Worker::start(&real_py, dir.path(), wtx).unwrap();
@@ -10515,30 +10769,51 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     worker,
                     rx: wrx,
                     allocation: Some(alloc),
+                    discovered_python: None,
                 }),
+                deferred_cleanup: None,
                 respond: resp_tx,
             });
-            // Reply MUST NOT arrive before deletion attempt completes (no premature false success!).
-            assert!(
-                resp_rx.recv_timeout(Duration::from_millis(80)).is_err(),
-                "must not report release status before release completes"
-            );
-            assert_eq!(session.background_release_tasks.len(), 1);
-            gate_tx.send(()).unwrap();
+            // Reply MUST arrive immediately EVEN WHILE background release is still blocked on gate!
             let Reply::Error { message, .. } =
-                resp_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                resp_rx.recv_timeout(Duration::from_millis(200)).unwrap()
             else {
-                panic!("expected error reply");
+                panic!("expected immediate timeout error reply");
             };
             assert!(
                 !message.contains("confirmed deletion"),
-                "failed release must never claim deletion succeeded: {message}"
+                "pending cleanup must never claim deletion succeeded: {message}"
             );
             assert!(
-                message.contains("runtimes/paid-fail-42")
-                    && message.contains("turbobook colab stop runtimes/paid-fail-42")
-                    && message.contains("503"),
-                "failed release must preserve runtime ID and manual stop command: {message}"
+                message.contains("cleanup pending")
+                    && message.contains("runtimes/paid-fail-42")
+                    && message.contains("turbobook colab stop runtimes/paid-fail-42"),
+                "immediate timeout reply must preserve runtime ID, cleanup pending, and stop command: {message}"
+            );
+            assert_eq!(session.background_release_tasks.len(), 1);
+
+            // Now let the slow release finish with 503 failure -> session records & emits failure.
+            gate_tx.send(()).unwrap();
+            let Message::Async(res) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+                panic!("expected ColabReleaseFinished async message");
+            };
+            session.on_async(*res);
+            let recorded = session
+                .last_colab_cleanup
+                .as_deref()
+                .expect("recorded final cleanup status");
+            assert!(
+                recorded.contains("runtimes/paid-fail-42")
+                    && recorded.contains("turbobook colab stop runtimes/paid-fail-42")
+                    && recorded.contains("503"),
+                "failed release notice must preserve runtime ID and manual stop command: {recorded}"
+            );
+            assert!(
+                session
+                    .events
+                    .iter()
+                    .any(|e| e.event.kind == "colab_cleanup_failed"),
+                "expected colab_cleanup_failed event"
             );
             session.join_background_tasks();
         }
@@ -10568,7 +10843,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     worker,
                     rx: wrx,
                     allocation: Some(alloc),
+                    discovered_python: None,
                 }),
+                deferred_cleanup: None,
                 respond: resp_tx,
             });
             assert!(!completed.load(Ordering::SeqCst));
@@ -11571,5 +11848,1269 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         );
         assert_eq!(session.background_release_tasks.len(), 1);
         session.join_background_tasks();
+    }
+
+    #[test]
+    fn structural_undo_and_redo_advance_deleted_cell_revision_check_overflow_and_preserve_inherited_meta()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+
+        // Add cell c1, edit to rev 2, delete it, then undo delete -> must restore at rev 3 (NOT 2)!
+        let Reply::Cell(c1) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "a = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(c1_v2) = session
+            .request(
+                Request::Edit {
+                    cell: c1.id.clone(),
+                    revision: 1,
+                    source: "a = 2".into(),
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(c1_v2.revision, 2);
+
+        // Delete at rev 2, then UndoStructure.
+        session
+            .request(
+                Request::Delete {
+                    cell: c1.id.clone(),
+                    revision: 2,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert!(session.notebook.cells.is_empty());
+
+        let Reply::Snapshot(after_undo) = session.request(Request::UndoStructure, "cli").unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(after_undo.cells.len(), 1);
+        assert_eq!(after_undo.cells[0].id, c1.id);
+        assert_eq!(after_undo.cells[0].revision, 3);
+
+        // Stale Edit AND stale Run at revision 2 MUST BOTH be rejected!
+        let stale_edit = session
+            .request(
+                Request::Edit {
+                    cell: c1.id.clone(),
+                    revision: 2,
+                    source: "stale".into(),
+                    run: None,
+                },
+                "stale-editor",
+            )
+            .unwrap_err();
+        assert_eq!(stale_edit.cause, Some(ErrorCause::CellChanged));
+        let stale_run = session
+            .request(
+                Request::Run {
+                    cell: c1.id.clone(),
+                    revision: 2,
+                    request_id: "stale-run-rev2".into(),
+                },
+                "stale-editor",
+            )
+            .unwrap_err();
+        assert_eq!(stale_run.cause, Some(ErrorCause::CellChanged));
+
+        // Redo restoring a removed cell (DuplicateCell -> UndoStructure -> RedoStructure)
+        // must ALSO strictly advance the restored cell's revision so stale rev 1 Edit & Run fail!
+        let Reply::Cell(c2) = session
+            .request(
+                Request::DuplicateCell {
+                    cell: c1.id.clone(),
+                    revision: 3,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(c2.revision, 1);
+        session.request(Request::UndoStructure, "cli").unwrap();
+        assert_eq!(session.notebook.cells.len(), 1);
+        let Reply::Snapshot(after_redo) = session.request(Request::RedoStructure, "cli").unwrap()
+        else {
+            panic!();
+        };
+        let restored_c2 = after_redo
+            .cells
+            .iter()
+            .find(|c| c.id == c2.id)
+            .expect("c2 restored by redo");
+        assert_eq!(restored_c2.revision, 2);
+        let stale_c2_edit = session
+            .request(
+                Request::Edit {
+                    cell: c2.id.clone(),
+                    revision: 1,
+                    source: "stale-c2".into(),
+                    run: None,
+                },
+                "stale-editor",
+            )
+            .unwrap_err();
+        assert_eq!(stale_c2_edit.cause, Some(ErrorCause::CellChanged));
+        let stale_c2_run = session
+            .request(
+                Request::Run {
+                    cell: c2.id.clone(),
+                    revision: 1,
+                    request_id: "stale-c2-run".into(),
+                },
+                "stale-editor",
+            )
+            .unwrap_err();
+        assert_eq!(stale_c2_run.cause, Some(ErrorCause::CellChanged));
+
+        // Overflow on deleted cell at u64::MAX must abort WITHOUT popping the undo entry!
+        let max_id = c2.id.clone();
+        session.revisions.insert(max_id.clone(), u64::MAX);
+        session
+            .highest_cell_revisions
+            .insert(max_id.clone(), u64::MAX);
+        session.notebook.cells[1].set_source_revision(u64::MAX);
+        session
+            .request(
+                Request::Delete {
+                    cell: max_id.clone(),
+                    revision: u64::MAX,
+                },
+                "cli",
+            )
+            .unwrap();
+        let undo_depth_before = session.undo_stack.len();
+        let overflow_err = session.request(Request::UndoStructure, "cli").unwrap_err();
+        assert_eq!(overflow_err.code, "conflict");
+        assert!(overflow_err.message.contains("u64::MAX"));
+        assert_eq!(
+            session.undo_stack.len(),
+            undo_depth_before,
+            "u64::MAX overflow must abort WITHOUT popping the undo entry"
+        );
+
+        // Unchanged inherited cell with empty `meta` (default source_revision 1) keeps exact
+        // untouched metadata across structural undo of an editable cell!
+        let mut child_session = dummy_session(dir.path());
+        let inherited = StoredCell::new("inherited = 1".into());
+        assert!(inherited.meta.is_empty());
+        let inherited_id = inherited.id.clone();
+        child_session.notebook.cells.push(inherited);
+        child_session.revisions.insert(inherited_id.clone(), 1);
+        child_session
+            .highest_cell_revisions
+            .insert(inherited_id.clone(), 1);
+        child_session.branch.inherited = 1;
+        let Reply::Cell(editable) = child_session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "editable = 2".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        child_session
+            .request(
+                Request::Delete {
+                    cell: editable.id.clone(),
+                    revision: 1,
+                },
+                "cli",
+            )
+            .unwrap();
+        child_session
+            .request(Request::UndoStructure, "cli")
+            .unwrap();
+        assert!(
+            child_session.notebook.cells[0].meta.is_empty(),
+            "unchanged inherited cell metadata must remain untouched: {:?}",
+            child_session.notebook.cells[0].meta
+        );
+    }
+
+    #[test]
+    fn structural_undo_and_redo_preserve_output_generations_on_unchanged_cells() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let Reply::Cell(c1) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "widget_cell = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(c2) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "temp_cell = 2".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.notebook.cells[0].outputs.push(Output {
+            kind: "display_data".into(),
+            data: [("text/plain".into(), "widget".into())].into(),
+            ..Default::default()
+        });
+        session.results.insert(c1.id.clone(), 1);
+        session.cell_output_generations.insert(c1.id.clone(), 42);
+        session.notebook.cells[1].outputs.push(Output {
+            kind: "stream".into(),
+            text: Some("temp".into()),
+            ..Default::default()
+        });
+        session.results.insert(c2.id.clone(), 1);
+        session.cell_output_generations.insert(c2.id.clone(), 43);
+
+        // Delete c2, then undo delete -> c1's output generation MUST stay 42!
+        session
+            .request(
+                Request::Delete {
+                    cell: c2.id.clone(),
+                    revision: 1,
+                },
+                "cli",
+            )
+            .unwrap();
+        session.request(Request::UndoStructure, "cli").unwrap();
+        let c1_after_undo = session.cell_state(&session.notebook.cells[0]);
+        assert_eq!(
+            c1_after_undo.outputs.owner,
+            OutputOwner::Cell {
+                id: c1.id.clone(),
+                generation: 42,
+            }
+        );
+        // Restored c2 gets a fresh generation (not stale 43).
+        let c2_after_undo = session.cell_state(&session.notebook.cells[1]);
+        assert_ne!(
+            c2_after_undo.outputs.owner,
+            OutputOwner::Cell {
+                id: c2.id.clone(),
+                generation: 43,
+            }
+        );
+
+        // Redo delete -> c1's output generation STILL stays 42!
+        session.request(Request::RedoStructure, "cli").unwrap();
+        let c1_after_redo = session.cell_state(&session.notebook.cells[0]);
+        assert_eq!(
+            c1_after_redo.outputs.owner,
+            OutputOwner::Cell {
+                id: c1.id,
+                generation: 42,
+            }
+        );
+    }
+
+    #[test]
+    fn run_range_expected_cells_rejects_concurrent_reorder_or_revision_change_without_queueing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let add = |session: &mut Session, kind: CellKind, source: &str| {
+            let Reply::Cell(cell) = session
+                .request(
+                    Request::Add {
+                        kind,
+                        source: source.into(),
+                        index: None,
+                        run: None,
+                    },
+                    "cli",
+                )
+                .unwrap()
+            else {
+                panic!();
+            };
+            cell
+        };
+        let c1 = add(&mut session, CellKind::Code, "x = 1");
+        let c2 = add(&mut session, CellKind::Code, "y = 2");
+        let c3_sql = add(&mut session, CellKind::Sql, "SELECT 1");
+
+        // TUI validated RunAbove(c2) when range was [(c1, 1)].
+        let tui_expected_above = vec![(c1.id.clone(), 1)];
+
+        // Concurrently, another editor moves the pending SQL cell c3_sql to index 0 (into c2's Above range!).
+        session
+            .request(
+                Request::MoveCell {
+                    cell: c3_sql.id.clone(),
+                    revision: 1,
+                    target: MoveTarget::Index { index: 0 },
+                },
+                "other-editor",
+            )
+            .unwrap();
+
+        // RunAbove with stale expected_cells MUST be rejected with conflict/NotebookChanged
+        // BEFORE queueing ANY cell!
+        let err = session
+            .request(
+                Request::RunRange {
+                    scope: RunScope::Above,
+                    cell: Some(c2.id.clone()),
+                    request_id: "range-toctou-above".into(),
+                    expected_cells: Some(tui_expected_above),
+                },
+                "tui",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert_eq!(err.cause, Some(ErrorCause::NotebookChanged));
+        assert!(session.pending.is_empty());
+        assert!(session.runs.is_empty());
+
+        // Revision change in RunBelow MUST also be rejected before queueing any cell!
+        let stale_below = vec![(c2.id.clone(), 1)];
+        session
+            .request(
+                Request::Edit {
+                    cell: c2.id.clone(),
+                    revision: 1,
+                    source: "y = 999".into(),
+                    run: None,
+                },
+                "other-editor",
+            )
+            .unwrap();
+        let err_below = session
+            .request(
+                Request::RunRange {
+                    scope: RunScope::Below,
+                    cell: Some(c2.id.clone()),
+                    request_id: "range-toctou-below".into(),
+                    expected_cells: Some(stale_below),
+                },
+                "tui",
+            )
+            .unwrap_err();
+        assert_eq!(err_below.code, "conflict");
+        assert_eq!(err_below.cause, Some(ErrorCause::NotebookChanged));
+        assert!(session.pending.is_empty());
+        assert!(session.runs.is_empty());
+
+        // Matching expected_cells queues cleanly.
+        let Reply::Runs(runs) = session
+            .request(
+                Request::RunRange {
+                    scope: RunScope::Below,
+                    cell: Some(c2.id.clone()),
+                    request_id: "range-valid-below".into(),
+                    expected_cells: Some(vec![(c2.id, 2)]),
+                },
+                "tui",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn slow_colab_release_replies_immediately_through_session_connection_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx.clone());
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        // Client read timeout is 300ms while background release sleeps 600ms!
+        client_sock
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let conn_tx = tx.clone();
+        let conn_thread = thread::spawn(move || {
+            handle_connection_with_switch_timeout(
+                server_sock,
+                &conn_tx,
+                Some(Duration::from_millis(150)),
+            )
+        });
+
+        let mut client_writer = client_sock.try_clone().unwrap();
+        client::send(
+            &mut client_writer,
+            &Envelope {
+                version: STREAM_PROTOCOL_VERSION,
+                actor: "cli".into(),
+                request: Request::SwitchBackend {
+                    target: crate::colab::KernelTarget::ColabNew {
+                        variant: "VARIANT_GPU".into(),
+                        accelerator: "T4".into(),
+                        shape: "SHAPE_STANDARD".into(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        let Message::Request(_env, respond, _sent, operation_deadline) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected SwitchBackend request");
+        };
+        let deadline = operation_deadline.expect("operation deadline set by handle_connection");
+        // Wait until the switch deadline expires, then deliver BackendSwitched with a slow 600ms
+        // background release hook (which fails with 503).
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (wtx, wrx) = mpsc::channel();
+        let worker = Worker::start(&real_py, dir.path(), wtx).unwrap();
+        let alloc = crate::colab::OwnedColabAllocation::new_with_hook(
+            "runtimes/slow-conn-77",
+            move |_name| {
+                thread::sleep(Duration::from_millis(600));
+                anyhow::bail!("Colab API 503 slow delete failure");
+            },
+        );
+        let started = Instant::now();
+        session.on_async(AsyncResult::BackendSwitched {
+            actor: "cli".into(),
+            deadline,
+            result: Ok(PreparedBackendSwitch {
+                backend: crate::colab::KernelBackend::Colab {
+                    runtime_name: "runtimes/slow-conn-77".into(),
+                    variant: "VARIANT_GPU".into(),
+                    accelerator: "T4".into(),
+                    shape: "SHAPE_STANDARD".into(),
+                    label: "Colab · T4".into(),
+                    kernel_id: None,
+                },
+                worker,
+                rx: wrx,
+                allocation: Some(alloc),
+                discovered_python: None,
+            }),
+            deferred_cleanup: None,
+            respond,
+        });
+
+        let mut reader = BufReader::new(client_sock);
+        let reply: Reply = client::receive(&mut reader).unwrap().expect("reply");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "slow release must not block immediate timeout reply, took {elapsed:?}"
+        );
+        let Reply::Error { message, .. } = reply else {
+            panic!("expected error reply");
+        };
+        assert!(
+            message.contains("runtimes/slow-conn-77")
+                && message.contains("cleanup pending")
+                && message.contains("turbobook colab stop runtimes/slow-conn-77"),
+            "{message}"
+        );
+        conn_thread.join().unwrap().unwrap();
+
+        // Background release completes later -> session records & publishes final cleanup error.
+        let Message::Async(res) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected ColabReleaseFinished");
+        };
+        session.on_async(*res);
+        assert!(
+            session
+                .last_colab_cleanup
+                .as_deref()
+                .is_some_and(|s| s.contains("turbobook colab stop runtimes/slow-conn-77")
+                    && s.contains("503")),
+            "{:?}",
+            session.last_colab_cleanup
+        );
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "colab_cleanup_failed")
+        );
+        session.join_background_tasks();
+    }
+
+    #[test]
+    fn set_sql_meta_and_batch_review_prevalidate_u64_max_before_mutating() {
+        use crate::guided::{Action, Candidate, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+
+        // 1. SetSqlMeta at u64::MAX must NOT mutate sql_connection or sql_into!
+        let Reply::Cell(sql_cell) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Sql,
+                    source: "SELECT 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.notebook.cells[0].set_sql_connection(Some("orig_conn".into()));
+        session.notebook.cells[0].set_sql_into(Some("orig_df".into()));
+        session.revisions.insert(sql_cell.id.clone(), u64::MAX);
+        session
+            .highest_cell_revisions
+            .insert(sql_cell.id.clone(), u64::MAX);
+        session.notebook.cells[0].set_source_revision(u64::MAX);
+
+        let err = session
+            .request(
+                Request::SetSqlMeta {
+                    id: sql_cell.id.clone(),
+                    connection: Some("mutated_conn".into()),
+                    into: Some("mutated_df".into()),
+                    expected_revision: Some(u64::MAX),
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert!(err.message.contains("u64::MAX"));
+        assert_eq!(
+            session.notebook.cells[0].sql_connection().as_deref(),
+            Some("orig_conn")
+        );
+        assert_eq!(
+            session.notebook.cells[0].sql_into().as_deref(),
+            Some("orig_df")
+        );
+        assert_eq!(session.revisions[&sql_cell.id], u64::MAX);
+
+        // 2. Batch review apply where item 2 overflows u64::MAX must leave item 1 completely unchanged!
+        let Reply::Cell(c1) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "first = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(c2) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "second = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.revisions.insert(c2.id.clone(), u64::MAX);
+        session
+            .highest_cell_revisions
+            .insert(c2.id.clone(), u64::MAX);
+        session.notebook.cells[2].set_source_revision(u64::MAX);
+
+        let Reply::Review(review) = session
+            .submit_review(
+                Submission {
+                    turn: "t-max".into(),
+                    request_id: "r-max".into(),
+                    policy: Policy {
+                        mode: Mode::Live,
+                        explore_turbo: false,
+                        live_turbo: false,
+                    },
+                    anchor: None,
+                    action: Action::Cells {
+                        cells: vec![
+                            Candidate {
+                                cell: Some(c1.id.clone()),
+                                revision: Some(1),
+                                kind: CellKind::Code,
+                                source: "first = 2".into(),
+                            },
+                            Candidate {
+                                cell: Some(c2.id.clone()),
+                                revision: Some(u64::MAX),
+                                kind: CellKind::Code,
+                                source: "second = 2".into(),
+                            },
+                        ],
+                        run: false,
+                    },
+                },
+                "agent:test",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let batch_err = session
+            .resolve_review(&review.id, Decision::Add, "user")
+            .unwrap_err();
+        assert_eq!(batch_err.code, "conflict");
+        assert!(batch_err.message.contains("u64::MAX"));
+        assert_eq!(
+            session.notebook.cells[1].source, "first = 1",
+            "item 1 must NOT be mutated when item 2 overflows u64::MAX"
+        );
+        assert_eq!(session.revisions[&c1.id], 1);
+        assert_eq!(session.notebook.cells[2].source, "second = 1");
+        assert_eq!(session.revisions[&c2.id], u64::MAX);
+    }
+
+    #[test]
+    fn retiring_worker_expired_checkpoints_reconcile_only_after_confirmed_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+        session.init_family().unwrap();
+
+        let cp_id = "33333333333333333333333333333333";
+        let orphan_dir = session.branch.dir_for_test().join("data").join(cp_id);
+        let late_file = orphan_dir.join("written_after_eof.bin");
+        let mock_script = format!(
+            r#"
+import json, os, socket, sys, time
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({{"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        ch.readline()
+    # Stay alive after socket shutdown and write a late orphan file before exiting!
+    time.sleep(0.15)
+    os.makedirs(r"{}", exist_ok=True)
+    with open(r"{}", "wb") as fh:
+        fh.write(b"late-orphan-data")
+"#,
+            orphan_dir.display(),
+            late_file.display()
+        );
+        let (wtx, wrx) = mpsc::channel();
+        let mut worker =
+            Worker::start_with_script(&real_py, dir.path(), &mock_script, wtx).unwrap();
+        worker.set_shutdown_timeout_for_test(Duration::from_secs(3));
+        session.worker_generation = 1;
+        session.install_worker(worker);
+        session.spawn_worker_forwarder(1, wrx);
+        session.expired_checkpoints.insert(
+            "exp-retiring-1".into(),
+            ExpiredCheckpointOp::Capture {
+                checkpoint_id: cp_id.into(),
+                backend: crate::colab::KernelBackend::Local,
+                worker_generation: 1,
+            },
+        );
+
+        // Retire worker generation 1 into the background shutdown task.
+        let _ = session.finish_backend_switch(crate::colab::KernelBackend::Local, None, "cli");
+        assert!(session.retiring_worker_generations.contains(&1));
+
+        // Socket shutdown immediately fires WorkerEvent::Disconnected for generation 1 while the
+        // retiring process is STILL alive. `on_worker` MUST NOT prematurely remove the expired
+        // checkpoint record!
+        let mut saw_disconnect = false;
+        let mut saw_exited = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !saw_exited && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Message::Worker(1, WorkerEvent::Disconnected(msg)) => {
+                    saw_disconnect = true;
+                    session.on_worker(1, WorkerEvent::Disconnected(msg));
+                    assert!(
+                        session.expired_checkpoints.contains_key("exp-retiring-1"),
+                        "socket disconnect of retiring worker must NOT remove expired cleanup record before process exit"
+                    );
+                }
+                Message::Async(res) => {
+                    if matches!(*res, AsyncResult::OldWorkerExited { generation: 1 }) {
+                        assert!(
+                            late_file.is_file(),
+                            "retiring worker wrote late orphan file before exiting"
+                        );
+                        session.on_async(*res);
+                        saw_exited = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_disconnect, "expected WorkerEvent::Disconnected");
+        assert!(saw_exited, "expected AsyncResult::OldWorkerExited");
+        assert!(
+            !late_file.exists() && !orphan_dir.exists(),
+            "late orphan checkpoint files MUST be cleaned up after confirmed process exit"
+        );
+        assert!(session.expired_checkpoints.is_empty());
+        assert!(!session.retiring_worker_generations.contains(&1));
+        session.join_background_tasks();
+    }
+
+    #[test]
+    fn unresolved_remote_checkpoint_deletion_persists_across_session_restart() {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("restart_del.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let cp_id = "44444444444444444444444444444444";
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/restart-del-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+
+        // Session 1 starts deletion and hits timeout -> persists `unresolved: true` in family.json.
+        {
+            let (tx, _rx) = mpsc::channel();
+            let mut s1 = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+            s1.init_family().unwrap();
+            s1.backend = colab_backend.clone();
+            let frozen_path = s1.branch.dir_for_test().join(format!("{cp_id}.tb"));
+            let mut frozen = s1.notebook.clone();
+            let context_hash = storage::write_notebook(&frozen_path, &mut frozen).unwrap();
+            let family_path = s1.branch.dir_for_test().join("family.json");
+            let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+            let root_branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+            raw_family["points"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "info": {
+                        "id": cp_id,
+                        "branch": root_branch_id,
+                        "cell": s1.notebook.cells[0].id,
+                        "run": "run-restart-del",
+                        "created_ms": 1,
+                        "names": ["x"],
+                        "size_bytes": 128,
+                        "pinned": false,
+                        "available": true,
+                        "location": "Colab · T4",
+                        "downloaded": false,
+                        "colab": true
+                    },
+                    "manifest": "a".repeat(64),
+                    "context_hash": context_hash,
+                    "parent_hash": "b".repeat(64),
+                    "backend": colab_backend,
+                    "python": "/usr/bin/python3",
+                    "pending_op": {
+                        "kind": "deleting",
+                        "session": s1.config.id.clone()
+                    }
+                }));
+            storage::write_json(&family_path, &raw_family).unwrap();
+            let _ = s1.fail_async_delete_unresolved(cp_id, "timed out".into());
+        }
+        // Session 1 is now dropped (no live socket exists!).
+
+        // Reopen in a brand-new Session 2 with a different session ID!
+        let (tx2, _rx2) = mpsc::channel();
+        let config2 = Config {
+            id: "fedcba9876543210fedcba9876543210".into(),
+            root: dir.path().to_path_buf(),
+            path: Some(nb_path),
+            lifetime: Lifetime::Headless,
+            explicit_python: None,
+            python: PathBuf::new(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let mut s2 = Session::load(config2, tx2).unwrap();
+        s2.recovery_path = dir.path().join("recovery2.json");
+
+        // `pin` and `branch` MUST STILL be blocked across restart!
+        let pin_err = s2
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PinCheckpoint {
+                        checkpoint: cp_id.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert!(
+            pin_err.message.contains("being deleted"),
+            "{}",
+            pin_err.message
+        );
+        let branch_err = s2
+            .request(
+                Request::Branch {
+                    action: BranchRequest::CreateBranch {
+                        checkpoint: cp_id.into(),
+                        name: "after-restart".into(),
+                    },
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert!(
+            branch_err.message.contains("unavailable"),
+            "{}",
+            branch_err.message
+        );
+
+        // A detached probe finding the runtime still active MUST preserve the unresolved state!
+        let probe_reply = s2.finish_colab_delete_probe(
+            cp_id,
+            "runtimes/restart-del-rt",
+            crate::colab::RuntimeProbe::Found(crate::colab::ColabRuntime {
+                name: "runtimes/restart-del-rt".into(),
+                runtime_spec: crate::colab::ColabRuntimeSpec {
+                    variant: "VARIANT_GPU".into(),
+                    accelerator: "T4".into(),
+                    shape: "SHAPE_STANDARD".into(),
+                },
+                version: None,
+                connection_info: None,
+            }),
+        );
+        assert!(matches!(probe_reply, Reply::Error { .. }));
+        assert!(
+            s2.request(
+                Request::Branch {
+                    action: BranchRequest::PinCheckpoint {
+                        checkpoint: cp_id.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .is_err(),
+            "detached probe returning Found must keep unresolved delete blocking pin"
+        );
+
+        // Explicit `--prune` succeeds and removes the unresolved checkpoint!
+        let Reply::Branch(state) = s2
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PruneCheckpoint {
+                        checkpoint: cp_id.into(),
+                    },
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert!(state.checkpoints.is_empty());
+    }
+
+    #[test]
+    fn drive_pull_translates_fresh_result_revision_and_preserves_stale_result_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = Actor {
+            id: "colab".into(),
+            kind: ActorKind::Cli,
+        };
+        for filename in ["res_rev.tb", "res_rev.ipynb"] {
+            let nb_path = dir.path().join(filename);
+            let mut local_fresh = StoredCell::new("x = 1".into());
+            local_fresh.id = "cell-fresh".into();
+            local_fresh.set_source_revision(3);
+            let mut local_stale = StoredCell::new("y = 1".into());
+            local_stale.id = "cell-stale".into();
+            local_stale.set_source_revision(4);
+            let mut local_nb = Notebook {
+                cells: vec![local_fresh, local_stale],
+                ..Notebook::default()
+            };
+            let sha = storage::write_notebook(&nb_path, &mut local_nb).unwrap();
+            crate::drive::save_manifest(
+                &nb_path,
+                &crate::drive::DriveSyncManifest {
+                    file_id: "1ResRevTest12345".into(),
+                    name: filename.into(),
+                    web_view_link: None,
+                    head_revision_id: Some("rev-1".into()),
+                    remote_modified_time: None,
+                    last_synced_at: None,
+                    last_synced_sha256: Some(sha),
+                    conflict: false,
+                    conflict_message: None,
+                },
+            )
+            .unwrap();
+
+            let (tx, _rx) = mpsc::channel();
+            let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+
+            // Incoming remote has identical source:
+            // - cell-fresh: source_revision=1, result_revision=1 (FRESH for incoming source!)
+            // - cell-stale: source_revision=2, result_revision=1 (STALE < 2!)
+            let mut remote_fresh = StoredCell::new("x = 1".into());
+            remote_fresh.id = "cell-fresh".into();
+            remote_fresh.set_source_revision(1);
+            remote_fresh.record_result(1, &actor);
+            let mut remote_stale = StoredCell::new("y = 1".into());
+            remote_stale.id = "cell-stale".into();
+            remote_stale.set_source_revision(2);
+            remote_stale.record_result(1, &actor);
+            let remote_nb = Notebook {
+                cells: vec![remote_fresh, remote_stale],
+                ..Notebook::default()
+            };
+            let staged =
+                crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-2").unwrap();
+            let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+            session.drive_sync_in_flight = true;
+            session.on_async(AsyncResult::DrivePull {
+                actor: "cli".into(),
+                path: nb_path.clone(),
+                discard_local: false,
+                expected_revision: session.revision,
+                expected_file_hash: session.file_hash.clone(),
+                expected_draft_generation: session.draft_generation,
+                result: Ok(staged),
+                respond: resp_tx,
+            });
+            assert!(matches!(resp_rx.recv().unwrap(), Reply::DriveSynced(_)));
+
+            // Fresh incoming result translated alongside preserved source_revision 3!
+            assert_eq!(session.revisions["cell-fresh"], 3);
+            assert_eq!(session.notebook.cells[0].source_revision(), 3);
+            assert_eq!(session.notebook.cells[0].result_revision(), Some(3));
+            // Genuinely stale incoming result left untouched at 1 while source_revision is 4!
+            assert_eq!(session.revisions["cell-stale"], 4);
+            assert_eq!(session.notebook.cells[1].source_revision(), 4);
+            assert_eq!(session.notebook.cells[1].result_revision(), Some(1));
+
+            // Reopen from disk confirms persisted metadata matches.
+            let (disk_nb, _) = storage::read_notebook(&nb_path).unwrap();
+            assert_eq!(disk_nb.cells[0].source_revision(), 3);
+            assert_eq!(disk_nb.cells[0].result_revision(), Some(3));
+            assert_eq!(disk_nb.cells[1].source_revision(), 4);
+            assert_eq!(disk_nb.cells[1].result_revision(), Some(1));
+        }
+    }
+
+    #[test]
+    fn drive_pull_post_replacement_dir_fsync_failure_reloads_session_and_leaves_drive_unsynced() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("fsync_err_pull.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 'before'".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+
+        let remote_nb = Notebook {
+            cells: vec![StoredCell::new("x = 'after_fsync_fail'".into())],
+            ..Notebook::default()
+        };
+        let staged = crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-2").unwrap();
+        let abs_nb = storage::absolute(&nb_path).unwrap();
+        storage::inject_post_persist_sync_fault(abs_nb);
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.drive_sync_in_flight = true;
+        session.on_async(AsyncResult::DrivePull {
+            actor: "cli".into(),
+            path: nb_path.clone(),
+            discard_local: false,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged),
+            respond: resp_tx,
+        });
+        let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
+            panic!("expected durability error");
+        };
+        assert!(message.contains("durability sync failed"), "{message}");
+
+        // Session reloaded committed bytes from disk and updated file_hash!
+        assert_eq!(session.notebook.cells[0].source, "x = 'after_fsync_fail'");
+        let (_, disk_hash) = storage::read_notebook(&nb_path).unwrap();
+        assert_eq!(session.file_hash.as_deref(), Some(disk_hash.as_str()));
+
+        // Drive status is unsynced/failed (NEVER Synced!) and NO drive_synced event was emitted!
+        let drive_meta = session.snapshot().drive.expect("drive status present");
+        assert_ne!(drive_meta.state, crate::drive::DriveSyncState::Synced);
+        assert!(
+            !session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "drive_synced"),
+            "must NOT publish drive_synced on durability error"
+        );
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "drive_sync_failed")
+        );
+
+        // Subsequent Save succeeds cleanly without FileChanged!
+        session
+            .request(
+                Request::Save {
+                    revision: session.revision,
+                    path: None,
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "cli",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn committed_checkpoint_with_catalog_dir_fsync_failure_records_review_as_approved() {
+        use crate::guided::{Action, BranchProposal, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let Reply::Cell(cell) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "x = 7".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.init_family().unwrap();
+        let family_path = session.branch.dir_for_test().join("family.json");
+        let cp_id = "55555555555555555555555555555555";
+        let data_dir = session.branch.dir_for_test().join("data").join(cp_id);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("manifest.json"), b"{}").unwrap();
+
+        let Reply::Review(review) = session
+            .submit_review(
+                Submission {
+                    turn: "t-cp-fsync".into(),
+                    request_id: "r-cp-fsync".into(),
+                    policy: Policy {
+                        mode: Mode::Explore,
+                        explore_turbo: false,
+                        live_turbo: false,
+                    },
+                    anchor: None,
+                    action: Action::Branch {
+                        proposal: BranchProposal::CreateCheckpoint {
+                            names: vec!["x".into()],
+                        },
+                    },
+                },
+                "agent:cp",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let pending = branches::PendingCapture {
+            checkpoint_id: cp_id.into(),
+            cell: cell.id,
+            run: "run-cp-fsync".into(),
+            names: vec!["x".into()],
+            frozen_cells: session.notebook.cells.clone(),
+            parent_hash: "a".repeat(64),
+            backend: crate::colab::KernelBackend::Local,
+            review: Some((review.id.clone(), "user".into())),
+        };
+
+        storage::inject_post_persist_sync_fault(family_path);
+        let reply = session.finish_async_capture(
+            pending,
+            serde_json::json!({
+                "checkpoint_id": cp_id,
+                "manifest_sha256": "b".repeat(64),
+                "size_bytes": 16
+            }),
+            None,
+        );
+        let Reply::Error { message, .. } = reply else {
+            panic!("expected durability warning reply");
+        };
+        assert!(
+            message.contains("committed to the catalog before sync failed"),
+            "{message}"
+        );
+
+        // Because catalog reread confirmed the checkpoint IS committed on disk, the review
+        // MUST record Decision::Allow (Approved) rather than Decision::Reject!
+        let Reply::Review(by_get) = session
+            .request(
+                Request::GetReview {
+                    id: review.id.clone(),
+                },
+                "agent:cp",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(by_get.decision, Some(Decision::Allow));
+        let Reply::Review(by_status) = session
+            .request(Request::ReviewStatus { id: review.id }, "agent:cp")
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(by_status.decision, Some(Decision::Allow));
+    }
+
+    #[test]
+    fn review_status_checks_session_level_outcomes_after_restart_disconnect_and_compaction() {
+        use crate::guided::{Action, Candidate, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let Reply::Review(review) = session
+            .submit_review(
+                Submission {
+                    turn: "turn-rs".into(),
+                    request_id: "req-rs".into(),
+                    policy: Policy {
+                        mode: Mode::Live,
+                        explore_turbo: false,
+                        live_turbo: false,
+                    },
+                    anchor: None,
+                    action: Action::Cells {
+                        cells: vec![Candidate {
+                            cell: None,
+                            revision: None,
+                            kind: CellKind::Code,
+                            source: "z = 1".into(),
+                        }],
+                        run: false,
+                    },
+                },
+                "agent:rs",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session
+            .resolve_review(&review.id, Decision::Add, "user")
+            .unwrap();
+        // EndAgentTurn compacts the closed review out of `self.guided.reviews`.
+        session
+            .request(
+                Request::EndAgentTurn {
+                    turn: "turn-rs".into(),
+                    cancel: false,
+                },
+                "agent:rs",
+            )
+            .unwrap();
+        // Kernel restart also clears `self.guided`.
+        session
+            .request(Request::RestartKernel { python: None }, "cli")
+            .unwrap();
+
+        // Request::ReviewStatus MUST still return the decided review from `self.review_outcomes`!
+        let Reply::Review(status) = session
+            .request(
+                Request::ReviewStatus {
+                    id: review.id.clone(),
+                },
+                "agent:rs",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(status.id, review.id);
+        assert_eq!(status.decision, Some(Decision::Add));
+    }
+
+    #[test]
+    fn store_build_recent_history_guard_matches_feature_cfg() {
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        assert!(!session_records_recent_paths());
+        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+        assert!(session_records_recent_paths());
+    }
+
+    #[test]
+    fn python_discovery_respects_single_absolute_deadline_during_slow_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slow_py = dir.path().join("slow-python");
+        fs::write(&slow_py, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&slow_py, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(180);
+        let err =
+            client::resolve_python_with_version_deadline(Some(&slow_py), dir.path(), deadline)
+                .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow python discovery exceeded deadline: {elapsed:?}"
+        );
     }
 }

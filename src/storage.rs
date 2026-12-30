@@ -123,6 +123,11 @@ impl StoredCell {
             .and_then(Value::as_u64)
     }
 
+    pub fn set_result_revision(&mut self, revision: u64) {
+        self.meta
+            .insert("turbobook_result_revision".into(), Value::from(revision));
+    }
+
     pub fn exec_count(&self) -> Option<u64> {
         self.meta.get("exec_count").and_then(Value::as_u64)
     }
@@ -500,6 +505,16 @@ pub(crate) fn recovery_dir() -> Result<PathBuf> {
     let path = state.join("recovery");
     private_dir(&path)?;
     Ok(path)
+}
+
+pub(crate) fn recovery_path_for_notebook_in(recovery_root: &Path, path: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let key = digest(path.as_os_str().as_bytes());
+    recovery_root.join(format!("{key}.json"))
+}
+
+pub(crate) fn recovery_path_for_notebook(path: &Path) -> Result<PathBuf> {
+    Ok(recovery_path_for_notebook_in(&recovery_dir()?, path))
 }
 
 fn legacy_recent(state: &Path) -> Result<Vec<Recent>> {

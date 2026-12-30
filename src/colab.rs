@@ -1045,6 +1045,10 @@ impl OwnedColabAllocation {
             .map(RuntimeAllocation::runtime_name)
     }
 
+    pub(crate) fn is_created(&self) -> bool {
+        self.allocation.as_ref().is_some_and(|a| a.created)
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.allocation = None;
     }
@@ -1240,6 +1244,25 @@ pub(crate) fn get_runtime_with_deadline(
     }
 }
 
+pub(crate) fn decode_delete_runtime_receipt(
+    requested_runtime_name: &str,
+    data: &Value,
+) -> Result<String> {
+    let normalized = validate_runtime_name(requested_runtime_name)?;
+    let raw_deleted = data
+        .get("deleted")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .context("Colab delete_runtime response missing explicit 'deleted' runtime ID")?;
+    let deleted = validate_runtime_name(raw_deleted)
+        .context("Colab delete_runtime returned invalid 'deleted' runtime ID")?;
+    ensure!(
+        deleted == normalized,
+        "Colab delete_runtime receipt mismatch: requested '{normalized}', got '{deleted}'"
+    );
+    Ok(deleted)
+}
+
 pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<String> {
     let normalized = validate_runtime_name(runtime_name)?;
     let data = call_colab_api(
@@ -1249,11 +1272,7 @@ pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<Strin
             "runtime_name": normalized,
         }),
     )?;
-    Ok(data
-        .get("deleted")
-        .and_then(Value::as_str)
-        .unwrap_or(&normalized)
-        .to_owned())
+    decode_delete_runtime_receipt(&normalized, &data)
 }
 
 pub fn upload_file(
@@ -1879,5 +1898,45 @@ mod tests {
             "unexpected TB_DEADLINE_EPOCH_MS={propagated} vs before_ms={before_ms}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn delete_runtime_receipt_requires_explicit_matching_deleted_id() {
+        // Matching normalized IDs succeed.
+        assert_eq!(
+            decode_delete_runtime_receipt("rt-123", &json!({ "deleted": "runtimes/rt-123" }))
+                .unwrap(),
+            "runtimes/rt-123"
+        );
+        assert_eq!(
+            decode_delete_runtime_receipt("runtimes/rt-123", &json!({ "deleted": "rt-123" }))
+                .unwrap(),
+            "runtimes/rt-123"
+        );
+
+        // Missing, null, empty, non-string, or invalid `deleted` fields MUST fail (never default).
+        for payload in [
+            json!({}),
+            json!({ "deleted": null }),
+            json!({ "deleted": "" }),
+            json!({ "deleted": "   " }),
+            json!({ "deleted": true }),
+            json!({ "deleted": 123 }),
+            json!({ "deleted": "../bad" }),
+        ] {
+            let err = decode_delete_runtime_receipt("runtimes/rt-123", &payload).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("deleted") || format!("{err:#}").contains("runtime"),
+                "payload {payload}: {err:#}"
+            );
+        }
+
+        // Mismatched `deleted` runtime ID MUST fail.
+        let mismatch = decode_delete_runtime_receipt(
+            "runtimes/rt-123",
+            &json!({ "deleted": "runtimes/rt-999" }),
+        )
+        .unwrap_err();
+        assert!(format!("{mismatch:#}").contains("mismatch"), "{mismatch:#}");
     }
 }

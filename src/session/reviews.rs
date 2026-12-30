@@ -390,13 +390,40 @@ impl Session {
         proposal: BranchProposal,
         reviewer: &str,
         deletion: Option<Result<branches::DeletionTarget>>,
-    ) -> Response {
+    ) -> (bool, Response) {
         // Check ownership after approval. The model cannot probe child IDs by submitting a request.
-        if let Some(child) = proposal.child() {
-            self.require_direct_child(child)?;
+        if let Some(child) = proposal.child()
+            && let Err(fault) = self.require_direct_child(child)
+        {
+            return (false, Err(fault));
         }
         let action = match proposal {
-            BranchProposal::CreateCheckpoint { names } => BranchRequest::CreateCheckpoint { names },
+            BranchProposal::CreateCheckpoint { names } => {
+                if self.recovery.is_some() {
+                    return (
+                        false,
+                        Err(Fault::conflict("Resolve notebook recovery first.")),
+                    );
+                }
+                if let Err(fault) = self.idle() {
+                    return (false, Err(fault));
+                }
+                return match self.capture_inputs(&names) {
+                    Ok(branches::checkpoints::CaptureCommitOutcome::Committed) => {
+                        let reply = self
+                            .branch_state(false)
+                            .map(|state| Reply::Branch(Box::new(state)))
+                            .map_err(Fault::from);
+                        (true, reply)
+                    }
+                    Ok(
+                        branches::checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(
+                            detail,
+                        ),
+                    ) => (true, Err(Fault::from(anyhow::anyhow!("{detail}")))),
+                    Err(fault) => (false, Err(fault)),
+                };
+            }
             BranchProposal::CreateBranch { checkpoint, name } => {
                 BranchRequest::CreateBranch { checkpoint, name }
             }
@@ -405,11 +432,20 @@ impl Session {
                 BranchRequest::PreviewKeep { branch, cells }
             }
             BranchProposal::CloseBranch { branch } => BranchRequest::CloseBranch { branch },
-            BranchProposal::DeleteBranch { branch } => {
-                return self.delete_child(&branch, deletion.context("Missing deletion review.")??);
+            BranchProposal::DeleteBranch { branch, .. } => {
+                let target = match deletion
+                    .context("Missing deletion review.")
+                    .and_then(|res| res)
+                {
+                    Ok(target) => target,
+                    Err(err) => return (false, Err(Fault::from(err))),
+                };
+                let reply = self.delete_child(&branch, target);
+                return (reply.is_ok(), reply);
             }
         };
-        self.branch_action(action, reviewer)
+        let reply = self.branch_action(action, reviewer);
+        (reply.is_ok(), reply)
     }
 
     fn validate_action(&self, item: &Submission, actor: &str) -> Result<(), Fault> {
@@ -526,15 +562,19 @@ impl Session {
 
     pub(super) fn get_review(&mut self, id: &str) -> Response {
         let now = Instant::now();
-        self.guided.prune_expired(now);
-        self.review_outcomes.prune_expired(now);
         if let Some(entry) = self.guided.reviews.iter().find(|e| e.review.id == id) {
             if entry.review.decision.is_none() && entry.resolving.is_none() && entry.expires <= now
             {
+                self.guided.prune_expired(now);
+                self.review_outcomes.prune_expired(now);
                 return Err(Fault::conflict("This request expired. Ask again."));
             }
-            return Ok(Reply::Review(entry.review.clone()));
+            if entry.expires > now || entry.resolving.is_some() {
+                return Ok(Reply::Review(entry.review.clone()));
+            }
         }
+        self.guided.prune_expired(now);
+        self.review_outcomes.prune_expired(now);
         if let Some(review) = self.review_outcomes.get_by_id(id, now) {
             return Ok(Reply::Review(review));
         }
@@ -841,8 +881,9 @@ impl Session {
                 (Action::Branch { proposal }, Decision::Allow) => {
                     // Only the reviewer receives the branch response. The agent gets the decision.
                     let deletion = self.guided.reviews[index].deletion.take();
-                    let reply = self.approved_branch(proposal.clone(), reviewer, deletion);
-                    self.guided.reviews[index].review.decision = Some(if reply.is_ok() {
+                    let (committed, reply) =
+                        self.approved_branch(proposal.clone(), reviewer, deletion);
+                    self.guided.reviews[index].review.decision = Some(if committed {
                         Decision::Allow
                     } else {
                         Decision::Reject
@@ -959,15 +1000,36 @@ impl Session {
             }
             None => self.notebook.cells.len().max(self.branch.inherited),
         };
+        // Pre-validate every edit target and checked_add(1) revision increment BEFORE mutating
+        // any cell so an overflow or conflict on item N never leaves items 0..N mutated!
+        let mut planned_edits: Vec<Option<(usize, Option<u64>)>> = Vec::with_capacity(cells.len());
+        let mut seen_edits = HashSet::new();
+        for proposal in cells {
+            if let (Some(id), Some(rev)) = (&proposal.cell, proposal.revision) {
+                if !seen_edits.insert(id.as_str()) {
+                    return Err(Fault::conflict(
+                        "A proposed batch contains duplicate edits to the same cell.",
+                    ));
+                }
+                let i = self.require_cell(id, rev)?;
+                let cell = &self.notebook.cells[i];
+                let next_rev = if cell.source != proposal.source {
+                    Some(self.bump_revision_value(id, rev)?)
+                } else {
+                    None
+                };
+                planned_edits.push(Some((i, next_rev)));
+            } else {
+                planned_edits.push(None);
+            }
+        }
         let before = self.capture_structure();
         let mut applied = Vec::with_capacity(cells.len());
         let mut changed = false;
-        for proposal in cells {
-            if let (Some(id), Some(rev)) = (&proposal.cell, proposal.revision) {
-                let i = self.require_cell(id, rev)?;
-                let cell = &self.notebook.cells[i];
-                if cell.source != proposal.source {
-                    let next_rev = self.bump_revision_value(id, rev)?;
+        for (proposal, plan) in cells.iter().zip(planned_edits) {
+            if let Some((i, next_rev)) = plan {
+                let id = proposal.cell.as_ref().expect("validated edit target");
+                if let Some(next_rev) = next_rev {
                     let cell = &mut self.notebook.cells[i];
                     cell.source.clone_from(&proposal.source);
                     cell.set_source_revision(next_rev);

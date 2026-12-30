@@ -531,7 +531,7 @@ impl Session {
         }
     }
 
-    fn cell_generation(&self, id: &str) -> u64 {
+    pub(super) fn cell_generation(&self, id: &str) -> u64 {
         self.cell_output_generations
             .get(id)
             .copied()

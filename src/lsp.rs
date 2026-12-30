@@ -242,6 +242,17 @@ fn utf16_col_to_char(line: &str, utf16_col: u32) -> usize {
     char_pos + (utf16_col - utf16_seen) as usize
 }
 
+/// Outcome of waiting for version-matched LSP diagnostics.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiagnosticsWaitResult {
+    /// Version-matched `publishDiagnostics` arrived for the requested document version.
+    Ready(HashMap<String, Vec<LspDiagnostic>>),
+    /// Timed out (or the document advanced past the requested version) while the server is alive.
+    Pending,
+    /// The LSP server process exited or disconnected; callers should stop retrying.
+    Closed,
+}
+
 /// Supported Python LSP backends.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -843,6 +854,33 @@ impl LspClient {
         target_doc_version: i32,
         timeout: Duration,
     ) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
+        match self.wait_for_current_version_diagnostics_status(target_doc_version, timeout) {
+            DiagnosticsWaitResult::Ready(diagnostics) => Some(diagnostics),
+            DiagnosticsWaitResult::Pending | DiagnosticsWaitResult::Closed => None,
+        }
+    }
+
+    /// Whether the underlying LSP server process has exited or disconnected.
+    pub fn is_closed(&self) -> bool {
+        self.shutdown_done
+            || self
+                .shared
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .closed
+    }
+
+    /// Wait until version-matched diagnostics arrive for `target_doc_version`, distinguishing
+    /// a server disconnect/exit (`DiagnosticsWaitResult::Closed`) from a timeout or newer
+    /// document version (`DiagnosticsWaitResult::Pending`).
+    pub fn wait_for_current_version_diagnostics_status(
+        &self,
+        target_doc_version: i32,
+        timeout: Duration,
+    ) -> DiagnosticsWaitResult {
+        if self.shutdown_done {
+            return DiagnosticsWaitResult::Closed;
+        }
         let deadline = Instant::now() + timeout;
         let mut guard = self
             .shared
@@ -852,25 +890,35 @@ impl LspClient {
             if guard.document_version == target_doc_version
                 && guard.diagnostics_doc_version == Some(target_doc_version)
             {
-                return Some(guard.diagnostics.clone());
+                return DiagnosticsWaitResult::Ready(guard.diagnostics.clone());
             }
-            if guard.document_version > target_doc_version || guard.closed {
-                return None;
+            if guard.closed {
+                return DiagnosticsWaitResult::Closed;
             }
-            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if guard.document_version > target_doc_version {
+                return DiagnosticsWaitResult::Pending;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return DiagnosticsWaitResult::Pending;
+            };
             if remaining.is_zero() {
-                return None;
+                return DiagnosticsWaitResult::Pending;
             }
             let (next_guard, wait_res) = self
                 .diag_notify
                 .wait_timeout(guard, remaining)
                 .unwrap_or_else(|poison| poison.into_inner());
             guard = next_guard;
-            if wait_res.timed_out()
-                && !(guard.document_version == target_doc_version
-                    && guard.diagnostics_doc_version == Some(target_doc_version))
-            {
-                return None;
+            if wait_res.timed_out() {
+                if guard.document_version == target_doc_version
+                    && guard.diagnostics_doc_version == Some(target_doc_version)
+                {
+                    return DiagnosticsWaitResult::Ready(guard.diagnostics.clone());
+                }
+                if guard.closed {
+                    return DiagnosticsWaitResult::Closed;
+                }
+                return DiagnosticsWaitResult::Pending;
             }
         }
     }
@@ -2394,6 +2442,125 @@ while True:
         );
 
         client.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_current_version_diagnostics_status_distinguishes_closed_pending_and_ready()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let script_path = tmp.path().join("exit_lsp.py");
+        let mock_server = r#"
+import json
+import sys
+import time
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("ascii", errors="replace").strip()
+        if not stripped:
+            if headers:
+                break
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8")) if len(body) == length else None
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        td = params["textDocument"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": td["uri"],
+                "version": td["version"],
+                "diagnostics": [],
+            },
+        })
+    elif method == "textDocument/didChange":
+        td = params["textDocument"]
+        if td["version"] == 2:
+            # Stay silent so a short wait returns Pending while server is alive.
+            pass
+        elif td["version"] == 3:
+            # Crash/exit shortly after receiving v3 so wait wakes immediately with Closed.
+            time.sleep(0.05)
+            sys.exit(0)
+"#;
+        fs::write(&script_path, mock_server)?;
+        let launch = LspLaunch::new(
+            LspBackend::Ty,
+            "python3",
+            ["-u", script_path.to_str().unwrap()],
+        );
+        let mut client =
+            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+        assert!(!client.is_closed());
+
+        // v1 publishes versioned empty diagnostics -> Ready.
+        client.sync_cells(vec![("c1".into(), "x = 1".into())])?;
+        assert_eq!(
+            client.wait_for_current_version_diagnostics_status(1, Duration::from_secs(5)),
+            DiagnosticsWaitResult::Ready(HashMap::new())
+        );
+        assert!(!client.is_closed());
+
+        // v2 stays silent while alive -> Pending.
+        client.sync_cells(vec![("c1".into(), "x = 2".into())])?;
+        assert_eq!(
+            client.wait_for_current_version_diagnostics_status(2, Duration::from_millis(60)),
+            DiagnosticsWaitResult::Pending
+        );
+        assert!(!client.is_closed());
+
+        // v3 exits server mid-wait -> wakes immediately with Closed (not waiting full 5s!).
+        client.sync_cells(vec![("c1".into(), "x = 3".into())])?;
+        let started = Instant::now();
+        assert_eq!(
+            client.wait_for_current_version_diagnostics_status(3, Duration::from_secs(5)),
+            DiagnosticsWaitResult::Closed
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Closed wait should wake promptly on server exit, took {:?}",
+            started.elapsed()
+        );
+        assert!(client.is_closed());
+
+        // Subsequent waits return Closed immediately without blocking.
+        let instant_start = Instant::now();
+        assert_eq!(
+            client.wait_for_current_version_diagnostics_status(3, Duration::from_secs(5)),
+            DiagnosticsWaitResult::Closed
+        );
+        assert!(instant_start.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            client.wait_for_current_version_diagnostics(3, Duration::from_secs(5)),
+            None
+        );
+
+        let _ = client.shutdown();
         Ok(())
     }
 }

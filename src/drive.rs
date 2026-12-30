@@ -370,39 +370,82 @@ fn open_destination_file_changed_error(local_path: &Path) -> anyhow::Error {
     .into()
 }
 
-/// Returns `Ok(true)` if `local_path` already exists AND matches a verified Google Drive manifest
-/// for `expected_file_id` with zero local edits, `Ok(false)` if `local_path` does not exist yet,
-/// or `Err(FileChanged)` if overwriting it would destroy unsynced or untracked local edits.
-fn ensure_open_destination_safe(local_path: &Path, expected_file_id: &str) -> Result<bool> {
-    match fs::symlink_metadata(local_path) {
+fn open_destination_open_error(local_path: &Path) -> anyhow::Error {
+    crate::protocol::SessionRefusal {
+        cause: Some(crate::protocol::ErrorCause::DestinationOpen),
+        code: "conflict".into(),
+        message: format!(
+            "refusing to overwrite '{}' because it is currently open in an active Turbobook session; use session-aware Google Drive pull (`turbobook drive sync --pull`) or choose a different destination directory",
+            local_path.display()
+        ),
+    }
+    .into()
+}
+
+fn open_destination_recovery_error(local_path: &Path) -> anyhow::Error {
+    crate::protocol::SessionRefusal {
+        cause: Some(crate::protocol::ErrorCause::DestinationRecovery),
+        code: "conflict".into(),
+        message: format!(
+            "refusing to overwrite '{}' because it has unsaved recovery work; open it and resolve recovery first, or choose a different destination directory",
+            local_path.display()
+        ),
+    }
+    .into()
+}
+
+/// Returns `Ok(true)` if `abs_path` already exists AND matches a verified Google Drive manifest
+/// for `expected_file_id` with zero local edits (and no active session or pending recovery),
+/// `Ok(false)` if `abs_path` does not exist yet (and has no active session or pending recovery),
+/// or an explicit `SessionRefusal` (`DestinationOpen`, `DestinationRecovery`, or `FileChanged`).
+/// Caller must hold `crate::client::registry_lock(runtime_root)`.
+fn ensure_open_destination_safe_locked(
+    runtime_root: &Path,
+    recovery_root: &Path,
+    abs_path: &Path,
+    expected_file_id: &str,
+) -> Result<bool> {
+    if crate::client::lookup(runtime_root, abs_path)?.is_some() {
+        return Err(open_destination_open_error(abs_path));
+    }
+    let recovery_file = storage::recovery_path_for_notebook_in(recovery_root, abs_path);
+    if recovery_file
+        .try_exists()
+        .context("inspect destination recovery")?
+    {
+        return Err(open_destination_recovery_error(abs_path));
+    }
+    match fs::symlink_metadata(abs_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => {
             return Err(error)
-                .with_context(|| format!("inspect existing destination {}", local_path.display()));
+                .with_context(|| format!("inspect existing destination {}", abs_path.display()));
         }
         Ok(_) => {}
     }
-    let disk_bytes = fs::read(local_path)
-        .with_context(|| format!("read existing local notebook {}", local_path.display()))?;
+    let disk_bytes = fs::read(abs_path)
+        .with_context(|| format!("read existing local notebook {}", abs_path.display()))?;
     let disk_sha = storage::digest(&disk_bytes);
-    let Some(manifest) = load_manifest(local_path)? else {
-        return Err(open_destination_file_changed_error(local_path));
+    let Some(manifest) = load_manifest(abs_path)? else {
+        return Err(open_destination_file_changed_error(abs_path));
     };
     if manifest.file_id != expected_file_id
         || manifest.last_synced_sha256.as_deref() != Some(disk_sha.as_str())
     {
-        return Err(open_destination_file_changed_error(local_path));
+        return Err(open_destination_file_changed_error(abs_path));
     }
     Ok(true)
 }
 
-fn finalize_open_drive_download(
+fn finalize_open_drive_download_in(
+    runtime_root: &Path,
+    recovery_root: &Path,
     local_path: &Path,
     staged_path: &Path,
     file_id: &str,
     downloaded_meta: DriveFileMeta,
 ) -> Result<DriveOpenReport> {
-    let existed = ensure_open_destination_safe(local_path, file_id)?;
+    // Prepare replacement bytes BEFORE acquiring the lock or inspecting destination state.
     let downloaded_bytes = fs::read(staged_path).with_context(|| {
         format!(
             "read downloaded Drive notebook from {}",
@@ -410,24 +453,29 @@ fn finalize_open_drive_download(
         )
     })?;
     let sha = storage::digest(&downloaded_bytes);
+    let abs_path = storage::absolute(local_path)?;
+
+    let _registry = crate::client::registry_lock(runtime_root)?;
+    let existed =
+        ensure_open_destination_safe_locked(runtime_root, recovery_root, &abs_path, file_id)?;
     if existed {
-        storage::write_atomic(local_path, &downloaded_bytes)?;
+        storage::write_atomic(&abs_path, &downloaded_bytes)?;
     } else {
-        let parent = local_path
+        let parent = abs_path
             .parent()
             .context("Drive destination path needs a parent")?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
         tmp.write_all(&downloaded_bytes)?;
         tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(local_path) {
+        match tmp.persist_noclobber(&abs_path) {
             Ok(_) => {
                 let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
             }
             Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(open_destination_file_changed_error(local_path));
+                return Err(open_destination_file_changed_error(&abs_path));
             }
             Err(err) => {
-                return Err(err.error).with_context(|| format!("create {}", local_path.display()));
+                return Err(err.error).with_context(|| format!("create {}", abs_path.display()));
             }
         }
     }
@@ -443,13 +491,32 @@ fn finalize_open_drive_download(
         conflict: false,
         conflict_message: None,
     };
-    save_manifest(local_path, &manifest)?;
-    let drive = manifest_to_meta(&manifest, local_path, false);
+    save_manifest(&abs_path, &manifest)?;
+    let drive = manifest_to_meta(&manifest, &abs_path, false);
     Ok(DriveOpenReport {
         file: downloaded_meta,
-        local_path: local_path.to_path_buf(),
+        local_path: abs_path,
         drive,
     })
+}
+
+#[cfg(test)]
+fn finalize_open_drive_download(
+    local_path: &Path,
+    staged_path: &Path,
+    file_id: &str,
+    downloaded_meta: DriveFileMeta,
+) -> Result<DriveOpenReport> {
+    let runtime_root = crate::client::root()?;
+    let recovery_root = storage::recovery_dir()?;
+    finalize_open_drive_download_in(
+        &runtime_root,
+        &recovery_root,
+        local_path,
+        staged_path,
+        file_id,
+        downloaded_meta,
+    )
 }
 
 pub fn open_drive_notebook(
@@ -477,8 +544,15 @@ pub fn open_drive_notebook(
     fs::create_dir_all(&base_dir)?;
     let filename = sanitize_notebook_filename(&meta.name, &file_id);
     let local_path = base_dir.join(&filename);
-    // Refuse early if an existing destination file has unsynced local changes or no matching manifest.
-    ensure_open_destination_safe(&local_path, &file_id)?;
+    let abs_local = storage::absolute(&local_path)?;
+    let runtime_root = crate::client::root()?;
+    let recovery_root = storage::recovery_dir()?;
+    // Fail fast if an active session, pending recovery journal, or unsynced file already owns
+    // this destination; re-verified under the same lock immediately before replacement.
+    {
+        let _registry = crate::client::registry_lock(&runtime_root)?;
+        ensure_open_destination_safe_locked(&runtime_root, &recovery_root, &abs_local, &file_id)?;
+    }
 
     // Always download into a temporary staging directory first so failed downloads or
     // concurrent local edits never overwrite `local_path`.
@@ -501,7 +575,14 @@ pub fn open_drive_notebook(
         .and_then(|v| serde_json::from_value::<DriveFileMeta>(v).ok())
         .map(DriveFileMeta::sanitized)
         .unwrap_or(meta);
-    finalize_open_drive_download(&local_path, &staged_path, &file_id, downloaded_meta)
+    finalize_open_drive_download_in(
+        &runtime_root,
+        &recovery_root,
+        &abs_local,
+        &staged_path,
+        &file_id,
+        downloaded_meta,
+    )
 }
 
 /// Upload a local `.ipynb` or `.tb` notebook as a new file in Google Drive and bind sync metadata.
@@ -785,7 +866,39 @@ pub(crate) struct CommittedDrivePull {
     pub(crate) outcome: DriveSyncOutcome,
     pub(crate) written_sha256: String,
     pub(crate) notebook: storage::Notebook,
+    pub(crate) durability_error: Option<anyhow::Error>,
     pub(crate) manifest_error: Option<anyhow::Error>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DrivePullCellPatch {
+    source_revision: u64,
+    result_revision: Option<u64>,
+}
+
+fn unsynced_drive_meta(
+    abs_path: &Path,
+    previous_manifest: &DriveSyncManifest,
+    reason: String,
+) -> DriveSyncMeta {
+    let mut meta = status_for_path(abs_path, true).unwrap_or_else(|| DriveSyncMeta {
+        file_id: previous_manifest.file_id.clone(),
+        name: previous_manifest.name.clone(),
+        web_view_link: previous_manifest
+            .web_view_link
+            .as_deref()
+            .and_then(sanitize_web_view_link),
+        last_synced_at: previous_manifest.last_synced_at.clone(),
+        remote_modified_time: previous_manifest.remote_modified_time.clone(),
+        head_revision_id: previous_manifest.head_revision_id.clone(),
+        state: DriveSyncState::Dirty,
+        message: None,
+    });
+    if meta.state == DriveSyncState::Synced {
+        meta.state = DriveSyncState::Dirty;
+    }
+    meta.message = Some(reason);
+    meta
 }
 
 pub(crate) fn commit_drive_pull_checked(
@@ -803,17 +916,55 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
     if !discard_local {
         ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
     }
+    let previous_manifest = staged.manifest.clone();
+    let mut patches = Vec::with_capacity(staged.parsed_notebook.cells.len());
     for cell in &mut staged.parsed_notebook.cells {
-        if let Some(&bumped) = bumped_revisions.get(&cell.id) {
-            cell.set_source_revision(bumped);
+        if let Some(&final_rev) = bumped_revisions.get(&cell.id) {
+            let incoming_source_rev = cell.source_revision();
+            // Translate fresh result_revision (`result_revision == incoming_source_revision`)
+            // alongside the preserved/bumped source_revision; leave genuinely stale results untouched.
+            let translated_result_rev = cell
+                .result_revision()
+                .filter(|&res_rev| res_rev == incoming_source_rev)
+                .map(|_| final_rev);
+            cell.set_source_revision(final_rev);
+            if let Some(res_rev) = translated_result_rev {
+                cell.set_result_revision(res_rev);
+            }
+            patches.push(Some(DrivePullCellPatch {
+                source_revision: final_rev,
+                result_revision: translated_result_rev,
+            }));
+        } else {
+            patches.push(None);
         }
     }
-    let written_sha256 = apply_staged_pull_with_revisions(
+    let (written_sha256, durability_error) = apply_staged_pull_with_revisions(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
         &staged.abs_path,
-        bumped_revisions,
+        &patches,
     )?;
+    if let Some(durability_err) = durability_error {
+        let drive = unsynced_drive_meta(
+            &staged.abs_path,
+            &previous_manifest,
+            format!("Drive pull committed to disk, but directory sync failed: {durability_err:#}"),
+        );
+        return Ok(CommittedDrivePull {
+            outcome: DriveSyncOutcome {
+                action: "pulled".into(),
+                conflict: false,
+                local_path: staged.abs_path,
+                drive,
+                remote: Some(staged.remote),
+            },
+            written_sha256,
+            notebook: staged.parsed_notebook,
+            durability_error: Some(durability_err),
+            manifest_error: None,
+        });
+    }
     staged.manifest.name = staged.remote.name.clone();
     staged.manifest.web_view_link = staged
         .remote
@@ -827,9 +978,12 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
     staged.manifest.conflict = false;
     staged.manifest.conflict_message = None;
     let manifest_error = save_manifest(&staged.abs_path, &staged.manifest).err();
-    let drive = if manifest_error.is_some() {
-        status_for_path(&staged.abs_path, false)
-            .unwrap_or_else(|| manifest_to_meta(&staged.manifest, &staged.abs_path, false))
+    let drive = if let Some(ref err) = manifest_error {
+        unsynced_drive_meta(
+            &staged.abs_path,
+            &previous_manifest,
+            format!("Saving local Drive sync manifest failed: {err:#}"),
+        )
     } else {
         manifest_to_meta(&staged.manifest, &staged.abs_path, false)
     };
@@ -843,6 +997,7 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
         },
         written_sha256,
         notebook: staged.parsed_notebook,
+        durability_error: None,
         manifest_error,
     })
 }
@@ -852,71 +1007,107 @@ pub(crate) fn commit_drive_pull(
     discard_local: bool,
 ) -> Result<DriveSyncOutcome> {
     let committed = commit_drive_pull_checked(staged, discard_local)?;
+    if let Some(error) = committed.durability_error {
+        return Err(error);
+    }
     if let Some(error) = committed.manifest_error {
         return Err(error);
     }
     Ok(committed.outcome)
 }
 
-fn patch_ipynb_source_revisions(
+fn patch_ipynb_cells(
     raw_ipynb: &[u8],
-    bumped_revisions: &HashMap<String, u64>,
-) -> Result<Vec<u8>> {
+    parsed_notebook: &storage::Notebook,
+    patches: &[Option<DrivePullCellPatch>],
+) -> Result<Option<Vec<u8>>> {
     let mut doc: Value = serde_json::from_slice(raw_ipynb)?;
-    if let Some(cells) = doc.get_mut("cells").and_then(Value::as_array_mut) {
-        for cell in cells {
-            let Some(obj) = cell.as_object_mut() else {
-                continue;
-            };
-            let Some(id) = obj.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(&bumped) = bumped_revisions.get(id) else {
-                continue;
-            };
-            let meta = obj
-                .entry("metadata")
-                .or_insert_with(|| Value::Object(Default::default()));
-            if !meta.is_object() {
-                *meta = Value::Object(Default::default());
-            }
-            let tb = meta
-                .as_object_mut()
-                .expect("object")
-                .entry("turbobook")
-                .or_insert_with(|| Value::Object(Default::default()));
-            if !tb.is_object() {
-                *tb = Value::Object(Default::default());
-            }
-            tb.as_object_mut()
-                .expect("object")
-                .insert("source_revision".into(), Value::from(bumped));
+    let cells = doc
+        .get_mut("cells")
+        .and_then(Value::as_array_mut)
+        .context("missing or invalid cells array in staged .ipynb")?;
+    anyhow::ensure!(
+        cells.len() == parsed_notebook.cells.len() && cells.len() == patches.len(),
+        "staged .ipynb cell count ({}) does not match parsed notebook ({})",
+        cells.len(),
+        parsed_notebook.cells.len()
+    );
+    let ids_need_normalization =
+        cells
+            .iter()
+            .zip(&parsed_notebook.cells)
+            .any(|(raw_cell, parsed_cell)| {
+                raw_cell.get("id").and_then(Value::as_str) != Some(parsed_cell.id.as_str())
+            });
+    if !ids_need_normalization && patches.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    for (idx, (raw_cell, parsed_cell)) in cells.iter_mut().zip(&parsed_notebook.cells).enumerate() {
+        let obj = raw_cell
+            .as_object_mut()
+            .context("expected cell object in staged .ipynb")?;
+        // Persist normalized unique cell IDs so reopening preserves exact cell identities.
+        obj.insert("id".into(), Value::String(parsed_cell.id.clone()));
+        let Some(patch) = patches[idx] else {
+            continue;
+        };
+        let meta = obj
+            .entry("metadata")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if !meta.is_object() {
+            *meta = Value::Object(Default::default());
+        }
+        let tb = meta
+            .as_object_mut()
+            .expect("object")
+            .entry("turbobook")
+            .or_insert_with(|| Value::Object(Default::default()));
+        if !tb.is_object() {
+            *tb = Value::Object(Default::default());
+        }
+        let tb_obj = tb.as_object_mut().expect("object");
+        tb_obj.insert("source_revision".into(), Value::from(patch.source_revision));
+        if let Some(res_rev) = patch.result_revision {
+            tb_obj.insert("result_revision".into(), Value::from(res_rev));
         }
     }
     let mut bytes = serde_json::to_vec_pretty(&doc)?;
     bytes.push(b'\n');
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 fn apply_staged_pull_with_revisions(
     staged_ipynb: &Path,
     parsed_notebook: &mut storage::Notebook,
     abs_path: &Path,
-    bumped_revisions: &HashMap<String, u64>,
-) -> Result<String> {
+    patches: &[Option<DrivePullCellPatch>],
+) -> Result<(String, Option<anyhow::Error>)> {
     let bytes = if storage::is_ipynb_path(abs_path) {
         let raw = fs::read(staged_ipynb)
             .with_context(|| format!("read staged notebook {}", staged_ipynb.display()))?;
-        if bumped_revisions.is_empty() {
-            raw
-        } else {
-            patch_ipynb_source_revisions(&raw, bumped_revisions)?
+        match patch_ipynb_cells(&raw, parsed_notebook, patches)? {
+            Some(patched) => patched,
+            None => raw,
         }
     } else {
         storage::notebook_bytes_for_path(abs_path, parsed_notebook)?
     };
-    storage::write_atomic(abs_path, &bytes)?;
-    Ok(storage::digest(&bytes))
+    let expected_sha = storage::digest(&bytes);
+    match storage::write_atomic(abs_path, &bytes) {
+        Ok(()) => Ok((expected_sha, None)),
+        Err(write_err) => {
+            // Distinguish pre-replacement write failure from post-replacement parent-dir fsync
+            // failure by verifying whether the replacement bytes committed on disk.
+            let committed_on_disk = fs::read(abs_path)
+                .ok()
+                .is_some_and(|disk_bytes| storage::digest(&disk_bytes) == expected_sha);
+            if committed_on_disk {
+                Ok((expected_sha, Some(write_err)))
+            } else {
+                Err(write_err)
+            }
+        }
+    }
 }
 
 /// Push local changes to Google Drive (with conflict checking) or pull remote changes from Drive.
@@ -1684,6 +1875,277 @@ mod tests {
             assert_eq!(reloaded.cells[0].source_revision(), 7);
             assert_eq!(committed.outcome.drive.state, DriveSyncState::Synced);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn open_drive_download_refuses_active_session_pending_recovery_and_concurrent_local_save()
+    -> Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+
+        let dir = tempfile::Builder::new()
+            .prefix("tb-drv-open-")
+            .tempdir_in("/tmp")?;
+        let runtime_root = dir.path().join("rt");
+        let recovery_root = dir.path().join("rec");
+        storage::private_dir(&runtime_root)?;
+        storage::private_dir(&recovery_root)?;
+        let staged = dir.path().join("remote.ipynb");
+        let remote_bytes = b"{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n";
+        fs::write(&staged, remote_bytes)?;
+        let remote_meta = DriveFileMeta {
+            id: "1DriveLockTest99".into(),
+            name: "demo.ipynb".into(),
+            head_revision_id: Some("rev-2".into()),
+            ..DriveFileMeta::default()
+        };
+
+        // 1. Pending recovery journal for destination MUST refuse destructive replacement even
+        // when the on-disk file matches the synced manifest SHA-256!
+        let rec_nb = storage::absolute(&dir.path().join("with_recovery.ipynb"))?;
+        fs::write(&rec_nb, b"SYNCED_BASE")?;
+        save_manifest(
+            &rec_nb,
+            &DriveSyncManifest {
+                file_id: "1DriveLockTest99".into(),
+                name: "with_recovery.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"SYNCED_BASE")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let rec_file = storage::recovery_path_for_notebook_in(&recovery_root, &rec_nb);
+        fs::write(&rec_file, b"{\"recovery\":true}")?;
+        let err = finalize_open_drive_download_in(
+            &runtime_root,
+            &recovery_root,
+            &rec_nb,
+            &staged,
+            "1DriveLockTest99",
+            remote_meta.clone(),
+        )
+        .unwrap_err();
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::DestinationRecovery)
+        );
+        assert_eq!(fs::read(&rec_nb)?, b"SYNCED_BASE");
+        assert!(rec_file.is_file());
+
+        // 2. Active session bound to destination MUST refuse and direct to session-aware Drive pull.
+        let open_nb = storage::absolute(&dir.path().join("open_in_session.ipynb"))?;
+        fs::write(&open_nb, b"OPEN_BASE")?;
+        save_manifest(
+            &open_nb,
+            &DriveSyncManifest {
+                file_id: "1DriveLockTest99".into(),
+                name: "open_in_session.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"OPEN_BASE")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let session_id = "0123456789abcdef0123456789abcdef";
+        let sock_path = crate::client::session_socket(&runtime_root, session_id);
+        let _listener = UnixListener::bind(&sock_path)?;
+        crate::client::write_binding(&runtime_root, &open_nb, session_id)?;
+        let err = finalize_open_drive_download_in(
+            &runtime_root,
+            &recovery_root,
+            &open_nb,
+            &staged,
+            "1DriveLockTest99",
+            remote_meta.clone(),
+        )
+        .unwrap_err();
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::DestinationOpen)
+        );
+        assert!(
+            refusal.message.contains("drive sync --pull"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(fs::read(&open_nb)?, b"OPEN_BASE");
+
+        // 3. Concurrent local save under the shared registry lock changes destination digest
+        // immediately before replacement -> refused with FileChanged without clobbering!
+        let race_nb = storage::absolute(&dir.path().join("concurrent_save.ipynb"))?;
+        fs::write(&race_nb, b"SYNCED_BEFORE_SAVE")?;
+        save_manifest(
+            &race_nb,
+            &DriveSyncManifest {
+                file_id: "1DriveLockTest99".into(),
+                name: "concurrent_save.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"SYNCED_BEFORE_SAVE")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let lock_guard = crate::client::registry_lock(&runtime_root)?;
+        let runtime_clone = runtime_root.clone();
+        let recovery_clone = recovery_root.clone();
+        let race_nb_clone = race_nb.clone();
+        let staged_clone = staged.clone();
+        let meta_clone = remote_meta.clone();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_t = started.clone();
+        let opener = std::thread::spawn(move || {
+            started_t.store(true, std::sync::atomic::Ordering::SeqCst);
+            finalize_open_drive_download_in(
+                &runtime_clone,
+                &recovery_clone,
+                &race_nb_clone,
+                &staged_clone,
+                "1DriveLockTest99",
+                meta_clone,
+            )
+        });
+        while !started.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Concurrent local save writes new content while holding the registry lock.
+        storage::write_atomic(&race_nb, b"CONCURRENT_LOCAL_SAVE_BYTES")?;
+        drop(lock_guard);
+        let err = opener.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::protocol::SessionRefusal>()
+                .and_then(|r| r.cause),
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(fs::read(&race_nb)?, b"CONCURRENT_LOCAL_SAVE_BYTES");
+        Ok(())
+    }
+
+    #[test]
+    fn ipynb_drive_pull_duplicate_cell_ids_patches_by_position_and_persists_unique_ids()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = dir.path().join("dup_cells.ipynb");
+        let mut local_cell = storage::StoredCell::new("x = 1".into());
+        local_cell.id = "dup-id-1".into();
+        local_cell.set_source_revision(2);
+        let mut local_nb = storage::Notebook {
+            cells: vec![local_cell],
+            ..storage::Notebook::default()
+        };
+        let local_sha = storage::write_notebook(&nb_path, &mut local_nb)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1DupIpynbFile123".into(),
+                name: "dup_cells.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(local_sha),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        // Craft raw `.ipynb` containing TWO cells with identical `"id": "dup-id-1"`.
+        let raw_dup_ipynb = json!({
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {},
+            "cells": [
+                {
+                    "id": "dup-id-1",
+                    "cell_type": "code",
+                    "metadata": {
+                        "turbobook": {
+                            "source_revision": 1,
+                            "result_revision": 1,
+                            "result_actor": { "id": "colab", "kind": "cli" }
+                        }
+                    },
+                    "execution_count": 1,
+                    "source": ["x = 1"],
+                    "outputs": []
+                },
+                {
+                    "id": "dup-id-1",
+                    "cell_type": "code",
+                    "metadata": {
+                        "turbobook": {
+                            "source_revision": 1
+                        }
+                    },
+                    "execution_count": null,
+                    "source": ["y = 2"],
+                    "outputs": []
+                }
+            ]
+        });
+        let staging_dir = tempfile::Builder::new()
+            .prefix("turbobook-dup-ipynb-")
+            .tempdir()?;
+        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
+        fs::write(&staged_ipynb, serde_json::to_vec_pretty(&raw_dup_ipynb)?)?;
+        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
+        assert_eq!(parsed_notebook.cells.len(), 2);
+        assert_eq!(parsed_notebook.cells[0].id, "dup-id-1");
+        assert_ne!(parsed_notebook.cells[1].id, "dup-id-1");
+        let second_unique_id = parsed_notebook.cells[1].id.clone();
+
+        let staged = StagedDrivePull {
+            abs_path: storage::absolute(&nb_path)?,
+            manifest: load_manifest(&nb_path)?.unwrap(),
+            remote: DriveFileMeta {
+                id: "1DupIpynbFile123".into(),
+                name: "dup_cells.ipynb".into(),
+                head_revision_id: Some("rev-2".into()),
+                ..DriveFileMeta::default()
+            },
+            _staging_dir: staging_dir,
+            staged_ipynb,
+            parsed_notebook,
+        };
+        let bumped = HashMap::from([("dup-id-1".to_owned(), 3u64)]);
+        let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped)?;
+        assert!(committed.durability_error.is_none());
+        assert!(committed.manifest_error.is_none());
+
+        // Cell 0 gets bumped source_revision=3 AND translated fresh result_revision=3;
+        // Cell 1 keeps source_revision=1 (NOT bumped!) and persists its normalized unique ID!
+        assert_eq!(committed.notebook.cells[0].id, "dup-id-1");
+        assert_eq!(committed.notebook.cells[0].source_revision(), 3);
+        assert_eq!(committed.notebook.cells[0].result_revision(), Some(3));
+        assert_eq!(committed.notebook.cells[1].id, second_unique_id);
+        assert_eq!(committed.notebook.cells[1].source_revision(), 1);
+
+        // Reopening from disk yields IDENTICAL cell IDs and revisions!
+        let (reopened, disk_sha) = storage::read_notebook(&nb_path)?;
+        assert_eq!(disk_sha, committed.written_sha256);
+        assert_eq!(reopened.cells.len(), 2);
+        assert_eq!(reopened.cells[0].id, "dup-id-1");
+        assert_eq!(reopened.cells[0].source_revision(), 3);
+        assert_eq!(reopened.cells[0].result_revision(), Some(3));
+        assert_eq!(reopened.cells[1].id, second_unique_id);
+        assert_eq!(reopened.cells[1].source_revision(), 1);
         Ok(())
     }
 }
