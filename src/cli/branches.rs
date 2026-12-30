@@ -26,7 +26,12 @@ pub(super) enum Checkpoint {
     /// Copy a remote checkpoint to the notebook host.
     Download { checkpoint: String },
     /// Remove an unused checkpoint.
-    Delete { checkpoint: String },
+    Delete {
+        checkpoint: String,
+        /// Remove the local checkpoint catalog entry and local copy without contacting Colab.
+        #[arg(long, alias = "local-only")]
+        prune: bool,
+    },
     /// Set the storage limit in bytes.
     Budget { bytes: u64 },
 }
@@ -49,7 +54,14 @@ impl From<Checkpoint> for BranchRequest {
                 checkpoint,
                 pinned: false,
             },
-            Checkpoint::Delete { checkpoint } => Self::DeleteCheckpoint { checkpoint },
+            Checkpoint::Delete {
+                checkpoint,
+                prune: true,
+            } => Self::PruneCheckpoint { checkpoint },
+            Checkpoint::Delete {
+                checkpoint,
+                prune: false,
+            } => Self::DeleteCheckpoint { checkpoint },
             Checkpoint::Download { checkpoint } => Self::DownloadCheckpoint { checkpoint },
             Checkpoint::Budget { bytes } => Self::SetBudget { bytes },
         }

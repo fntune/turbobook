@@ -71,6 +71,36 @@ enum WorkerRpcKind {
     Variables,
     Complete,
     IntrospectSchema { connection: String },
+    CheckpointCapture(Box<branches::PendingCapture>),
+    CheckpointDownload { checkpoint_id: String },
+    CheckpointDelete { checkpoint_id: String },
+}
+
+enum AsyncResult {
+    DrivePull {
+        actor: String,
+        path: PathBuf,
+        expected_revision: u64,
+        expected_file_hash: Option<String>,
+        result: Result<crate::drive::StagedDrivePull>,
+        respond: SyncSender<Reply>,
+    },
+    DrivePush {
+        actor: String,
+        result: Result<crate::drive::DriveSyncOutcome>,
+        respond: SyncSender<Reply>,
+    },
+    BackendSwitched {
+        actor: String,
+        result: Result<(crate::colab::KernelBackend, Worker, Receiver<WorkerEvent>)>,
+        respond: SyncSender<Reply>,
+    },
+    ColabCheckpointDeleteProbe {
+        checkpoint_id: String,
+        runtime_name: String,
+        result: Result<crate::colab::ColabRuntime>,
+        respond: SyncSender<Reply>,
+    },
 }
 
 enum DeferredWorkerRpc {
@@ -208,6 +238,7 @@ enum Message {
     Request(Envelope, SyncSender<Reply>, Receiver<()>),
     Detach(String),
     Worker(u64, WorkerEvent),
+    Async(Box<AsyncResult>),
     Subscribe {
         id: String,
         after: Option<Cursor>,
@@ -281,6 +312,9 @@ struct Session {
     pending_colab_restart: bool,
     drive: Option<crate::drive::DriveSyncMeta>,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
+    checkpoint_probe_in_flight: bool,
+    switch_backend_in_flight: bool,
+    drive_sync_in_flight: bool,
     guided: AgentState,
     #[cfg(test)]
     schema_cache_dir: Option<PathBuf>,
@@ -360,7 +394,7 @@ fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<(
         Request::SwitchBackend { .. }
         | Request::ColabUpload { .. }
         | Request::ColabDownload { .. }
-        | Request::DriveSync { .. } => Duration::from_secs(90),
+        | Request::DriveSync { .. } => Duration::from_secs(130),
         Request::Ping
         | Request::Branch { .. }
         | Request::Variables
@@ -514,6 +548,9 @@ impl Session {
             pending_colab_restart: false,
             drive,
             pending_worker_rpcs: HashMap::new(),
+            checkpoint_probe_in_flight: false,
+            switch_backend_in_flight: false,
+            drive_sync_in_flight: false,
             guided: AgentState::default(),
             #[cfg(test)]
             schema_cache_dir: None,
@@ -555,6 +592,10 @@ impl Session {
                 }
                 Ok(Message::Worker(generation, event)) => {
                     self.on_worker(generation, event);
+                    self.advance();
+                }
+                Ok(Message::Async(result)) => {
+                    self.on_async(*result);
                     self.advance();
                 }
                 Ok(Message::Detach(actor)) => {
@@ -647,6 +688,11 @@ impl Session {
                 }
             }
         }
+        let Some(response) =
+            self.try_defer_async_request(&request.request, &request.actor, response)
+        else {
+            return;
+        };
         let reply = self.request(request.request, &request.actor);
         if self.stop {
             self.shutdown();
@@ -880,6 +926,519 @@ impl Session {
         }
     }
 
+    fn has_checkpoint_in_flight(&self) -> bool {
+        self.checkpoint_probe_in_flight
+            || self.pending_worker_rpcs.values().any(|rpc| {
+                matches!(
+                    rpc.kind,
+                    WorkerRpcKind::CheckpointCapture(_)
+                        | WorkerRpcKind::CheckpointDownload { .. }
+                        | WorkerRpcKind::CheckpointDelete { .. }
+                )
+            })
+    }
+
+    fn try_defer_async_request(
+        &mut self,
+        request: &Request,
+        actor: &str,
+        response: SyncSender<Reply>,
+    ) -> Option<SyncSender<Reply>> {
+        let inner = match request {
+            Request::AtNotebook {
+                path,
+                expected_session,
+                request,
+            } => {
+                if !matches!(
+                    **request,
+                    Request::ColabUpload { .. }
+                        | Request::ColabDownload { .. }
+                        | Request::DriveSync { .. }
+                        | Request::SwitchBackend { .. }
+                        | Request::Branch { .. }
+                ) {
+                    return Some(response);
+                }
+                if self.config.path.as_ref() != Some(path) {
+                    let _ = response.send(Reply::Error {
+                        cause: None,
+                        code: "conflict".into(),
+                        message: "session no longer owns the requested notebook".into(),
+                    });
+                    return None;
+                }
+                if expected_session
+                    .as_ref()
+                    .is_some_and(|id| id != &self.config.id)
+                {
+                    let _ = response.send(Reply::Error {
+                        cause: None,
+                        code: "conflict".into(),
+                        message: "inline scope belongs to an earlier notebook session".into(),
+                    });
+                    return None;
+                }
+                request.as_ref()
+            }
+            Request::ColabUpload { .. }
+            | Request::ColabDownload { .. }
+            | Request::DriveSync { .. }
+            | Request::SwitchBackend { .. }
+            | Request::Branch { .. }
+            | Request::ResolveReview { .. } => request,
+            _ => return Some(response),
+        };
+
+        let send_fault = |response: SyncSender<Reply>, fault: Fault| {
+            let _ = response.send(Reply::Error {
+                cause: fault.cause,
+                code: fault.code.into(),
+                message: fault.message,
+            });
+        };
+
+        match inner {
+            Request::ColabUpload {
+                local_path,
+                remote_path,
+            } => {
+                let Some(runtime_name) = self.backend.runtime_name().map(str::to_owned) else {
+                    send_fault(
+                        response,
+                        Fault::conflict("session is not attached to a Google Colab runtime"),
+                    );
+                    return None;
+                };
+                let py_hint = (!self.config.python.as_os_str().is_empty())
+                    .then_some(self.config.python.clone());
+                let local_path = local_path.clone();
+                let remote_path = remote_path.clone();
+                thread::spawn(move || {
+                    let reply = match crate::colab::upload_file(
+                        py_hint.as_deref(),
+                        &runtime_name,
+                        &local_path,
+                        &remote_path,
+                    ) {
+                        Ok(report) => Reply::ColabTransfer(report),
+                        Err(error) => {
+                            let fault = Fault::from(error);
+                            Reply::Error {
+                                cause: fault.cause,
+                                code: fault.code.into(),
+                                message: fault.message,
+                            }
+                        }
+                    };
+                    let _ = response.send(reply);
+                });
+                None
+            }
+            Request::ColabDownload {
+                remote_path,
+                local_path,
+            } => {
+                let Some(runtime_name) = self.backend.runtime_name().map(str::to_owned) else {
+                    send_fault(
+                        response,
+                        Fault::conflict("session is not attached to a Google Colab runtime"),
+                    );
+                    return None;
+                };
+                let py_hint = (!self.config.python.as_os_str().is_empty())
+                    .then_some(self.config.python.clone());
+                let remote_path = remote_path.clone();
+                let local_path = local_path.clone();
+                thread::spawn(move || {
+                    let reply = match crate::colab::download_file(
+                        py_hint.as_deref(),
+                        &runtime_name,
+                        &remote_path,
+                        &local_path,
+                    ) {
+                        Ok(report) => Reply::ColabTransfer(report),
+                        Err(error) => {
+                            let fault = Fault::from(error);
+                            Reply::Error {
+                                cause: fault.cause,
+                                code: fault.code.into(),
+                                message: fault.message,
+                            }
+                        }
+                    };
+                    let _ = response.send(reply);
+                });
+                None
+            }
+            Request::DriveSync { force, pull } => {
+                if self.recovery.is_some() {
+                    send_fault(
+                        response,
+                        Fault::conflict("resolve pending notebook recovery before making changes"),
+                    );
+                    return None;
+                }
+                if let Err(fault) = self.guard_inherited(inner) {
+                    send_fault(response, fault);
+                    return None;
+                }
+                if self.drive_sync_in_flight
+                    || self.switch_backend_in_flight
+                    || self.has_checkpoint_in_flight()
+                {
+                    send_fault(
+                        response,
+                        Fault::conflict(
+                            "wait for the in-flight sync, backend switch, or checkpoint operation to finish",
+                        ),
+                    );
+                    return None;
+                }
+                let Some(path) = self.config.path.clone() else {
+                    send_fault(
+                        response,
+                        Fault::conflict("save the notebook before syncing with Google Drive"),
+                    );
+                    return None;
+                };
+                let py_hint = (!self.config.python.as_os_str().is_empty())
+                    .then_some(self.config.python.clone());
+                let commands = self.commands.clone();
+                let actor_owned = actor.to_owned();
+                if *pull {
+                    if let Err(fault) = self.ensure_drive_pull_safe(&path) {
+                        send_fault(response, fault);
+                        return None;
+                    }
+                    let expected_revision = self.revision;
+                    let expected_file_hash = self.file_hash.clone();
+                    self.drive_sync_in_flight = true;
+                    thread::spawn(move || {
+                        let result = crate::drive::stage_drive_pull(py_hint.as_deref(), &path);
+                        let _ = commands.send(Message::Async(Box::new(AsyncResult::DrivePull {
+                            actor: actor_owned,
+                            path,
+                            expected_revision,
+                            expected_file_hash,
+                            result,
+                            respond: response,
+                        })));
+                    });
+                } else {
+                    if self.revision != self.saved
+                        && let Err(fault) = self.save(self.revision, None, false, false, actor)
+                    {
+                        send_fault(response, fault);
+                        return None;
+                    }
+                    let force = *force;
+                    self.drive_sync_in_flight = true;
+                    thread::spawn(move || {
+                        let result =
+                            crate::drive::sync_notebook(py_hint.as_deref(), &path, force, false);
+                        let _ = commands.send(Message::Async(Box::new(AsyncResult::DrivePush {
+                            actor: actor_owned,
+                            result,
+                            respond: response,
+                        })));
+                    });
+                }
+                None
+            }
+            Request::SwitchBackend { target } => {
+                if matches!(target, crate::colab::KernelTarget::Local { .. }) {
+                    return Some(response);
+                }
+                if self.recovery.is_some() {
+                    send_fault(
+                        response,
+                        Fault::conflict("resolve pending notebook recovery before making changes"),
+                    );
+                    return None;
+                }
+                if let Err(fault) = self.guard_inherited(inner) {
+                    send_fault(response, fault);
+                    return None;
+                }
+                if self.switch_backend_in_flight
+                    || self.has_checkpoint_in_flight()
+                    || self.drive_sync_in_flight
+                {
+                    send_fault(
+                        response,
+                        Fault::conflict(
+                            "wait for the in-flight backend switch, sync, or checkpoint operation to finish",
+                        ),
+                    );
+                    return None;
+                }
+                if let Err(error) = self.ensure_python_verified() {
+                    send_fault(response, error.into());
+                    return None;
+                }
+                let python = self.config.python.clone();
+                let cwd = self.config.cwd.clone();
+                let child = self.branch.child();
+                let current_runtime = self.backend.runtime_name().map(str::to_owned);
+                let target = target.clone();
+                let commands = self.commands.clone();
+                let actor_owned = actor.to_owned();
+                self.switch_backend_in_flight = true;
+                thread::spawn(move || {
+                    let result = (|| -> Result<(
+                        crate::colab::KernelBackend,
+                        Worker,
+                        Receiver<WorkerEvent>,
+                    )> {
+                        let py_hint = (!python.as_os_str().is_empty()).then_some(python.as_path());
+                        let mut allocation = None;
+                        let next_backend = match target {
+                            crate::colab::KernelTarget::Sandbox => {
+                                crate::colab::KernelBackend::Sandbox
+                            }
+                            crate::colab::KernelTarget::ColabExisting { runtime_name } => {
+                                let rt = crate::colab::get_runtime(py_hint, &runtime_name)?;
+                                rt.to_backend()
+                            }
+                            crate::colab::KernelTarget::ColabNew {
+                                variant,
+                                accelerator,
+                                shape,
+                            } => {
+                                let spec = crate::colab::ColabRuntimeSpec {
+                                    variant,
+                                    accelerator,
+                                    shape,
+                                };
+                                let (rt, requested) = crate::colab::allocate_runtime(
+                                    py_hint,
+                                    &spec,
+                                    current_runtime.as_deref(),
+                                )?;
+                                allocation = Some(requested);
+                                rt.to_backend()
+                            }
+                            crate::colab::KernelTarget::Local { .. } => unreachable!(),
+                        };
+                        let (tx, rx) = mpsc::channel();
+                        let worker = Worker::launch(
+                            &python,
+                            &cwd,
+                            &next_backend,
+                            false,
+                            child,
+                            tx,
+                        )
+                        .map_err(|error| {
+                            if let Some(allocation) = allocation {
+                                allocation.startup_failed(py_hint, error)
+                            } else {
+                                error
+                            }
+                        })?;
+                        Ok((next_backend, worker, rx))
+                    })();
+                    let _ = commands.send(Message::Async(Box::new(AsyncResult::BackendSwitched {
+                        actor: actor_owned,
+                        result,
+                        respond: response,
+                    })));
+                });
+                None
+            }
+            Request::Branch { action } => match self.start_deferred_branch_op(action, actor) {
+                Ok(None) => Some(response),
+                Ok(Some(branches::DeferredBranchOp::Immediate(reply))) => {
+                    let _ = response.send(*reply);
+                    None
+                }
+                Ok(Some(branches::DeferredBranchOp::WorkerRpc {
+                    request_id,
+                    kind,
+                    timeout,
+                })) => {
+                    self.pending_worker_rpcs.insert(
+                        request_id,
+                        PendingWorkerRpc {
+                            kind,
+                            recipient: WorkerRpcRecipient::Client(response),
+                            deadline: Instant::now() + timeout,
+                        },
+                    );
+                    None
+                }
+                Ok(Some(branches::DeferredBranchOp::SpawnColabDeleteProbe {
+                    checkpoint_id,
+                    runtime_name,
+                    py_hint,
+                })) => {
+                    self.checkpoint_probe_in_flight = true;
+                    let commands = self.commands.clone();
+                    thread::spawn(move || {
+                        let result = crate::colab::get_runtime(py_hint.as_deref(), &runtime_name);
+                        let _ = commands.send(Message::Async(Box::new(
+                            AsyncResult::ColabCheckpointDeleteProbe {
+                                checkpoint_id,
+                                runtime_name,
+                                result,
+                                respond: response,
+                            },
+                        )));
+                    });
+                    None
+                }
+                Err(fault) => {
+                    send_fault(response, fault);
+                    None
+                }
+            },
+            Request::ResolveReview { id, decision } => {
+                match self.try_defer_resolve_review(id, *decision, actor) {
+                    Ok(None) => Some(response),
+                    Ok(Some(branches::DeferredBranchOp::WorkerRpc {
+                        request_id,
+                        kind,
+                        timeout,
+                    })) => {
+                        self.pending_worker_rpcs.insert(
+                            request_id,
+                            PendingWorkerRpc {
+                                kind,
+                                recipient: WorkerRpcRecipient::Client(response),
+                                deadline: Instant::now() + timeout,
+                            },
+                        );
+                        None
+                    }
+                    Ok(Some(branches::DeferredBranchOp::Immediate(reply))) => {
+                        let _ = response.send(*reply);
+                        None
+                    }
+                    Ok(Some(branches::DeferredBranchOp::SpawnColabDeleteProbe { .. })) => {
+                        Some(response)
+                    }
+                    Err(fault) => {
+                        send_fault(response, fault);
+                        None
+                    }
+                }
+            }
+            _ => Some(response),
+        }
+    }
+
+    fn on_async(&mut self, result: AsyncResult) {
+        match result {
+            AsyncResult::DrivePull {
+                actor,
+                path,
+                expected_revision,
+                expected_file_hash,
+                result,
+                respond,
+            } => {
+                self.drive_sync_in_flight = false;
+                let reply = (|| -> Response {
+                    let staged = result?;
+                    if self.stop {
+                        return Err(Fault::conflict("session is closing"));
+                    }
+                    if self.recovery.is_some() {
+                        return Err(Fault::conflict(
+                            "resolve pending notebook recovery before making changes",
+                        ));
+                    }
+                    if self.config.path.as_ref() != Some(&path)
+                        || self.revision != expected_revision
+                        || self.file_hash != expected_file_hash
+                    {
+                        return Err(Fault::conflict(
+                            "notebook changed while pulling from Google Drive; pull cancelled without overwriting local changes",
+                        ));
+                    }
+                    self.ensure_drive_pull_safe(&path)?;
+                    let outcome = crate::drive::commit_drive_pull(staged)?;
+                    self.reload_after_drive_pull(&path, outcome, &actor)
+                })()
+                .unwrap_or_else(|fault| Reply::Error {
+                    cause: fault.cause,
+                    code: fault.code.into(),
+                    message: fault.message,
+                });
+                let _ = respond.send(reply);
+            }
+            AsyncResult::DrivePush {
+                actor,
+                result,
+                respond,
+            } => {
+                self.drive_sync_in_flight = false;
+                let reply = match result {
+                    Ok(outcome) => {
+                        self.drive = Some(outcome.drive.clone());
+                        self.emit("drive_synced", None, Some(&actor), None);
+                        self.replay.invalidate();
+                        Reply::DriveSynced(outcome)
+                    }
+                    Err(error) => {
+                        let fault = Fault::from(error);
+                        Reply::Error {
+                            cause: fault.cause,
+                            code: fault.code.into(),
+                            message: fault.message,
+                        }
+                    }
+                };
+                let _ = respond.send(reply);
+            }
+            AsyncResult::BackendSwitched {
+                actor,
+                result,
+                respond,
+            } => {
+                self.switch_backend_in_flight = false;
+                let reply = match result {
+                    Ok((next_backend, worker, rx)) => {
+                        if self.stop {
+                            drop(worker);
+                            Reply::Error {
+                                cause: None,
+                                code: "conflict".into(),
+                                message: "session is closing".into(),
+                            }
+                        } else {
+                            self.finish_backend_switch(
+                                next_backend,
+                                Some((worker, Some(rx))),
+                                &actor,
+                            )
+                        }
+                    }
+                    Err(error) => {
+                        let fault = Fault::from(error);
+                        Reply::Error {
+                            cause: fault.cause,
+                            code: fault.code.into(),
+                            message: fault.message,
+                        }
+                    }
+                };
+                let _ = respond.send(reply);
+            }
+            AsyncResult::ColabCheckpointDeleteProbe {
+                checkpoint_id,
+                runtime_name,
+                result,
+                respond,
+            } => {
+                self.checkpoint_probe_in_flight = false;
+                let reply = self.finish_colab_delete_probe(&checkpoint_id, &runtime_name, result);
+                let _ = respond.send(reply);
+            }
+        }
+    }
+
     fn send_empty_worker_rpc(&mut self, pending: PendingWorkerRpc) {
         let reply = match pending.kind {
             WorkerRpcKind::Exploration { creation } => {
@@ -909,6 +1468,18 @@ impl Session {
                 ),
                 cause: Some(ErrorCause::Disconnected),
             },
+            WorkerRpcKind::CheckpointCapture(pending_capture) => self.fail_async_capture(
+                *pending_capture,
+                "checkpoint interrupted or worker unavailable".into(),
+            ),
+            WorkerRpcKind::CheckpointDownload { checkpoint_id } => self.fail_async_download(
+                &checkpoint_id,
+                "checkpoint download interrupted or worker unavailable".into(),
+            ),
+            WorkerRpcKind::CheckpointDelete { checkpoint_id } => self.fail_async_delete(
+                &checkpoint_id,
+                "checkpoint deletion interrupted or worker unavailable".into(),
+            ),
         };
         self.complete_worker_rpc(pending.recipient, reply);
     }
@@ -1881,6 +2452,14 @@ impl Session {
     }
 
     fn restart_kernel(&mut self, python: Option<PathBuf>, actor: &str) -> Response {
+        if self.has_checkpoint_in_flight()
+            || self.switch_backend_in_flight
+            || self.drive_sync_in_flight
+        {
+            return Err(Fault::conflict(
+                "wait for the in-flight backend switch, sync, or checkpoint operation to finish",
+            ));
+        }
         if let Some(path) = python {
             let (version, resolved) =
                 client::resolve_python_with_version(Some(&path), &self.config.cwd)?;
@@ -1921,7 +2500,57 @@ impl Session {
         Ok(Reply::Ok)
     }
 
+    fn finish_backend_switch(
+        &mut self,
+        next_backend: crate::colab::KernelBackend,
+        next_worker: Option<(Worker, Option<Receiver<WorkerEvent>>)>,
+        actor: &str,
+    ) -> Reply {
+        self.branch.last = None;
+        self.guided = AgentState::default();
+        self.worker_generation += 1;
+        drop(self.worker.take());
+        self.fail_pending_worker_rpcs();
+        self.kernel_pid = None;
+        self.kernel_rss_bytes = None;
+        self.stdin_prompt = None;
+        self.pending_colab_restart = false;
+        self.backend = next_backend;
+        if let Some((worker, rx)) = next_worker {
+            self.install_worker(worker);
+            if let Some(rx) = rx {
+                self.spawn_worker_forwarder(self.worker_generation, rx);
+            }
+        }
+
+        self.vars_generation += 1;
+        if let Some(active) = self.active.clone() {
+            self.finish_run(&active, Outcome::Interrupted, PauseReason::RunFailed, false);
+        }
+        while let Some(pending_id) = self.pending.pop_front() {
+            if let Some(run) = self.runs.get_mut(&pending_id) {
+                run.outcome = Some(Outcome::Canceled);
+            }
+            self.emit("run_canceled", Some(&pending_id), Some(actor), None);
+        }
+        self.pause = None;
+        self.execution_count = 0;
+        self.results.clear();
+        self.prune_runs(None);
+        self.emit("backend_switched", None, Some(actor), None);
+        self.replay.invalidate();
+        Reply::Snapshot(self.snapshot())
+    }
+
     fn switch_backend(&mut self, target: crate::colab::KernelTarget, actor: &str) -> Response {
+        if self.has_checkpoint_in_flight()
+            || self.switch_backend_in_flight
+            || self.drive_sync_in_flight
+        {
+            return Err(Fault::conflict(
+                "wait for the in-flight backend switch, sync, or checkpoint operation to finish",
+            ));
+        }
         let py_hint =
             (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
         let mut allocation = None;
@@ -1962,7 +2591,7 @@ impl Session {
         let next_worker = if matches!(next_backend, crate::colab::KernelBackend::Local) {
             None
         } else {
-            Some(self.launch_worker(&next_backend, false).map_err(|error| {
+            let worker = self.launch_worker(&next_backend, false).map_err(|error| {
                 if let Some(allocation) = allocation {
                     let py_hint = (!self.config.python.as_os_str().is_empty())
                         .then_some(self.config.python.as_path());
@@ -1970,40 +2599,10 @@ impl Session {
                 } else {
                     error
                 }
-            })?)
+            })?;
+            Some((worker, None))
         };
-
-        self.branch.last = None;
-        self.guided = AgentState::default();
-        self.worker_generation += 1;
-        drop(self.worker.take());
-        self.fail_pending_worker_rpcs();
-        self.kernel_pid = None;
-        self.kernel_rss_bytes = None;
-        self.stdin_prompt = None;
-        self.pending_colab_restart = false;
-        self.backend = next_backend;
-        if let Some(worker) = next_worker {
-            self.install_worker(worker);
-        }
-
-        self.vars_generation += 1;
-        if let Some(active) = self.active.clone() {
-            self.finish_run(&active, Outcome::Interrupted, PauseReason::RunFailed, false);
-        }
-        while let Some(pending_id) = self.pending.pop_front() {
-            if let Some(run) = self.runs.get_mut(&pending_id) {
-                run.outcome = Some(Outcome::Canceled);
-            }
-            self.emit("run_canceled", Some(&pending_id), Some(actor), None);
-        }
-        self.pause = None;
-        self.execution_count = 0;
-        self.results.clear();
-        self.prune_runs(None);
-        self.emit("backend_switched", None, Some(actor), None);
-        self.replay.invalidate();
-        Ok(Reply::Snapshot(self.snapshot()))
+        Ok(self.finish_backend_switch(next_backend, next_worker, actor))
     }
 
     fn colab_upload(&self, local_path: PathBuf, remote_path: String) -> Response {
@@ -2028,33 +2627,81 @@ impl Session {
         Ok(Reply::ColabTransfer(report))
     }
 
+    fn ensure_drive_pull_safe(&self, path: &Path) -> Result<(), Fault> {
+        if self.revision != self.saved {
+            return Err(Fault::conflict(
+                "save or discard unsaved notebook edits before pulling from Google Drive",
+            ));
+        }
+        if !self.drafts.is_empty() || !self.recovered_drafts.is_empty() {
+            return Err(Fault::conflict(
+                "discard or commit active editor drafts before pulling from Google Drive",
+            ));
+        }
+        if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
+            return Err(Fault::conflict(
+                "wait for active or queued runs to finish before pulling from Google Drive",
+            ));
+        }
+        if let Some(expected_hash) = self.file_hash.as_deref() {
+            let bytes =
+                fs::read(path).context("read local notebook before pulling from Google Drive")?;
+            if storage::digest(&bytes) != expected_hash {
+                return Err(Fault::changed(
+                    ErrorCause::FileChanged,
+                    "local notebook changed on disk; save a copy or reopen before pulling from Google Drive",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn reload_after_drive_pull(
+        &mut self,
+        path: &Path,
+        outcome: crate::drive::DriveSyncOutcome,
+        actor: &str,
+    ) -> Response {
+        let (notebook, hash) = storage::read_notebook(path)?;
+        self.revisions = notebook
+            .cells
+            .iter()
+            .map(|cell| (cell.id.clone(), cell.source_revision()))
+            .collect();
+        self.notebook = notebook;
+        self.file_hash = Some(hash);
+        self.revision += 1;
+        self.saved = self.revision;
+        self.results.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.kept.clear();
+        self.loaded_output_generation = self.sequence + 1;
+        self.cell_output_generations.clear();
+        let _ = self.checkpoint();
+        self.drive = Some(outcome.drive.clone());
+        self.emit("drive_synced", None, Some(actor), None);
+        self.replay.invalidate();
+        Ok(Reply::DriveSynced(outcome))
+    }
+
     fn drive_sync(&mut self, force: bool, pull: bool, actor: &str) -> Response {
         let path =
             self.config.path.clone().ok_or_else(|| {
                 Fault::conflict("save the notebook before syncing with Google Drive")
             })?;
-        if !pull && self.revision != self.saved {
+        let py_hint =
+            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.clone());
+        if pull {
+            self.ensure_drive_pull_safe(&path)?;
+            let staged = crate::drive::stage_drive_pull(py_hint.as_deref(), &path)?;
+            let outcome = crate::drive::commit_drive_pull(staged)?;
+            return self.reload_after_drive_pull(&path, outcome, actor);
+        }
+        if self.revision != self.saved {
             self.save(self.revision, None, false, false, actor)?;
         }
-        let py_hint =
-            (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.as_path());
-        let outcome = crate::drive::sync_notebook(py_hint, &path, force, pull)?;
-        if pull && !outcome.conflict {
-            let (notebook, hash) = storage::read_notebook(&path)?;
-            self.revisions = notebook
-                .cells
-                .iter()
-                .map(|cell| (cell.id.clone(), cell.source_revision()))
-                .collect();
-            self.notebook = notebook;
-            self.file_hash = Some(hash);
-            self.revision += 1;
-            self.saved = self.revision;
-            self.results.clear();
-            self.loaded_output_generation = self.sequence + 1;
-            self.cell_output_generations.clear();
-            let _ = self.checkpoint();
-        }
+        let outcome = crate::drive::sync_notebook(py_hint.as_deref(), &path, force, false)?;
         self.drive = Some(outcome.drive.clone());
         self.emit("drive_synced", None, Some(actor), None);
         self.replay.invalidate();
@@ -2672,22 +3319,27 @@ impl Session {
         )
     }
 
-    fn require_cell(&self, id: &str, revision: u64) -> std::result::Result<usize, Fault> {
+    fn require_cell_reference(&self, id: &str, revision: u64) -> std::result::Result<usize, Fault> {
         let index = self
             .notebook
             .cells
             .iter()
             .position(|cell| cell.id == id)
             .ok_or_else(|| Fault::missing("cell not found"))?;
-        if index < self.branch.inherited {
-            return Err(Fault::conflict("Inherited cells are read-only."));
-        }
         let current = self.revisions[id];
         if current != revision {
             return Err(Fault::changed(
                 ErrorCause::CellChanged,
                 format!("cell revision is {current}, expected {revision}"),
             ));
+        }
+        Ok(index)
+    }
+
+    fn require_cell(&self, id: &str, revision: u64) -> std::result::Result<usize, Fault> {
+        let index = self.require_cell_reference(id, revision)?;
+        if index < self.branch.inherited {
+            return Err(Fault::conflict("Inherited cells are read-only."));
         }
         Ok(index)
     }
@@ -2767,6 +3419,7 @@ impl Session {
             .ok_or_else(|| Fault::conflict("run is not waiting"))?;
         self.pending.remove(position);
         self.guided.experiments.remove(id);
+        self.guided.imports.remove(id);
         self.runs.get_mut(id).expect("pending run exists").outcome = Some(Outcome::Canceled);
         if self
             .pause
@@ -2854,7 +3507,12 @@ impl Session {
     }
 
     fn advance(&mut self) {
-        if self.stop || self.active.is_some() {
+        if self.stop
+            || self.active.is_some()
+            || self.has_checkpoint_in_flight()
+            || self.switch_backend_in_flight
+            || self.drive_sync_in_flight
+        {
             return;
         }
         let Some(id) = self
@@ -3087,11 +3745,7 @@ impl Session {
         Ok(())
     }
 
-    fn launch_worker(
-        &mut self,
-        backend: &crate::colab::KernelBackend,
-        restart: bool,
-    ) -> Result<Worker> {
+    fn ensure_python_verified(&mut self) -> Result<()> {
         if !self.python_verified {
             let (version, resolved) = client::resolve_python_with_version(
                 self.config.explicit_python.as_deref(),
@@ -3102,6 +3756,26 @@ impl Session {
             self.python_verified = true;
             let _ = self.persist_config();
         }
+        Ok(())
+    }
+
+    fn spawn_worker_forwarder(&self, generation: u64, rx: Receiver<WorkerEvent>) {
+        let commands = self.commands.clone();
+        thread::spawn(move || {
+            for event in rx {
+                if commands.send(Message::Worker(generation, event)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn launch_worker(
+        &mut self,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+    ) -> Result<Worker> {
+        self.ensure_python_verified()?;
         let (tx, rx) = mpsc::channel();
         let worker = Worker::launch(
             &self.config.python,
@@ -3111,15 +3785,7 @@ impl Session {
             self.branch.child(),
             tx,
         )?;
-        let generation = self.worker_generation + 1;
-        let commands = self.commands.clone();
-        thread::spawn(move || {
-            for event in rx {
-                if commands.send(Message::Worker(generation, event)).is_err() {
-                    break;
-                }
-            }
-        });
+        self.spawn_worker_forwarder(self.worker_generation + 1, rx);
         Ok(worker)
     }
 
@@ -3293,7 +3959,34 @@ impl Session {
                     self.complete_worker_rpc(pending.recipient, reply);
                 }
             }
+            WorkerEvent::Checkpoint {
+                request_id,
+                result,
+                error,
+            } => {
+                if let Some(pending) = self.pending_worker_rpcs.remove(&request_id) {
+                    let reply = match pending.kind {
+                        WorkerRpcKind::CheckpointCapture(capture) => {
+                            self.finish_async_capture(*capture, result, error)
+                        }
+                        WorkerRpcKind::CheckpointDownload { checkpoint_id } => {
+                            self.finish_async_download(&checkpoint_id, result, error)
+                        }
+                        WorkerRpcKind::CheckpointDelete { checkpoint_id } => {
+                            self.finish_async_delete(&checkpoint_id, result, error)
+                        }
+                        _ => Reply::Error {
+                            code: "invalid".into(),
+                            message: "unexpected checkpoint event".into(),
+                            cause: None,
+                        },
+                    };
+                    self.complete_worker_rpc(pending.recipient, reply);
+                }
+            }
             WorkerEvent::Disconnected(message) => {
+                let lost_experiments = std::mem::take(&mut self.guided.experiments);
+                let lost_imports = std::mem::take(&mut self.guided.imports);
                 self.branch.last = None;
                 self.guided = AgentState::default();
                 self.worker = None;
@@ -3318,6 +4011,32 @@ impl Session {
                     }
                     self.emit("worker_lost", Some(&id), None, Some(error_output(&message)));
                 }
+                let mut canceled = Vec::new();
+                self.pending.retain(|id| {
+                    if lost_experiments.contains_key(id) {
+                        canceled.push((
+                            id.clone(),
+                            "Python worker disconnected before this exploration experiment started; the exploration state was lost.",
+                        ));
+                        false
+                    } else if lost_imports.contains_key(id) {
+                        canceled.push((
+                            id.clone(),
+                            "Python worker disconnected before this imported evaluation started; the imported variable bindings were lost.",
+                        ));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (id, reason) in canceled {
+                    if let Some(run) = self.runs.get_mut(&id) {
+                        run.outputs.push(error_output(reason));
+                        run.outcome = Some(Outcome::Canceled);
+                    }
+                    self.emit("run_canceled", Some(&id), None, None);
+                }
+                self.prune_runs(None);
             }
             _ => {}
         }
@@ -3696,6 +4415,7 @@ impl Session {
             .as_ref()
             .context("no notebook recovery is pending")?;
         if !restore {
+            self.unknown_runs.clear();
             self.journal.clear(&self.recovery_path)?;
             self.recovery = None;
             return Ok(());
@@ -5602,5 +6322,830 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert_eq!(report["passed"], serde_json::json!(false));
         let outputs = report["cells"][0]["outputs"].as_array().unwrap();
         assert_eq!(outputs[0]["ename"], "EOFError");
+    }
+
+    #[test]
+    fn drive_pull_guard_rejects_unsafe_states_and_clears_undo_redo_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("synced.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let hash = storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+        session.file_hash = Some(hash);
+
+        // Clean session passes pull guard.
+        session.ensure_drive_pull_safe(&nb_path).unwrap();
+
+        // Unsaved revision rejected.
+        session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "unsaved = 2".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert!(!session.undo_stack.is_empty());
+        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        assert!(err.message.contains("unsaved notebook edits"));
+
+        // Save to clear dirty revision, then test active draft rejection.
+        session
+            .request(
+                Request::Save {
+                    revision: session.revision,
+                    path: None,
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "cli",
+            )
+            .unwrap();
+        session.drafts.insert(
+            "editor-1".into(),
+            Draft {
+                cell: None,
+                base_revision: None,
+                base: String::new(),
+                source: "typing".into(),
+            },
+        );
+        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        assert!(err.message.contains("drafts"));
+        session.drafts.clear();
+
+        // Recovered drafts rejected.
+        session.recovered_drafts.push(Draft {
+            cell: None,
+            base_revision: None,
+            base: String::new(),
+            source: "recovered".into(),
+        });
+        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        assert!(err.message.contains("drafts"));
+        session.recovered_drafts.clear();
+
+        // Active / pending runs rejected.
+        session.pending.push_back("pending-run".into());
+        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        assert!(err.message.contains("active or queued runs"));
+        session.pending.clear();
+
+        // External disk change rejected.
+        let mut external = Notebook {
+            cells: vec![StoredCell::new("x = 'external'".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut external).unwrap();
+        let err = session.ensure_drive_pull_safe(&nb_path).unwrap_err();
+        assert_eq!(err.cause, Some(ErrorCause::FileChanged));
+
+        // Reload after pull updates notebook, clears undo/redo/kept, and keeps saved == revision.
+        session.redo_stack.push_back(session.capture_structure());
+        session.kept.insert("run-1".into(), "cell-1".into());
+        let outcome = crate::drive::DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: nb_path.clone(),
+            drive: crate::drive::DriveSyncMeta {
+                file_id: "file-1".into(),
+                name: "synced.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: crate::drive::DriveSyncState::Synced,
+                message: None,
+            },
+            remote: None,
+        };
+        session
+            .reload_after_drive_pull(&nb_path, outcome, "cli")
+            .unwrap();
+        assert_eq!(session.notebook.cells.len(), 1);
+        assert_eq!(session.notebook.cells[0].source, "x = 'external'");
+        assert_eq!(session.revision, session.saved);
+        assert!(session.undo_stack.is_empty());
+        assert!(session.redo_stack.is_empty());
+        assert!(session.kept.is_empty());
+    }
+
+    #[test]
+    fn recover_discard_clears_unknown_runs_while_restore_and_save_preserve_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_a = dir.path().join("discard_unknown.tb");
+        let mut nb = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let hash_a = storage::write_notebook(&nb_a, &mut nb).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_a.clone()), tx);
+        session.file_hash = Some(hash_a.clone());
+        session.recovery_path = dir.path().join("rec_discard.json");
+        session.unknown_runs = vec!["unknown-run-1".into()];
+        session.recovery = Some(Recovery {
+            path: Some(nb_a.clone()),
+            base_hash: Some(hash_a.clone()),
+            next_hash: None,
+            notebook: session.notebook.clone(),
+            edits: Vec::new(),
+            revisions: session.revisions.clone(),
+            drafts: Vec::new(),
+            active: None,
+            unknown_runs: vec!["unknown-run-1".into()],
+        });
+        storage::write_json(&session.recovery_path, session.recovery.as_ref().unwrap()).unwrap();
+
+        // Explicit discard clears unknown_runs and removes the recovery file permanently.
+        session
+            .request(Request::Recover { restore: false }, "cli")
+            .unwrap();
+        assert!(session.unknown_runs.is_empty());
+        assert!(!session.recovery_path.exists());
+        // Subsequent save must not recreate the recovery file.
+        session
+            .request(
+                Request::Save {
+                    revision: session.revision,
+                    path: None,
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert!(!session.recovery_path.exists());
+
+        // Restore preserves unacknowledged unknown_runs across subsequent saves.
+        let nb_b = dir.path().join("restore_unknown.tb");
+        let hash_b = storage::write_notebook(&nb_b, &mut nb).unwrap();
+        let (tx2, _rx2) = mpsc::channel();
+        let mut session2 = dummy_session_with(dir.path(), Some(nb_b.clone()), tx2);
+        session2.file_hash = Some(hash_b.clone());
+        session2.recovery_path = dir.path().join("rec_restore.json");
+        session2.unknown_runs = vec!["unknown-run-2".into()];
+        session2.recovery = Some(Recovery {
+            path: Some(nb_b.clone()),
+            base_hash: Some(hash_b.clone()),
+            next_hash: None,
+            notebook: session2.notebook.clone(),
+            edits: Vec::new(),
+            revisions: session2.revisions.clone(),
+            drafts: Vec::new(),
+            active: None,
+            unknown_runs: vec!["unknown-run-2".into()],
+        });
+        storage::write_json(&session2.recovery_path, session2.recovery.as_ref().unwrap()).unwrap();
+
+        session2
+            .request(Request::Recover { restore: true }, "cli")
+            .unwrap();
+        assert_eq!(session2.unknown_runs, vec!["unknown-run-2".to_owned()]);
+        session2
+            .request(
+                Request::Save {
+                    revision: session2.revision,
+                    path: None,
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert_eq!(session2.unknown_runs, vec!["unknown-run-2".to_owned()]);
+        assert!(
+            session2.recovery_path.exists(),
+            "unacknowledged unknown_runs must stay persisted across normal saves"
+        );
+    }
+
+    #[test]
+    fn worker_disconnect_cancels_queued_experiments_and_imports_without_degrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx.clone());
+        let python = client::resolve_python(None, dir.path()).unwrap();
+        let (wtx, _wrx) = mpsc::channel();
+        session.worker_generation = 1;
+        session.worker = Some(Worker::start(&python, dir.path(), wtx).unwrap());
+
+        let exp_run = session.enqueue(None, None, "exp_var + 1".into(), "agent:1");
+        session.guided.experiments.insert(
+            exp_run.id.clone(),
+            experiments::Queued {
+                exploration: "explore-1".into(),
+                notebook: None,
+            },
+        );
+        let Reply::Run(import_run) = session
+            .request(
+                Request::EvalWithImports {
+                    names: vec!["df".into()],
+                    source: "len(df)".into(),
+                    request_id: "imp-1".into(),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let Reply::Run(plain_eval) = session
+            .request(
+                Request::Eval {
+                    source: "1 + 1".into(),
+                    request_id: "eval-1".into(),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+
+        // Also test cancel cleans up guided.imports for another EvalWithImports run.
+        let Reply::Run(cancel_import) = session
+            .request(
+                Request::EvalWithImports {
+                    names: vec!["x".into()],
+                    source: "x".into(),
+                    request_id: "imp-cancel".into(),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        session.cancel(&cancel_import.id, "cli").unwrap();
+        assert!(!session.guided.imports.contains_key(&cancel_import.id));
+
+        session.on_worker(1, WorkerEvent::Disconnected("crash".into()));
+
+        assert!(!session.pending.contains(&exp_run.id));
+        assert!(!session.pending.contains(&import_run.id));
+        assert!(session.pending.contains(&plain_eval.id));
+        assert_eq!(session.runs[&exp_run.id].outcome, Some(Outcome::Canceled));
+        assert!(session.runs[&exp_run.id].outputs.iter().any(|o| {
+            o.text
+                .as_deref()
+                .unwrap_or("")
+                .contains("exploration state")
+        }));
+        assert_eq!(
+            session.runs[&import_run.id].outcome,
+            Some(Outcome::Canceled)
+        );
+        assert!(session.runs[&import_run.id].outputs.iter().any(|o| {
+            o.text
+                .as_deref()
+                .unwrap_or("")
+                .contains("imported variable")
+        }));
+    }
+
+    #[test]
+    fn decided_reviews_do_not_exhaust_pending_cap_and_preserve_idempotency() {
+        use crate::guided::{Action, Candidate, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("reviews.tb");
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+
+        // Submit 150 auto-approved Live Turbo reviews across turns (>128 old cap).
+        let mut last_id = String::new();
+        for i in 0..150usize {
+            let turn = format!("turn-{}", i / 5);
+            let sub = Submission {
+                turn: turn.clone(),
+                request_id: format!("req-{i}"),
+                policy: Policy {
+                    mode: Mode::Live,
+                    explore_turbo: false,
+                    live_turbo: true,
+                },
+                anchor: None,
+                action: Action::Cells {
+                    cells: vec![Candidate {
+                        cell: None,
+                        revision: None,
+                        kind: CellKind::Code,
+                        source: format!("v = {i}"),
+                    }],
+                    run: false,
+                },
+            };
+            let Reply::Review(review) = session
+                .request(Request::SubmitReview { item: sub.clone() }, "agent:1")
+                .unwrap()
+            else {
+                panic!("expected Review");
+            };
+            assert!(review.decision.is_some());
+            last_id = review.id.clone();
+            if i % 5 == 4 {
+                session
+                    .request(
+                        Request::EndAgentTurn {
+                            turn,
+                            cancel: false,
+                        },
+                        "agent:1",
+                    )
+                    .unwrap();
+            }
+        }
+
+        // Retry idempotency for a recent decided review still returns the same review ID.
+        let retry_sub = Submission {
+            turn: "turn-29".into(),
+            request_id: "req-149".into(),
+            policy: Policy {
+                mode: Mode::Live,
+                explore_turbo: false,
+                live_turbo: true,
+            },
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    cell: None,
+                    revision: None,
+                    kind: CellKind::Code,
+                    source: "v = 149".into(),
+                }],
+                run: false,
+            },
+        };
+        let Reply::Review(replayed) = session
+            .request(Request::SubmitReview { item: retry_sub }, "agent:1")
+            .unwrap()
+        else {
+            panic!("expected replayed Review");
+        };
+        assert_eq!(replayed.id, last_id);
+
+        // Pending (undecided) reviews remain capped at 128 and survive EndAgentTurn for Cells.
+        for i in 0..128usize {
+            let sub = Submission {
+                turn: "pending-turn".into(),
+                request_id: format!("pending-{i}"),
+                policy: Policy {
+                    mode: Mode::Explore,
+                    explore_turbo: false,
+                    live_turbo: false,
+                },
+                anchor: None,
+                action: Action::Cells {
+                    cells: vec![Candidate {
+                        cell: None,
+                        revision: None,
+                        kind: CellKind::Code,
+                        source: format!("p = {i}"),
+                    }],
+                    run: false,
+                },
+            };
+            let Reply::Review(review) = session
+                .request(Request::SubmitReview { item: sub }, "agent:1")
+                .unwrap()
+            else {
+                panic!("expected pending Review");
+            };
+            assert!(review.decision.is_none());
+        }
+        let overflow = Submission {
+            turn: "pending-turn".into(),
+            request_id: "pending-128".into(),
+            policy: Policy {
+                mode: Mode::Explore,
+                explore_turbo: false,
+                live_turbo: false,
+            },
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    cell: None,
+                    revision: None,
+                    kind: CellKind::Code,
+                    source: "overflow".into(),
+                }],
+                run: false,
+            },
+        };
+        let err = session
+            .request(Request::SubmitReview { item: overflow }, "agent:1")
+            .unwrap_err();
+        assert!(err.message.contains("Too many pending requests"));
+
+        // Closing the turn keeps pending Cell proposals alive.
+        session
+            .request(
+                Request::EndAgentTurn {
+                    turn: "pending-turn".into(),
+                    cancel: false,
+                },
+                "agent:1",
+            )
+            .unwrap();
+        assert_eq!(session.guided.pending().len(), 128);
+    }
+
+    #[test]
+    fn candidate_anchor_on_inherited_cell_clamps_insertion_while_edit_stays_rejected() {
+        use crate::guided::{Action, Candidate, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("branch_anchor.tb");
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+
+        let mut ids = Vec::new();
+        for src in ["inherited_0 = 0", "inherited_1 = 1", "editable_2 = 2"] {
+            let Reply::Cell(cell) = session
+                .request(
+                    Request::Add {
+                        kind: CellKind::Code,
+                        source: src.into(),
+                        index: None,
+                        run: None,
+                    },
+                    "cli",
+                )
+                .unwrap()
+            else {
+                panic!();
+            };
+            ids.push((cell.id, cell.revision));
+        }
+        // Mark first two cells as inherited read-only rows.
+        session.branch.inherited = 2;
+
+        // Proposing an edit to an inherited cell must still fail.
+        let edit_inherited = Submission {
+            turn: "t1".into(),
+            request_id: "edit-inh".into(),
+            policy: Policy {
+                mode: Mode::Live,
+                explore_turbo: false,
+                live_turbo: false,
+            },
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    cell: Some(ids[0].0.clone()),
+                    revision: Some(ids[0].1),
+                    kind: CellKind::Code,
+                    source: "hacked = 1".into(),
+                }],
+                run: false,
+            },
+        };
+        let err = session
+            .request(
+                Request::SubmitReview {
+                    item: edit_inherited,
+                },
+                "agent:1",
+            )
+            .unwrap_err();
+        assert!(err.message.contains("Inherited cells are read-only"));
+
+        // Inserting with anchor on inherited cell 0 clamps insertion index to >= inherited (2).
+        let insert_anchored = Submission {
+            turn: "t1".into(),
+            request_id: "ins-inh-anchor".into(),
+            policy: Policy {
+                mode: Mode::Live,
+                explore_turbo: false,
+                live_turbo: false,
+            },
+            anchor: Some(ids[0].clone()),
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    cell: None,
+                    revision: None,
+                    kind: CellKind::Code,
+                    source: "inserted_after_inherited = 3".into(),
+                }],
+                run: false,
+            },
+        };
+        let Reply::Review(pending) = session
+            .request(
+                Request::SubmitReview {
+                    item: insert_anchored,
+                },
+                "agent:1",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session
+            .request(
+                Request::ResolveReview {
+                    id: pending.id,
+                    decision: Decision::Add,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert_eq!(session.notebook.cells.len(), 4);
+        assert_eq!(session.notebook.cells[0].source, "inherited_0 = 0");
+        assert_eq!(session.notebook.cells[1].source, "inherited_1 = 1");
+        assert_eq!(
+            session.notebook.cells[2].source,
+            "inserted_after_inherited = 3"
+        );
+        assert_eq!(session.notebook.cells[3].source, "editable_2 = 2");
+    }
+
+    #[test]
+    fn async_checkpoint_capture_non_blocking_missing_dir_delete_and_colab_prune() {
+        use crate::branches::{BranchRequest, CheckpointInfo};
+
+        let mock_script = r#"
+import json, os, socket, sys, time
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    send(sock, {"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024})
+    with sock.makefile("rb") as ch:
+        while line := ch.readline():
+            msg = json.loads(line)
+            cmd = msg["command"]
+            if cmd == "execute":
+                send(sock, {"event": "finished", "run": msg["run"], "outcome": "succeeded", "rss_bytes": 1024})
+            elif cmd == "checkpoint_capture":
+                time.sleep(0.15)
+                cp_dir = os.path.join(msg["root"], msg["checkpoint_id"])
+                os.makedirs(cp_dir, exist_ok=True)
+                with open(os.path.join(cp_dir, "manifest.json"), "w") as fh:
+                    fh.write("{}")
+                send(sock, {
+                    "event": "checkpoint",
+                    "request_id": msg["request_id"],
+                    "result": {
+                        "checkpoint_id": msg["checkpoint_id"],
+                        "manifest_sha256": "a" * 64,
+                        "size_bytes": 1024,
+                    },
+                    "error": None,
+                })
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("cp_async.tb");
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx.clone());
+        let python = client::resolve_python(None, dir.path()).unwrap();
+
+        session.worker_generation = 1;
+        let (wtx, wrx) = mpsc::channel();
+        let commands = tx.clone();
+        thread::spawn(move || {
+            for ev in wrx {
+                if commands.send(Message::Worker(1, ev)).is_err() {
+                    break;
+                }
+            }
+        });
+        let worker = Worker::start_with_script(&python, dir.path(), mock_script, wtx).unwrap();
+        session.worker = Some(worker);
+
+        // Execute a cell so capture_inputs has a last succeeded run.
+        let Reply::Run(run) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "x = 10".into(),
+                    index: None,
+                    run: Some("run-cp-1".into()),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.advance();
+        let Message::Worker(gen_id, ev) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!();
+        };
+        session.on_worker(gen_id, ev);
+        assert_eq!(session.runs[&run.id].outcome, Some(Outcome::Succeeded));
+
+        // 1. Dispatch async CreateCheckpoint -> Ping MUST succeed immediately while capture sleeps!
+        let (cp_tx, cp_rx) = mpsc::sync_channel(1);
+        let (_sig1, sig1_rx) = mpsc::channel();
+        session.handle_request_message(
+            Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::Branch {
+                    action: BranchRequest::CreateCheckpoint {
+                        names: vec!["x".into()],
+                    },
+                },
+            },
+            cp_tx,
+            sig1_rx,
+        );
+        assert!(session.has_checkpoint_in_flight());
+
+        let (ping_tx, ping_rx) = mpsc::sync_channel(1);
+        let (_sig2, sig2_rx) = mpsc::channel();
+        session.handle_request_message(
+            Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::Ping,
+            },
+            ping_tx,
+            sig2_rx,
+        );
+        assert_eq!(
+            ping_rx.recv_timeout(Duration::from_millis(50)).unwrap(),
+            Reply::Ok
+        );
+
+        let Message::Worker(gen_id, ev) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected WorkerEvent::Checkpoint");
+        };
+        session.on_worker(gen_id, ev);
+        assert!(!session.has_checkpoint_in_flight());
+        let Reply::Branch(state) = cp_rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected Branch reply");
+        };
+        assert_eq!(state.checkpoints.len(), 1);
+        let cp_id = state.checkpoints[0].id.clone();
+
+        // 2. Externally remove local checkpoint data directory, then DeleteCheckpoint succeeds!
+        let branch_dir = dir.path().join("branches");
+        let mut removed_data = false;
+        for entry in fs::read_dir(&branch_dir).unwrap() {
+            let proj = entry.unwrap().path();
+            if proj.is_dir() {
+                for fam in fs::read_dir(&proj).unwrap() {
+                    let data_cp = fam.unwrap().path().join("data").join(&cp_id);
+                    if data_cp.is_dir() {
+                        fs::remove_dir_all(&data_cp).unwrap();
+                        removed_data = true;
+                    }
+                }
+            }
+        }
+        assert!(removed_data, "expected local checkpoint dir to exist");
+
+        let Reply::Branch(after_del) = session
+            .request(
+                Request::Branch {
+                    action: BranchRequest::DeleteCheckpoint { checkpoint: cp_id },
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert!(after_del.checkpoints.is_empty());
+        assert_eq!(after_del.used_bytes, 0);
+        assert!(
+            after_del
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("already missing")
+        );
+
+        // 3. Inject an expired Colab checkpoint record to verify pin protection, PruneCheckpoint,
+        //    and finish_colab_delete_probe behavior.
+        let mut family_json_path = None;
+        for entry in fs::read_dir(&branch_dir).unwrap() {
+            let proj = entry.unwrap().path();
+            if proj.is_dir() {
+                for fam in fs::read_dir(&proj).unwrap() {
+                    let candidate = fam.unwrap().path().join("family.json");
+                    if candidate.is_file() {
+                        family_json_path = Some(candidate);
+                    }
+                }
+            }
+        }
+        let family_path = family_json_path.expect("family.json exists");
+        let mut raw_family: Value =
+            serde_json::from_slice(&fs::read(&family_path).unwrap()).unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let colab_cp_id = "0123456789abcdef0123456789abcdef";
+        let frozen_path = family_path
+            .parent()
+            .unwrap()
+            .join(format!("{colab_cp_id}.tb"));
+        let mut frozen_nb = session.notebook.clone();
+        let ctx_hash = storage::write_notebook(&frozen_path, &mut frozen_nb).unwrap();
+        let colab_point = serde_json::json!({
+            "info": CheckpointInfo {
+                id: colab_cp_id.into(),
+                branch: branch_id.clone(),
+                cell: session.notebook.cells[0].id.clone(),
+                run: run.id.clone(),
+                created_ms: 1,
+                names: vec!["x".into()],
+                size_bytes: 2048,
+                pinned: true,
+                available: true,
+                location: "Colab · T4".into(),
+                downloaded: false,
+                colab: true,
+            },
+            "manifest": "b".repeat(64),
+            "context_hash": ctx_hash,
+            "parent_hash": "c".repeat(64),
+            "backend": {
+                "kind": "colab",
+                "runtime_name": "runtimes/expired-rt",
+                "variant": "VARIANT_GPU",
+                "accelerator": "NVIDIA_TESLA_T4",
+                "shape": "SHAPE_STANDARD",
+                "label": "Colab · T4"
+            },
+            "python": python,
+        });
+        raw_family["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(colab_point);
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        // Pinned Colab checkpoint cannot be pruned!
+        let err = session
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PruneCheckpoint {
+                        checkpoint: colab_cp_id.into(),
+                    },
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert!(err.message.contains("pinned"));
+
+        // Unpin, then test probe rejection for transient error vs pruning on 404 expired runtime.
+        session
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PinCheckpoint {
+                        checkpoint: colab_cp_id.into(),
+                        pinned: false,
+                    },
+                },
+                "cli",
+            )
+            .unwrap();
+        let transient = session.finish_colab_delete_probe(
+            colab_cp_id,
+            "runtimes/expired-rt",
+            Err(anyhow::anyhow!("HTTP 503 Service Unavailable")),
+        );
+        assert!(matches!(transient, Reply::Error { .. }));
+
+        // Explicit PruneCheckpoint removes local catalog entry & clears quota with distinct notice.
+        let Reply::Branch(after_prune) = session
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PruneCheckpoint {
+                        checkpoint: colab_cp_id.into(),
+                    },
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        assert!(after_prune.checkpoints.is_empty());
+        assert_eq!(after_prune.used_bytes, 0);
+        assert!(
+            after_prune
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("without deleting remote Colab data")
+        );
+        assert!(!frozen_path.exists());
     }
 }

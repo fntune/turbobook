@@ -415,7 +415,7 @@ enum CellCommand {
         #[arg(long, requires = "run")]
         detach: bool,
     },
-    /// Change a cell's type between code and markdown.
+    /// Change a cell's type between code, markdown, and sql.
     SetType {
         id: String,
         #[arg(long, help = "Cell revision returned by cell get ID")]
@@ -751,41 +751,23 @@ fn execute(
                 file.is_none() || notebook.is_none(),
                 "specify one notebook path"
             );
+            let kernel_target =
+                build_start_kernel_target(sandbox, runtime, gpu, tpu, colab, high_mem)?;
             let client = Client::open(
                 file.or(notebook).as_deref(),
                 Lifetime::Headless,
                 python.as_deref(),
             )?;
-            let kernel_target = if sandbox {
-                Some(turbobook::colab::KernelTarget::Sandbox)
-            } else if let Some(runtime_name) = runtime {
-                Some(turbobook::colab::KernelTarget::ColabExisting { runtime_name })
-            } else if let Some(accel) = gpu {
-                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else if let Some(accel) = tpu {
-                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else if colab {
-                let spec = turbobook::colab::ColabRuntimeSpec::cpu(high_mem);
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else {
-                None
-            };
             if let Some(target) = kernel_target {
-                client.switch_backend(target)?;
+                client.switch_backend(target).with_context(|| {
+                    let active_backend = get_snapshot(&client)
+                        .map(|snapshot| snapshot.backend.kind_name())
+                        .unwrap_or("local");
+                    format!(
+                        "session {} remains active on backend '{active_backend}'",
+                        client.id()
+                    )
+                })?;
             }
             session_status(&client, metadata, false)
         }
@@ -1151,16 +1133,19 @@ fn execute(
             path,
             overwrite,
             clean,
-        } => request(
-            &connect()?,
-            Request::Save {
-                revision,
-                path,
-                overwrite,
-                strip_outputs: clean,
-            },
-            false,
-        ),
+        } => {
+            let path = path.as_deref().map(std::path::absolute).transpose()?;
+            request(
+                &connect()?,
+                Request::Save {
+                    revision,
+                    path,
+                    overwrite,
+                    strip_outputs: clean,
+                },
+                false,
+            )
+        }
         Command::Import {
             file,
             output,
@@ -1283,6 +1268,7 @@ fn execute(
             }
             ColabCommand::Attach { runtime } => {
                 let target = if runtime.eq_ignore_ascii_case("local") {
+                    let python = python.as_deref().map(std::path::absolute).transpose()?;
                     turbobook::colab::KernelTarget::Local { python }
                 } else {
                     turbobook::colab::KernelTarget::ColabExisting {
@@ -1291,22 +1277,28 @@ fn execute(
                 };
                 request(&connect()?, Request::SwitchBackend { target }, false)
             }
-            ColabCommand::Upload { local, remote } => request(
-                &connect()?,
-                Request::ColabUpload {
-                    local_path: local,
-                    remote_path: remote,
-                },
-                false,
-            ),
-            ColabCommand::Download { remote, local } => request(
-                &connect()?,
-                Request::ColabDownload {
-                    remote_path: remote,
-                    local_path: local,
-                },
-                false,
-            ),
+            ColabCommand::Upload { local, remote } => {
+                let local_path = std::path::absolute(&local)?;
+                request(
+                    &connect()?,
+                    Request::ColabUpload {
+                        local_path,
+                        remote_path: remote,
+                    },
+                    false,
+                )
+            }
+            ColabCommand::Download { remote, local } => {
+                let local_path = std::path::absolute(&local)?;
+                request(
+                    &connect()?,
+                    Request::ColabDownload {
+                        remote_path: remote,
+                        local_path,
+                    },
+                    false,
+                )
+            }
         },
         Command::Drive { command } => match command {
             DriveCommand::List { query, limit } => {
@@ -1338,6 +1330,46 @@ fn execute(
                 request(&connect()?, Request::DriveSync { force, pull }, false)
             }
         },
+    }
+}
+
+fn build_start_kernel_target(
+    sandbox: bool,
+    runtime: Option<String>,
+    gpu: Option<String>,
+    tpu: Option<String>,
+    colab: bool,
+    high_mem: bool,
+) -> Result<Option<turbobook::colab::KernelTarget>> {
+    if sandbox {
+        Ok(Some(turbobook::colab::KernelTarget::Sandbox))
+    } else if let Some(runtime_name) = runtime {
+        Ok(Some(turbobook::colab::KernelTarget::ColabExisting {
+            runtime_name,
+        }))
+    } else if let Some(accel) = gpu {
+        let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else if let Some(accel) = tpu {
+        let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else if colab {
+        let spec = turbobook::colab::ColabRuntimeSpec::cpu(high_mem);
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else {
+        Ok(None)
     }
 }
 
@@ -1538,4 +1570,84 @@ fn output(value: &Value) -> Result<()> {
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use turbobook::branches::BranchRequest;
+
+    #[test]
+    fn start_kernel_target_rejects_invalid_accelerator_before_opening_session() {
+        let err = build_start_kernel_target(
+            false,
+            None,
+            Some("invalid-accel-xyz".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported Colab accelerator"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn cell_set_type_help_documents_sql() {
+        let mut cmd = Args::command();
+        let cell_cmd = cmd
+            .find_subcommand_mut("cell")
+            .expect("cell subcommand exists");
+        let set_type_cmd = cell_cmd
+            .find_subcommand_mut("set-type")
+            .expect("set-type subcommand exists");
+        let help = set_type_cmd.render_long_help().to_string();
+        assert!(
+            help.contains("sql"),
+            "cell set-type help must mention sql: {help}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_delete_prune_and_local_only_map_to_prune_request() {
+        let args = Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-1", "--prune"])
+            .expect("parse --prune");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::PruneCheckpoint {
+                checkpoint: "cp-1".into()
+            }
+        );
+
+        let args =
+            Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-2", "--local-only"])
+                .expect("parse --local-only");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::PruneCheckpoint {
+                checkpoint: "cp-2".into()
+            }
+        );
+
+        let args = Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-3"])
+            .expect("parse normal delete");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::DeleteCheckpoint {
+                checkpoint: "cp-3".into()
+            }
+        );
+    }
 }

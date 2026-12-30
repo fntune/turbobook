@@ -11,6 +11,7 @@ const EXPLORE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const COLAB_EXPLORE_KERNEL_TIMEOUT: Duration = Duration::from_secs(85);
 pub(super) const EXPLORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(95);
 const MAX_REVIEWS: usize = 128;
+const MAX_RETAINED_REVIEWS: usize = 1024;
 const MAX_REQUEST_SIZE: usize = 4 * 1024 * 1024;
 
 struct Entry {
@@ -278,7 +279,7 @@ impl Session {
             return Err(Fault::invalid("A turn and request ID are required."));
         }
         if let Some((id, rev)) = &item.anchor {
-            self.require_cell(id, *rev)?;
+            self.require_cell_reference(id, *rev)?;
         }
         match (&item.action, item.policy.mode) {
             (Action::Branch { proposal }, Mode::Explore | Mode::Live) => {
@@ -407,20 +408,23 @@ impl Session {
             _ => item.policy.turbo().then_some(Decision::Allow),
         };
         let now = Instant::now();
-        self.guided.reviews.retain(|entry| {
-            entry.expires > now
-                || (!entry.turn_closed
-                    && entry.review.decision == Some(Decision::Allow)
-                    && matches!(
-                        entry.review.item.action,
-                        Action::Import { .. } | Action::Preview { .. }
-                    ))
-        });
-        if self.guided.reviews.len() >= MAX_REVIEWS {
+        self.guided.reviews.retain(|entry| entry.expires > now);
+        let pending_count = self
+            .guided
+            .reviews
+            .iter()
+            .filter(|entry| entry.review.decision.is_none())
+            .count();
+        if decision.is_none() && pending_count >= MAX_REVIEWS {
             return Err(Fault::conflict(
-                "Too many recent requests. Wait until an earlier request expires.",
+                "Too many pending requests. Decide or wait until an earlier request expires.",
             ));
         }
+        self.prune_retained_reviews(if decision.is_some() {
+            MAX_RETAINED_REVIEWS.saturating_sub(1)
+        } else {
+            MAX_RETAINED_REVIEWS
+        });
         // Keep the version and any error private. Submitting a review must not reveal child IDs.
         let deletion = match &item.action {
             Action::Branch {
@@ -494,7 +498,113 @@ impl Session {
             }
         }
         self.emit("review_closed", None, Some(actor), None);
+        self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
         Ok(Reply::Ok)
+    }
+
+    fn prune_retained_reviews(&mut self, max_retained: usize) {
+        let mut decided_count = self
+            .guided
+            .reviews
+            .iter()
+            .filter(|entry| entry.review.decision.is_some())
+            .count();
+        while decided_count > max_retained {
+            // Evict closed-turn decided records first, then other decided records without
+            // active unread data receipts, and never evict undecided pending proposals.
+            let candidate = self
+                .guided
+                .reviews
+                .iter()
+                .position(|entry| entry.turn_closed && entry.review.decision.is_some())
+                .or_else(|| {
+                    self.guided.reviews.iter().position(|entry| {
+                        entry.review.decision.is_some()
+                            && !(entry.review.decision == Some(Decision::Allow)
+                                && !entry.turn_closed
+                                && matches!(
+                                    entry.review.item.action,
+                                    Action::Import { .. } | Action::Preview { .. }
+                                ))
+                    })
+                })
+                .or_else(|| {
+                    self.guided
+                        .reviews
+                        .iter()
+                        .position(|entry| entry.review.decision.is_some())
+                });
+            let Some(index) = candidate else {
+                break;
+            };
+            self.guided.reviews.remove(index);
+            decided_count -= 1;
+        }
+    }
+
+    pub(super) fn finalize_deferred_branch_review(
+        &mut self,
+        id: &str,
+        reviewer: &str,
+        succeeded: bool,
+    ) {
+        if let Some(entry) = self
+            .guided
+            .reviews
+            .iter_mut()
+            .find(|entry| entry.review.id == id)
+        {
+            entry.review.decision = Some(if succeeded {
+                Decision::Allow
+            } else {
+                Decision::Reject
+            });
+            self.emit("review_closed", None, Some(reviewer), None);
+            self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
+        }
+    }
+
+    pub(super) fn try_defer_resolve_review(
+        &mut self,
+        id: &str,
+        decision: Decision,
+        reviewer: &str,
+    ) -> Result<Option<branches::DeferredBranchOp>, Fault> {
+        if decision != Decision::Allow {
+            return Ok(None);
+        }
+        let review = self.guided.review(id)?.clone();
+        if review.decision.is_some() {
+            return Ok(None);
+        }
+        let Action::Branch {
+            proposal: BranchProposal::CreateCheckpoint { names },
+        } = &review.item.action
+        else {
+            return Ok(None);
+        };
+        if self.recovery.is_some() {
+            return Err(Fault::conflict(
+                "resolve pending notebook recovery before making changes",
+            ));
+        }
+        if reviewer.starts_with("agent:") || reviewer == review.actor {
+            return Err(Fault::invalid("Branch requests require a user decision."));
+        }
+        let entry = self
+            .guided
+            .reviews
+            .iter()
+            .find(|e| e.review.id == id)
+            .expect("review exists");
+        if entry.revision != self.revision || entry.variables != self.vars_generation {
+            return Err(Fault::conflict(
+                "The notebook or runtime changed. Reject this request and ask again.",
+            ));
+        }
+        self.validate_action(&review.item, &review.actor)?;
+        self.start_async_capture(names, Some((id.to_owned(), reviewer.to_owned())))
+            .map(Some)
     }
 
     pub(super) fn resolve_review(
@@ -625,6 +735,7 @@ impl Session {
             );
         }
         self.emit("review_closed", None, Some(reviewer), None);
+        self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
         Ok(Reply::Review(review))
     }
 
@@ -635,8 +746,10 @@ impl Session {
         actor: &str,
     ) -> Result<Vec<(String, u64)>, Fault> {
         let mut next = match anchor {
-            Some((id, revision)) => self.require_cell(id, *revision)? + 1,
-            None => self.notebook.cells.len(),
+            Some((id, revision)) => {
+                (self.require_cell_reference(id, *revision)? + 1).max(self.branch.inherited)
+            }
+            None => self.notebook.cells.len().max(self.branch.inherited),
         };
         let before = self.capture_structure();
         let mut applied = Vec::with_capacity(cells.len());

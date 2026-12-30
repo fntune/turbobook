@@ -485,6 +485,7 @@ pub struct LspDiagnostic {
 
 struct SharedState {
     shadow: ShadowDocument,
+    document_version: i32,
     diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     diagnostics_version: u64,
 }
@@ -555,6 +556,7 @@ impl LspClient {
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let shared = Arc::new(Mutex::new(SharedState {
             shadow: ShadowDocument::default(),
+            document_version: 0,
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
         }));
@@ -677,15 +679,16 @@ impl LspClient {
     pub fn sync_cells(&mut self, cells: Vec<(String, String)>) -> Result<()> {
         let shadow = ShadowDocument::new(cells);
         let text = shadow.text().to_owned();
+        self.document_version += 1;
         {
             let mut state = self
                 .shared
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             state.shadow = shadow;
+            state.document_version = self.document_version;
         }
 
-        self.document_version += 1;
         if !self.document_opened {
             self.send_notification(
                 "textDocument/didOpen",
@@ -1047,6 +1050,11 @@ fn handle_publish_diagnostics(
     };
 
     let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+    if let Some(version) = params.get("version").and_then(Value::as_i64)
+        && version != i64::from(state.document_version)
+    {
+        return;
+    }
     let mut mapped: HashMap<String, Vec<LspDiagnostic>> = HashMap::new();
 
     for diag in raw_list {
@@ -1956,5 +1964,66 @@ while True:
             parse_hover(&hover).as_deref(),
             Some("```python\ndef foo() -> None\n```\n\nHelper function.")
         );
+    }
+
+    #[test]
+    fn publish_diagnostics_ignores_mismatched_version_and_accepts_matching_or_unversioned() {
+        let doc_uri = "file:///work/__turbobook_shadow__.py";
+        let shared = Arc::new(Mutex::new(SharedState {
+            shadow: ShadowDocument::from_cells([("c1", "x = 1"), ("c2", "y = bad")]),
+            document_version: 2,
+            diagnostics: HashMap::new(),
+            diagnostics_version: 0,
+        }));
+        let notify = Arc::new(Condvar::new());
+        let make_params = |version: Option<i64>, msg: &str| {
+            let mut obj = json!({
+                "uri": doc_uri,
+                "diagnostics": [{
+                    "range": {
+                        "start": {"line": 3, "character": 4},
+                        "end": {"line": 3, "character": 7}
+                    },
+                    "severity": 1,
+                    "message": msg
+                }]
+            });
+            if let Some(v) = version {
+                obj["version"] = json!(v);
+            }
+            obj
+        };
+
+        // Stale version 1 must be ignored.
+        handle_publish_diagnostics(&make_params(Some(1), "stale"), doc_uri, &shared, &notify);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.diagnostics_version, 0);
+            assert!(guard.diagnostics.is_empty());
+        }
+
+        // Future/mismatched version 3 must also be ignored.
+        handle_publish_diagnostics(&make_params(Some(3), "future"), doc_uri, &shared, &notify);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.diagnostics_version, 0);
+            assert!(guard.diagnostics.is_empty());
+        }
+
+        // Matching version 2 is accepted.
+        handle_publish_diagnostics(&make_params(Some(2), "current"), doc_uri, &shared, &notify);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.diagnostics_version, 1);
+            assert_eq!(guard.diagnostics["c2"][0].message, "current");
+        }
+
+        // Unversioned notifications remain compatible.
+        handle_publish_diagnostics(&make_params(None, "unversioned"), doc_uri, &shared, &notify);
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.diagnostics_version, 2);
+            assert_eq!(guard.diagnostics["c2"][0].message, "unversioned");
+        }
     }
 }

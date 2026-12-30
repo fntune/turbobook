@@ -9,14 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::{fs::File, os::unix::ffi::OsStrExt};
 
 mod changes;
-mod checkpoints;
+pub(in crate::session) mod checkpoints;
 mod compare;
 mod deletion;
 mod queue;
+pub(in crate::session) use checkpoints::{DeferredBranchOp, PendingCapture};
 use compare::peer_snapshot;
 pub(super) use deletion::DeletionTarget;
 
 const DEFAULT_BUDGET: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingOpKind {
+    Downloading,
+    Deleting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingPointOp {
+    kind: PendingOpKind,
+    session: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Point {
@@ -26,6 +40,22 @@ struct Point {
     parent_hash: String,
     backend: KernelBackend,
     python: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_op: Option<PendingPointOp>,
+}
+
+impl Point {
+    fn active_pending_op(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+    ) -> Option<PendingOpKind> {
+        let op = self.pending_op.as_ref()?;
+        let alive = current_session == Some(op.session.as_str())
+            || (executions::valid_id(&op.session)
+                && client::session_socket(session_root, &op.session).exists());
+        alive.then_some(op.kind)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,10 +138,15 @@ impl Family {
         info.path.as_deref().context("Missing private branch file.")
     }
 
-    fn bytes(&self) -> u64 {
+    fn bytes(&self, session_root: &Path, current_session: Option<&str>) -> u64 {
         self.points
             .iter()
-            .map(|p| p.info.size_bytes * (1 + u64::from(p.info.downloaded)))
+            .map(|p| {
+                let extra_copy = p.info.downloaded
+                    || p.active_pending_op(session_root, current_session)
+                        == Some(PendingOpKind::Downloading);
+                p.info.size_bytes * (1 + u64::from(extra_copy))
+            })
             .sum()
     }
 }
@@ -355,7 +390,12 @@ impl Branch {
     fn budget(&self) -> Result<u64> {
         Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
     }
-    fn usage(&self, current: Option<&Family>) -> Result<u64> {
+    fn usage(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+        current: Option<&Family>,
+    ) -> Result<u64> {
         let mut bytes = 0;
         for entry in fs::read_dir(self.project())? {
             let path = entry?.path();
@@ -369,11 +409,11 @@ impl Branch {
             if path == self.dir
                 && let Some(family) = current
             {
-                bytes += family.bytes();
+                bytes += family.bytes(session_root, current_session);
             } else if let Some(family) =
                 storage::read_optional::<Family>(&path.join("family.json"))?
             {
-                bytes += family.bytes();
+                bytes += family.bytes(session_root, current_session);
             }
         }
         Ok(bytes)
@@ -476,7 +516,8 @@ impl Session {
         if let Some(path) = &self.config.path {
             storage::write_json(&root.join(format!("{}.json", key(path))), &self.branch.dir)?;
         }
-        self.branch.write(&family)?;
+        // Callers publish the catalog change once their checkpoint, mark, or budget commits.
+        self.branch.persist(&family)?;
         self.branch.enabled = true;
         Ok(())
     }
@@ -495,7 +536,9 @@ impl Session {
             .transpose()?;
         if !managed && self.branch.project().try_exists()? {
             state.budget_bytes = self.branch.budget()?;
-            state.used_bytes = self.branch.usage(family.as_ref())?;
+            state.used_bytes =
+                self.branch
+                    .usage(&self.config.root, Some(&self.config.id), family.as_ref())?;
         }
         if let Some(family) = family {
             let marks = &family.node(&self.branch.id)?.marks;
@@ -564,6 +607,11 @@ impl Session {
     }
 
     fn available(&self, point: &Point) -> bool {
+        if point.active_pending_op(&self.config.root, Some(&self.config.id))
+            == Some(PendingOpKind::Deleting)
+        {
+            return false;
+        }
         self.branch.frozen(&point.info.id).is_file()
             && (point.backend.is_colab()
                 || self
@@ -626,7 +674,12 @@ impl Session {
             SetBudget { bytes } => {
                 self.init_family()?;
                 let _lock = storage::lock(&self.branch.project().join("budget.lock"))?;
-                if bytes == 0 || bytes < self.branch.usage(None)? {
+                if bytes == 0
+                    || bytes
+                        < self
+                            .branch
+                            .usage(&self.config.root, Some(&self.config.id), None)?
+                {
                     return Err(Fault::invalid(
                         "The storage limit must cover the existing checkpoints.",
                     ));
@@ -644,11 +697,17 @@ impl Session {
                     .ok_or_else(|| {
                         Fault::missing("Open the notebook that owns this checkpoint.")
                     })?;
+                if point.active_pending_op(&self.config.root, Some(&self.config.id))
+                    == Some(PendingOpKind::Deleting)
+                {
+                    return Err(Fault::conflict("This checkpoint is being deleted."));
+                }
                 point.info.pinned = pinned;
                 self.branch.write(&family)?;
             }
             DownloadCheckpoint { checkpoint } => self.manage_point(&checkpoint, true)?,
             DeleteCheckpoint { checkpoint } => self.manage_point(&checkpoint, false)?,
+            PruneCheckpoint { checkpoint } => self.prune_point(&checkpoint)?,
             CreateBranch { checkpoint, name } => {
                 let id = self.fork(&checkpoint, name)?;
                 opened = Some(self.open_child(&id)?);
@@ -714,7 +773,13 @@ impl Session {
     }
 
     fn idle(&self) -> Result<(), Fault> {
-        if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
+        if self.active.is_some()
+            || !self.pending.is_empty()
+            || self.pause.is_some()
+            || self.has_checkpoint_in_flight()
+            || self.switch_backend_in_flight
+            || self.drive_sync_in_flight
+        {
             return Err(Fault::conflict("Wait for execution to finish first."));
         }
         Ok(())

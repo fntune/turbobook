@@ -126,7 +126,7 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "add_cell",
-        "Append a code or markdown cell to the live notebook.",
+        "Append a code, markdown, or sql cell to the live notebook.",
         &["notebook", "source", "request_id", "type?"],
     ),
     (
@@ -1179,5 +1179,24 @@ pub fn serve(project: &Path, scope_file: &Path, managed: bool) -> Result<()> {
         serde_json::to_writer(&mut output, &response)?;
         output.write_all(b"\n")?;
         output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_cell_tool_description_documents_sql_cells() {
+        let (_, description, _) = ALL_TOOLS
+            .iter()
+            .find(|(name, _, _)| *name == "add_cell")
+            .expect("add_cell tool must exist");
+        assert!(
+            description.contains("code")
+                && description.contains("markdown")
+                && description.contains("sql"),
+            "unexpected add_cell description: {description}"
+        );
     }
 }

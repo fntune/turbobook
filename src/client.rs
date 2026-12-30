@@ -343,6 +343,20 @@ impl Client {
         Ok(client)
     }
 
+    #[doc(hidden)]
+    pub fn connect_in(root: PathBuf, id: &str) -> Result<Self> {
+        validate_id(id)?;
+        let client = Self {
+            root,
+            id: id.into(),
+            actor: "cli".into(),
+            remote: None,
+            host_directory: None,
+        };
+        ensure!(client.stream().is_ok(), "session {id} is unavailable");
+        Ok(client)
+    }
+
     pub fn for_notebook(path: &Path) -> Result<Option<Self>> {
         let root = root()?;
         let _registry = registry_lock(&root)?;
@@ -634,7 +648,14 @@ impl Client {
         Ok(())
     }
 
-    pub fn switch_backend(&self, target: crate::colab::KernelTarget) -> Result<Snapshot> {
+    pub fn switch_backend(&self, mut target: crate::colab::KernelTarget) -> Result<Snapshot> {
+        if self.remote.is_none()
+            && let crate::colab::KernelTarget::Local {
+                python: Some(ref mut path),
+            } = target
+        {
+            *path = std::path::absolute(&*path)?;
+        }
         let Reply::Snapshot(snapshot) = self.call(Request::SwitchBackend { target })?.checked()?
         else {
             bail!("invalid switch backend reply");
@@ -666,6 +687,7 @@ impl Client {
         if let Some(host) = &self.remote {
             return host.upload_to_colab(&self.id, &local_path, remote_path);
         }
+        let local_path = std::path::absolute(&local_path)?;
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabUpload {
                 local_path,
@@ -686,6 +708,7 @@ impl Client {
         if let Some(host) = &self.remote {
             return host.download_from_colab(&self.id, remote_path, &local_path);
         }
+        let local_path = std::path::absolute(&local_path)?;
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabDownload {
                 remote_path,

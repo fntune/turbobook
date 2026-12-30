@@ -3,18 +3,27 @@
 //! The embedded Python helper (`colab_worker.py`) handles HTTPS, OAuth, and Jupyter proxy I/O.
 //! It can use the installed Google Colab CLI for personal Colab sessions.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
     fs,
-    io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{Read, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
+
+const COLAB_FAST_API_TIMEOUT: Duration = Duration::from_secs(45);
+const COLAB_DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(120);
+const COLAB_OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const COLAB_SCRIPT: &str = include_str!("../runtime/turbobook_runtime/colab_worker.py");
 
@@ -174,6 +183,14 @@ pub enum KernelBackend {
 impl KernelBackend {
     pub fn is_colab(&self) -> bool {
         matches!(self, Self::Colab { .. })
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Sandbox => "sandbox",
+            Self::Colab { .. } => "colab",
+        }
     }
 
     pub fn runtime_name(&self) -> Option<&str> {
@@ -396,27 +413,116 @@ struct ApiEnvelope {
     error: Option<String>,
 }
 
+fn default_timeout_for_action(action: &str) -> Duration {
+    match action {
+        "auth_oauth_login" => COLAB_OAUTH_LOGIN_TIMEOUT,
+        "auth_status" | "auth_logout" | "list_specs" | "list_runtimes" | "get_runtime"
+        | "delete_runtime" => COLAB_FAST_API_TIMEOUT,
+        _ => COLAB_DEFAULT_API_TIMEOUT,
+    }
+}
+
 /// Invoke `colab_worker.py --api` passing `{"action", "params"}` via stdin (never argv).
 pub fn call_colab_api(python: Option<&Path>, action: &str, params: Value) -> Result<Value> {
-    let py = resolve_bridge_python(python)?;
-    let mut child = Command::new(&py)
-        .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("launch Colab bridge with {}", py.display()))?;
+    call_colab_api_with_timeout(python, action, params, default_timeout_for_action(action))
+}
 
+/// Invoke `colab_worker.py --api` with an explicit process-group timeout.
+pub fn call_colab_api_with_timeout(
+    python: Option<&Path>,
+    action: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value> {
+    let py = resolve_bridge_python(python)?;
     let payload = serde_json::to_vec(&json!({
         "action": action,
         "params": params,
     }))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&payload)?;
+    run_colab_bridge_with_timeout(&py, action, &payload, timeout)
+}
+
+fn terminate_process_group(child: &mut std::process::Child) {
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: child was spawned in its own process group (`process_group(0)`).
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
     }
-    let output = child.wait_with_output()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_colab_bridge_with_timeout(
+    py: &Path,
+    action: &str,
+    payload: &[u8],
+    timeout: Duration,
+) -> Result<Value> {
+    let mut child = Command::new(py)
+        .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("launch Colab bridge with {}", py.display()))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .context("Colab bridge stdout was not piped")?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .context("Colab bridge stderr was not piped")?;
+
+    let stdout_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        stdout_pipe.read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+    let stderr_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        stderr_pipe.read_to_end(&mut buf)?;
+        Ok(buf)
+    });
+
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(error) = stdin.write_all(payload)
+    {
+        drop(stdin);
+        terminate_process_group(&mut child);
+        let _ = stdout_handle.join();
+        let _ = stderr_handle.join();
+        return Err(error).with_context(|| format!("write Colab bridge request for '{action}'"));
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    terminate_process_group(&mut child);
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    bail!("Colab API action '{action}' timed out after {timeout:?}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .join()
+        .map_err(|_| anyhow!("Colab bridge stdout reader panicked"))??;
+    let stderr_bytes = stderr_handle
+        .join()
+        .map_err(|_| anyhow!("Colab bridge stderr reader panicked"))??;
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let line = stdout
         .lines()
         .rev()
@@ -424,7 +530,7 @@ pub fn call_colab_api(python: Option<&Path>, action: &str, params: Value) -> Res
         .with_context(|| {
             let err = stderr.trim();
             if err.is_empty() {
-                format!("Colab bridge exited with status {}", output.status)
+                format!("Colab bridge exited with status {status}")
             } else {
                 format!("Colab bridge failed: {err}")
             }
@@ -558,6 +664,16 @@ pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRun
         .cloned()
         .context("get_runtime response missing runtime")?;
     Ok(serde_json::from_value(rt)?)
+}
+
+/// Returns true when a Colab API error confirms the target runtime no longer exists.
+pub fn is_runtime_not_found(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("no longer in the signed-in colab account")
+        || text.contains("http 404")
+        || text.contains("404 not found")
+        || text.contains("runtime not found")
+        || text.contains("not_found")
 }
 
 pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<String> {
@@ -798,5 +914,26 @@ mod tests {
 
         let fallback = config_dir_from(None, Some(PathBuf::from("/Users/alice"))).unwrap();
         assert_eq!(fallback, PathBuf::from("/Users/alice/.config/turbobook"));
+    }
+
+    #[test]
+    fn colab_bridge_timeout_kills_process_group_promptly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("hang-bridge");
+        // Spawn a background child in the same process group to confirm PGID termination.
+        fs::write(&script, "#!/bin/sh\nsleep 30 &\nwait\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let start = Instant::now();
+        let err =
+            run_colab_bridge_with_timeout(&script, "get_runtime", b"{}", Duration::from_millis(80))
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timed-out bridge took {:?}",
+            start.elapsed()
+        );
+        Ok(())
     }
 }

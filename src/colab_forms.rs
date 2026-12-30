@@ -171,13 +171,13 @@ fn rewrite_line_rhs(line: &str, new_value: &str, kind: &ColabParamKind) -> Optio
         " "
     };
 
-    let formatted = format_python_value(new_value, kind, after_eq.trim());
+    let formatted = format_python_value(new_value, kind, after_eq.trim())?;
     Some(format!(
         "{lhs_and_eq}{leading_ws}{formatted}{trailing_ws}{comment_part}"
     ))
 }
 
-fn format_python_value(value: &str, kind: &ColabParamKind, existing_rhs: &str) -> String {
+fn format_python_value(value: &str, kind: &ColabParamKind, existing_rhs: &str) -> Option<String> {
     match kind {
         ColabParamKind::String { .. } | ColabParamKind::Date => {
             let quote = if existing_rhs.starts_with('\'') && existing_rhs.ends_with('\'') {
@@ -185,57 +185,59 @@ fn format_python_value(value: &str, kind: &ColabParamKind, existing_rhs: &str) -
             } else {
                 '"'
             };
-            quote_python_string(value, quote)
+            Some(quote_python_string(value, quote))
         }
         ColabParamKind::Boolean => {
             let low = value.trim().to_ascii_lowercase();
-            if matches!(low.as_str(), "true" | "1" | "yes" | "on") {
+            Some(if matches!(low.as_str(), "true" | "1" | "yes" | "on") {
                 "True".to_owned()
             } else {
                 "False".to_owned()
-            }
+            })
         }
-        ColabParamKind::Integer => value
-            .trim()
-            .parse::<i64>()
-            .map(|n| n.to_string())
-            .unwrap_or_else(|_| "0".to_owned()),
+        ColabParamKind::Integer => value.trim().parse::<i64>().ok().map(|n| n.to_string()),
         ColabParamKind::Number | ColabParamKind::Slider { .. } => {
             let trimmed = value.trim();
-            if trimmed.parse::<f64>().is_ok() {
-                trimmed.to_owned()
-            } else {
-                "0".to_owned()
-            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .map(|_| trimmed.to_owned())
         }
         ColabParamKind::Raw => {
             let trimmed = value.trim();
-            if trimmed.is_empty() {
+            Some(if trimmed.is_empty() {
                 "None".to_owned()
             } else {
                 trimmed.to_owned()
-            }
+            })
         }
-        ColabParamKind::Dropdown { .. } => {
+        ColabParamKind::Dropdown { options, .. } => {
             let trimmed = value.trim();
             // Keep numeric/boolean literals unquoted if existing RHS was non-string
-            // and the new value parses as a literal.
+            // and the new value parses as a finite literal.
             let existing_is_quoted = (existing_rhs.starts_with('"') && existing_rhs.ends_with('"'))
                 || (existing_rhs.starts_with('\'') && existing_rhs.ends_with('\''));
-            if !existing_is_quoted
-                && (trimmed.parse::<i64>().is_ok()
-                    || trimmed.parse::<f64>().is_ok()
-                    || matches!(trimmed, "True" | "False" | "None"))
-            {
-                trimmed.to_owned()
-            } else {
-                let quote = if existing_rhs.starts_with('\'') && existing_rhs.ends_with('\'') {
-                    '\''
-                } else {
-                    '"'
-                };
-                quote_python_string(value, quote)
+            if !existing_is_quoted {
+                if let Ok(parsed) = trimmed.parse::<f64>() {
+                    if !parsed.is_finite() {
+                        if options.iter().any(|opt| opt == trimmed) {
+                            return Some(quote_python_string(value, '"'));
+                        }
+                        return None;
+                    }
+                    return Some(trimmed.to_owned());
+                }
+                if trimmed.parse::<i64>().is_ok() || matches!(trimmed, "True" | "False" | "None") {
+                    return Some(trimmed.to_owned());
+                }
             }
+            let quote = if existing_rhs.starts_with('\'') && existing_rhs.ends_with('\'') {
+                '\''
+            } else {
+                '"'
+            };
+            Some(quote_python_string(value, quote))
         }
     }
 }
@@ -673,5 +675,68 @@ extra = {"a": 1}  #@param {type:"raw"}
     fn ignores_hash_inside_strings_and_plain_code_cells() {
         let plain = "x = \"#@param {type:'string'}\"\nif x == 'a':\n    pass\n";
         assert!(parse_colab_form(plain, None).is_none());
+    }
+
+    #[test]
+    fn rejects_non_finite_and_invalid_numeric_param_rewrites() {
+        let src = concat!(
+            "lr = 0.01  #@param {type:\"number\"}\n",
+            "batch = 32  #@param {type:\"slider\", min:1, max:128, step:1}\n",
+            "epochs = 5  #@param {type:\"integer\"}\n",
+            "scale = 1.0  #@param [1.0, 2.0] {allow-input: true}\n",
+            "mode = \"inf\"  #@param [\"inf\", \"finite\"]\n",
+        );
+        for bad in ["inf", "-inf", "+inf", "Infinity", "NaN", "nan", "not_a_num"] {
+            assert_eq!(
+                rewrite_colab_param(src, "lr", bad, &ColabParamKind::Number),
+                None,
+                "Number should reject {bad}"
+            );
+            assert_eq!(
+                rewrite_colab_param(
+                    src,
+                    "batch",
+                    bad,
+                    &ColabParamKind::Slider {
+                        min: 1.0,
+                        max: 128.0,
+                        step: 1.0,
+                    },
+                ),
+                None,
+                "Slider should reject {bad}"
+            );
+            assert_eq!(
+                rewrite_colab_param(src, "epochs", bad, &ColabParamKind::Integer),
+                None,
+                "Integer should reject {bad}"
+            );
+        }
+        let numeric_dd = ColabParamKind::Dropdown {
+            options: vec!["1.0".into(), "2.0".into()],
+            allow_input: true,
+        };
+        for bad in ["inf", "-inf", "NaN"] {
+            assert_eq!(
+                rewrite_colab_param(src, "scale", bad, &numeric_dd),
+                None,
+                "Numeric dropdown should reject {bad}"
+            );
+        }
+        assert!(
+            rewrite_colab_param(src, "scale", "2.5", &numeric_dd)
+                .unwrap()
+                .contains("scale = 2.5  #@param")
+        );
+        // Quoted string dropdowns still allow literal option text like "inf".
+        let string_dd = ColabParamKind::Dropdown {
+            options: vec!["inf".into(), "finite".into()],
+            allow_input: false,
+        };
+        assert!(
+            rewrite_colab_param(src, "mode", "inf", &string_dd)
+                .unwrap()
+                .contains("mode = \"inf\"  #@param")
+        );
     }
 }

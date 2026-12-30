@@ -392,6 +392,13 @@ enum Focus {
         selected: usize,
         previous: Box<Focus>,
     },
+    Stdin {
+        run: String,
+        prompt: String,
+        password: bool,
+        input: String,
+        previous: Box<Focus>,
+    },
     Recent {
         paths: Vec<PathBuf>,
         index: usize,
@@ -654,7 +661,111 @@ impl Notebook {
         };
         let mut ignored = Vec::new();
         notebook.apply_projection(projection, true, &mut ignored);
+        analyze_focus(&mut notebook);
         Ok(notebook)
+    }
+
+    fn configure_sql_cell_connection(
+        &mut self,
+        cell: Cell,
+        deferred_run_id: Option<String>,
+    ) -> Result<Cell> {
+        let Reply::Cell(updated) = self.request(Request::SetSqlMeta {
+            id: cell.id.clone(),
+            connection: Some(self.default_sql_connection.clone()),
+            into: cell.sql_into.clone(),
+        })?
+        else {
+            bail!("Could not configure the SQL connection.");
+        };
+        self.target = Some(Target::from(&updated));
+        if let Some(req_id) = deferred_run_id {
+            let _ = self.request(Request::Run {
+                cell: updated.id.clone(),
+                revision: updated.revision,
+                request_id: req_id,
+            })?;
+        }
+        Ok(updated)
+    }
+
+    fn handle_stdin_key(
+        &mut self,
+        key: KeyEvent,
+        run: String,
+        prompt: String,
+        password: bool,
+        mut input: String,
+        previous: Box<Focus>,
+    ) -> Result<KeyResult> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Enter => {
+                let reply = self.request(Request::StdinReply {
+                    run: run.clone(),
+                    text: input.clone(),
+                });
+                match reply {
+                    Ok(_) => {
+                        self.state.stdin_prompt = None;
+                        self.focus = *previous;
+                        return Ok(KeyResult {
+                            exit: false,
+                            redraw: true,
+                        });
+                    }
+                    Err(error) => {
+                        if self.state.active.as_deref() != Some(run.as_str())
+                            || self.state.stdin_prompt.as_ref().map(|p| p.run.as_str())
+                                != Some(run.as_str())
+                        {
+                            self.state.stdin_prompt = None;
+                            self.focus = *previous;
+                        } else {
+                            self.focus = Focus::Stdin {
+                                run,
+                                prompt,
+                                password,
+                                input,
+                                previous,
+                            };
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char('u') if ctrl => {
+                input.clear();
+            }
+            KeyCode::Char(character) if !ctrl => {
+                input.push(character);
+            }
+            _ => {}
+        }
+        self.focus = Focus::Stdin {
+            run,
+            prompt,
+            password,
+            input,
+            previous,
+        };
+        Ok(KeyResult {
+            exit: false,
+            redraw: true,
+        })
+    }
+
+    fn clear_stdin_focus(&mut self) {
+        self.state.stdin_prompt = None;
+        if matches!(self.focus, Focus::Stdin { .. }) {
+            let focus = std::mem::replace(&mut self.focus, Focus::Input);
+            if let Focus::Stdin { previous, .. } = focus {
+                self.focus = *previous;
+            }
+        }
     }
 
     fn dirty(&self) -> bool {
@@ -1397,23 +1508,24 @@ impl Notebook {
             let action = Action::for_request(&request);
             match self.request_raw(request) {
                 Ok(Reply::Cell(mut cell)) => {
+                    let is_new_cell = self.target.is_none();
+                    self.target = Some(Target::from(&cell));
+                    self.insert_at = None;
                     if cell.kind == CellKind::Sql
-                        && self.target.is_none()
+                        && is_new_cell
                         && self.default_sql_connection != "local"
                     {
-                        if let Ok(Reply::Cell(updated)) = self.request(Request::SetSqlMeta {
-                            id: cell.id.clone(),
-                            connection: Some(self.default_sql_connection.clone()),
-                            into: cell.sql_into.clone(),
-                        }) {
-                            cell = updated;
-                        }
-                        if let Some(req_id) = deferred_sql_run_id {
-                            let _ = self.request(Request::Run {
-                                cell: cell.id.clone(),
-                                revision: cell.revision,
-                                request_id: req_id,
-                            })?;
+                        match self.configure_sql_cell_connection(cell.clone(), deferred_sql_run_id)
+                        {
+                            Ok(updated) => cell = updated,
+                            Err(error) => {
+                                let _ = self.sync_stream_until(
+                                    screen,
+                                    Duration::from_millis(250),
+                                    |nb| nb.cells.iter().any(|c| c.id == cell.id),
+                                );
+                                return Err(error);
+                            }
                         }
                     }
                     let id = cell.id.clone();
@@ -1511,6 +1623,7 @@ impl Notebook {
         strip_outputs: bool,
         screen: &mut InlineScreen,
     ) -> Result<()> {
+        let path = path.as_deref().map(std::path::absolute).transpose()?;
         self.publish(false, screen)?;
         self.drain_stream(screen)?;
         let mut attempts = 0;
@@ -1684,16 +1797,25 @@ impl Notebook {
             else {
                 bail!("Could not change the cell type.");
             };
+            self.target = Some(Target::from(&updated));
+            self.draft_kind = kind;
             if kind == CellKind::Sql
                 && updated.sql_connection.is_none()
                 && self.default_sql_connection != "local"
-                && let Ok(Reply::Cell(with_conn)) = self.request(Request::SetSqlMeta {
-                    id: updated.id.clone(),
-                    connection: Some(self.default_sql_connection.clone()),
-                    into: updated.sql_into.clone(),
-                })
             {
-                updated = with_conn;
+                match self.configure_sql_cell_connection(updated.clone(), None) {
+                    Ok(with_conn) => updated = with_conn,
+                    Err(error) => {
+                        let _ = self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+                            nb.cursor.sequence > before_seq
+                                && nb
+                                    .cells
+                                    .iter()
+                                    .any(|c| c.id == updated.id && c.revision >= updated.revision)
+                        });
+                        return Err(error);
+                    }
+                }
             }
             self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
                 nb.cursor.sequence > before_seq
@@ -2789,6 +2911,7 @@ impl Notebook {
         {
             if let Some(id) = self.state.active.clone() {
                 self.request(Request::Interrupt { id })?;
+                self.clear_stdin_focus();
                 self.notice = "Interrupt requested".into();
             } else if self.require_close().is_ok() {
                 return Ok(KeyResult {
@@ -2807,7 +2930,10 @@ impl Notebook {
         if self.view_mode == ViewMode::Overview
             && !self.overview_output.is_empty()
             && key.code == KeyCode::Esc
-            && !matches!(self.focus, Focus::Command(..) | Focus::Palette { .. })
+            && !matches!(
+                self.focus,
+                Focus::Command(..) | Focus::Palette { .. } | Focus::Stdin { .. }
+            )
         {
             self.overview_output.clear();
             return Ok(KeyResult {
@@ -2819,7 +2945,11 @@ impl Notebook {
             && key.code == KeyCode::Char('g')
             && !matches!(
                 self.focus,
-                Focus::Command(..) | Focus::Palette { .. } | Focus::Recent { .. } | Focus::Recovery
+                Focus::Command(..)
+                    | Focus::Palette { .. }
+                    | Focus::Stdin { .. }
+                    | Focus::Recent { .. }
+                    | Focus::Recovery
             )
         {
             self.toggle_view(screen)?;
@@ -3068,6 +3198,15 @@ impl Notebook {
                 };
                 false
             }
+            Focus::Stdin {
+                run,
+                prompt,
+                password,
+                input,
+                previous,
+            } => {
+                return self.handle_stdin_key(key, run, prompt, password, input, previous);
+            }
             Focus::Recent { paths, mut index } => {
                 match key.code {
                     KeyCode::Esc => {
@@ -3155,6 +3294,55 @@ fn is_cause(error: &anyhow::Error, expected: ErrorCause) -> bool {
 }
 
 fn analyze_focus(notebook: &mut Notebook) {
+    if notebook.stream.disconnected {
+        notebook.clear_stdin_focus();
+    } else if let Some(prompt) = notebook
+        .state
+        .stdin_prompt
+        .clone()
+        .filter(|prompt| notebook.state.active.as_deref() == Some(prompt.run.as_str()))
+    {
+        match &mut notebook.focus {
+            Focus::Stdin {
+                run,
+                prompt: current_prompt,
+                password: current_password,
+                ..
+            } if *run == prompt.run => {
+                *current_prompt = prompt.prompt;
+                *current_password = prompt.password;
+            }
+            Focus::Stdin { .. } => {
+                let focus = std::mem::replace(&mut notebook.focus, Focus::Input);
+                if let Focus::Stdin { previous, .. } = focus {
+                    notebook.focus = Focus::Stdin {
+                        run: prompt.run,
+                        prompt: prompt.prompt,
+                        password: prompt.password,
+                        input: String::new(),
+                        previous,
+                    };
+                }
+            }
+            Focus::Recovery => {}
+            _ => {
+                let previous = std::mem::replace(&mut notebook.focus, Focus::Input);
+                notebook.focus = Focus::Stdin {
+                    run: prompt.run,
+                    prompt: prompt.prompt,
+                    password: prompt.password,
+                    input: String::new(),
+                    previous: Box::new(previous),
+                };
+            }
+        }
+    } else if matches!(notebook.focus, Focus::Stdin { .. }) {
+        let focus = std::mem::replace(&mut notebook.focus, Focus::Input);
+        if let Focus::Stdin { previous, .. } = focus {
+            notebook.focus = *previous;
+        }
+    }
+
     if let Focus::Cells { id, .. } = &notebook.focus {
         let current = id
             .as_ref()
@@ -3168,6 +3356,29 @@ fn analyze_focus(notebook: &mut Notebook) {
             notebook.navigate(current.map(|cell| cell.id.clone()));
         }
     }
+}
+
+fn format_stdin_prompt(prompt: &str, input: &str, password: bool) -> (String, String) {
+    let label = if prompt.is_empty() {
+        if password {
+            "Password: ".to_owned()
+        } else {
+            "Input: ".to_owned()
+        }
+    } else {
+        let cleaned = visible_text(prompt).replace('\n', " ");
+        if cleaned.ends_with(char::is_whitespace) {
+            cleaned
+        } else {
+            format!("{cleaned} ")
+        }
+    };
+    let displayed = if password {
+        "•".repeat(input.chars().count())
+    } else {
+        visible_text(input)
+    };
+    (label, displayed)
 }
 
 fn source_choice(first: &str, original: &str, second: &str, updated: &str) -> Vec<Line<'static>> {
@@ -3335,7 +3546,7 @@ fn rail_style(notebook: &Notebook) -> Style {
     if notebook.conflict.is_some() || notebook.state.pause.is_some() {
         return Style::new().fg(Color::Yellow);
     }
-    if matches!(notebook.focus, Focus::Palette { .. }) {
+    if matches!(notebook.focus, Focus::Palette { .. } | Focus::Stdin { .. }) {
         return Style::new().fg(Color::Cyan);
     }
     if notebook.active_kind() == CellKind::Markdown {
@@ -3426,7 +3637,7 @@ fn desired_viewport_height(notebook: &Notebook, term_w: u16, term_h: u16) -> u16
             (1 + list_rows).min(usize::from(term_h).saturating_sub(2).max(1))
         }
         Focus::Recent { paths, .. } => paths.len().clamp(1, 6.min(max_body)),
-        Focus::Recovery => 1,
+        Focus::Recovery | Focus::Stdin { .. } => 1,
         Focus::Cells { id, .. } => {
             let (lines, _, _) =
                 editor_lines(&notebook.editor, notebook.active_kind(), content_w, false);
@@ -3756,6 +3967,18 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                 format!("▲ Queue paused: {} · :queue", pause_label(pause.reason)),
                 style_warning(),
             ));
+        } else if let Some(prompt) = notebook
+            .state
+            .stdin_prompt
+            .as_ref()
+            .filter(|prompt| notebook.state.active.as_deref() == Some(prompt.run.as_str()))
+        {
+            let label = if prompt.password {
+                "● Waiting for password"
+            } else {
+                "● Waiting for input"
+            };
+            header_spans.push(Span::styled(label, style_action()));
         } else if notebook.state.active.is_some() {
             let spinner = SPINNER_FRAMES[notebook.spinner_index % SPINNER_FRAMES.len()];
             let suffix = if notebook.state.pending.is_empty() {
@@ -3824,7 +4047,10 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
             if notebook.view_mode == ViewMode::Overview
                 && !matches!(
                     notebook.focus,
-                    Focus::Palette { .. } | Focus::Recent { .. } | Focus::Recovery
+                    Focus::Palette { .. }
+                        | Focus::Stdin { .. }
+                        | Focus::Recent { .. }
+                        | Focus::Recovery
                 )
             {
                 let drawer_h = if notebook.overview_output.is_empty() || body.height <= 4 {
@@ -3940,6 +4166,31 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                                 Rect::new(body.x, body.y + 1, body.width, list_height),
                             );
                         }
+                    }
+                    Focus::Stdin {
+                        prompt,
+                        password,
+                        input,
+                        ..
+                    } => {
+                        let rail = rail_style(notebook);
+                        let (label, displayed) = format_stdin_prompt(prompt, input, *password);
+                        let prompt_line = Line::from(vec![
+                            Span::styled("┃ ", rail),
+                            Span::styled(
+                                label.clone(),
+                                style_action().add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(displayed.clone(), Style::default()),
+                        ]);
+                        frame.render_widget(prompt_line, Rect::new(body.x, body.y, body.width, 1));
+                        let cursor_x = (body.x
+                            + 2
+                            + (label.width() + displayed.width())
+                                .min(usize::from(body.width.saturating_sub(3)))
+                                as u16)
+                            .min(body.x + body.width.saturating_sub(1));
+                        frame.set_cursor_position(Position::new(cursor_x, body.y));
                     }
                     Focus::Recent { paths, index } => {
                         let start =
@@ -4082,6 +4333,21 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
             }
             Focus::Palette { .. } => {
                 Line::styled("↑/↓ Select · Tab/Enter Run · Esc Close", style_muted())
+            }
+            Focus::Stdin { password, .. } => {
+                if !notebook.notice.is_empty() {
+                    Line::styled(visible_text(&notebook.notice), style_warning())
+                } else if *password {
+                    Line::styled(
+                        "Password hidden · Enter Submit · Ctrl+U Clear · Ctrl+C Interrupt",
+                        style_muted(),
+                    )
+                } else {
+                    Line::styled(
+                        "Enter Submit · Ctrl+U Clear · Ctrl+C Interrupt",
+                        style_muted(),
+                    )
+                }
             }
             Focus::Recovery => Line::styled("y Restore  n Discard  Esc Close", style_action()),
             Focus::Cells { id, deleting } => {
@@ -4273,11 +4539,18 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
         loop {
             match notebook.drain_stream(&mut screen) {
                 Ok(updated) => dirty |= updated,
-                Err(error) if notebook.notice != error.to_string() => {
-                    notebook.notice = error.to_string();
-                    dirty = true;
+                Err(error) => {
+                    if matches!(notebook.focus, Focus::Stdin { .. })
+                        || notebook.state.stdin_prompt.is_some()
+                    {
+                        notebook.clear_stdin_focus();
+                        dirty = true;
+                    }
+                    if notebook.notice != error.to_string() {
+                        notebook.notice = error.to_string();
+                        dirty = true;
+                    }
                 }
-                Err(_) => {}
             }
             if notebook
                 .draft_dirty_since
@@ -4306,7 +4579,9 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
                 continue;
             }
             let input = event::read()?;
-            if matches!(input, Event::Key(_) | Event::Paste(_)) {
+            if matches!(input, Event::Key(_) | Event::Paste(_))
+                && !matches!(notebook.focus, Focus::Stdin { .. })
+            {
                 notebook.draft_dirty_since.get_or_insert_with(Instant::now);
             }
             match input {
@@ -4341,6 +4616,13 @@ pub fn run(path: Option<PathBuf>, python: Option<PathBuf>) -> Result<()> {
                         } => {
                             query.push_str(text.trim());
                             *selected = 0;
+                        }
+                        Focus::Stdin { input, .. } => {
+                            let sanitized: String = text
+                                .chars()
+                                .filter(|ch| *ch != '\r' && *ch != '\n')
+                                .collect();
+                            input.push_str(&sanitized);
                         }
                         _ => {}
                     }
@@ -4472,5 +4754,319 @@ mod tests {
         let scrolled = adjust_overview_scroll(0, layout.focus_range, None, 5, layout.lines.len());
         assert!(scrolled > 0);
         assert!(scrolled <= layout.focus_range.0);
+    }
+
+    #[test]
+    fn format_stdin_prompt_masks_passwords_and_sanitizes_prompts() {
+        let (label, masked) = format_stdin_prompt("Token:", "s3cr3t!", true);
+        assert_eq!(label, "Token: ");
+        assert_eq!(masked, "•••••••");
+        assert!(!masked.contains('s'));
+
+        let (default_pw_label, empty_mask) = format_stdin_prompt("", "", true);
+        assert_eq!(default_pw_label, "Password: ");
+        assert_eq!(empty_mask, "");
+
+        let (plain_label, plain_input) = format_stdin_prompt("Name: ", "Ada", false);
+        assert_eq!(plain_label, "Name: ");
+        assert_eq!(plain_input, "Ada");
+    }
+
+    #[test]
+    fn stdin_focus_excludes_drafts_submits_reply_and_clears_on_disconnect() {
+        use std::{io::BufRead, os::unix::net::UnixListener};
+        use turbobook::protocol::StdinPrompt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "0123456789abcdef0123456789abcdef";
+        let sock_path = dir.path().join(format!("{session_id}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        fn send_json(stream: &mut UnixStream, value: &impl serde::Serialize) {
+            let mut bytes = serde_json::to_vec(value).unwrap();
+            bytes.push(b'\n');
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+
+        let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let recorded = received.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if server_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let recorded = recorded.clone();
+                let stream_done = server_done.clone();
+                thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_value::<Request>(val["request"].clone()) else {
+                        return;
+                    };
+                    match req {
+                        Request::AttachAs { .. } => {
+                            send_json(reader.get_mut(), &Reply::Ok);
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::Subscribe { .. } => {
+                            let projection = Projection {
+                                cursor: Cursor {
+                                    session: session_id.into(),
+                                    sequence: 1,
+                                },
+                                state: SessionState {
+                                    path: None,
+                                    lifetime: Lifetime::Editor,
+                                    python: PathBuf::new(),
+                                    revision: 1,
+                                    saved_revision: 1,
+                                    active: Some("run-1".into()),
+                                    pending: Vec::new(),
+                                    pause: None,
+                                    drafts: Vec::new(),
+                                    recovered_drafts: Vec::new(),
+                                    recovery_available: false,
+                                    editor_count: 1,
+                                    unknown_runs: Vec::new(),
+                                    stdin_prompt: Some(StdinPrompt {
+                                        run: "run-1".into(),
+                                        prompt: "Secret: ".into(),
+                                        password: true,
+                                    }),
+                                    kernel_pid: None,
+                                    kernel_rss_bytes: None,
+                                    python_version: None,
+                                    vars_generation: 0,
+                                    backend: turbobook::colab::KernelBackend::Local,
+                                    drive: None,
+                                },
+                                cells: Vec::new(),
+                                runs: Vec::new(),
+                            };
+                            send_json(
+                                reader.get_mut(),
+                                &StreamFrame::Projection(Box::new(projection)),
+                            );
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::StdinReply { run, text } => {
+                            recorded
+                                .lock()
+                                .unwrap()
+                                .push(Request::StdinReply { run, text });
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                        Request::SetSqlMeta {
+                            id,
+                            connection,
+                            into,
+                        } => {
+                            recorded.lock().unwrap().push(Request::SetSqlMeta {
+                                id,
+                                connection,
+                                into,
+                            });
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Error {
+                                    code: "conflict".into(),
+                                    message: "Inherited cells are read-only.".into(),
+                                    cause: None,
+                                },
+                            );
+                        }
+                        Request::Run {
+                            cell,
+                            revision,
+                            request_id,
+                        } => {
+                            recorded.lock().unwrap().push(Request::Run {
+                                cell,
+                                revision,
+                                request_id,
+                            });
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                        other => {
+                            recorded.lock().unwrap().push(other);
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                    }
+                });
+            }
+        });
+
+        let test_client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+        let attachment = test_client.attach_as(ActorKind::Terminal).unwrap();
+        let named = test_client.named(attachment.id().to_owned());
+        let (stream, projection) = StreamReader::open(named.clone()).unwrap();
+        let mut notebook = Notebook {
+            client: named,
+            attachment,
+            stream,
+            cursor: projection.cursor.clone(),
+            state: projection.state.clone(),
+            cells: Vec::new(),
+            runs: HashMap::new(),
+            run_order: Vec::new(),
+            fetched_run_outputs: HashMap::new(),
+            cell_previews: HashMap::new(),
+            editor: Editor::new("existing_code = 1", true),
+            target: None,
+            draft_kind: CellKind::Code,
+            insert_at: None,
+            focus: Focus::Input,
+            notice: String::new(),
+            last_draft: None,
+            conflict: None,
+            reviewed_pause: None,
+            started: HashSet::new(),
+            finished_runs: HashSet::new(),
+            streams: BTreeMap::new(),
+            has_scrollback: false,
+            spinner_index: 0,
+            last_spin: Instant::now(),
+            draft_dirty_since: None,
+            view_mode: ViewMode::Repl,
+            overview_scroll: 0,
+            overview_output: Vec::new(),
+            pending_scrollback: Vec::new(),
+            default_sql_connection: "warehouse".into(),
+        };
+        analyze_focus(&mut notebook);
+        assert!(matches!(
+            notebook.focus,
+            Focus::Stdin {
+                ref run,
+                password: true,
+                ..
+            } if run == "run-1"
+        ));
+
+        // Typing secret characters into Focus::Stdin must not touch editor/draft.
+        for ch in ['p', 'w', '1'] {
+            let Focus::Stdin {
+                run,
+                prompt,
+                password,
+                input,
+                previous,
+            } = std::mem::replace(&mut notebook.focus, Focus::Input)
+            else {
+                panic!("expected Focus::Stdin");
+            };
+            notebook
+                .handle_stdin_key(
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    run,
+                    prompt,
+                    password,
+                    input,
+                    previous,
+                )
+                .unwrap();
+        }
+        assert_eq!(notebook.editor.source(), "existing_code = 1");
+        assert!(notebook.draft_dirty_since.is_none());
+
+        // Enter submits StdinReply and restores previous Focus::Input.
+        let Focus::Stdin {
+            run,
+            prompt,
+            password,
+            input,
+            previous,
+        } = std::mem::replace(&mut notebook.focus, Focus::Input)
+        else {
+            panic!("expected Focus::Stdin");
+        };
+        notebook
+            .handle_stdin_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                run,
+                prompt,
+                password,
+                input,
+                previous,
+            )
+            .unwrap();
+        assert!(matches!(notebook.focus, Focus::Input));
+        assert!(notebook.state.stdin_prompt.is_none());
+
+        // Disconnect clears active stdin focus cleanly.
+        notebook.state.stdin_prompt = Some(StdinPrompt {
+            run: "run-1".into(),
+            prompt: "Again: ".into(),
+            password: false,
+        });
+        analyze_focus(&mut notebook);
+        assert!(matches!(notebook.focus, Focus::Stdin { .. }));
+        notebook.stream.disconnected = true;
+        analyze_focus(&mut notebook);
+        assert!(matches!(notebook.focus, Focus::Input));
+        assert!(notebook.state.stdin_prompt.is_none());
+
+        // SetSqlMeta failure propagates BEFORE sending Request::Run, and target stays bound.
+        let new_sql_cell = Cell {
+            id: "sql-cell-1".into(),
+            kind: CellKind::Sql,
+            source: "SELECT 1".into(),
+            revision: 1,
+            outputs: Vec::new(),
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+        };
+        notebook.target = Some(Target::from(&new_sql_cell));
+        let sql_err = notebook
+            .configure_sql_cell_connection(new_sql_cell, Some("req-sql-run".into()))
+            .unwrap_err();
+        assert!(
+            sql_err.to_string().contains("Could not apply the edits"),
+            "unexpected SQL meta error: {sql_err:#}"
+        );
+        assert_eq!(
+            notebook.target.as_ref().map(|t| t.id.as_str()),
+            Some("sql-cell-1")
+        );
+
+        let calls = received.lock().unwrap().clone();
+        assert!(calls.contains(&Request::StdinReply {
+            run: "run-1".into(),
+            text: "pw1".into(),
+        }));
+        assert!(
+            calls
+                .iter()
+                .any(|r| matches!(r, Request::SetSqlMeta { .. }))
+        );
+        assert!(
+            !calls.iter().any(|r| matches!(r, Request::Run { .. })),
+            "Request::Run must not be dispatched when SetSqlMeta fails"
+        );
+        drop(notebook);
+        done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = server.join();
     }
 }

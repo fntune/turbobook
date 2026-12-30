@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader, Read, Write},
     net::Shutdown,
     os::{
@@ -14,7 +15,7 @@ use std::{
     },
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::Sender,
+    sync::{Arc, Mutex, mpsc::Sender},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -80,6 +81,11 @@ pub enum WorkerEvent {
         error: Option<String>,
     },
     Exploration {
+        request_id: String,
+        result: Value,
+        error: Option<String>,
+    },
+    Checkpoint {
         request_id: String,
         result: Value,
         error: Option<String>,
@@ -229,12 +235,26 @@ struct CheckpointRequest<'a> {
 
 pub struct Worker {
     checkpoints: std::sync::mpsc::Receiver<(String, Value, Option<String>)>,
+    sync_checkpoints: Arc<Mutex<HashSet<String>>>,
     child: Child,
     socket: UnixStream,
     reader: Option<JoinHandle<()>>,
     last_run: Option<String>,
     info: WorkerInfo,
     shutdown_timeout: Duration,
+}
+
+struct SyncCheckpointGuard {
+    ids: Arc<Mutex<HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for SyncCheckpointGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.ids.lock() {
+            guard.remove(&self.id);
+        }
+    }
 }
 
 struct WorkerLaunch<'a> {
@@ -344,6 +364,17 @@ impl NotebookRuntime for Worker {
         command: CheckpointCommand<'_>,
     ) -> Result<Value> {
         let id = uuid::Uuid::new_v4().simple().to_string();
+        {
+            let mut guard = self
+                .sync_checkpoints
+                .lock()
+                .map_err(|_| anyhow::anyhow!("checkpoint routing lock poisoned"))?;
+            guard.insert(id.clone());
+        }
+        let _guard = SyncCheckpointGuard {
+            ids: self.sync_checkpoints.clone(),
+            id: id.clone(),
+        };
         self.send(&CheckpointRequest {
             request_id: &id,
             checkpoint_id,
@@ -480,8 +511,11 @@ impl Worker {
         drop(child_socket);
         let child_pid = child.id();
         let (checkpoint_tx, checkpoints) = std::sync::mpsc::channel();
+        let sync_checkpoints = Arc::new(Mutex::new(HashSet::new()));
+        let reader_sync_checkpoints = sync_checkpoints.clone();
         let mut worker = Self {
             checkpoints,
+            sync_checkpoints,
             child,
             socket,
             reader: None,
@@ -607,10 +641,21 @@ impl Worker {
                                 result,
                                 error,
                             }) => {
-                                if checkpoint_tx.send((request_id, result, error)).is_err() {
-                                    break;
+                                let is_sync = reader_sync_checkpoints
+                                    .lock()
+                                    .map(|mut guard| guard.remove(&request_id))
+                                    .unwrap_or(false);
+                                if is_sync {
+                                    if checkpoint_tx.send((request_id, result, error)).is_err() {
+                                        break;
+                                    }
+                                    continue;
                                 }
-                                continue;
+                                WorkerEvent::Checkpoint {
+                                    request_id,
+                                    result,
+                                    error,
+                                }
                             }
                             Ok(Incoming::Unknown) => continue,
                             Ok(Incoming::StartupError { message }) => {
@@ -637,6 +682,21 @@ impl Worker {
 
     pub fn exploration_request(&self, request_id: &str, action: &Value) -> Result<()> {
         self.send(&Outgoing::ExplorationRequest { request_id, action })
+    }
+
+    pub(crate) fn start_checkpoint(
+        &self,
+        request_id: &str,
+        root: &Path,
+        checkpoint_id: &str,
+        command: CheckpointCommand<'_>,
+    ) -> Result<()> {
+        self.send(&CheckpointRequest {
+            request_id,
+            checkpoint_id,
+            root,
+            command,
+        })
     }
 
     pub fn execute_experiment(&mut self, run: &str, exploration: &str, source: &str) -> Result<()> {
