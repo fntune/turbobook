@@ -86,7 +86,10 @@ class _MockKernel:
             task = self._exec_queue.get()
             if task is None:
                 return
-            task()
+            try:
+                task()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
     def submit(self, fn: Callable[[], None]) -> None:
         if not self._closed:
@@ -556,7 +559,7 @@ class MockColabServer:
     def _serve_ws_kernel(self, sock: Any, kernel: _MockKernel) -> None:
         send_lock = threading.Lock()
 
-        def send_msg(channel: str, msg_type: str, content: dict[str, Any], parent_header: dict[str, Any]) -> None:
+        def send_msg(channel: str, msg_type: str, content: dict[str, Any], parent_header: dict[str, Any]) -> bool:
             envelope = {
                 "channel": channel,
                 "header": {
@@ -568,14 +571,19 @@ class MockColabServer:
                 "metadata": {},
                 "content": content,
             }
-            with send_lock:
-                _ws_send_frame(sock, 0x1, json.dumps(envelope).encode("utf-8"))
+            try:
+                with send_lock:
+                    _ws_send_frame(sock, 0x1, json.dumps(envelope).encode("utf-8"))
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
 
         def run_code(code: str, parent_header: dict[str, Any], silent: bool) -> None:
             kernel.interrupt_event.clear()
 
             def _mock_input(prompt: str = "") -> str:
-                send_msg("stdin", "input_request", {"prompt": str(prompt), "password": False}, parent_header)
+                if not send_msg("stdin", "input_request", {"prompt": str(prompt), "password": False}, parent_header):
+                    raise EOFError("client disconnected")
                 return kernel.stdin_queue.get(timeout=10.0)
 
             def _mock_display(data: Any, raw: bool = False) -> None:
@@ -707,7 +715,10 @@ class MockColabServer:
                     pass
                 break
             if opcode == 0x9:
-                _ws_send_frame(sock, 0xA, payload)
+                try:
+                    _ws_send_frame(sock, 0xA, payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
                 continue
             if opcode != 0x1:
                 continue

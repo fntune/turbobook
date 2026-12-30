@@ -1626,7 +1626,7 @@ def test_schema_unambiguous_sqlite_temp_and_duckdb_multicatalog(worker: WorkerCl
     # Segment quoting helper quotes each segment individually.
     assert mod._format_sql_table_name(("alpha", "two words")) == 'alpha."two words"'
     assert mod._format_sql_table_name(("a.b",)) == '"a.b"'
-    assert mod._preview_sql_for_table({"catalog": "other", "schema": "main", "table": 'my "tbl"'}) == 'SELECT * FROM other.main."my ""tbl""" LIMIT 50'
+    assert mod._preview_sql_for_table({"catalog": "other", "schema": "main", "table": 'my "tbl"'}) == 'SELECT * FROM "other"."main"."my ""tbl""" LIMIT 50'
 
 
 def test_assigned_widget_receives_updates_after_256_newer_widgets(worker: WorkerClient) -> None:
@@ -1707,3 +1707,179 @@ def test_colab_table_formatter_supports_polars() -> None:
         {"name": "temp", "dtype": "Float64"},
     ]
     assert data[TABLE_MIME]["rows"] == [["NYC", 22.5], ["SF", 18.0]]
+
+
+def test_duckdb_same_cell_rollback_and_commit_reconcile_before_next_statement(
+    worker: WorkerClient,
+) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+
+    # Exact 5-step P1 #1 repro: df=[41] -> BEGIN -> del df -> ROLLBACK; CREATE TABLE saved AS SELECT * FROM df -> SELECT * FROM saved fails.
+    worker.execute("sc-1", 'import pandas as pd; df = pd.DataFrame({"x": [41]}); keep = pd.DataFrame({"y": [7]})')
+    assert worker.collect("sc-1")[1] == "succeeded"
+    worker.execute_sql("sc-1q", "SELECT * FROM df", connection=None)
+    outs, outc, _ = worker.collect("sc-1q")
+    assert outc == "succeeded" and json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[41]]
+
+    worker.execute_sql("sc-2", "BEGIN", connection=None)
+    assert worker.collect("sc-2")[1] == "succeeded"
+
+    worker.execute("sc-3", 'del df; keep = pd.DataFrame({"y": [99]})')
+    assert worker.collect("sc-3")[1] == "succeeded"
+
+    worker.execute_sql("sc-4", "ROLLBACK; CREATE TABLE saved AS SELECT * FROM df", connection=None)
+    assert worker.collect("sc-4")[1] == "failed"
+
+    worker.execute_sql("sc-5", "SELECT * FROM saved", connection=None)
+    assert worker.collect("sc-5")[1] == "failed"
+
+    # Surviving & updated DataFrames are immediately re-registered after same-cell ROLLBACK!
+    worker.execute_sql("sc-6", "BEGIN", connection=None)
+    assert worker.collect("sc-6")[1] == "succeeded"
+    worker.execute("sc-7", 'keep = pd.DataFrame({"y": [123]})')
+    assert worker.collect("sc-7")[1] == "succeeded"
+    worker.execute_sql("sc-8", "ROLLBACK; CREATE TABLE saved_keep AS SELECT * FROM keep; SELECT * FROM saved_keep", connection=None)
+    outs, outc, _ = worker.collect("sc-8")
+    assert outc == "succeeded", outs
+    assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[123]]
+
+    # Same-cell COMMIT after deleting a DataFrame also reconciles before next statement.
+    worker.execute_sql("sc-9", "BEGIN", connection=None)
+    assert worker.collect("sc-9")[1] == "succeeded"
+    worker.execute("sc-10", "del keep")
+    assert worker.collect("sc-10")[1] == "succeeded"
+    worker.execute_sql("sc-11", "COMMIT; CREATE TABLE saved_gone AS SELECT * FROM keep", connection=None)
+    assert worker.collect("sc-11")[1] == "failed"
+
+
+def test_duckdb_use_schema_qualifies_non_active_tables_and_previews_correctly(
+    worker: WorkerClient,
+) -> None:
+    pytest.importorskip("duckdb")
+    mod = _load_worker_module()
+
+    conn = {"name": "use_sales_ddb", "type": "duckdb", "path": ":memory:"}
+    worker.execute_sql(
+        "us-1",
+        "CREATE TABLE memory.main.q (v INTEGER); INSERT INTO memory.main.q VALUES (111); "
+        "CREATE SCHEMA memory.sales; CREATE TABLE memory.sales.q (v INTEGER); INSERT INTO memory.sales.q VALUES (222); "
+        "CREATE TABLE memory.sales.only_sales (v INTEGER); INSERT INTO memory.sales.only_sales VALUES (555); "
+        "USE memory.sales;",
+        connection=conn,
+    )
+    assert worker.collect("us-1")[1] == "succeeded"
+
+    worker.send_raw({"command": "introspect_schema", "request_id": "us-sch-1", "connection": conn})
+    entries = worker.read()["tables"]
+    by_key = {(e["catalog"], e["schema"], e["table"]): e for e in entries}
+    main_q = by_key[("memory", "main", "q")]
+    sales_q = by_key[("memory", "sales", "q")]
+    only_sales = by_key[("memory", "sales", "only_sales")]
+
+    assert main_q["name"] != "q"
+    assert only_sales["name"] == "only_sales"
+
+    for rid, entry, expected in [
+        ("us-p1", main_q, [[111]]),
+        ("us-p2", sales_q, [[222]]),
+        ("us-p3", only_sales, [[555]]),
+    ]:
+        worker.execute_sql(rid, f"SELECT * FROM {entry['name']} LIMIT 50", connection=conn)
+        outs, outc, _ = worker.collect(rid)
+        assert outc == "succeeded", (entry, outs)
+        assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == expected
+        worker.execute_sql(rid + "-q", mod._preview_sql_for_table(entry), connection=conn)
+        outs2, outc2, _ = worker.collect(rid + "-q")
+        assert outc2 == "succeeded", (entry, outs2)
+        assert json.loads(outs2[0]["data"][TABLE_MIME])["rows"] == expected
+
+    # Even with a shadowing TEMP TABLE q, all three remain unambiguous!
+    worker.execute_sql("us-tmp", "CREATE TEMP TABLE q (v INTEGER); INSERT INTO temp.main.q VALUES (333);", connection=conn)
+    assert worker.collect("us-tmp")[1] == "succeeded"
+    worker.send_raw({"command": "introspect_schema", "request_id": "us-sch-2", "connection": conn})
+    by_key2 = {(e["catalog"], e["schema"], e["table"]): e for e in worker.read()["tables"]}
+    for rid, key, expected in [
+        ("us-t1", ("memory", "main", "q"), [[111]]),
+        ("us-t2", ("memory", "sales", "q"), [[222]]),
+        ("us-t3", ("temp", "main", "q"), [[333]]),
+    ]:
+        entry = by_key2[key]
+        worker.execute_sql(rid, f"SELECT * FROM {entry['name']} LIMIT 50", connection=conn)
+        outs, outc, _ = worker.collect(rid)
+        assert outc == "succeeded", (entry, outs)
+        assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == expected
+
+
+def test_sqlite_splitter_trigger_body_is_linear_in_complete_statement_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    mod = _load_worker_module()
+    body = " ".join("SELECT 1;" for _ in range(2048))
+    sql = (
+        f"CREATE TRIGGER big_tr AFTER INSERT ON t BEGIN "
+        f"SELECT CASE WHEN 1 THEN CASE WHEN 2 THEN 3 END END; "
+        f"{body} END; "
+        f"CREATE TEMP TRIGGER tr2 AFTER INSERT ON t WHEN CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END = 1 BEGIN SELECT 1; SELECT 2; END; "
+        f"EXPLAIN CREATE TRIGGER tr3 AFTER INSERT ON t BEGIN SELECT 1; END; "
+        f"SELECT 42;"
+    )
+    orig_complete = sqlite3.complete_statement
+    calls = 0
+    total_bytes = 0
+
+    def counting_complete(s: str) -> bool:
+        nonlocal calls, total_bytes
+        calls += 1
+        total_bytes += len(s)
+        return orig_complete(s)
+
+    monkeypatch.setattr(sqlite3, "complete_statement", counting_complete)
+    stmts = mod._split_sqlite_statements(sql)
+    assert len(stmts) == 4
+    assert stmts[0].startswith("CREATE TRIGGER big_tr") and stmts[0].endswith("END")
+    assert stmts[1].startswith("CREATE TEMP TRIGGER tr2") and stmts[1].endswith("END")
+    assert stmts[2].startswith("EXPLAIN CREATE TRIGGER tr3") and stmts[2].endswith("END")
+    assert stmts[3] == "SELECT 42"
+    assert calls == 4, f"Expected 4 complete_statement calls (1 per top-level stmt), got {calls}"
+    assert total_bytes <= len(sql) + 16, f"Expected O(N) bytes <= {len(sql) + 16}, got {total_bytes}"
+
+
+def test_reserved_sql_keywords_generate_valid_preview_sql(worker: WorkerClient) -> None:
+    pytest.importorskip("duckdb")
+    mod = _load_worker_module()
+
+    assert mod._preview_sql_for_table({"name": "select"}) == 'SELECT * FROM "select" LIMIT 50'
+    assert mod._preview_sql_for_table({"name": "order"}) == 'SELECT * FROM "order" LIMIT 50'
+    assert mod._preview_sql_for_table({"name": "group"}) == 'SELECT * FROM "group" LIMIT 50'
+    assert mod._preview_sql_for_table({"catalog": "memory", "schema": "main", "table": "select"}) == 'SELECT * FROM "memory"."main"."select" LIMIT 50'
+
+    for label, conn in [
+        ("ddb", {"name": "kw_ddb", "type": "duckdb", "path": ":memory:"}),
+        ("sq", {"name": "kw_sq", "type": "sqlite", "path": ":memory:"}),
+    ]:
+        worker.execute_sql(
+            f"kw-{label}-mk",
+            'CREATE TABLE "select" (x INTEGER); INSERT INTO "select" VALUES (7); '
+            'CREATE TABLE "order" (x INTEGER); INSERT INTO "order" VALUES (8); '
+            'CREATE TABLE "group" (x INTEGER); INSERT INTO "group" VALUES (9);',
+            connection=conn,
+        )
+        assert worker.collect(f"kw-{label}-mk")[1] == "succeeded"
+
+        worker.send_raw({"command": "introspect_schema", "request_id": f"kw-{label}-sch", "connection": conn})
+        by_tbl = {e["table"]: e for e in worker.read()["tables"]}
+        for tbl, val in [("select", 7), ("order", 8), ("group", 9)]:
+            entry = by_tbl[tbl]
+            assert entry["name"] == f'"{tbl}"'
+            for suffix, preview_sql in [
+                ("name", f"SELECT * FROM {entry['name']} LIMIT 50"),
+                ("helper", mod._preview_sql_for_table(entry)),
+            ]:
+                rid = f"kw-{label}-{tbl}-{suffix}"
+                worker.execute_sql(rid, preview_sql, connection=conn)
+                outs, outc, _ = worker.collect(rid)
+                assert outc == "succeeded", (preview_sql, outs)
+                assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[val]]

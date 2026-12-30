@@ -361,3 +361,88 @@ def test_invalid_quota_project_prevents_request(
     with pytest.raises(ValueError, match="GOOGLE_CLOUD_QUOTA_PROJECT"):
         worker.api_list_specs({})
     worker._http_json.assert_not_called()
+
+
+def test_personal_cli_credential_refresh_and_listing_honor_tb_deadline_epoch_ms(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    # 1. Expired TB_DEADLINE_EPOCH_MS=1 aborts personal CLI credential refresh BEFORE calling login.refresh().
+    keyring.get_password.return_value = "{}"
+    refresh = Mock(side_effect=AssertionError("login.refresh must not run past deadline"))
+    credentials = Mock()
+    credentials.from_authorized_user_info.return_value = SimpleNamespace(valid=False, refresh=refresh)
+    monkeypatch.setattr(auth_worker, "Credentials", credentials, raising=False)
+    monkeypatch.setattr(auth_worker, "GoogleRequest", Mock(), raising=False)
+    monkeypatch.setattr(auth_worker, "GoogleAuthError", FailedGoogleRefresh, raising=False)
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", "1")
+
+    with pytest.raises(TimeoutError, match="deadline"):
+        auth_worker.resolve_access_token()
+    refresh.assert_not_called()
+
+    # 2. Future deadline clamps timeout passed through _DeadlineTransport to GoogleRequest.
+    seen_timeouts: list[float] = []
+
+    def fake_inner_request(*_a: object, **kw: object) -> str:
+        seen_timeouts.append(float(kw["timeout"]))  # type: ignore[arg-type]
+        return "ok"
+
+    def fake_refresh(transport: object) -> None:
+        assert callable(transport)
+        transport("https://oauth2.googleapis.com/token", method="POST")
+
+    credentials.from_authorized_user_info.return_value = SimpleNamespace(
+        valid=False, refresh=fake_refresh, token="refreshed-tok", scopes=[], account="u@example.com",
+        to_json=lambda: '{"token":"refreshed-tok"}',
+    )
+    monkeypatch.setattr(auth_worker, "GoogleRequest", Mock(return_value=fake_inner_request), raising=False)
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 5.0) * 1000)))
+    tok, _meta = auth_worker.resolve_access_token()
+    assert tok == "refreshed-tok"
+    assert len(seen_timeouts) == 1 and 0.5 < seen_timeouts[0] <= 4.5
+
+    # 3. Expired TB_DEADLINE_EPOCH_MS=1 aborts personal CLI assignment listing BEFORE calling list_assignments/session.request.
+    seen_session_calls: list[dict[str, object]] = []
+
+    class FakeSession:
+        def request(self, method: str, url: str, **kw: object) -> str:
+            seen_session_calls.append({"method": method, "url": url, "timeout": kw.get("timeout")})
+            return "resp"
+
+        def get(self, url: str, **kw: object) -> str:
+            return self.request("GET", url, **kw)
+
+    session_obj = FakeSession()
+    list_mock = Mock(side_effect=lambda: session_obj.get("https://colab.invalid/assignments"))
+    fake_cli = SimpleNamespace(
+        Client=Mock(return_value=SimpleNamespace(list_assignments=list_mock)),
+        Prod=Mock(return_value=sentinel.production),
+    )
+    monkeypatch.setattr(auth_worker, "google_colab", fake_cli)
+    monkeypatch.setattr(auth_worker, "Credentials", Mock(return_value=sentinel.credential), raising=False)
+    monkeypatch.setattr(auth_worker, "AuthorizedSession", Mock(return_value=session_obj), raising=False)
+    monkeypatch.setattr(auth_worker, "resolve_access_token", Mock(return_value=("tok", {"source": auth_worker.COLAB_CLI_SOURCE})))
+
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", "1")
+    with pytest.raises(TimeoutError, match="deadline"):
+        auth_worker.api_list_runtimes({})
+    list_mock.assert_not_called()
+    assert seen_session_calls == []
+
+    # 4. Future deadline wraps AuthorizedSession.request to clamp per-call timeout (scalar & tuple) and rejects if expired mid-flight!
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 5.0) * 1000)))
+    _tok, _client = auth_worker._runtime_access({})
+    session_obj.get("https://colab.invalid/assignments")
+    session_obj.get("https://colab.invalid/assignments", timeout=(10.0, 20.0))
+    assert len(seen_session_calls) == 2
+    t1 = seen_session_calls[0]["timeout"]
+    t2 = seen_session_calls[1]["timeout"]
+    assert isinstance(t1, float) and 0.5 < t1 <= 4.5
+    assert isinstance(t2, tuple) and 0.5 < t2[0] <= 4.5 and 0.5 < t2[1] <= 4.5
+
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", "1")
+    with pytest.raises(TimeoutError, match="deadline"):
+        session_obj.get("https://colab.invalid/assignments")
+    assert len(seen_session_calls) == 2

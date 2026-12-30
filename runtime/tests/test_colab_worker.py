@@ -2125,5 +2125,423 @@ def test_colab_remote_sqlite_splitter_linear_time_and_sync_ddb_error_on_double_f
             sys.modules["pandas"] = prev_pd
 
 
+def test_colab_same_cell_duckdb_rollback_use_schema_and_reserved_keywords() -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child = socket.socketpair()
+        host.settimeout(15)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(child.fileno())],
+            pass_fds=(child.fileno(),),
+            env={**os.environ, **server.env_vars()},
+        )
+        child.close()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            def run_py(run: str, source: str) -> tuple[list[dict[str, Any]], str]:
+                send({"command": "execute", "run": run, "source": source})
+                outs = []
+                while True:
+                    ev = recv()
+                    if ev["event"] == "finished":
+                        return outs, ev["outcome"]
+                    if ev["event"] == "output":
+                        outs.append(ev["output"])
+
+            def run_sql(run: str, sql: str, conn: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+                send({"command": "execute_sql", "run": run, "sql": sql, "connection": conn})
+                outs = []
+                while True:
+                    ev = recv()
+                    if ev["event"] == "finished":
+                        return outs, ev["outcome"]
+                    if ev["event"] == "output":
+                        outs.append(ev["output"])
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+
+            # 1. Exact 5-step P1 #1 repro on Colab: df=[41] -> BEGIN -> del df -> ROLLBACK; CREATE TABLE saved AS SELECT * FROM df -> SELECT * FROM saved fails!
+            ddb = {"name": "sc_ddb", "type": "duckdb", "path": ":memory:"}
+            assert run_py("c-rb-1", 'import pandas as pd; df = pd.DataFrame({"x": [41]}); keep = pd.DataFrame({"y": [7]})')[1] == "succeeded"
+            outs, outc = run_sql("c-rb-1q", "SELECT * FROM df", ddb)
+            assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[41]]
+            assert run_sql("c-rb-2", "BEGIN", ddb)[1] == "succeeded"
+            assert run_py("c-rb-3", 'del df; keep = pd.DataFrame({"y": [88]})')[1] == "succeeded"
+            assert run_sql("c-rb-4", "ROLLBACK; CREATE TABLE saved AS SELECT * FROM df", ddb)[1] == "failed"
+            assert run_sql("c-rb-5", "SELECT * FROM saved", ddb)[1] == "failed"
+
+            # Re-registered live DF reflects updated value right after same-cell ROLLBACK.
+            assert run_sql("c-rb-6", "BEGIN", ddb)[1] == "succeeded"
+            assert run_py("c-rb-7", 'keep = pd.DataFrame({"y": [123]})')[1] == "succeeded"
+            outs, outc = run_sql("c-rb-8", "ROLLBACK; CREATE TABLE saved_keep AS SELECT * FROM keep; SELECT * FROM saved_keep", ddb)
+            assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[123]]
+
+            # 2. P2 #3 repro on Colab: memory.main.q (111) + memory.sales.q (222) + USE memory.sales!
+            us_ddb = {"name": "us_colab", "type": "duckdb", "path": ":memory:"}
+            assert run_sql(
+                "c-us-1",
+                "CREATE TABLE memory.main.q (v INT); INSERT INTO memory.main.q VALUES (111); "
+                "CREATE SCHEMA memory.sales; CREATE TABLE memory.sales.q (v INT); INSERT INTO memory.sales.q VALUES (222); "
+                "USE memory.sales;",
+                us_ddb,
+            )[1] == "succeeded"
+            send({"command": "introspect_schema", "request_id": "c-us-sch", "connection": us_ddb})
+            by_key = {(e["catalog"], e["schema"], e["table"]): e for e in recv()["tables"]}
+            assert by_key[("memory", "main", "q")]["name"] != "q"
+            for rid, key, expected in [
+                ("c-us-p1", ("memory", "main", "q"), [[111]]),
+                ("c-us-p2", ("memory", "sales", "q"), [[222]]),
+            ]:
+                entry = by_key[key]
+                outs, outc = run_sql(rid, f"SELECT * FROM {entry['name']} LIMIT 50", us_ddb)
+                assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == expected
+                outs2, outc2 = run_sql(rid + "-q", colab_worker._preview_sql_for_table(entry), us_ddb)
+                assert outc2 == "succeeded" and json.loads(outs2[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == expected
+
+            # 3. P3 #8 repro on Colab: CREATE TABLE "select" (x INTEGER) in DuckDB & SQLite!
+            for label, conn in [
+                ("ddb", {"name": "kw_c_ddb", "type": "duckdb", "path": ":memory:"}),
+                ("sq", {"name": "kw_c_sq", "type": "sqlite", "path": ":memory:"}),
+            ]:
+                assert run_sql(f"c-kw-{label}-mk", 'CREATE TABLE "select" (x INTEGER); INSERT INTO "select" VALUES (7);', conn)[1] == "succeeded"
+                send({"command": "introspect_schema", "request_id": f"c-kw-{label}-sch", "connection": conn})
+                entry = next(e for e in recv()["tables"] if e["table"] == "select")
+                assert entry["name"] == '"select"'
+                outs, outc = run_sql(f"c-kw-{label}-n", f"SELECT * FROM {entry['name']} LIMIT 50", conn)
+                assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[7]]
+                outs2, outc2 = run_sql(f"c-kw-{label}-p", colab_worker._preview_sql_for_table(entry), conn)
+                assert outc2 == "succeeded" and json.loads(outs2[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[7]]
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+
+
+def test_api_get_runtime_redirect_302_to_404_is_not_runtime_not_found(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+
+    seen_paths: list[str] = []
+
+    class RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            seen_paths.append(self.path)
+            if self.path == "/v1beta/runtimes/rt-redirect":
+                self.send_response(302)
+                self.send_header("Location", "/account/lookup")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/v1beta/runtimes/rt-307":
+                self.send_response(307)
+                self.send_header("Location", "/account/lookup")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif self.path == "/account/lookup":
+                body = b'{"error":"account lookup 404"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/v1beta/runtimes/rt-missing":
+                body = b'{"error":"runtime not found"}'
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), RedirectHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-redir")
+
+        res_302 = colab_worker.api_get_runtime({"runtime_name": "rt-redirect"})
+        assert res_302["found"] is False
+        assert res_302["runtime_not_found"] is False
+        assert "302" in res_302["error"]
+
+        res_307 = colab_worker.api_get_runtime({"runtime_name": "rt-307"})
+        assert res_307["found"] is False
+        assert res_307["runtime_not_found"] is False
+
+        # Redirect target MUST NEVER have been requested!
+        assert "/account/lookup" not in seen_paths
+
+        # Direct 404 still returns runtime_not_found: True.
+        res_404 = colab_worker.api_get_runtime({"runtime_name": "rt-missing"})
+        assert res_404["found"] is False
+        assert res_404["runtime_not_found"] is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_timed_out_http_interrupt_replaces_tainted_exploration_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        interrupt_started = threading.Event()
+        allow_server_interrupt = threading.Event()
+        orig_http_json = colab_worker._http_json
+
+        # Delay mock interrupt PAST the shortened HTTP timeout so _handle_interrupt times out
+        # while the delayed server-side interrupt fires AFTER Run B has already started!
+        def slow_interrupt_http(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "POST" and url.endswith("/interrupt"):
+                interrupt_started.set()
+                kid = url.split("/api/kernels/", 1)[1].split("/interrupt", 1)[0]
+
+                def _late_server_delivery() -> None:
+                    allow_server_interrupt.wait(timeout=5.0)
+                    with server.lock:
+                        k = server.kernels.get(kid)
+                    if k is not None:
+                        k.interrupt_event.set()
+
+                threading.Thread(target=_late_server_delivery, daemon=True).start()
+                time.sleep(kwargs.get("timeout", 0.2) + 0.05)
+                raise colab_worker._HttpRequestError("timed out")
+            return orig_http_json(method, url, *args, **kwargs)
+
+        monkeypatch.setattr(colab_worker, "INTERRUPT_TIMEOUT", 0.15)
+        monkeypatch.setattr(colab_worker, "INTERRUPT_DRAIN_TIMEOUT", 1.0)
+        monkeypatch.setattr(colab_worker, "_http_json", slow_interrupt_http)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+        monkeypatch.setenv("TURBOBOOK_COLAB_EXPLORE", "1")
+
+        bridge = colab_worker._ColabKernelBridge(child_sock, snapshot_codec="def inspect_runtime(ns): return {}\n")
+        bridge.exploration_enabled = True
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+
+            send({"command": "exploration_request", "request_id": "mk-taint", "action": {"op": "create_exploration", "id": "exp-taint"}})
+            ev = recv()
+            assert ev["event"] == "exploration" and not ev.get("error"), ev
+            old_kid = bridge.explorations["exp-taint"].kernel_id
+
+            send({
+                "command": "execute_experiment",
+                "run": "run-A",
+                "exploration": "exp-taint",
+                "source": "import time; display('A_UP'); time.sleep(0.05); print('A_OK')",
+                "names": [],
+            })
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and "A_UP" in (ev.get("output", {}).get("text") or ""):
+                    break
+            send({"command": "interrupt", "run": "run-A"})
+            assert interrupt_started.wait(timeout=5.0)
+            while True:
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "run-A":
+                    break
+
+            # Start Run B on the same named exploration: tainted kernel MUST be torn down and replaced!
+            send({
+                "command": "execute_experiment",
+                "run": "run-B",
+                "exploration": "exp-taint",
+                "source": "_wait_interruptible(0.35); print('RUN_B_CLEAN')",
+                "names": [],
+            })
+            outs_b: list[str] = []
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and ev.get("run") == "run-B":
+                    txt = ev["output"].get("text") or ""
+                    outs_b.append(txt)
+                    if "__WAIT_READY__" in txt:
+                        # Fire the late server-side interrupt for old_kid right while Run B is running!
+                        allow_server_interrupt.set()
+                elif ev.get("event") == "finished" and ev.get("run") == "run-B":
+                    assert ev["outcome"] == "succeeded", (ev, outs_b)
+                    break
+            assert any("RUN_B_CLEAN" in t for t in outs_b), outs_b
+            new_kid = bridge.explorations["exp-taint"].kernel_id
+            assert new_kid != old_kid
+
+            # Direct reuse of a tainted exploration bridge refuses execution cleanly.
+            tainted_child = colab_worker._ColabKernelBridge(child_sock, exploration=True)
+            tainted_child._interrupt_unconfirmed = True
+            tainted_child._handle_execute("direct-tainted", "print(1)")
+            ev1 = tainted_child.events.get_nowait()
+            ev2 = tainted_child.events.get_nowait()
+            assert ev1 is not None and ev1["event"] == "output" and "unconfirmed interrupt" in ev1["output"]["evalue"]
+            assert ev2 is not None and ev2["event"] == "finished" and ev2["outcome"] == "failed"
+
+            # _await_and_drain_interrupts timeout with pending requests also sets _interrupt_unconfirmed.
+            stuck = colab_worker._ColabKernelBridge(child_sock, exploration=True)
+            stuck._inflight_interrupts = 1
+            monkeypatch.setattr(colab_worker, "INTERRUPT_DRAIN_TIMEOUT", 0.05)
+            stuck._await_and_drain_interrupts()
+            assert stuck._interrupt_unconfirmed is True
+            reader.close()
+        finally:
+            allow_server_interrupt.set()
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+
+def test_pkce_browser_login_rejects_expired_deadline_before_launching_browser(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TURBOBOOK_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "google-oauth.json").write_text(
+        json.dumps({"installed": {"client_id": "cid-deadline"}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", "1")
+    open_mock = Mock(side_effect=AssertionError("webbrowser.open must not run past deadline"))
+    monkeypatch.setattr(colab_worker.webbrowser, "open", open_mock)
+
+    with pytest.raises(TimeoutError, match="deadline"):
+        colab_worker._run_pkce_oauth_login()
+    open_mock.assert_not_called()
+
+
+def test_colab_remote_sqlite_splitter_trigger_body_is_linear_in_complete_statement_bytes() -> None:
+    import sqlite3
+
+    ns: dict[str, Any] = {}
+    exec(colab_worker._REMOTE_SQL_HELPERS, ns)
+    split_sq = ns["_split_sq"]
+
+    body = " ".join("SELECT 1;" for _ in range(2048))
+    sql = (
+        f"CREATE TRIGGER big_tr AFTER INSERT ON t BEGIN "
+        f"SELECT CASE WHEN 1 THEN CASE WHEN 2 THEN 3 END END; "
+        f"{body} END; "
+        f"CREATE TEMPORARY TRIGGER tr2 AFTER INSERT ON t WHEN CASE WHEN NEW.x > 0 THEN 1 ELSE 0 END = 1 BEGIN SELECT 1; END; "
+        f"SELECT 99;"
+    )
+    orig_complete = sqlite3.complete_statement
+    calls = 0
+    total_bytes = 0
+
+    class _CountingSq:
+        @staticmethod
+        def complete_statement(s: str) -> bool:
+            nonlocal calls, total_bytes
+            calls += 1
+            total_bytes += len(s)
+            return orig_complete(s)
+
+    ns["_sq"] = _CountingSq
+    stmts = split_sq(sql)
+    assert len(stmts) == 3
+    assert stmts[0].startswith("CREATE TRIGGER big_tr") and stmts[0].endswith("END")
+    assert stmts[1].startswith("CREATE TEMPORARY TRIGGER tr2") and stmts[1].endswith("END")
+    assert stmts[2] == "SELECT 99"
+    assert calls == 3, f"Expected 3 complete_statement calls, got {calls}"
+    assert total_bytes <= len(sql) + 16, f"Expected O(N) bytes <= {len(sql) + 16}, got {total_bytes}"
+
+
+def test_mock_colab_kernel_survives_mid_execution_client_disconnect_and_reconnect() -> None:
+    import urllib.parse
+    import uuid
+
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        kid = server.create_kernel_record()
+        kernel = server.kernels[kid]
+        proxy_url = rt["connectionInfo"]["url"]
+        proxy_tok = rt["connectionInfo"]["token"]
+        parsed = urllib.parse.urlsplit(proxy_url)
+        ws_url = f"ws://{parsed.netloc}{parsed.path}/api/kernels/{kid}/channels?colab-runtime-proxy-token={proxy_tok}"
+
+        def send_exec(ws: Any, code: str) -> str:
+            mid = uuid.uuid4().hex
+            ws.send_text(json.dumps({
+                "channel": "shell",
+                "header": {"msg_id": mid, "msg_type": "execute_request", "version": "5.3"},
+                "parent_header": {},
+                "metadata": {},
+                "content": {"code": code, "silent": False},
+            }))
+            return mid
+
+        # 1. Client 1 disconnects mid-execution of a succeeding cell (which sets state + SQLite on thread).
+        ws1 = colab_worker._WebSocketClient(ws_url, headers=colab_worker._proxy_headers(proxy_tok))
+        send_exec(ws1, "import sqlite3, threading, time; _tid = threading.get_ident(); _db = sqlite3.connect(':memory:'); _db.execute('CREATE TABLE s (v INT)'); _db.execute('INSERT INTO s VALUES (42)'); time.sleep(0.15); print('late_ok')")
+        time.sleep(0.03)
+        ws1.close()
+        time.sleep(0.25)
+        assert kernel._worker.is_alive(), "disconnect during succeeding cell killed _MockKernel thread"
+
+        # 2. Client 2 disconnects mid-execution of a failing cell (error reply hits dead socket!).
+        ws2 = colab_worker._WebSocketClient(ws_url, headers=colab_worker._proxy_headers(proxy_tok))
+        send_exec(ws2, "import time; time.sleep(0.15); raise RuntimeError('late boom')")
+        time.sleep(0.03)
+        ws2.close()
+        time.sleep(0.25)
+        assert kernel._worker.is_alive(), "disconnect during failing cell killed _MockKernel thread"
+
+        # 3. Client 3 reconnects to the SAME kernel and verifies persistent state + same execution thread!
+        ws3 = colab_worker._WebSocketClient(ws_url, headers=colab_worker._proxy_headers(proxy_tok))
+        try:
+            mid = send_exec(ws3, "print(threading.get_ident() == _tid, _db.execute('SELECT v FROM s').fetchall())")
+            out_lines: list[str] = []
+            got_reply = False
+            while not got_reply:
+                raw = ws3.recv_text()
+                assert raw is not None
+                msg = json.loads(raw)
+                if (msg.get("parent_header") or {}).get("msg_id") != mid:
+                    continue
+                mt = (msg.get("header") or {}).get("msg_type")
+                if mt == "stream":
+                    out_lines.append(msg["content"]["text"])
+                elif mt == "status" and msg["content"].get("execution_state") == "idle":
+                    got_reply = True
+            assert "".join(out_lines).strip() == "True [(42,)]"
+        finally:
+            ws3.close()
+
+
 if __name__ == "__main__":
     unittest.main()
