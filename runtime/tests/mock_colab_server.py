@@ -19,6 +19,7 @@ import time
 import types
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -73,10 +74,51 @@ class _MockKernel:
         self.globals: dict[str, Any] = {}
         self.interrupt_event = threading.Event()
         self.stdin_queue: queue.Queue[str] = queue.Queue()
+        self._exec_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._closed = False
+        self._worker = threading.Thread(
+            target=self._run_loop, name=f"mock-kernel-{kernel_id}", daemon=True
+        )
+        self._worker.start()
+
+    def _run_loop(self) -> None:
+        while True:
+            task = self._exec_queue.get()
+            if task is None:
+                return
+            task()
+
+    def submit(self, fn: Callable[[], None]) -> None:
+        if not self._closed:
+            self._exec_queue.put(fn)
 
     def reset(self) -> None:
-        self.globals.clear()
-        self.interrupt_event.clear()
+        done = threading.Event()
+
+        def _do_reset() -> None:
+            conns = self.globals.get("__turbobook_sql_conns__")
+            if isinstance(conns, dict):
+                for c in list(conns.values()):
+                    with contextlib.suppress(Exception):
+                        c.close()
+            self.globals.clear()
+            self.interrupt_event.clear()
+            done.set()
+
+        if not self._closed:
+            self._exec_queue.put(_do_reset)
+            done.wait(timeout=5.0)
+        else:
+            self.globals.clear()
+            self.interrupt_event.clear()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._exec_queue.put(None)
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=2.0)
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -370,6 +412,7 @@ class MockColabServer:
                     if removed is None:
                         self._send_json(404, {"error": "kernel not found"})
                     else:
+                        removed.close()
                         self._send_json(204, {})
                     return
                 if path.startswith("/v1beta/runtimes/"):
@@ -505,6 +548,10 @@ class MockColabServer:
     def close(self) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
+        with self.lock:
+            kernels = list(self.kernels.values())
+        for kernel in kernels:
+            kernel.close()
 
     def _serve_ws_kernel(self, sock: Any, kernel: _MockKernel) -> None:
         send_lock = threading.Lock()
@@ -669,11 +716,9 @@ class MockColabServer:
             msg_type = header.get("msg_type")
             content = msg.get("content") or {}
             if msg_type == "execute_request":
-                threading.Thread(
-                    target=run_code,
-                    args=(str(content.get("code", "")), header, bool(content.get("silent", False))),
-                    daemon=True,
-                ).start()
+                code = str(content.get("code", ""))
+                silent = bool(content.get("silent", False))
+                kernel.submit(lambda c=code, h=header, s=silent: run_code(c, h, s))
             elif msg_type == "input_reply":
                 kernel.stdin_queue.put(str(content.get("value", "")))
             elif msg_type == "complete_request":

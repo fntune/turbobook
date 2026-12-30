@@ -816,6 +816,9 @@ SELECT id, name, score FROM users ORDER BY id;""",
     assert sch["tables"] == [
         {
             "name": "users",
+            "catalog": None,
+            "schema": "main",
+            "table": "users",
             "columns": [
                 {"name": "id", "dtype": "INTEGER"},
                 {"name": "name", "dtype": "TEXT"},
@@ -1398,9 +1401,11 @@ def test_duckdb_failed_reregistration_unregisters_stale_view_and_keeps_tracking(
     engine._register_namespace_dataframes(conn, ns, track=True)
     assert engine._duckdb_registered[id(conn)] == {"df"}
 
-    # Unregister fails AND re-register fails: "df" MUST remain tracked!
+    # Unregister fails AND re-register fails: MUST raise (never silently run against stale data)
+    # AND keep "df" tracked so subsequent reset/sync retries unregister once it recovers.
     conn.fail_reg = True
-    engine._register_namespace_dataframes(conn, ns, track=True)
+    with pytest.raises(RuntimeError, match="Failed to synchronize DuckDB DataFrame view 'df'"):
+        engine._register_namespace_dataframes(conn, ns, track=True)
     assert "df" in engine._duckdb_registered[id(conn)]
     assert "df" in conn.views
 
@@ -1422,8 +1427,8 @@ def test_sqlite_insert_returning_over_101_rows_commits_and_splits_advanced_synta
 
     worker.execute_sql(
         "r-ins",
-        "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 102) "
-        "INSERT INTO items SELECT x FROM s RETURNING x",
+        "INSERT INTO items WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 102) "
+        "SELECT x FROM s RETURNING x",
         connection=file_conn,
     )
     outputs, outcome, _ = worker.collect("r-ins")
@@ -1480,7 +1485,7 @@ def test_duckdb_trailing_comment_and_multischema_plus_sqlite_temp_schema(worker:
     assert by_name["dup_t"] == ["a"]
     assert by_name["other.dup_t"] == ["b"]
 
-    # SQLite persistent :memory: schema includes temp tables without merging with main.
+    # SQLite persistent :memory: schema qualifies both main.main_t and temp.main_t when shadowed.
     mem_conn = {"name": "tmp_sch", "type": "sqlite", "path": ":memory:"}
     worker.execute_sql(
         "sq-tmp",
@@ -1492,9 +1497,200 @@ def test_duckdb_trailing_comment_and_multischema_plus_sqlite_temp_schema(worker:
     worker.send_raw({"command": "introspect_schema", "request_id": "sq-tmp-sch", "connection": mem_conn})
     sch_sq = worker.read()
     sq_by_name = {t["name"]: [c["name"] for c in t["columns"]] for t in sch_sq["tables"]}
-    assert sq_by_name["main_t"] == ["id"]
+    assert "main_t" not in sq_by_name
+    assert sq_by_name["main.main_t"] == ["id"]
     assert sq_by_name["temp_only"] == ["v"]
     assert sq_by_name["temp.main_t"] == ["shadow"]
+
+
+def test_duckdb_rollback_does_not_restore_deleted_dataframe_and_reset_cleans_up(
+    worker: WorkerClient,
+) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+
+    # Exact P1 #1 repro: register [41] -> BEGIN -> empty DF -> fail + auto-rollback -> del df -> SELECT + %reset.
+    worker.execute("tx-init", 'import pandas as pd; df = pd.DataFrame({"x": [41]})')
+    assert worker.collect("tx-init")[1] == "succeeded"
+    worker.execute_sql("tx-q1", "SELECT * FROM df", connection=None)
+    outs, outcome, _ = worker.collect("tx-q1")
+    assert outcome == "succeeded", outs
+    assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[41]]
+
+    worker.execute_sql("tx-begin", "BEGIN", connection=None)
+    assert worker.collect("tx-begin")[1] == "succeeded"
+
+    worker.execute("tx-empty", "df = pd.DataFrame()")
+    assert worker.collect("tx-empty")[1] == "succeeded"
+
+    worker.execute_sql("tx-fail", "SELECT * FROM df", connection=None)
+    assert worker.collect("tx-fail")[1] == "failed"
+
+    worker.execute("tx-del", "del df")
+    assert worker.collect("tx-del")[1] == "succeeded"
+
+    worker.execute_sql("tx-after-del", "SELECT * FROM df", connection=None)
+    assert worker.collect("tx-after-del")[1] == "failed"
+
+    worker.execute("tx-reset", "%reset -f")
+    assert worker.collect("tx-reset")[1] == "succeeded"
+    worker.execute_sql("tx-after-reset", "SELECT * FROM df", connection=None)
+    assert worker.collect("tx-after-reset")[1] == "failed"
+
+    # Explicit SQL ROLLBACK after deleting DF inside BEGIN also never restores stale view.
+    worker.execute("tx2-init", 'import pandas as pd; df2 = pd.DataFrame({"x": [77]})')
+    assert worker.collect("tx2-init")[1] == "succeeded"
+    worker.execute_sql("tx2-q1", "SELECT * FROM df2", connection=None)
+    assert worker.collect("tx2-q1")[1] == "succeeded"
+    worker.execute_sql("tx2-begin", "BEGIN", connection=None)
+    assert worker.collect("tx2-begin")[1] == "succeeded"
+    worker.execute("tx2-del", "del df2")
+    assert worker.collect("tx2-del")[1] == "succeeded"
+    worker.execute_sql("tx2-rb", "SELECT 1; ROLLBACK;", connection=None)
+    assert worker.collect("tx2-rb")[1] == "succeeded"
+    worker.execute_sql("tx2-q2", "SELECT * FROM df2", connection=None)
+    assert worker.collect("tx2-q2")[1] == "failed"
+
+    # %reset -f inside an open BEGIN followed by ROLLBACK also cannot restore stale view.
+    worker.execute("tx3-init", 'import pandas as pd; df3 = pd.DataFrame({"x": [99]})')
+    assert worker.collect("tx3-init")[1] == "succeeded"
+    worker.execute_sql("tx3-q1", "SELECT * FROM df3", connection=None)
+    assert worker.collect("tx3-q1")[1] == "succeeded"
+    worker.execute_sql("tx3-begin", "BEGIN", connection=None)
+    assert worker.collect("tx3-begin")[1] == "succeeded"
+    worker.execute("tx3-reset", "%reset -f")
+    assert worker.collect("tx3-reset")[1] == "succeeded"
+    worker.execute_sql("tx3-rb", "ROLLBACK", connection=None)
+    assert worker.collect("tx3-rb")[1] == "succeeded"
+    worker.execute_sql("tx3-q2", "SELECT * FROM df3", connection=None)
+    assert worker.collect("tx3-q2")[1] == "failed"
+
+
+def test_schema_unambiguous_sqlite_temp_and_duckdb_multicatalog(worker: WorkerClient) -> None:
+    pytest.importorskip("duckdb")
+    mod = _load_worker_module()
+
+    # 1. SQLite permanent main.t + temp.t both qualified and previewable unambiguously.
+    sq_conn = {"name": "sq_amb", "type": "sqlite", "path": ":memory:"}
+    worker.execute_sql(
+        "sq-a1",
+        "CREATE TABLE t (perm_col INTEGER); INSERT INTO main.t VALUES (1); "
+        "CREATE TEMP TABLE t (temp_col TEXT); INSERT INTO temp.t VALUES ('tmp');",
+        connection=sq_conn,
+    )
+    assert worker.collect("sq-a1")[1] == "succeeded"
+    worker.send_raw({"command": "introspect_schema", "request_id": "sq-a-sch", "connection": sq_conn})
+    sq_tables = {t["name"]: t for t in worker.read()["tables"]}
+    assert "t" not in sq_tables
+    assert sq_tables["main.t"]["schema"] == "main" and sq_tables["main.t"]["table"] == "t"
+    assert sq_tables["temp.t"]["schema"] == "temp" and sq_tables["temp.t"]["table"] == "t"
+    worker.execute_sql("sq-a-p1", "SELECT * FROM main.t", connection=sq_conn)
+    outs, outc, _ = worker.collect("sq-a-p1")
+    assert outc == "succeeded" and json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[1]]
+    worker.execute_sql("sq-a-p2", "SELECT * FROM temp.t", connection=sq_conn)
+    outs, outc, _ = worker.collect("sq-a-p2")
+    assert outc == "succeeded" and json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [["tmp"]]
+
+    # 2. DuckDB permanent + temp `t` AND multi-catalog `memory.other.z` + `other.main.z`.
+    worker.execute_sql(
+        "ddb-a1",
+        "CREATE TABLE memory.main.t (perm_v INTEGER); INSERT INTO memory.main.t VALUES (10); "
+        "CREATE TEMP TABLE t (tmp_v VARCHAR); INSERT INTO temp.main.t VALUES ('hi'); "
+        "ATTACH ':memory:' AS other; "
+        "CREATE SCHEMA memory.other; "
+        "CREATE TABLE memory.other.z (mem_z INTEGER); INSERT INTO memory.other.z VALUES (100); "
+        "CREATE TABLE other.main.z (cat_z VARCHAR); INSERT INTO other.main.z VALUES ('cat');",
+        connection=None,
+    )
+    outs, outc, _ = worker.collect("ddb-a1")
+    assert outc == "succeeded", outs
+    worker.send_raw({"command": "introspect_schema", "request_id": "ddb-a-sch", "connection": None})
+    ddb_tables = {t["name"]: t for t in worker.read()["tables"]}
+    assert "t" not in ddb_tables and "other.z" not in ddb_tables
+    assert ddb_tables["memory.main.t"]["catalog"] == "memory" and ddb_tables["memory.main.t"]["schema"] == "main"
+    assert ddb_tables["temp.t"]["catalog"] == "temp" and ddb_tables["temp.t"]["table"] == "t"
+    assert ddb_tables["memory.other.z"]["catalog"] == "memory" and ddb_tables["memory.other.z"]["schema"] == "other"
+    assert ddb_tables["other.main.z"]["catalog"] == "other" and ddb_tables["other.main.z"]["schema"] == "main"
+
+    for run_id, name, expected in [
+        ("ddb-p1", "memory.main.t", [[10]]),
+        ("ddb-p2", "temp.t", [["hi"]]),
+        ("ddb-p3", "memory.other.z", [[100]]),
+        ("ddb-p4", "other.main.z", [["cat"]]),
+    ]:
+        worker.execute_sql(run_id, f"SELECT * FROM {name}", connection=None)
+        outs, outc, _ = worker.collect(run_id)
+        assert outc == "succeeded", (name, outs)
+        assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == expected
+
+    # Segment quoting helper quotes each segment individually.
+    assert mod._format_sql_table_name(("alpha", "two words")) == 'alpha."two words"'
+    assert mod._format_sql_table_name(("a.b",)) == '"a.b"'
+    assert mod._preview_sql_for_table({"catalog": "other", "schema": "main", "table": 'my "tbl"'}) == 'SELECT * FROM other.main."my ""tbl""" LIMIT 50'
+
+
+def test_assigned_widget_receives_updates_after_256_newer_widgets(worker: WorkerClient) -> None:
+    worker.execute("w256-init", 'a = _tb.slider("Slider A", 0, 100, value=1)')
+    outputs, outcome, _ = worker.collect("w256-init")
+    assert outcome == "succeeded", outputs
+    wid_a = json.loads(outputs[0]["data"][WIDGET_MIME])["widget_id"]
+
+    worker.execute(
+        "w256-churn",
+        """for i in range(256):
+    _tb.slider(f"Other {i}", 0, 10, value=i)
+import gc; gc.collect()""",
+    )
+    assert worker.collect("w256-churn")[1] == "succeeded"
+
+    # Retained widget A still receives updates via WeakValueDictionary even before re-display!
+    worker.send_raw({"command": "widget_update", "widget_id": wid_a, "value": 42})
+    worker.execute("w256-check1", "a.value")
+    outputs, outcome, _ = worker.collect("w256-check1")
+    assert outcome == "succeeded" and outputs[0]["text"] == "42"
+
+    # Re-display A and send another update.
+    worker.execute("w256-redisplay", "a")
+    assert worker.collect("w256-redisplay")[1] == "succeeded"
+    worker.send_raw({"command": "widget_update", "widget_id": wid_a, "value": 84})
+    worker.execute("w256-check2", "a.value")
+    outputs, outcome, _ = worker.collect("w256-check2")
+    assert outcome == "succeeded" and outputs[0]["text"] == "84"
+
+    # %reset -f clears both strong and weak widget registries.
+    worker.execute("w256-reset", "%reset -f")
+    assert worker.collect("w256-reset")[1] == "succeeded"
+    worker.send_raw({"command": "widget_update", "widget_id": wid_a, "value": 99})
+    worker.execute("w256-after-reset", "1 + 2")
+    outputs, outcome, _ = worker.collect("w256-after-reset")
+    assert outcome == "succeeded" and outputs[0]["text"] == "3"
+
+
+def test_sqlite_splitter_linear_time_and_edge_cases() -> None:
+    import time
+
+    mod = _load_worker_module()
+    huge = "SELECT '" + ";" * 32000 + "'; SELECT \"" + ";" * 1000 + "\"; SELECT `" + ";" * 1000 + "`; SELECT [" + ";" * 1000 + "] FROM t;"
+    t0 = time.perf_counter()
+    stmts = mod._split_sqlite_statements(huge)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(stmts) == 4
+    assert elapsed_ms < 50.0, f"SQLite splitter took {elapsed_ms:.1f} ms (expected < 50 ms)"
+
+    # Escaped doubled quotes, comments with semicolons, and trigger BEGIN ... END;
+    complex_sql = (
+        "CREATE TABLE br ([a;b] INT, `c``;d` TEXT, \"e\"\";f\" TEXT); "
+        "CREATE TRIGGER tr AFTER INSERT ON br BEGIN "
+        "/* END; */ INSERT INTO log VALUES ('x'';y'); INSERT INTO log VALUES (NEW.[a;b]); END; "
+        "SELECT 1; -- trailing; comment"
+    )
+    parts = mod._split_sqlite_statements(complex_sql)
+    assert len(parts) == 3
+    assert parts[0].startswith("CREATE TABLE br")
+    assert parts[1].startswith("CREATE TRIGGER tr") and parts[1].endswith("END")
+    assert parts[2] == "SELECT 1"
+    # Unclosed block comment stays as a statement so SQLite reports a syntax error.
+    assert mod._split_sqlite_statements("/* unclosed; comment") == ["/* unclosed; comment"]
 
 
 def test_colab_table_formatter_supports_polars() -> None:
