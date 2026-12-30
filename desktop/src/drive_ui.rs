@@ -41,6 +41,13 @@ pub(crate) struct ColabDownloadModalState {
     pub return_focus: Option<FocusHandle>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingDrivePullConfirm {
+    pub path: PathBuf,
+    pub revision: u64,
+    pub draft_generation: u64,
+}
+
 pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
     match meta.state {
         DriveSyncState::Synced => ("Drive", "Synced with Google Drive"),
@@ -287,22 +294,36 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = bg.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                match result {
-                    Ok(report) => {
-                        if let Some(state) = &mut this.state {
-                            state.drive = Some(report.drive.clone());
-                        }
-                        this.message =
-                            Some(format!("Pushed to Google Drive: {}", report.file.name));
-                    }
-                    Err(err) => {
-                        this.message = Some(format!("Push to Google Drive failed: {err:#}"));
-                    }
-                }
-                cx.notify();
+                this.finish_push_local_notebook_result(result, cx);
             });
         })
         .detach();
+    }
+
+    pub(crate) fn finish_push_local_notebook_result(
+        &mut self,
+        result: anyhow::Result<turbobook::drive::DriveOpenReport>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(report) => {
+                if crate::workspace::same_notebook_path(self.path.as_deref(), &report.local_path) {
+                    if let Some(state) = &mut self.state {
+                        state.drive = Some(report.drive.clone());
+                    }
+                    self.message = Some(format!("Pushed to Google Drive: {}", report.file.name));
+                } else {
+                    self.message = Some(format!(
+                        "Pushed previous notebook copy to Google Drive: {} (current notebook path changed).",
+                        report.file.name
+                    ));
+                }
+            }
+            Err(err) => {
+                self.message = Some(format!("Push to Google Drive failed: {err:#}"));
+            }
+        }
+        cx.notify();
     }
 
     fn drive_pull_blocked_by_runs(&self) -> bool {
@@ -330,6 +351,46 @@ impl Notebook {
         })
     }
 
+    pub(crate) fn capture_drive_pull_confirm(&self) -> Option<PendingDrivePullConfirm> {
+        let state = self.state.as_ref()?;
+        let path = self.path.clone().or_else(|| state.path.clone())?;
+        // INTEGRATOR_WIRE: read `state.draft_generation` once `w4-core` adds `Snapshot.draft_generation`.
+        let draft_generation = self.local_draft_generation;
+        Some(PendingDrivePullConfirm {
+            path,
+            revision: state.revision,
+            draft_generation,
+        })
+    }
+
+    pub(crate) fn verify_and_consume_drive_pull_confirm(
+        &mut self,
+        expected: &PendingDrivePullConfirm,
+    ) -> Result<(), &'static str> {
+        let stored = self.pending_drive_pull_confirm.take();
+        if stored.as_ref() != Some(expected) {
+            return Err("Drive pull confirmation was superseded. Try pulling again.");
+        }
+        let Some(state) = self.state.as_ref() else {
+            return Err("Notebook session closed before pulling from Google Drive.");
+        };
+        let current_path = self.path.as_deref().or(state.path.as_deref());
+        if !crate::workspace::same_notebook_path(current_path, &expected.path) {
+            return Err(
+                "This notebook's path changed while confirming pull. Review the notebook and pull again.",
+            );
+        }
+        // INTEGRATOR_WIRE: also verify `state.draft_generation == expected.draft_generation`.
+        if state.revision != expected.revision
+            || self.local_draft_generation != expected.draft_generation
+        {
+            return Err(
+                "This notebook changed while waiting for confirmation. Review your changes and pull again.",
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn sync_notebook_with_drive(
         &mut self,
         force: bool,
@@ -352,6 +413,13 @@ impl Notebook {
         let has_unsaved = self.drive_pull_has_unsaved();
         let has_unpushed = self.drive_pull_has_unpushed();
         if pull && (has_unsaved || has_unpushed) {
+            let Some(confirm) = self.capture_drive_pull_confirm() else {
+                self.message =
+                    Some("Save this notebook locally before pulling from Google Drive.".into());
+                cx.notify();
+                return;
+            };
+            self.pending_drive_pull_confirm = Some(confirm.clone());
             let detail = if has_unsaved {
                 "This notebook has unsaved local edits. Pulling from Google Drive will discard your unsaved changes and replace them with the remote version."
             } else {
@@ -365,18 +433,34 @@ impl Notebook {
                 cx,
             );
             cx.spawn_in(window, async move |weak, cx| {
-                let Ok(choice) = answer.await else { return };
-                if choice != 0 {
+                let Ok(choice) = answer.await else {
+                    let _ = weak.update_in(cx, |this, _, _| {
+                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
+                            this.pending_drive_pull_confirm = None;
+                        }
+                    });
                     return;
-                }
+                };
                 let _ = weak.update_in(cx, |this, window, cx| {
+                    if choice != 0 {
+                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
+                            this.pending_drive_pull_confirm = None;
+                        }
+                        return;
+                    }
                     if !this.connected() {
+                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
+                            this.pending_drive_pull_confirm = None;
+                        }
                         this.message =
                             Some("Reconnect to Python before syncing with Google Drive.".into());
                         cx.notify();
                         return;
                     }
                     if this.drive_pull_blocked_by_runs() {
+                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
+                            this.pending_drive_pull_confirm = None;
+                        }
                         this.message = Some(
                             "Wait for active or queued runs to finish before pulling from Google Drive."
                                 .into(),
@@ -384,7 +468,12 @@ impl Notebook {
                         cx.notify();
                         return;
                     }
-                    this.execute_drive_sync(force, true, true, window, cx);
+                    if let Err(reason) = this.verify_and_consume_drive_pull_confirm(&confirm) {
+                        this.message = Some(reason.into());
+                        cx.notify();
+                        return;
+                    }
+                    this.execute_drive_sync(force, true, true, Some(confirm), window, cx);
                 });
             })
             .detach();
@@ -394,14 +483,14 @@ impl Notebook {
             self.publish_and_run(
                 false,
                 Box::new(move |this, window, cx| {
-                    this.execute_drive_sync(force, false, false, window, cx);
+                    this.execute_drive_sync(force, false, false, None, window, cx);
                 }),
                 window,
                 cx,
             );
             return;
         }
-        self.execute_drive_sync(force, pull, false, window, cx);
+        self.execute_drive_sync(force, pull, false, None, window, cx);
     }
 
     fn execute_drive_sync(
@@ -409,9 +498,13 @@ impl Notebook {
         force: bool,
         pull: bool,
         discard_local: bool,
+        confirm: Option<PendingDrivePullConfirm>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // INTEGRATOR_WIRE: pass expected_revision & expected_draft_generation to Request::DriveSync
+        // using `confirm.as_ref().map(|c| c.revision)` and `confirm.as_ref().map(|c| c.draft_generation)`.
+        let _ = confirm;
         let pre_pull_drafts = if pull && discard_local {
             self.snapshot_local_drafts_for_pull(cx)
         } else {
@@ -460,6 +553,15 @@ impl Notebook {
     ) {
         match result {
             Ok(Reply::DriveSynced(outcome)) => {
+                if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path)
+                {
+                    self.message = Some(
+                        "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
                 if pull && discard_local && !outcome.conflict {
                     self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
                 }
@@ -1209,5 +1311,181 @@ mod tests {
                 .unwrap();
             assert_eq!(cx.opened_url().as_deref(), Some(safe));
         }
+    }
+
+    #[gpui_kit::test]
+    fn save_as_ignores_stale_drive_push_and_sync_metadata_from_previous_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::{DriveOpenReport, DriveSyncOutcome};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.tb");
+        let path_b = dir.path().join("b.tb");
+        std::fs::write(&path_a, "{}").unwrap();
+        std::fs::write(&path_b, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path_b.clone()), cx);
+            let mut snap = crate::notebook::tests::state(1, "x = 1");
+            snap.path = Some(path_b.clone());
+            book.receive(snap, w, cx);
+            book.enter_now("cell", false, false, w, cx);
+            book.fields["cell"]
+                .input
+                .update(cx, |i, cx| i.set_value("b_draft", w, cx));
+            book.note_draft_public(w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let drive_a = DriveSyncMeta {
+            file_id: "drive-file-a".into(),
+            name: "a.ipynb".into(),
+            web_view_link: Some("https://colab.research.google.com/drive/drive-file-a".into()),
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Synced,
+            message: None,
+        };
+
+        window
+            .update(cx, |book, w, cx| {
+                // 1. Stale push_local_notebook reply for path_a must NOT attach a's Drive link to b.
+                let report = DriveOpenReport {
+                    file: DriveFileMeta {
+                        id: "drive-file-a".into(),
+                        name: "a.ipynb".into(),
+                        ..Default::default()
+                    },
+                    local_path: path_a.clone(),
+                    drive: drive_a.clone(),
+                };
+                book.finish_push_local_notebook_result(Ok(report), cx);
+                assert!(
+                    book.state.as_ref().unwrap().drive.is_none(),
+                    "stale Drive push for path_a must not overwrite path_b's Drive link"
+                );
+
+                // 2. Stale DriveSynced reply for path_a must NOT attach a's Drive link or discard b's drafts.
+                let pre_pull = book.snapshot_local_drafts_for_pull(cx);
+                let outcome = DriveSyncOutcome {
+                    action: "pulled".into(),
+                    conflict: false,
+                    local_path: path_a.clone(),
+                    drive: drive_a.clone(),
+                    remote: None,
+                };
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    &pre_pull,
+                    Ok(Reply::DriveSynced(outcome)),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.state.as_ref().unwrap().drive.is_none(),
+                    "stale Drive sync for path_a must not overwrite path_b's Drive link"
+                );
+                assert_eq!(book.fields["cell"].input.read(cx).value(), "b_draft");
+
+                // 3. Matching path_b Drive push DOES apply metadata.
+                let report_b = DriveOpenReport {
+                    file: DriveFileMeta {
+                        id: "drive-file-b".into(),
+                        name: "b.ipynb".into(),
+                        ..Default::default()
+                    },
+                    local_path: path_b.clone(),
+                    drive: DriveSyncMeta {
+                        file_id: "drive-file-b".into(),
+                        name: "b.ipynb".into(),
+                        ..drive_a
+                    },
+                };
+                book.finish_push_local_notebook_result(Ok(report_b), cx);
+                assert_eq!(
+                    book.state
+                        .as_ref()
+                        .unwrap()
+                        .drive
+                        .as_ref()
+                        .map(|d| d.file_id.as_str()),
+                    Some("drive-file-b")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pending_drive_pull_confirm_rejects_stale_path_revision_or_draft_changes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.tb");
+        let path_b = dir.path().join("b.tb");
+        std::fs::write(&path_a, "{}").unwrap();
+        std::fs::write(&path_b, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path_a.clone()), cx);
+            let mut snap = crate::notebook::tests::state(3, "x = 1");
+            snap.path = Some(path_a.clone());
+            book.receive(snap, w, cx);
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        let confirm_draft = window
+            .update(cx, |book, w, cx| {
+                // 1. Unchanged snapshot verifies cleanly.
+                let confirm = book.capture_drive_pull_confirm().unwrap();
+                assert_eq!(confirm.path, path_a);
+                assert_eq!(confirm.revision, 3);
+                book.pending_drive_pull_confirm = Some(confirm.clone());
+                assert!(book.verify_and_consume_drive_pull_confirm(&confirm).is_ok());
+
+                // 2. Revision bump while prompt is open rejects pull.
+                let confirm_rev = book.capture_drive_pull_confirm().unwrap();
+                book.pending_drive_pull_confirm = Some(confirm_rev.clone());
+                book.state.as_mut().unwrap().revision = 4;
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm_rev)
+                        .is_err()
+                );
+
+                // 3. Path change (Save As) while prompt is open rejects pull.
+                let confirm_path = book.capture_drive_pull_confirm().unwrap();
+                book.pending_drive_pull_confirm = Some(confirm_path.clone());
+                book.path = Some(path_b.clone());
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm_path)
+                        .is_err()
+                );
+
+                // 4. Local draft change while prompt is open rejects pull.
+                let confirm_draft = book.capture_drive_pull_confirm().unwrap();
+                book.pending_drive_pull_confirm = Some(confirm_draft.clone());
+                book.fields["cell"].input.update(cx, |i, cx| {
+                    i.set_value("x = 999", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                confirm_draft
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, _| {
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm_draft)
+                        .is_err()
+                );
+            })
+            .unwrap();
     }
 }

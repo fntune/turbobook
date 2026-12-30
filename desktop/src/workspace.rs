@@ -42,8 +42,10 @@ pub(crate) struct TabInfo {
 struct TabEntry {
     id: u64,
     notebook: Entity<Notebook>,
+    path: Option<PathBuf>,
     project: Option<PathBuf>,
-    _scopes: Vec<ScopeGuard>,
+    _file_scope: Option<ScopeGuard>,
+    _project_scope: Option<ScopeGuard>,
     _observer: Subscription,
 }
 
@@ -124,20 +126,18 @@ impl Workspace {
             weak.update(cx, |this, cx| this.ask_close_window(window, cx))
                 .unwrap_or(true)
         });
-        let (path, tab_scopes) = match path {
+        let (path, file_scope) = match path {
             Some(raw) => {
                 let (resolved, guard) = crate::bookmarks::acquire(&raw, cx);
-                (Some(resolved), guard.into_iter().collect())
+                (Some(resolved), guard)
             }
-            None => (None, Vec::new()),
+            None => (None, None),
         };
         let project = path.as_deref().and_then(|p| resolve_project(p, None, cx));
-        let mut tab_scopes = tab_scopes;
+        let mut project_scope = None;
         let project = project.map(|root| {
             let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
-            if let Some(guard) = guard {
-                tab_scopes.push(guard);
-            }
+            project_scope = guard;
             resolved
         });
         let chrome = if !offline && WorkspaceState::has_persistence(cx) {
@@ -154,7 +154,7 @@ impl Workspace {
             ChromeState::default()
         };
         let notebook = Self::create_tab_notebook(
-            path,
+            path.clone(),
             project.clone(),
             chrome,
             offline,
@@ -180,8 +180,10 @@ impl Workspace {
             tabs: vec![TabEntry {
                 id: 1,
                 notebook,
+                path,
                 project: project.clone(),
-                _scopes: tab_scopes,
+                _file_scope: file_scope,
+                _project_scope: project_scope,
                 _observer: observer,
             }],
             active: 0,
@@ -249,8 +251,10 @@ impl Workspace {
                 tabs.push(TabEntry {
                     id,
                     notebook,
+                    path: None,
                     project: None,
-                    _scopes: Vec::new(),
+                    _file_scope: None,
+                    _project_scope: None,
                     _observer: observer,
                 });
                 continue;
@@ -258,13 +262,9 @@ impl Workspace {
             let Some(raw_path) = saved.path.as_ref() else {
                 continue;
             };
-            let mut scopes = Vec::new();
-            let (path, path_guard) = crate::bookmarks::acquire(raw_path, cx);
-            if path != *raw_path {
+            let (path, file_scope) = crate::bookmarks::acquire(raw_path, cx);
+            if path != *raw_path && crate::bookmarks::has_persisted_bookmark(&path, cx) {
                 any_migrated = true;
-            }
-            if let Some(guard) = path_guard {
-                scopes.push(guard);
             }
             if !path.is_file() {
                 continue;
@@ -276,15 +276,14 @@ impl Workspace {
                 continue;
             }
             seen_paths.push(path.clone());
+            let mut project_scope = None;
             let explicit_project = saved.project.as_ref().and_then(|dir| {
                 let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
-                if resolved != *dir {
+                if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                     any_migrated = true;
                 }
                 if resolved.is_dir() {
-                    if let Some(guard) = guard {
-                        scopes.push(guard);
-                    }
+                    project_scope = guard;
                     Some(resolved)
                 } else {
                     None
@@ -294,8 +293,8 @@ impl Workspace {
                 resolve_project(&path, explicit_project.as_deref(), cx).or(explicit_project);
             let project = project.map(|root| {
                 let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
-                if let Some(guard) = guard {
-                    scopes.push(guard);
+                if guard.is_some() {
+                    project_scope = guard;
                 }
                 resolved
             });
@@ -318,8 +317,10 @@ impl Workspace {
             tabs.push(TabEntry {
                 id,
                 notebook,
+                path: Some(path),
                 project,
-                _scopes: scopes,
+                _file_scope: file_scope,
+                _project_scope: project_scope,
                 _observer: observer,
             });
         }
@@ -327,11 +328,7 @@ impl Workspace {
         let mut requested_active: Option<usize> = None;
         let had_launch_paths = !launch_paths.is_empty();
         for raw_path in launch_paths {
-            let mut scopes = Vec::new();
-            let (path, guard) = crate::bookmarks::acquire(&raw_path, cx);
-            if let Some(guard) = guard {
-                scopes.push(guard);
-            }
+            let (path, file_scope) = crate::bookmarks::acquire(&raw_path, cx);
             if let Some(existing_idx) = tabs.iter().position(|tab| {
                 let book = tab.notebook.read(cx);
                 book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
@@ -340,17 +337,16 @@ impl Workspace {
                 continue;
             }
             seen_paths.push(path.clone());
+            let mut project_scope = None;
             let project = resolve_project(&path, None, cx).map(|root| {
                 let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
-                if let Some(guard) = guard {
-                    scopes.push(guard);
-                }
+                project_scope = guard;
                 resolved
             });
             let id = next_id;
             next_id += 1;
             let notebook = Self::create_tab_notebook(
-                Some(path),
+                Some(path.clone()),
                 project.clone(),
                 chrome,
                 offline,
@@ -366,8 +362,10 @@ impl Workspace {
             tabs.push(TabEntry {
                 id,
                 notebook,
+                path: Some(path),
                 project,
-                _scopes: scopes,
+                _file_scope: file_scope,
+                _project_scope: project_scope,
                 _observer: observer,
             });
             requested_active = Some(tabs.len() - 1);
@@ -375,16 +373,16 @@ impl Workspace {
 
         let resolved_state_active_project = state.active_project.as_ref().and_then(|dir| {
             let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
-            if resolved != *dir {
+            if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                 any_migrated = true;
             }
             resolved.is_dir().then_some((resolved, guard))
         });
 
         if tabs.is_empty() {
-            let (fallback_project, fallback_scopes) = match &resolved_state_active_project {
-                Some((dir, guard)) => (Some(dir.clone()), guard.clone().into_iter().collect()),
-                None => (None, Vec::new()),
+            let (fallback_project, fallback_project_scope) = match &resolved_state_active_project {
+                Some((dir, guard)) => (Some(dir.clone()), guard.clone()),
+                None => (None, None),
             };
             let id = next_id;
             next_id += 1;
@@ -405,8 +403,10 @@ impl Workspace {
             tabs.push(TabEntry {
                 id,
                 notebook,
+                path: None,
                 project: fallback_project,
-                _scopes: fallback_scopes,
+                _file_scope: None,
+                _project_scope: fallback_project_scope,
                 _observer: observer,
             });
         }
@@ -416,7 +416,7 @@ impl Workspace {
                 target.clone()
             } else {
                 let remapped = crate::bookmarks::remap(target, cx);
-                if remapped != *target {
+                if remapped != *target && crate::bookmarks::has_persisted_bookmark(&remapped, cx) {
                     any_migrated = true;
                 }
                 remapped
@@ -455,7 +455,7 @@ impl Workspace {
             .into_iter()
             .map(|dir| {
                 let (resolved, _guard) = crate::bookmarks::acquire(&dir, cx);
-                if resolved != dir {
+                if resolved != dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                     any_migrated = true;
                 }
                 resolved
@@ -569,8 +569,10 @@ impl Workspace {
         self.tabs.push(TabEntry {
             id,
             notebook: notebook.clone(),
+            path: None,
             project: None,
-            _scopes: Vec::new(),
+            _file_scope: None,
+            _project_scope: None,
             _observer: observer,
         });
         self.active = self.tabs.len() - 1;
@@ -682,16 +684,33 @@ impl Workspace {
 
     pub(crate) fn snapshot_state(&self, cx: &App) -> WorkspaceState {
         let chrome = self.current_chrome_state(cx);
-        let mut collapsed: Vec<PathBuf> = self.collapsed_projects.iter().cloned().collect();
+        let mut collapsed: Vec<PathBuf> = self
+            .collapsed_projects
+            .iter()
+            .map(|p| crate::bookmarks::persistable_path(p, cx))
+            .collect();
         collapsed.sort();
         let open_tabs = self
             .tabs
             .iter()
             .filter(|tab| tab.notebook.read(cx).branch_id().is_none())
-            .map(|tab| SavedTab {
-                path: tab.notebook.read(cx).path.clone(),
-                project: tab.project.clone(),
-                remote: tab.notebook.read(cx).remote.clone(),
+            .map(|tab| {
+                let book = tab.notebook.read(cx);
+                let path = if book.remote.is_none() {
+                    book.path
+                        .as_deref()
+                        .map(|p| crate::bookmarks::persistable_path(p, cx))
+                } else {
+                    book.path.clone()
+                };
+                SavedTab {
+                    path,
+                    project: tab
+                        .project
+                        .as_deref()
+                        .map(|p| crate::bookmarks::persistable_path(p, cx)),
+                    remote: book.remote.clone(),
+                }
             })
             .collect();
         let active = self
@@ -699,16 +718,29 @@ impl Workspace {
             .get(self.active)
             .map(|tab| tab.notebook.read(cx))
             .filter(|book| book.branch_id().is_none());
+        let active_remote = active.and_then(|book| book.remote.clone());
+        let active_tab_path = active.and_then(|book| {
+            if book.remote.is_none() {
+                book.path
+                    .as_deref()
+                    .map(|p| crate::bookmarks::persistable_path(p, cx))
+            } else {
+                book.path.clone()
+            }
+        });
         WorkspaceState {
             left_sidebar_open: chrome.navigator_open,
             right_sidebar_open: chrome.pane_open,
             left_sidebar_width: clamp_left_width(chrome.left_width),
             right_sidebar_width: clamp_right_width(chrome.right_width),
-            active_project: self.active_project.clone(),
+            active_project: self
+                .active_project
+                .as_deref()
+                .map(|p| crate::bookmarks::persistable_path(p, cx)),
             collapsed_projects: collapsed,
             open_tabs,
-            active_tab_path: active.and_then(|book| book.path.clone()),
-            active_remote: active.and_then(|book| book.remote.clone()),
+            active_tab_path,
+            active_remote,
         }
     }
 
@@ -722,32 +754,23 @@ impl Workspace {
         }
     }
 
-    fn acquire_tab_scopes(
-        path: Option<&Path>,
-        project: Option<&Path>,
-        cx: &mut App,
-    ) -> Vec<ScopeGuard> {
-        let mut scopes = Vec::new();
-        if let Some(path) = path {
-            let (_, guard) = crate::bookmarks::acquire(path, cx);
-            if let Some(guard) = guard {
-                scopes.push(guard);
-            }
-        }
-        if let Some(project) = project {
-            let (_, guard) = crate::bookmarks::acquire(project, cx);
-            if let Some(guard) = guard {
-                scopes.push(guard);
-            }
-        }
-        scopes
+    fn acquire_file_scope(path: Option<&Path>, cx: &mut App) -> Option<ScopeGuard> {
+        path.and_then(|p| crate::bookmarks::acquire(p, cx).1)
+    }
+
+    fn acquire_project_scope(project: Option<&Path>, cx: &mut App) -> Option<ScopeGuard> {
+        project.and_then(|p| crate::bookmarks::acquire(p, cx).1)
     }
 
     fn ensure_project_scope(&mut self, raw_root: &Path, cx: &mut App) -> (PathBuf, bool) {
         let (resolved, guard) = crate::bookmarks::acquire(raw_root, cx);
-        let migrated = resolved != raw_root;
-        if migrated {
-            if let Err(error) = Preferences::current(cx).replace_project(raw_root, &resolved, cx) {
+        let relocated = resolved != raw_root;
+        let can_persist = relocated && crate::bookmarks::has_persisted_bookmark(&resolved, cx);
+        if relocated {
+            if can_persist
+                && let Err(error) =
+                    Preferences::current(cx).replace_project(raw_root, &resolved, cx)
+            {
                 eprintln!("Turbobook project bookmark migration: {error:#}");
             }
             if self.collapsed_projects.remove(raw_root) {
@@ -769,7 +792,7 @@ impl Workspace {
         if let Some(guard) = guard {
             self.project_scopes.insert(resolved.clone(), guard);
         }
-        (resolved, migrated)
+        (resolved, can_persist)
     }
 
     fn ensure_project_bookmarks(&mut self, cx: &mut App) -> bool {
@@ -979,7 +1002,8 @@ impl Workspace {
         if let Some(idx) = open_index {
             let project = self.tabs[idx].project.clone();
             let chrome = self.current_chrome_state(cx);
-            let scopes = Self::acquire_tab_scopes(Some(&new_path), project.as_deref(), cx);
+            let file_scope = Self::acquire_file_scope(Some(&new_path), cx);
+            let project_scope = Self::acquire_project_scope(project.as_deref(), cx);
             let notebook =
                 self.spawn_notebook(Some(new_path.clone()), project.clone(), chrome, window, cx);
             let observer = cx.observe(&notebook, |this, _, cx| {
@@ -991,8 +1015,10 @@ impl Workspace {
             self.tabs[idx] = TabEntry {
                 id,
                 notebook,
+                path: Some(new_path.clone()),
                 project,
-                _scopes: scopes,
+                _file_scope: file_scope,
+                _project_scope: project_scope,
                 _observer: observer,
             };
             if idx == self.active {
@@ -1064,7 +1090,7 @@ impl Workspace {
                 // Replace with an empty untitled tab so deleting a file doesn't unexpectedly kill the whole window.
                 let chrome = self.current_chrome_state(cx);
                 let project = self.tabs[0].project.clone();
-                let scopes = Self::acquire_tab_scopes(None, project.as_deref(), cx);
+                let project_scope = Self::acquire_project_scope(project.as_deref(), cx);
                 let id = self.next_id;
                 self.next_id += 1;
                 let replacement = self.spawn_notebook(None, project.clone(), chrome, window, cx);
@@ -1075,8 +1101,10 @@ impl Workspace {
                 self.tabs[0] = TabEntry {
                     id,
                     notebook: replacement,
+                    path: None,
                     project: project.clone(),
-                    _scopes: scopes,
+                    _file_scope: None,
+                    _project_scope: project_scope,
                     _observer: observer,
                 };
                 self.active = 0;
@@ -1186,8 +1214,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = notebook.read(cx).path.clone();
-        let scopes = Self::acquire_tab_scopes(path.as_deref(), target_project.as_deref(), cx);
+        let local_path = {
+            let book = notebook.read(cx);
+            book.remote.is_none().then(|| book.path.clone()).flatten()
+        };
+        let file_scope = Self::acquire_file_scope(local_path.as_deref(), cx);
+        let project_scope = Self::acquire_project_scope(target_project.as_deref(), cx);
         let observer = cx.observe(&notebook, |this, _, cx| {
             this.sync_active_metadata(cx);
             cx.notify();
@@ -1195,8 +1227,10 @@ impl Workspace {
         self.tabs.push(TabEntry {
             id,
             notebook,
+            path: local_path,
             project: target_project.clone(),
-            _scopes: scopes,
+            _file_scope: file_scope,
+            _project_scope: project_scope,
             _observer: observer,
         });
         self.active = self.tabs.len() - 1;
@@ -1241,9 +1275,15 @@ impl Workspace {
             let chrome = self.current_chrome_state(cx);
             let id = self.next_id;
             self.next_id += 1;
-            let scopes = Self::acquire_tab_scopes(Some(&path), target_project.as_deref(), cx);
-            let notebook =
-                self.spawn_notebook(Some(path), target_project.clone(), chrome, window, cx);
+            let file_scope = Self::acquire_file_scope(Some(&path), cx);
+            let project_scope = Self::acquire_project_scope(target_project.as_deref(), cx);
+            let notebook = self.spawn_notebook(
+                Some(path.clone()),
+                target_project.clone(),
+                chrome,
+                window,
+                cx,
+            );
             let observer = cx.observe(&notebook, |this, _, cx| {
                 this.sync_active_metadata(cx);
                 cx.notify();
@@ -1252,8 +1292,10 @@ impl Workspace {
             self.tabs[0] = TabEntry {
                 id,
                 notebook,
+                path: Some(path),
                 project: target_project.clone(),
-                _scopes: scopes,
+                _file_scope: file_scope,
+                _project_scope: project_scope,
                 _observer: observer,
             };
             self.active = 0;
@@ -1376,8 +1418,7 @@ impl Workspace {
             }
             // If the folder has no notebooks yet and the current tab is a pristine untitled scratch tab, bind it straight to this project.
             if self.tabs.len() == 1 && self.tabs[0].notebook.read(cx).is_pristine_untitled(cx) {
-                let path = self.tabs[0].notebook.read(cx).path.clone();
-                self.tabs[0]._scopes = Self::acquire_tab_scopes(path.as_deref(), Some(&root), cx);
+                self.tabs[0]._project_scope = Self::acquire_project_scope(Some(&root), cx);
                 self.tabs[0].project = Some(root.clone());
                 self.active_project = Some(root.clone());
                 self.last_tab_by_project
@@ -1542,11 +1583,23 @@ impl Workspace {
         let Some(index) = self.tabs.iter().position(|tab| &tab.notebook == notebook) else {
             return;
         };
-        let changed = self.tabs[index].project != project;
-        if changed {
-            let path = self.tabs[index].notebook.read(cx).path.clone();
-            self.tabs[index]._scopes =
-                Self::acquire_tab_scopes(path.as_deref(), project.as_deref(), cx);
+        let local_path = {
+            let book = self.tabs[index].notebook.read(cx);
+            book.remote.is_none().then(|| book.path.clone()).flatten()
+        };
+        let path_changed = self.tabs[index].path != local_path;
+        let project_changed = self.tabs[index].project != project;
+        if path_changed {
+            // Release old file's security-scoped guard and acquire the new file's guard
+            // independently of whether the project root changed (e.g. Save As within the
+            // same project).
+            self.tabs[index]._file_scope = None;
+            self.tabs[index]._file_scope = Self::acquire_file_scope(local_path.as_deref(), cx);
+            self.tabs[index].path = local_path;
+        }
+        if project_changed {
+            self.tabs[index]._project_scope = None;
+            self.tabs[index]._project_scope = Self::acquire_project_scope(project.as_deref(), cx);
             self.tabs[index].project = project.clone();
             if index == self.active {
                 self.active_project = project.clone();
@@ -1566,17 +1619,23 @@ impl Workspace {
     }
 
     fn sync_active_metadata(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        let update = self.tabs.get(self.active).and_then(|tab| {
             let book = tab.notebook.read(cx);
             if book.remote.is_none()
                 && let Some(root) = book.bound_project_root(cx)
                 && tab.project.as_ref() != Some(&root)
             {
-                tab.project = Some(root.clone());
-                self.active_project = Some(root.clone());
-                self.last_tab_by_project.insert(Some(root), tab.id);
-                self.scan_cache.clear();
+                return Some((self.active, tab.id, root));
             }
+            None
+        });
+        if let Some((idx, tab_id, root)) = update {
+            self.tabs[idx]._project_scope = None;
+            self.tabs[idx]._project_scope = Self::acquire_project_scope(Some(&root), cx);
+            self.tabs[idx].project = Some(root.clone());
+            self.active_project = Some(root.clone());
+            self.last_tab_by_project.insert(Some(root), tab_id);
+            self.scan_cache.clear();
         }
     }
 
@@ -2183,7 +2242,8 @@ mod tests {
                 );
 
                 // Dropping the final tab referencing new_dir releases the security-scoped resource.
-                ws.tabs[0]._scopes.clear();
+                ws.tabs[0]._file_scope = None;
+                ws.tabs[0]._project_scope = None;
                 assert_eq!(
                     cx.global::<crate::bookmarks::TestBookmarkHarness>()
                         .active_scope_count(),
@@ -2192,6 +2252,156 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn save_as_within_same_project_swaps_file_scope_guard_independently(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let file_a = proj.join("a.tb");
+        let file_b = proj.join("b.tb");
+        fs::write(&file_a, "{}").unwrap();
+        fs::write(&file_b, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut prefs = Preferences::default();
+            prefs.project_folders.push(proj.clone());
+            cx.set_global(prefs);
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(proj.clone(), proj.clone());
+            harness.register_bookmark(file_a.clone(), file_a.clone());
+            harness.register_bookmark(file_b.clone(), file_b.clone());
+            cx.set_global(harness);
+        });
+
+        let saved = WorkspaceState {
+            open_tabs: vec![SavedTab {
+                path: Some(file_a.clone()),
+                project: Some(proj.clone()),
+                remote: None,
+            }],
+            active_project: Some(proj.clone()),
+            ..WorkspaceState::default()
+        };
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+        win.update(cx, |ws, w, cx| {
+            // Both project root and file_a are actively scoped.
+            assert_eq!(
+                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    .active_scope_count(),
+                2
+            );
+            assert!(
+                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    .stops
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // Simulate Save As from file_a -> file_b within the SAME project.
+            let book = ws.tabs[0].notebook.clone();
+            book.update(cx, |book, _| {
+                book.path = Some(file_b.clone());
+            });
+            ws.sync_tab_project(&book, Some(proj.clone()), w, cx);
+
+            // file_a's file guard MUST have been released, file_b's acquired, and proj retained!
+            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            assert_eq!(
+                harness.stops.lock().unwrap().as_slice(),
+                std::slice::from_ref(&file_a)
+            );
+            assert!(harness.starts.lock().unwrap().contains(&file_b));
+            assert_eq!(harness.active_scope_count(), 2);
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn bookmark_renewal_failure_keeps_session_working_without_persisting_unbookmarked_paths(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let old_dir = dir.path().join("old_proj");
+        let new_dir = dir.path().join("new_proj");
+        fs::create_dir_all(&new_dir).unwrap();
+        let a_new = new_dir.join("a.tb");
+        let b_new = new_dir.join("b.tb");
+        fs::write(&a_new, "{}").unwrap();
+        fs::write(&b_new, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut prefs = Preferences::default();
+            prefs.project_folders.push(old_dir.clone());
+            cx.set_global(prefs);
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(old_dir.clone(), new_dir.clone());
+            // Explicitly simulate renewal failure on the renamed bookmark!
+            harness.set_fail_all_renewals(true);
+            cx.set_global(harness);
+        });
+
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(old_dir.join("a.tb")),
+                    project: Some(old_dir.clone()),
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(old_dir.join("b.tb")),
+                    project: Some(old_dir.clone()),
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(old_dir.join("b.tb")),
+            active_project: Some(old_dir.clone()),
+            ..WorkspaceState::default()
+        };
+
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+
+        win.update(cx, |ws, _, cx| {
+            // In-memory session resolves both tabs and holds the active scope via session alias!
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &a_new
+            ));
+            assert!(same_notebook_path(
+                ws.tabs[1].notebook.read(cx).path.as_deref(),
+                &b_new
+            ));
+            assert_eq!(
+                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    .active_scope_count(),
+                1
+            );
+
+            // Because renewal failed, Preferences and persisted WorkspaceState MUST keep old_dir
+            // (which still has the working bookmark on disk) rather than persisting unbookmarked new_dir!
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![old_dir.clone()]
+            );
+            let snap = ws.snapshot_state(cx);
+            assert_eq!(snap.active_project, Some(old_dir.clone()));
+            assert_eq!(snap.open_tabs[0].path, Some(old_dir.join("a.tb")));
+            assert_eq!(snap.open_tabs[1].path, Some(old_dir.join("b.tb")));
+            assert_eq!(snap.active_tab_path, Some(old_dir.join("b.tb")));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

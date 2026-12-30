@@ -4,7 +4,7 @@
 //! keeping the refcounted scope & relocation logic unit-testable).
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 use std::sync::{Arc, Weak};
@@ -33,6 +33,37 @@ struct BookmarkFile {
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+fn find_matching_key_in_map<'a>(
+    entries: &'a BTreeMap<String, String>,
+    target: &Path,
+) -> Option<(&'a str, &'a str)> {
+    let key = target.to_string_lossy();
+    if let Some((stored_key, encoded)) = entries.get_key_value(key.as_ref()) {
+        return Some((stored_key.as_str(), encoded.as_str()));
+    }
+    // Check ancestor directories (deepest first) so files inside a bookmarked project folder
+    // automatically inherit security-scoped access.
+    for ancestor in target.ancestors().skip(1) {
+        let candidate = ancestor.to_string_lossy();
+        if let Some((stored_key, encoded)) = entries.get_key_value(candidate.as_ref()) {
+            return Some((stored_key.as_str(), encoded.as_str()));
+        }
+    }
+    None
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+fn same_or_canonical_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 impl BookmarkFile {
     fn load(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else {
@@ -47,19 +78,7 @@ impl BookmarkFile {
     }
 
     fn find_matching_key<'a>(&'a self, target: &Path) -> Option<(&'a str, &'a str)> {
-        let key = target.to_string_lossy();
-        if let Some((stored_key, encoded)) = self.entries.get_key_value(key.as_ref()) {
-            return Some((stored_key.as_str(), encoded.as_str()));
-        }
-        // Check ancestor directories (deepest first) so files inside a bookmarked project folder
-        // automatically inherit security-scoped access.
-        for ancestor in target.ancestors().skip(1) {
-            let candidate = ancestor.to_string_lossy();
-            if let Some((stored_key, encoded)) = self.entries.get_key_value(candidate.as_ref()) {
-                return Some((stored_key.as_str(), encoded.as_str()));
-            }
-        }
-        None
+        find_matching_key_in_map(&self.entries, target)
     }
 }
 
@@ -73,6 +92,9 @@ impl BookmarkFile {
 struct ScopeTable<H> {
     active: BTreeMap<PathBuf, Weak<H>>,
     relocations: BTreeMap<PathBuf, PathBuf>,
+    /// Paths (and newly recorded directories) where an explicit bookmark was recorded,
+    /// overriding shallower historical ancestor relocations.
+    retired_overrides: HashSet<PathBuf>,
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
@@ -81,6 +103,7 @@ impl<H> Default for ScopeTable<H> {
         Self {
             active: BTreeMap::new(),
             relocations: BTreeMap::new(),
+            retired_overrides: HashSet::new(),
         }
     }
 }
@@ -91,8 +114,15 @@ impl<H> ScopeTable<H> {
         if let Some(target) = self.relocations.get(path) {
             return Some(target.clone());
         }
-        // Deepest ancestor match so files inside a renamed bookmarked folder map cleanly.
+        if self.retired_overrides.contains(path) {
+            return None;
+        }
+        // Deepest ancestor match so files inside a renamed bookmarked folder map cleanly,
+        // unless a deeper explicit bookmark retired/overrode the relocation.
         for ancestor in path.ancestors().skip(1) {
+            if self.retired_overrides.contains(ancestor) {
+                return None;
+            }
             if let Some(new_base) = self.relocations.get(ancestor)
                 && let Ok(rel) = path.strip_prefix(ancestor)
             {
@@ -106,6 +136,7 @@ impl<H> ScopeTable<H> {
         if old == new {
             return;
         }
+        self.retired_overrides.remove(&old);
         for existing_target in self.relocations.values_mut() {
             if *existing_target == old {
                 *existing_target = new.clone();
@@ -114,6 +145,16 @@ impl<H> ScopeTable<H> {
             }
         }
         self.relocations.insert(old, new);
+    }
+
+    /// Retire obsolete relocation mappings when the user explicitly selects or
+    /// records a new bookmark at `path`.
+    fn retire_relocation(&mut self, path: &Path) {
+        self.relocations.remove(path);
+        if path.is_dir() {
+            self.relocations.retain(|old, _| !old.starts_with(path));
+        }
+        self.retired_overrides.insert(path.to_path_buf());
     }
 
     fn acquire_or_start<F>(&mut self, resolved_path: &Path, start: F) -> Option<Arc<H>>
@@ -169,6 +210,13 @@ impl Drop for ActiveScope {
 struct BookmarkStore {
     storage_path: PathBuf,
     data: BookmarkFile,
+    /// In-memory aliases retaining working bookmark data under a resolved path when
+    /// bookmark renewal or persistence fails, so subsequent lookups still succeed.
+    session_aliases: BTreeMap<String, String>,
+    /// Maps a resolved base path whose renewed bookmark could NOT be persisted back to
+    /// its original persisted bookmark key on disk, so workspace/preferences never persist
+    /// a migrated path without a matching valid bookmark on disk.
+    unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
     scopes: ScopeTable<ActiveScope>,
 }
 
@@ -185,13 +233,19 @@ impl BookmarkStore {
         Self {
             storage_path,
             data,
+            session_aliases: BTreeMap::new(),
+            unpersisted_reverse: BTreeMap::new(),
             scopes: ScopeTable::default(),
         }
     }
 
-    fn persist(&self) {
-        if let Err(err) = self.data.save(&self.storage_path) {
-            eprintln!("Turbobook bookmarks: {err:#}");
+    fn persist(&self) -> bool {
+        match self.data.save(&self.storage_path) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("Turbobook bookmarks: {err:#}");
+                false
+            }
         }
     }
 
@@ -209,17 +263,104 @@ impl BookmarkStore {
         })
     }
 
+    fn find_matching_entry(&self, target: &Path) -> Option<(String, String)> {
+        let persisted = self.data.find_matching_key(target);
+        let aliased = find_matching_key_in_map(&self.session_aliases, target);
+        match (persisted, aliased) {
+            (Some((pk, pe)), Some((ak, ae))) => {
+                let p_depth = Path::new(pk).components().count();
+                let a_depth = Path::new(ak).components().count();
+                if a_depth > p_depth {
+                    Some((ak.to_owned(), ae.to_owned()))
+                } else {
+                    Some((pk.to_owned(), pe.to_owned()))
+                }
+            }
+            (Some((pk, pe)), None) => Some((pk.to_owned(), pe.to_owned())),
+            (None, Some((ak, ae))) => Some((ak.to_owned(), ae.to_owned())),
+            (None, None) => None,
+        }
+    }
+
+    fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
+        let persisted_depth = self
+            .data
+            .find_matching_key(target)
+            .map(|(k, _)| Path::new(k).components().count());
+        if let Some(old_base) = self.unpersisted_reverse.get(target) {
+            let depth = target.components().count();
+            if persisted_depth.is_none_or(|pd| pd < depth) {
+                return Some((target, old_base.as_path()));
+            }
+        }
+        for ancestor in target.ancestors().skip(1) {
+            if let Some(old_base) = self.unpersisted_reverse.get(ancestor) {
+                let depth = ancestor.components().count();
+                if persisted_depth.is_none_or(|pd| pd < depth) {
+                    return Some((ancestor, old_base.as_path()));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    fn has_persisted_bookmark(&self, target: &Path) -> bool {
+        if self.matching_unpersisted_base(target).is_some() {
+            return false;
+        }
+        self.data.find_matching_key(target).is_some()
+    }
+
+    fn persistable_path(&self, path: &Path) -> PathBuf {
+        if let Some((new_base, old_base)) = self.matching_unpersisted_base(path) {
+            if new_base == path {
+                return old_base.to_path_buf();
+            }
+            if let Ok(rel) = path.strip_prefix(new_base) {
+                return old_base.join(rel);
+            }
+        }
+        path.to_path_buf()
+    }
+
     fn record_path(&mut self, path: &Path) {
+        self.scopes.retire_relocation(path);
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if canonical != path {
+            self.scopes.retire_relocation(&canonical);
+        }
         let Some(encoded) =
             Self::create_bookmark_base64(&canonical).or_else(|| Self::create_bookmark_base64(path))
         else {
             return;
         };
         let key = canonical.to_string_lossy().into_owned();
-        if self.data.entries.get(&key).map(String::as_str) != Some(encoded.as_str()) {
-            self.data.entries.insert(key, encoded);
-            self.persist();
+        let persisted = if self.data.entries.get(&key).map(String::as_str) != Some(encoded.as_str())
+        {
+            let previous = self.data.entries.insert(key.clone(), encoded.clone());
+            if self.persist() {
+                true
+            } else {
+                match previous {
+                    Some(prev) => {
+                        self.data.entries.insert(key.clone(), prev);
+                    }
+                    None => {
+                        self.data.entries.remove(&key);
+                    }
+                }
+                self.session_aliases.insert(key.clone(), encoded);
+                false
+            }
+        } else {
+            true
+        };
+        if persisted {
+            self.session_aliases.remove(&key);
+            self.session_aliases.remove(path.to_string_lossy().as_ref());
+            self.unpersisted_reverse.remove(&canonical);
+            self.unpersisted_reverse.remove(path);
         }
     }
 
@@ -229,13 +370,15 @@ impl BookmarkStore {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
-    fn acquire_path(&mut self, path: &Path) -> (PathBuf, Option<ScopeGuard>) {
-        let lookup_path = self.remap_only(path);
-        let Some((matched_key, encoded)) = self.data.find_matching_key(&lookup_path) else {
+    fn acquire_path(&mut self, path: &Path, explicit: bool) -> (PathBuf, Option<ScopeGuard>) {
+        let lookup_path = if explicit {
+            path.to_path_buf()
+        } else {
+            self.remap_only(path)
+        };
+        let Some((matched_key, encoded)) = self.find_matching_entry(&lookup_path) else {
             return (lookup_path, None);
         };
-        let matched_key = matched_key.to_owned();
-        let encoded = encoded.to_owned();
         let exact_match = Path::new(&matched_key) == lookup_path.as_path();
 
         let Ok(raw_bytes) = BASE64.decode(&encoded) else {
@@ -255,31 +398,93 @@ impl BookmarkStore {
             }
             .ok()?;
             let resolved_path = url.to_file_path()?;
+            if explicit {
+                let candidate = if exact_match {
+                    resolved_path.clone()
+                } else if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
+                    resolved_path.join(rel)
+                } else {
+                    lookup_path.clone()
+                };
+                if !same_or_canonical_path(&candidate, &lookup_path) {
+                    // Never let a stale bookmark redirect an explicit user file selection.
+                    return None;
+                }
+            }
             let scope = self.scopes.acquire_or_start(&resolved_path, || {
                 // SAFETY: `url` is a valid security-scoped NSURL resolved above.
                 let ok = unsafe { url.startAccessingSecurityScopedResource() };
                 ok.then(|| ActiveScope { url: url.clone() })
             });
-            if resolved_path != Path::new(&matched_key) {
+            let relocated = resolved_path != Path::new(&matched_key);
+            if relocated && !explicit {
                 self.scopes
                     .record_relocation(PathBuf::from(&matched_key), resolved_path.clone());
             }
-            if is_stale.as_bool()
-                && scope.is_some()
-                && let Ok(refreshed) = url
+            if scope.is_some() && (is_stale.as_bool() || relocated) {
+                let new_key = resolved_path.to_string_lossy().into_owned();
+                let mut renewed_and_persisted = false;
+                if let Ok(refreshed) = url
                     .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
                         NSURLBookmarkCreationOptions::WithSecurityScope,
                         None,
                         None,
                     )
-            {
-                let new_encoded = BASE64.encode(refreshed.to_vec());
-                let new_key = resolved_path.to_string_lossy().into_owned();
-                if new_key != matched_key {
-                    self.data.entries.remove(&matched_key);
+                {
+                    let new_encoded = BASE64.encode(refreshed.to_vec());
+                    let prev_old = if new_key != matched_key {
+                        self.data.entries.remove(&matched_key)
+                    } else {
+                        None
+                    };
+                    let prev_new = self.data.entries.insert(new_key.clone(), new_encoded);
+                    if self.persist() {
+                        renewed_and_persisted = true;
+                        self.session_aliases.remove(&new_key);
+                        self.unpersisted_reverse.remove(&resolved_path);
+                        if let Ok(canon) = std::fs::canonicalize(&resolved_path) {
+                            self.session_aliases
+                                .remove(canon.to_string_lossy().as_ref());
+                            self.unpersisted_reverse.remove(&canon);
+                        }
+                    } else {
+                        match prev_new {
+                            Some(prev) => {
+                                self.data.entries.insert(new_key.clone(), prev);
+                            }
+                            None => {
+                                self.data.entries.remove(&new_key);
+                            }
+                        }
+                        if let Some(old_val) = prev_old {
+                            self.data.entries.insert(matched_key.clone(), old_val);
+                        }
+                    }
                 }
-                self.data.entries.insert(new_key, new_encoded);
-                self.persist();
+                if !renewed_and_persisted {
+                    // Retain the working bookmark data under the resolved path in memory so
+                    // subsequent lookups succeed even when renewal/persistence fails.
+                    self.session_aliases.insert(new_key, encoded.clone());
+                    let canon_resolved = std::fs::canonicalize(&resolved_path)
+                        .ok()
+                        .filter(|c| c != &resolved_path);
+                    if let Some(ref canon) = canon_resolved {
+                        self.session_aliases
+                            .insert(canon.to_string_lossy().into_owned(), encoded.clone());
+                    }
+                    if relocated {
+                        let orig_persisted = self
+                            .unpersisted_reverse
+                            .get(Path::new(&matched_key))
+                            .cloned()
+                            .unwrap_or_else(|| PathBuf::from(&matched_key));
+                        self.unpersisted_reverse
+                            .insert(resolved_path.clone(), orig_persisted.clone());
+                        if let Some(canon) = canon_resolved {
+                            self.unpersisted_reverse.insert(canon, orig_persisted);
+                        }
+                    }
+                }
             }
             Some((resolved_path, scope))
         });
@@ -319,6 +524,10 @@ impl Drop for TestScopeHandle {
 #[cfg(test)]
 pub(crate) struct TestBookmarkHarness {
     entries: BTreeMap<PathBuf, PathBuf>,
+    session_aliases: BTreeMap<PathBuf, PathBuf>,
+    unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
+    fail_renewals: HashSet<PathBuf>,
+    fail_all_renewals: bool,
     scopes: ScopeTable<TestScopeHandle>,
     pub(crate) starts: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     pub(crate) stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -332,16 +541,47 @@ impl TestBookmarkHarness {
     pub(crate) fn new() -> Self {
         Self {
             entries: BTreeMap::new(),
+            session_aliases: BTreeMap::new(),
+            unpersisted_reverse: BTreeMap::new(),
+            fail_renewals: HashSet::new(),
+            fail_all_renewals: false,
             scopes: ScopeTable::default(),
             starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             stops: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
-    /// Register a simulated bookmark whose stored key `old_key` now resolves to `resolved_target`
-    /// (mimicking a folder/file moved or renamed while the app was closed).
+    /// Register a simulated persisted bookmark whose stored key `old_key` now resolves to
+    /// `resolved_target` (mimicking a folder/file moved or renamed while the app was closed).
     pub(crate) fn register_bookmark(&mut self, old_key: PathBuf, resolved_target: PathBuf) {
         self.entries.insert(old_key, resolved_target);
+    }
+
+    /// Force bookmark renewal to fail for every renamed bookmark in this harness.
+    pub(crate) fn set_fail_all_renewals(&mut self, fail: bool) {
+        self.fail_all_renewals = fail;
+    }
+
+    /// Force bookmark renewal to fail when resolving `old_key`.
+    pub(crate) fn fail_renewal_for(&mut self, old_key: PathBuf) {
+        self.fail_renewals.insert(old_key);
+    }
+
+    /// Mirror `BookmarkStore::record_path`: retire obsolete relocations and persist a new bookmark.
+    pub(crate) fn record_path(&mut self, path: &Path) {
+        self.scopes.retire_relocation(path);
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if canonical != path {
+            self.scopes.retire_relocation(&canonical);
+        }
+        self.entries.insert(path.to_path_buf(), path.to_path_buf());
+        if canonical != path {
+            self.entries.insert(canonical.clone(), canonical.clone());
+        }
+        self.session_aliases.remove(path);
+        self.session_aliases.remove(&canonical);
+        self.unpersisted_reverse.remove(path);
+        self.unpersisted_reverse.remove(&canonical);
     }
 
     pub(crate) fn active_scope_count(&self) -> usize {
@@ -354,24 +594,110 @@ impl TestBookmarkHarness {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
-    fn find_entry(&self, target: &Path) -> Option<(PathBuf, PathBuf)> {
-        if let Some(resolved) = self.entries.get(target) {
+    fn find_in_map(map: &BTreeMap<PathBuf, PathBuf>, target: &Path) -> Option<(PathBuf, PathBuf)> {
+        if let Some(resolved) = map.get(target) {
             return Some((target.to_path_buf(), resolved.clone()));
         }
         for ancestor in target.ancestors().skip(1) {
-            if let Some(resolved) = self.entries.get(ancestor) {
+            if let Some(resolved) = map.get(ancestor) {
                 return Some((ancestor.to_path_buf(), resolved.clone()));
             }
         }
         None
     }
 
-    fn acquire_test(&mut self, path: &Path) -> (PathBuf, Option<Arc<TestScopeHandle>>) {
-        let lookup_path = self.remap_only(path);
+    fn find_entry(&self, target: &Path) -> Option<(PathBuf, PathBuf)> {
+        let persisted = Self::find_in_map(&self.entries, target);
+        let aliased = Self::find_in_map(&self.session_aliases, target);
+        match (persisted, aliased) {
+            (Some((pk, pr)), Some((ak, ar))) => {
+                if ak.components().count() > pk.components().count() {
+                    Some((ak, ar))
+                } else {
+                    Some((pk, pr))
+                }
+            }
+            (Some(p), None) => Some(p),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
+        let persisted_depth =
+            Self::find_in_map(&self.entries, target).map(|(k, _)| k.components().count());
+        if let Some(old_base) = self.unpersisted_reverse.get(target) {
+            let depth = target.components().count();
+            if persisted_depth.is_none_or(|pd| pd < depth) {
+                return Some((target, old_base.as_path()));
+            }
+        }
+        for ancestor in target.ancestors().skip(1) {
+            if let Some(old_base) = self.unpersisted_reverse.get(ancestor) {
+                let depth = ancestor.components().count();
+                if persisted_depth.is_none_or(|pd| pd < depth) {
+                    return Some((ancestor, old_base.as_path()));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn has_persisted_bookmark(&self, target: &Path) -> bool {
+        if self.matching_unpersisted_base(target).is_some() {
+            return false;
+        }
+        Self::find_in_map(&self.entries, target).is_some()
+    }
+
+    pub(crate) fn persistable_path(&self, path: &Path) -> PathBuf {
+        if let Some((new_base, old_base)) = self.matching_unpersisted_base(path) {
+            if new_base == path {
+                return old_base.to_path_buf();
+            }
+            if let Ok(rel) = path.strip_prefix(new_base) {
+                return old_base.join(rel);
+            }
+        }
+        path.to_path_buf()
+    }
+
+    pub(crate) fn acquire_test(&mut self, path: &Path) -> (PathBuf, Option<Arc<TestScopeHandle>>) {
+        self.acquire_test_with_mode(path, false)
+    }
+
+    pub(crate) fn acquire_explicit_test(
+        &mut self,
+        path: &Path,
+    ) -> (PathBuf, Option<Arc<TestScopeHandle>>) {
+        self.acquire_test_with_mode(path, true)
+    }
+
+    fn acquire_test_with_mode(
+        &mut self,
+        path: &Path,
+        explicit: bool,
+    ) -> (PathBuf, Option<Arc<TestScopeHandle>>) {
+        let lookup_path = if explicit {
+            path.to_path_buf()
+        } else {
+            self.remap_only(path)
+        };
         let Some((matched_key, resolved_base)) = self.find_entry(&lookup_path) else {
             return (lookup_path, None);
         };
         let exact_match = matched_key == lookup_path;
+        let final_path = if exact_match {
+            resolved_base.clone()
+        } else if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
+            resolved_base.join(rel)
+        } else {
+            lookup_path.clone()
+        };
+        if explicit && !same_or_canonical_path(&final_path, &lookup_path) {
+            return (lookup_path, None);
+        }
         let starts = Arc::clone(&self.starts);
         let stops = Arc::clone(&self.stops);
         let resolved_for_handle = resolved_base.clone();
@@ -384,21 +710,46 @@ impl TestBookmarkHarness {
                 stops,
             })
         });
-        if resolved_base != matched_key {
+        if resolved_base != matched_key && !explicit {
             self.scopes
                 .record_relocation(matched_key.clone(), resolved_base.clone());
-            // Mirror real stale bookmark refresh: old key is replaced on disk by the new key.
-            self.entries.remove(&matched_key);
-            self.entries
-                .insert(resolved_base.clone(), resolved_base.clone());
+            let renewal_failed = self.fail_all_renewals
+                || self.fail_renewals.contains(&matched_key)
+                || self
+                    .unpersisted_reverse
+                    .get(&matched_key)
+                    .is_some_and(|orig| self.fail_renewals.contains(orig));
+            if renewal_failed {
+                // Keep original persisted key intact and alias working bookmark data in memory.
+                self.session_aliases
+                    .insert(resolved_base.clone(), resolved_base.clone());
+                let orig_persisted = self
+                    .unpersisted_reverse
+                    .get(&matched_key)
+                    .cloned()
+                    .unwrap_or_else(|| matched_key.clone());
+                self.unpersisted_reverse
+                    .insert(resolved_base.clone(), orig_persisted.clone());
+                if let Ok(canon) = std::fs::canonicalize(&resolved_base)
+                    && canon != resolved_base
+                {
+                    self.session_aliases
+                        .insert(canon.clone(), resolved_base.clone());
+                    self.unpersisted_reverse.insert(canon, orig_persisted);
+                }
+            } else {
+                // Mirror real stale bookmark refresh: old key is replaced on disk by the new key.
+                self.entries.remove(&matched_key);
+                self.entries
+                    .insert(resolved_base.clone(), resolved_base.clone());
+                self.session_aliases.remove(&resolved_base);
+                self.unpersisted_reverse.remove(&resolved_base);
+                if let Ok(canon) = std::fs::canonicalize(&resolved_base) {
+                    self.session_aliases.remove(&canon);
+                    self.unpersisted_reverse.remove(&canon);
+                }
+            }
         }
-        let final_path = if exact_match {
-            resolved_base
-        } else if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
-            resolved_base.join(rel)
-        } else {
-            lookup_path
-        };
         (final_path, scope)
     }
 }
@@ -423,7 +774,13 @@ pub(crate) fn record(path: &Path, cx: &mut App) {
             cx.global_mut::<BookmarkStore>().record_path(path);
         }
     }
-    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            cx.global_mut::<TestBookmarkHarness>().record_path(path);
+        }
+    }
+    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
     {
         let _ = (path, cx);
     }
@@ -435,7 +792,7 @@ pub(crate) fn acquire(path: &Path, cx: &mut App) -> (PathBuf, Option<ScopeGuard>
     #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
     {
         if cx.has_global::<BookmarkStore>() {
-            return cx.global_mut::<BookmarkStore>().acquire_path(path);
+            return cx.global_mut::<BookmarkStore>().acquire_path(path, false);
         }
     }
     #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
@@ -450,6 +807,75 @@ pub(crate) fn acquire(path: &Path, cx: &mut App) -> (PathBuf, Option<ScopeGuard>
         let _ = cx;
     }
     (path.to_path_buf(), None)
+}
+
+/// Acquire security-scoped access for an explicit user file selection without
+/// redirecting it through historical relocation mappings.
+pub(crate) fn acquire_explicit(path: &Path, cx: &mut App) -> (PathBuf, Option<ScopeGuard>) {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if cx.has_global::<BookmarkStore>() {
+            return cx.global_mut::<BookmarkStore>().acquire_path(path, true);
+        }
+    }
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            let (resolved, scope) = cx
+                .global_mut::<TestBookmarkHarness>()
+                .acquire_explicit_test(path);
+            return (resolved, scope.map(|_scope| ScopeGuard { _scope }));
+        }
+    }
+    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        let _ = cx;
+    }
+    (path.to_path_buf(), None)
+}
+
+/// Return true when a matching persisted bookmark exists for `path` (or in non-Store builds
+/// where bookmarks are not required). Used to gate migrating saved paths on disk.
+pub(crate) fn has_persisted_bookmark(path: &Path, cx: &App) -> bool {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if let Some(store) = cx.try_global::<BookmarkStore>() {
+            return store.has_persisted_bookmark(path);
+        }
+    }
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        if let Some(harness) = cx.try_global::<TestBookmarkHarness>() {
+            return harness.has_persisted_bookmark(path);
+        }
+    }
+    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        let _ = (path, cx);
+    }
+    true
+}
+
+/// Map `path` to the path that should be persisted in workspace/preferences files:
+/// preserves the original persisted bookmark key if a renamed bookmark's renewal failed.
+pub(crate) fn persistable_path(path: &Path, cx: &App) -> PathBuf {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if let Some(store) = cx.try_global::<BookmarkStore>() {
+            return store.persistable_path(path);
+        }
+    }
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        if let Some(harness) = cx.try_global::<TestBookmarkHarness>() {
+            return harness.persistable_path(path);
+        }
+    }
+    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        let _ = cx;
+    }
+    path.to_path_buf()
 }
 
 /// Translate `path` through any in-memory bookmark relocations recorded during
@@ -539,5 +965,88 @@ mod tests {
         drop(guard_proj);
         assert_eq!(harness.stops.lock().unwrap().as_slice(), &[new_root]);
         assert_eq!(harness.active_scope_count(), 0);
+    }
+
+    #[test]
+    fn explicit_selection_overrides_historical_relocation_and_record_retires_it() {
+        let mut harness = TestBookmarkHarness::new();
+        let old_dir = PathBuf::from("/tmp/old-folder");
+        let new_dir = PathBuf::from("/tmp/new-folder");
+        let reused_file = old_dir.join("fresh.tb");
+        let sibling_file = old_dir.join("other.tb");
+        harness.register_bookmark(old_dir.clone(), new_dir.clone());
+
+        // Historical relocation resolves old_dir -> new_dir.
+        let (resolved, _guard) = harness.acquire_test(&sibling_file);
+        assert_eq!(resolved, new_dir.join("other.tb"));
+
+        // Explicit user selection at the old path must NOT redirect to new_dir, even before record.
+        let (explicit_path, _) = harness.acquire_explicit_test(&reused_file);
+        assert_eq!(explicit_path, reused_file);
+
+        // Recording a new bookmark at old_dir/fresh.tb retires relocation for that file while
+        // preserving sibling remapping for old_dir/other.tb.
+        harness.record_path(&reused_file);
+        let (after_record, guard_fresh) = harness.acquire_test(&reused_file);
+        assert_eq!(after_record, reused_file);
+        assert!(guard_fresh.is_some());
+        assert_eq!(harness.remap_only(&reused_file), reused_file);
+        assert_eq!(harness.remap_only(&sibling_file), new_dir.join("other.tb"));
+
+        // Recording a new bookmark at old_dir itself retires the directory relocation completely.
+        harness.record_path(&old_dir);
+        assert_eq!(harness.remap_only(&old_dir), old_dir);
+        assert_eq!(harness.remap_only(&sibling_file), sibling_file);
+    }
+
+    #[test]
+    fn renewal_failure_aliases_working_bookmark_and_blocks_persisting_unbookmarked_path() {
+        let mut harness = TestBookmarkHarness::new();
+        let old_root = PathBuf::from("/tmp/renamed-old");
+        let new_root = PathBuf::from("/tmp/renamed-new");
+        harness.register_bookmark(old_root.clone(), new_root.clone());
+        harness.fail_renewal_for(old_root.clone());
+
+        // First lookup resolves old_root/a.tb -> new_root/a.tb even though renewal fails.
+        let (first, guard_a) = harness.acquire_test(&old_root.join("a.tb"));
+        assert_eq!(first, new_root.join("a.tb"));
+        assert!(guard_a.is_some());
+
+        // Subsequent lookups (both via old path and directly via resolved new path) MUST still
+        // succeed via the retained session alias!
+        let (second_via_old, guard_b) = harness.acquire_test(&old_root.join("b.tb"));
+        assert_eq!(second_via_old, new_root.join("b.tb"));
+        assert!(guard_b.is_some());
+        let (third_via_new, guard_c) = harness.acquire_test(&new_root.join("c.tb"));
+        assert_eq!(third_via_new, new_root.join("c.tb"));
+        assert!(guard_c.is_some());
+
+        // Because renewal failed, no persisted bookmark exists at new_root, so callers must NOT
+        // persist migrated paths under new_root and persistable_path preserves old_root.
+        assert!(!harness.has_persisted_bookmark(&new_root));
+        assert!(!harness.has_persisted_bookmark(&new_root.join("a.tb")));
+        assert_eq!(harness.persistable_path(&new_root), old_root);
+        assert_eq!(
+            harness.persistable_path(&new_root.join("a.tb")),
+            old_root.join("a.tb")
+        );
+
+        // Once a valid bookmark IS recorded at new_root, persisted bookmark checks succeed.
+        harness.record_path(&new_root);
+        assert!(harness.has_persisted_bookmark(&new_root));
+        assert!(harness.has_persisted_bookmark(&new_root.join("a.tb")));
+        assert_eq!(harness.persistable_path(&new_root), new_root);
+
+        // Global renewal-failure toggle also preserves aliases without persisting unbookmarked paths.
+        let mut global_fail = TestBookmarkHarness::new();
+        let old_dir = PathBuf::from("/tmp/global-fail-old");
+        let new_dir = PathBuf::from("/tmp/global-fail-new");
+        global_fail.register_bookmark(old_dir.clone(), new_dir.clone());
+        global_fail.set_fail_all_renewals(true);
+        let (resolved, guard) = global_fail.acquire_test(&old_dir.join("n.tb"));
+        assert_eq!(resolved, new_dir.join("n.tb"));
+        assert!(guard.is_some());
+        assert!(!global_fail.has_persisted_bookmark(&new_dir));
+        assert_eq!(global_fail.persistable_path(&new_dir), old_dir);
     }
 }

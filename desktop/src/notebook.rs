@@ -77,11 +77,30 @@ struct SharedCellClipboard(Vec<YankedCell>);
 impl gpui_kit::Global for SharedCellClipboard {}
 
 pub(crate) const EMPTY_CELL: &str = "";
+pub(crate) const EXPIRED_RUN_OUTPUT_MESSAGE: &str =
+    "Output expired / unavailable — this run's output is no longer retained in session history.";
 
 const PREVIEW_FIELDS: usize = 64;
 const LIST_OVERDRAW: Pixels = px(260.);
+const OUTPUT_OVERDRAW_ROW_MARGIN: usize = 3;
+const MAX_OUTPUT_OVERDRAW_ROW_MARGIN: usize = 8;
 const MAX_CACHED_OUTPUT_OWNERS: usize = 128;
 const MAX_CACHED_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+fn is_output_permanently_expired(error: &anyhow::Error) -> bool {
+    use turbobook::protocol::{ErrorCause, SessionRefusal};
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<SessionRefusal>()
+            .is_some_and(|r| r.cause == Some(ErrorCause::NotFound) || r.code == "not_found")
+    }) {
+        return true;
+    }
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    msg.contains("no longer available")
+        || msg.contains("output expired")
+        || msg.contains("output does not exist")
+}
 
 pub(crate) struct Field {
     pub input: Entity<EditorState>,
@@ -289,6 +308,8 @@ pub(crate) struct Notebook {
     pub colab_forms: crate::colab_forms::ColabFormUiState,
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
+    pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
+    pub(crate) local_draft_generation: u64,
     pub stdin_input: Option<(String, u64, Entity<InputState>)>,
     pub sql_into_edit: Option<(String, Entity<InputState>)>,
     agents: agents::AgentPanel,
@@ -311,6 +332,7 @@ pub(crate) struct Notebook {
     outputs: HashMap<OutputOwner, LoadedOutput>,
     output_lru: VecDeque<OutputOwner>,
     cached_output_bytes: usize,
+    widget_owners: HashMap<String, HashSet<OutputOwner>>,
     expired_run_outputs: HashSet<String>,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
     stream_text: HashMap<OutputOwner, String>,
@@ -326,6 +348,9 @@ pub(crate) struct Notebook {
     closing: bool,
     close_after_draft: bool,
     pending_close: bool,
+    close_attempt_seq: u64,
+    active_close_attempt: Option<u64>,
+    close_editor_in_flight: bool,
     recovering: bool,
     _prefs_observer: Subscription,
     #[cfg(test)]
@@ -478,6 +503,8 @@ impl Notebook {
             colab_forms: Default::default(),
             drive_modal: None,
             colab_download_modal: None,
+            pending_drive_pull_confirm: None,
+            local_draft_generation: 0,
             stdin_input: None,
             sql_into_edit: None,
             agents: Default::default(),
@@ -500,6 +527,7 @@ impl Notebook {
             outputs: HashMap::new(),
             output_lru: VecDeque::new(),
             cached_output_bytes: 0,
+            widget_owners: HashMap::new(),
             expired_run_outputs: HashSet::new(),
             stream_lines: HashMap::new(),
             stream_text: HashMap::new(),
@@ -517,6 +545,9 @@ impl Notebook {
             closing: false,
             close_after_draft: false,
             pending_close: false,
+            close_attempt_seq: 0,
+            active_close_attempt: None,
+            close_editor_in_flight: false,
             recovering: false,
             _prefs_observer,
             #[cfg(test)]
@@ -612,6 +643,9 @@ impl Notebook {
         self.sending_draft = false;
         self.close_after_draft = false;
         self.pending_close = false;
+        self.active_close_attempt = None;
+        self.close_editor_in_flight = false;
+        self.pending_drive_pull_confirm = None;
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
@@ -704,24 +738,58 @@ impl Notebook {
         self.activity_rows.clear();
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
+        let live_owners: HashSet<OutputOwner> = projection
+            .cells
+            .iter()
+            .filter(|cell| cell.outputs.count > 0)
+            .map(|cell| cell.outputs.owner.clone())
+            .chain(
+                projection
+                    .runs
+                    .iter()
+                    .filter(|run| run.outputs.count > 0)
+                    .map(|run| run.outputs.owner.clone()),
+            )
+            .collect();
         self.outputs.clear();
         self.output_lru.clear();
         self.cached_output_bytes = 0;
-        self.expired_run_outputs.clear();
         self.stream_lines.clear();
         self.stream_text.clear();
-        self.widgets.clear();
-        self.colab_forms.clear_all();
-        self.stdin_input = None;
-        self.plot_lightbox = None;
-        self.plot_lightbox_return_focus = None;
-        self.lsp.clear_popups();
         if new_session {
+            self.expired_run_outputs.clear();
+            self.widgets.clear();
+            self.widget_owners.clear();
+            self.colab_forms.clear_all();
+            self.stdin_input = None;
             self.controls = keys::Controls::default();
             self.variables_panel.reset();
         } else {
+            // Reconcile existing widgets by OutputOwner identity on same-session snapshots:
+            // keep live values, controls, and pending 80 ms debounced updates for widgets
+            // whose outputs are still present; remove only obsolete widgets.
+            self.widget_owners.retain(|_, owners| {
+                owners.retain(|owner| live_owners.contains(owner));
+                !owners.is_empty()
+            });
+            let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
+            self.widgets.retain_ids(&keep_widgets);
+            let live_cells: HashSet<&str> =
+                projection.cells.iter().map(|c| c.id.as_str()).collect();
+            if let Some(old_state) = &self.state {
+                for old_cell in &old_state.cells {
+                    if !live_cells.contains(old_cell.id.as_str()) {
+                        self.colab_forms.clear_cell(&old_cell.id);
+                    }
+                }
+            }
+            // Leave `self.stdin_input` intact here so `receive()` reconciles it by
+            // `(prompt.run, prompt.sequence)` and preserves typed stdin text when unchanged.
             self.variables_panel.invalidate();
         }
+        self.plot_lightbox = None;
+        self.plot_lightbox_return_focus = None;
+        self.lsp.clear_popups();
         for run in projection.runs {
             self.upsert_run(run, false);
         }
@@ -1043,6 +1111,15 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> OutputView {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return OutputView {
+                values: Vec::new(),
+                loading: false,
+                error: Some(EXPIRED_RUN_OUTPUT_MESSAGE.into()),
+            };
+        }
         self.hydrate_output(range, window, cx);
         self.touch_output_lru(&range.owner);
         let entry = &self.outputs[&range.owner];
@@ -1074,10 +1151,6 @@ impl Notebook {
         self.expired_run_outputs.contains(run_id)
     }
 
-    pub(crate) fn mark_run_output_expired(&mut self, run_id: String) {
-        self.expired_run_outputs.insert(run_id);
-    }
-
     pub(super) fn output_owner_has_error(&self, owner: &OutputOwner) -> bool {
         self.outputs
             .get(owner)
@@ -1091,6 +1164,16 @@ impl Notebook {
     ) -> Option<OutputRange> {
         let view = self.runs.get(run_id)?;
         if view.run.outcome.is_none() || view.run.cell.as_deref() != Some(cell_id) {
+            return None;
+        }
+        // Only reuse the retained cell result when `run_id` matches the cell's latest completed
+        // run identity, not an earlier superseded run that happened to share the same revision.
+        if self
+            .runs_by_cell
+            .get(cell_id)
+            .and_then(|idx| idx.latest.as_deref())
+            != Some(run_id)
+        {
             return None;
         }
         let cell = self.cell(cell_id)?;
@@ -1152,6 +1235,12 @@ impl Notebook {
                 .cached_output_bytes
                 .saturating_sub(removed.estimated_bytes);
             for widget_id in removed.widget_ids {
+                if prune_widgets && let Some(owners) = self.widget_owners.get_mut(&widget_id) {
+                    owners.remove(owner);
+                    if owners.is_empty() {
+                        self.widget_owners.remove(&widget_id);
+                    }
+                }
                 let still_referenced = self
                     .outputs
                     .values()
@@ -1286,6 +1375,11 @@ impl Notebook {
     }
 
     fn hydrate_output(&mut self, range: &OutputRange, window: &Window, cx: &mut Context<Self>) {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return;
+        }
         let entry = self.outputs.entry(range.owner.clone()).or_default();
         if entry.pending.is_none()
             && range.count > entry.requested
@@ -1328,10 +1422,10 @@ impl Notebook {
             .is_some_and(|bounds| bounds.intersects(&viewport))
     }
 
-    fn cell_within_overdraw(&self, id: &str) -> bool {
+    fn protected_overdraw_row_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
         let viewport = self.scroll.viewport_bounds();
-        if viewport.size.height <= px(0.) {
-            return true;
+        if viewport.size.height <= px(0.) || self.rows.is_empty() {
+            return None;
         }
         let extended = gpui_kit::Bounds {
             origin: gpui_kit::point(viewport.origin.x, viewport.origin.y - LIST_OVERDRAW),
@@ -1340,10 +1434,47 @@ impl Notebook {
                 viewport.size.height + LIST_OVERDRAW * 2.,
             ),
         };
-        self.positions
-            .get(id)
-            .and_then(|&index| self.scroll.bounds_for_item(index))
-            .is_some_and(|bounds| bounds.intersects(&extended))
+        let last_idx = self.rows.len().saturating_sub(1);
+        let top_ix = self.scroll.logical_scroll_top().item_ix.min(last_idx);
+        let mut first_visible: Option<usize> = None;
+        let mut last_visible: Option<usize> = None;
+        let mut last_in_extended: Option<usize> = None;
+        let mut i = top_ix;
+        while i <= last_idx {
+            let Some(bounds) = self.scroll.bounds_for_item(i) else {
+                break;
+            };
+            if bounds.intersects(&viewport) {
+                first_visible.get_or_insert(i);
+                last_visible = Some(i);
+            }
+            if bounds.intersects(&extended) {
+                last_in_extended = Some(i);
+            } else if last_visible.is_some() {
+                break;
+            }
+            i += 1;
+        }
+        let first = first_visible.unwrap_or(top_ix);
+        let last = last_visible.unwrap_or(first);
+        let lower_measured = last_in_extended.unwrap_or(last).saturating_sub(last);
+        let margin =
+            lower_measured.clamp(OUTPUT_OVERDRAW_ROW_MARGIN, MAX_OUTPUT_OVERDRAW_ROW_MARGIN);
+        let start = first.saturating_sub(margin);
+        let end = last.saturating_add(margin).min(last_idx);
+        Some(start..=end)
+    }
+
+    fn cell_within_overdraw(&self, id: &str) -> bool {
+        let viewport = self.scroll.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return true;
+        }
+        let Some(&index) = self.positions.get(id) else {
+            return false;
+        };
+        self.protected_overdraw_row_range()
+            .is_some_and(|range| range.contains(&index))
     }
 
     fn complete_output(
@@ -1371,16 +1502,19 @@ impl Notebook {
             entry.pending = None;
         }
         if let Err(ref error) = result
-            && (self.connected() || format!("{error:#}").contains("no longer available"))
             && let OutputOwner::Run { id } = owner
-            && let Some(cell_id) = self.runs.get(id).and_then(|v| v.run.cell.clone())
-            && let Some(fallback) = self.cell_fallback_range_for_run(&cell_id, id)
+            && is_output_permanently_expired(error)
         {
             self.expired_run_outputs.insert(id.clone());
             self.evict_cached_output(owner);
-            self.hydrate_output(&fallback, window, cx);
-            self.keep_position(&cell_id);
-            self.remeasure(&cell_id);
+            if let Some(cell_id) = self.runs.get(id).and_then(|v| v.run.cell.clone()) {
+                if let Some(fallback) = self.cell_fallback_range_for_run(&cell_id, id) {
+                    self.hydrate_output(&fallback, window, cx);
+                }
+                self.keep_position(&cell_id);
+                self.remeasure(&cell_id);
+            }
+            self.remeasure_activity(id);
             cx.notify();
             return;
         }
@@ -1393,6 +1527,7 @@ impl Notebook {
         let prev_lines = self.stream_lines.get(owner).copied().unwrap_or(0);
         let mut all_stream = false;
         let mut gained_stream_text = false;
+        let mut recorded_widgets = Vec::new();
         match result {
             Ok(outputs) => {
                 all_stream = !outputs.is_empty()
@@ -1427,11 +1562,18 @@ impl Notebook {
                 entry.append(outputs, owner, cx);
                 let added_bytes = entry.estimated_bytes.saturating_sub(before_bytes);
                 self.cached_output_bytes = self.cached_output_bytes.saturating_add(added_bytes);
+                recorded_widgets = entry.widget_ids.clone();
                 entry.error = None;
             }
             Err(error) => {
                 entry.error = Some(explain(NotebookAction::ReadOutput, &error));
             }
+        }
+        for widget_id in recorded_widgets {
+            self.widget_owners
+                .entry(widget_id)
+                .or_default()
+                .insert(owner.clone());
         }
         let stream_only_in_place = all_stream
             && !was_loading
@@ -1842,16 +1984,19 @@ impl Notebook {
 
     fn sync_field_dirty_flag(&mut self, id: &str, cx: &App) -> bool {
         let dirty = self.fields.get(id).is_some_and(|field| field.dirty(id, cx));
-        if dirty {
-            self.unpublished_fields.insert(id.to_owned());
+        let changed = if dirty {
+            self.unpublished_fields.insert(id.to_owned())
         } else {
-            self.unpublished_fields.remove(id);
+            self.unpublished_fields.remove(id)
+        };
+        if changed {
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
         }
         dirty
     }
 
     pub fn source_readonly(&self, id: &str) -> bool {
-        self.inherited_cell(id) || !self.can_select_cell(id)
+        self.close_editor_in_flight || self.inherited_cell(id) || !self.can_select_cell(id)
     }
 
     fn can_select_cell(&self, id: &str) -> bool {
@@ -2084,7 +2229,12 @@ impl Notebook {
                     } else {
                         let was_unsaved = this.has_draft();
                         let field_dirty = this.sync_field_dirty_flag(&key, cx);
-                        if field_dirty && (this.close_after_draft || this.pending_close) {
+                        this.local_draft_generation = this.local_draft_generation.wrapping_add(1);
+                        if field_dirty
+                            && (this.close_after_draft
+                                || this.pending_close
+                                || this.active_close_attempt.is_some())
+                        {
                             this.cancel_pending_close_deferred(cx);
                         }
                         this.has_draft() != was_unsaved
@@ -2306,16 +2456,55 @@ impl Notebook {
         self.remeasure(&cell.id);
     }
 
-    fn retain_deleted_field(&mut self, id: &str, cx: &App) {
-        if self.fields.get(id).is_some_and(|field| field.dirty(id, cx)) {
-            self.unpublished_fields.insert(id.to_owned());
-            return;
-        }
+    /// Shared cleanup for a deleted cell across subscription delete, local delete
+    /// reply success, and explicit discard — safe regardless of reply ordering.
+    fn clear_deleted_cell_state(&mut self, id: &str) {
         self.fields.remove(id);
-        self.unpublished_fields.remove(id);
+        let removed_unpublished = self.unpublished_fields.remove(id);
+        let before_repl = self.pending_replacements.len();
+        self.pending_replacements.retain(|entry| entry.id != id);
+        let removed_repl = self.pending_replacements.len() != before_repl;
+        let removed_pending =
+            if self.pending_draft.as_ref().and_then(|d| d.cell.as_deref()) == Some(id) {
+                self.pending_draft = None;
+                true
+            } else {
+                false
+            };
+        if removed_unpublished || removed_repl || removed_pending {
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+        }
+        self.collapsed_cells.remove(id);
+        self.collapsed_outputs.remove(id);
+        self.colab_forms.clear_cell(id);
         if self.editing_markdown.as_deref() == Some(id) {
             self.editing_markdown = None;
         }
+        if self
+            .sql_into_edit
+            .as_ref()
+            .is_some_and(|(editing, _)| editing == id)
+        {
+            self.sql_into_edit = None;
+        }
+    }
+
+    fn retain_deleted_field(&mut self, id: &str, cx: &App) {
+        if self
+            .fields
+            .get(id)
+            .is_some_and(|field| field.dirty(id, cx) || field.conflict.is_some())
+        {
+            self.unpublished_fields.insert(id.to_owned());
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: None,
+                    revision: None,
+                });
+            }
+            return;
+        }
+        self.clear_deleted_cell_state(id);
         if self.active == id {
             self.active.clear();
         }
@@ -2324,12 +2513,25 @@ impl Notebook {
     fn reconcile_rows(&mut self) {
         let Some(state) = &self.state else { return };
         let mut ids: Vec<String> = state.cells.iter().map(|cell| cell.id.clone()).collect();
-        if !self.active.is_empty()
-            && !ids.contains(&self.active)
-            && self.fields.contains_key(&self.active)
-        {
-            ids.push(self.active.clone());
-        }
+        let live: HashSet<&str> = state.cells.iter().map(|cell| cell.id.as_str()).collect();
+        let mut retained_deleted: Vec<String> = self
+            .fields
+            .iter()
+            .filter(|(id, field)| {
+                !id.is_empty()
+                    && !live.contains(id.as_str())
+                    && (**id == self.active
+                        || self.unpublished_fields.contains(id.as_str())
+                        || field.conflict.is_some())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        retained_deleted.sort_by(|a, b| {
+            let pos_a = self.positions.get(a).copied().unwrap_or(usize::MAX);
+            let pos_b = self.positions.get(b).copied().unwrap_or(usize::MAX);
+            pos_a.cmp(&pos_b).then_with(|| a.cmp(b))
+        });
+        ids.extend(retained_deleted);
         ids.push(EMPTY_CELL.into());
         if ids == self.rows {
             return;
@@ -2394,7 +2596,12 @@ impl Notebook {
         });
         if self.pending_draft != next {
             self.pending_draft = next;
-            if self.has_draft() && (self.close_after_draft || self.pending_close) {
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+            if self.has_draft()
+                && (self.close_after_draft
+                    || self.pending_close
+                    || self.active_close_attempt.is_some())
+            {
                 self.cancel_pending_close_deferred(cx);
             }
         }
@@ -2462,13 +2669,17 @@ impl Notebook {
                 match result {
                     Ok(_) => {
                         this.draft_saved = sent;
-                        if !this.finish_close_after_save(window, cx) {
+                        let closed = this.active_close_attempt.is_some_and(|attempt_id| {
+                            this.finish_close_after_save(attempt_id, window, cx)
+                        });
+                        if !closed {
                             this.schedule_draft(window, cx);
                         }
                     }
                     Err(error) => {
                         let was_closing = std::mem::take(&mut this.close_after_draft);
-                        if was_closing || this.pending_close {
+                        if was_closing || this.pending_close || this.active_close_attempt.is_some()
+                        {
                             this.cancel_pending_close(window, cx);
                         }
                         this.message = Some(explain(NotebookAction::StoreDraft, &error));
@@ -2784,7 +2995,9 @@ impl Notebook {
         let run_id = run.then(|| uuid::Uuid::new_v4().to_string());
         let submission = match self.cell(&id) {
             Some(cell) if dirty => {
-                let source = if Some(cell.revision) == field.revision {
+                let source = if Some(cell.revision) == field.revision
+                    && cell.source == field.base.as_ref()
+                {
                     draft.clone()
                 } else if let Ok(merged) = merge_sources(&field.base, &draft, &cell.source) {
                     merged
@@ -3077,11 +3290,12 @@ impl Notebook {
                 if composing(&field.input, window, cx) {
                     return;
                 }
+                let kind = field.kind;
                 let source = field.input.read(cx).value().to_string();
                 let id = id.to_owned();
                 self.submit_cell(
                     CellSubmission::Add {
-                        kind: CellKind::Code,
+                        kind,
                         source,
                         index: None,
                         run: None,
@@ -3144,7 +3358,14 @@ impl Notebook {
             cx.notify();
             return;
         };
-        if live_cell.revision > conflict_rev {
+        let conflict_published = self
+            .fields
+            .get(id)
+            .and_then(|field| field.conflict.as_ref())
+            .and_then(|conflict| conflict.published.as_deref());
+        if live_cell.revision != conflict_rev
+            || conflict_published != Some(live_cell.source.as_str())
+        {
             if let Some(field) = self.fields.get_mut(id) {
                 field.conflict = Some(Conflict {
                     published: Some(live_cell.source),
@@ -3180,15 +3401,13 @@ impl Notebook {
     }
 
     fn discard_deleted(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.fields.remove(id);
-        self.unpublished_fields.remove(id);
-        if self.editing_markdown.as_deref() == Some(id) {
-            self.editing_markdown = None;
-        }
+        self.clear_deleted_cell_state(id);
         if self.active == id {
             self.active.clear();
             self.reconcile_rows();
             self.enter_now(EMPTY_CELL, true, true, window, cx);
+        } else {
+            self.reconcile_rows();
         }
         self.message = None;
         self.note_draft(window, cx);
@@ -3515,7 +3734,10 @@ impl Notebook {
             field.sync_editor(&new_source, offset);
         }
         let dirty = self.sync_field_dirty_flag(id, cx);
-        if dirty && (self.close_after_draft || self.pending_close) {
+        self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+        if dirty
+            && (self.close_after_draft || self.pending_close || self.active_close_attempt.is_some())
+        {
             self.cancel_pending_close_deferred(cx);
         }
         self.remeasure(id);
@@ -3564,14 +3786,15 @@ impl Notebook {
             return None;
         };
         let revision = cell.revision;
-        let resolved_source = if next.base_revision == Some(revision) {
-            next.source.clone()
-        } else if let Ok(merged) = merge_sources(&next.base_text, &next.source, &cell.source) {
-            merged
-        } else {
-            self.show_conflict(&next.id, Some(cell.source.clone()), Some(revision), cx);
-            return None;
-        };
+        let resolved_source =
+            if next.base_revision == Some(revision) && cell.source == next.base_text.as_ref() {
+                next.source.clone()
+            } else if let Ok(merged) = merge_sources(&next.base_text, &next.source, &cell.source) {
+                merged
+            } else {
+                self.show_conflict(&next.id, Some(cell.source.clone()), Some(revision), cx);
+                return None;
+            };
         let same_source = cell.source == resolved_source;
         if same_source && !next.run {
             if let Some(field) = self.fields.get_mut(&next.id)
@@ -3950,7 +4173,7 @@ impl Notebook {
         }
         self.publish_all_unpublished(
             Box::new(|this, window, cx| {
-                this.choose_save_with_options(false, false, true, window, cx);
+                this.choose_save_with_options(false, None, true, window, cx);
             }),
             window,
             cx,
@@ -4837,37 +5060,49 @@ impl Notebook {
         let cell = id.clone();
         self.remote(
             move |client| request(&client, Request::Delete { cell, revision }),
-            move |this, result, window, cx| match result {
-                Ok(_) => {
-                    this.fields.remove(&id);
-                    if this.editing_markdown.as_deref() == Some(id.as_str()) {
-                        this.editing_markdown = None;
-                    }
-                    if this.active == id {
-                        this.active.clear();
-                        this.reconcile_rows();
-                        let remaining: Vec<&String> =
-                            this.rows.iter().filter(|row_id| *row_id != &id).collect();
-                        let next_id = remaining
-                            .get(row.min(remaining.len().saturating_sub(1)))
-                            .map(|row_id| (*row_id).clone())
-                            .unwrap_or_else(|| EMPTY_CELL.into());
-                        if keep_command_mode {
-                            this.ensure_field(&next_id, window, cx);
-                            this.active = next_id;
-                            this.focus.focus(window, cx);
-                        } else {
-                            this.enter_now(&next_id, next_id.is_empty(), false, window, cx);
-                        }
-                    } else {
-                        this.reconcile_rows();
-                    }
-                }
-                Err(error) => this.message = Some(explain(NotebookAction::Delete, &error)),
+            move |this, result, window, cx| {
+                this.finish_delete_cell_reply(&id, row, keep_command_mode, result, window, cx);
             },
             window,
             cx,
         );
+    }
+
+    fn finish_delete_cell_reply(
+        &mut self,
+        id: &str,
+        row: usize,
+        keep_command_mode: bool,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(_) => {
+                self.clear_deleted_cell_state(id);
+                if self.active == id {
+                    self.active.clear();
+                    self.reconcile_rows();
+                    let remaining: Vec<&String> =
+                        self.rows.iter().filter(|row_id| *row_id != id).collect();
+                    let next_id = remaining
+                        .get(row.min(remaining.len().saturating_sub(1)))
+                        .map(|row_id| (*row_id).clone())
+                        .unwrap_or_else(|| EMPTY_CELL.into());
+                    if keep_command_mode {
+                        self.ensure_field(&next_id, window, cx);
+                        self.active = next_id;
+                        self.focus.focus(window, cx);
+                    } else {
+                        self.enter_now(&next_id, next_id.is_empty(), false, window, cx);
+                    }
+                } else {
+                    self.reconcile_rows();
+                }
+                self.note_draft(window, cx);
+            }
+            Err(error) => self.message = Some(explain(NotebookAction::Delete, &error)),
+        }
     }
 
     pub fn refresh_editing_mode(&mut self, cx: &App) {
@@ -5646,11 +5881,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if close {
-            self.pending_close = true;
-        }
+        let close_attempt = close.then(|| self.begin_close_attempt());
         if !self.connected() || self.state.is_none() {
-            if close {
+            if close_attempt.is_some() {
                 self.cancel_pending_close(window, cx);
             }
             self.message = Some("Reconnect to Python before saving this notebook.".into());
@@ -5658,7 +5891,14 @@ impl Notebook {
             return;
         }
         self.publish_all_unpublished(
-            Box::new(move |this, window, cx| this.choose_save(save_as, close, window, cx)),
+            Box::new(move |this, window, cx| {
+                if let Some(attempt_id) = close_attempt
+                    && !this.is_close_attempt_active(attempt_id)
+                {
+                    return;
+                }
+                this.choose_save(save_as, close_attempt, window, cx);
+            }),
             window,
             cx,
         );
@@ -5667,11 +5907,11 @@ impl Notebook {
     fn choose_save(
         &mut self,
         save_as: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.choose_save_with_options(save_as, close, false, window, cx);
+        self.choose_save_with_options(save_as, close_attempt, false, window, cx);
     }
 
     fn local_save_directory(&self, cx: &App) -> PathBuf {
@@ -5687,13 +5927,18 @@ impl Notebook {
     fn choose_save_with_options(
         &mut self,
         save_as: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(attempt_id) = close_attempt
+            && !self.is_close_attempt_active(attempt_id)
+        {
+            return;
+        }
         if self.remote.is_some() && (save_as || self.path.is_none()) {
-            self.choose_remote_save(close, strip_outputs, window, cx);
+            self.choose_remote_save(close_attempt, strip_outputs, window, cx);
             return;
         }
         if save_as || self.path.is_none() {
@@ -5707,42 +5952,51 @@ impl Notebook {
             let answer = cx.prompt_for_new_path(&directory, Some(suggested));
             cx.spawn_in(window, async move |weak, cx| {
                 let Ok(answer) = answer.await else {
-                    if close {
+                    if let Some(attempt_id) = close_attempt {
                         let _ = weak.update_in(cx, |this, window, cx| {
-                            this.cancel_pending_close(window, cx)
+                            if this.is_close_attempt_active(attempt_id) {
+                                this.cancel_pending_close(window, cx);
+                            }
                         });
                     }
                     return;
                 };
-                let _ = weak.update_in(cx, |this, window, cx| match answer {
-                    Ok(Some(path)) => {
-                        crate::bookmarks::record(&path, cx);
-                        this.save_snapshot_with_options(
-                            Some(path),
-                            true,
-                            close,
-                            strip_outputs,
-                            window,
-                            cx,
-                        )
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if let Some(attempt_id) = close_attempt
+                        && !this.is_close_attempt_active(attempt_id)
+                    {
+                        return;
                     }
-                    Err(error) => {
-                        if close {
-                            this.cancel_pending_close(window, cx);
+                    match answer {
+                        Ok(Some(path)) => {
+                            crate::bookmarks::record(&path, cx);
+                            this.save_snapshot_with_options(
+                                Some(path),
+                                true,
+                                close_attempt,
+                                strip_outputs,
+                                window,
+                                cx,
+                            )
                         }
-                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                        cx.notify();
-                    }
-                    Ok(None) => {
-                        if close {
-                            this.cancel_pending_close(window, cx);
+                        Err(error) => {
+                            if close_attempt.is_some() {
+                                this.cancel_pending_close(window, cx);
+                            }
+                            this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                            cx.notify();
+                        }
+                        Ok(None) => {
+                            if close_attempt.is_some() {
+                                this.cancel_pending_close(window, cx);
+                            }
                         }
                     }
                 });
             })
             .detach();
         } else {
-            self.save_snapshot_with_options(None, false, close, strip_outputs, window, cx);
+            self.save_snapshot_with_options(None, false, close_attempt, strip_outputs, window, cx);
         }
     }
 
@@ -5759,19 +6013,24 @@ impl Notebook {
         &mut self,
         path: Option<PathBuf>,
         overwrite: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(attempt_id) = close_attempt
+            && !self.is_close_attempt_active(attempt_id)
+        {
+            return;
+        }
         let Some(revision) = self.state.as_ref().map(|state| state.revision) else {
-            if close {
+            if close_attempt.is_some() {
                 self.cancel_pending_close(window, cx);
             }
             return;
         };
         if !self.connected() {
-            if close {
+            if close_attempt.is_some() {
                 self.cancel_pending_close(window, cx);
             }
             self.message = Some("Reconnect to Python before saving this notebook.".into());
@@ -5788,7 +6047,7 @@ impl Notebook {
         }
         self.remote(
             move |client| request(&client, save),
-            move |this, result, window, cx| this.saved(result, close, window, cx),
+            move |this, result, window, cx| this.saved(result, close_attempt, window, cx),
             window,
             cx,
         );
@@ -5797,7 +6056,7 @@ impl Notebook {
     fn saved(
         &mut self,
         result: Result<Reply>,
-        close: bool,
+        close_attempt: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5811,25 +6070,28 @@ impl Notebook {
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy();
                 self.show_timed_notice(format!("Saved {name}"), window, cx);
-                if close {
+                if let Some(attempt_id) = close_attempt {
+                    if !self.is_close_attempt_active(attempt_id) {
+                        return;
+                    }
                     if self.has_draft() {
                         self.cancel_pending_close(window, cx);
                     } else {
                         self.close_after_draft = true;
-                        if !self.finish_close_after_save(window, cx) {
+                        if !self.finish_close_after_save(attempt_id, window, cx) {
                             self.schedule_draft(window, cx);
                         }
                     }
                 }
             }
             Ok(_) => {
-                if close {
+                if close_attempt.is_some_and(|id| self.is_close_attempt_active(id)) {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message = Some("The session did not confirm the save.".into());
             }
             Err(error) => {
-                if close {
+                if close_attempt.is_some_and(|id| self.is_close_attempt_active(id)) {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message = Some(explain(NotebookAction::Save, &error));
@@ -5837,24 +6099,43 @@ impl Notebook {
         }
     }
 
+    fn begin_close_attempt(&mut self) -> u64 {
+        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1).max(1);
+        let attempt_id = self.close_attempt_seq;
+        self.active_close_attempt = Some(attempt_id);
+        self.pending_close = true;
+        attempt_id
+    }
+
+    pub(super) fn is_close_attempt_active(&self, attempt_id: u64) -> bool {
+        self.pending_close && self.active_close_attempt == Some(attempt_id)
+    }
+
     pub(crate) fn cancel_pending_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_close_deferred(cx);
     }
 
     #[cfg(test)]
-    pub(crate) fn arm_close_after_draft_for_test(&mut self) {
-        self.pending_close = true;
+    pub(crate) fn arm_close_after_draft_for_test(&mut self) -> u64 {
+        let attempt_id = self.begin_close_attempt();
         self.close_after_draft = true;
+        attempt_id
     }
 
     #[cfg(test)]
     pub(crate) fn is_close_after_draft_for_test(&self) -> bool {
-        self.close_after_draft || self.pending_close
+        self.close_after_draft || self.pending_close || self.active_close_attempt.is_some()
     }
 
     fn cancel_pending_close_deferred(&mut self, cx: &mut Context<Self>) {
+        let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
         self.pending_close = false;
         self.close_after_draft = false;
+        self.active_close_attempt = None;
+        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1);
+        if was_readonly {
+            cx.notify();
+        }
         crate::cancel_quit(cx);
         if let Some(workspace) = self
             .workspace
@@ -5875,6 +6156,7 @@ impl Notebook {
     pub(crate) fn needs_close_confirmation(&self, cx: &App) -> bool {
         if self.closing
             || self.close_after_draft
+            || self.close_editor_in_flight
             || self.publishing
             || !self.pending_replacements.is_empty()
             || self.needs_agent_close_confirmation(cx)
@@ -5886,11 +6168,20 @@ impl Notebook {
         })
     }
 
-    fn finish_close_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_after_draft && self.draft_saved.is_none() && !self.sending_draft {
+    fn finish_close_after_save(
+        &mut self,
+        attempt_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.close_after_draft
+            && self.is_close_attempt_active(attempt_id)
+            && !self.has_draft()
+            && self.draft_saved.is_none()
+            && !self.sending_draft
+        {
             self.close_after_draft = false;
-            self.pending_close = false;
-            self.finish_close(window, cx);
+            self.finish_close(attempt_id, window, cx);
             true
         } else {
             false
@@ -5898,7 +6189,7 @@ impl Notebook {
     }
 
     pub fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.closing || self.close_after_draft {
+        if self.closing || self.close_after_draft || self.close_editor_in_flight {
             return false;
         }
         if self.publishing || !self.pending_replacements.is_empty() {
@@ -5927,7 +6218,10 @@ impl Notebook {
         false
     }
 
-    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_close(&mut self, attempt_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_close_attempt_active(attempt_id) {
+            return;
+        }
         let entered = std::rc::Rc::new(std::cell::Cell::new(false));
         let entered_flag = entered.clone();
         self.check_agent_before_leaving(
@@ -5935,10 +6229,12 @@ impl Notebook {
             cx,
             Box::new(move |this, window, cx| {
                 entered_flag.set(true);
-                this.remove_window(window, cx);
+                if this.is_close_attempt_active(attempt_id) {
+                    this.remove_window(window, cx);
+                }
             }),
         );
-        if !entered.get() && !self.closing {
+        if !entered.get() && !self.closing && self.is_close_attempt_active(attempt_id) {
             self.cancel_pending_close(window, cx);
         }
     }
@@ -5946,6 +6242,8 @@ impl Notebook {
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close = false;
         self.close_after_draft = false;
+        self.active_close_attempt = None;
+        self.close_editor_in_flight = false;
         self.lsp.shutdown(cx);
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
@@ -6009,7 +6307,7 @@ impl Notebook {
                     }
                     Some(CloseChoice::Close { discard }) => {
                         let discard = *discard;
-                        this.pending_close = true;
+                        let attempt_id = this.begin_close_attempt();
                         let entered = std::rc::Rc::new(std::cell::Cell::new(false));
                         let entered_flag = entered.clone();
                         this.check_agent_before_leaving(
@@ -6017,10 +6315,13 @@ impl Notebook {
                             cx,
                             Box::new(move |this, window, cx| {
                                 entered_flag.set(true);
-                                this.close_editor(discard, window, cx);
+                                this.close_editor(discard, attempt_id, window, cx);
                             }),
                         );
-                        if !entered.get() && !this.closing {
+                        if !entered.get()
+                            && !this.closing
+                            && this.is_close_attempt_active(attempt_id)
+                        {
                             this.cancel_pending_close(window, cx);
                         }
                     }
@@ -6033,31 +6334,74 @@ impl Notebook {
         .detach();
     }
 
-    fn close_editor(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_editor(
+        &mut self,
+        discard: bool,
+        attempt_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_close_attempt_active(attempt_id) {
+            return;
+        }
         if !self.connected() {
             self.remove_window(window, cx);
             return;
         }
-        self.pending_close = true;
+        // Make editors read-only while the irreversible server-side CloseEditor request is
+        // in flight; cancel/error restores writability immediately.
+        self.close_editor_in_flight = true;
+        cx.notify();
         self.remote(
             move |client| request(&client, Request::CloseEditor { discard }),
-            |this, result, window, cx| match result {
-                Ok(Reply::Ok) => {
-                    this.pending_close = false;
-                    this.finish_close(window, cx);
-                }
-                Ok(_) => {
-                    this.cancel_pending_close(window, cx);
-                    this.message = Some("The session did not confirm the close.".into());
-                }
-                Err(error) => {
-                    this.cancel_pending_close(window, cx);
-                    this.message = Some(explain(NotebookAction::Close, &error));
-                }
+            move |this, result, window, cx| {
+                this.finish_close_editor_reply(attempt_id, result, window, cx);
             },
             window,
             cx,
         );
+    }
+
+    fn finish_close_editor_reply(
+        &mut self,
+        attempt_id: u64,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_close_attempt_active(attempt_id) {
+            let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
+            if matches!(result, Ok(Reply::Ok)) {
+                // The server detached the old editor while this close attempt was cancelled
+                // (e.g. due to subsequent typing); keep the notebook open with all drafts intact
+                // and reconnect if the live handle was still attached.
+                if self.connection.is_some() {
+                    self.disconnect_session();
+                    self.connect(None, window, cx);
+                }
+                self.message = Some(
+                    "Close cancelled to preserve your edits; reconnecting to the session.".into(),
+                );
+            }
+            if was_readonly || matches!(result, Ok(Reply::Ok)) {
+                cx.notify();
+            }
+            return;
+        }
+        match result {
+            Ok(Reply::Ok) => {
+                self.close_editor_in_flight = false;
+                self.finish_close(attempt_id, window, cx);
+            }
+            Ok(_) => {
+                self.cancel_pending_close(window, cx);
+                self.message = Some("The session did not confirm the close.".into());
+            }
+            Err(error) => {
+                self.cancel_pending_close(window, cx);
+                self.message = Some(explain(NotebookAction::Close, &error));
+            }
+        }
     }
 }
 

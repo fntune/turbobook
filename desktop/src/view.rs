@@ -2089,7 +2089,10 @@ impl Notebook {
         let mut conflicts: Vec<_> = self
             .fields
             .iter()
-            .filter(|(_, field)| field.conflict.is_some())
+            .filter(|(id, field)| {
+                field.conflict.is_some()
+                    || (!id.is_empty() && self.cell(id).is_none() && self.has_cell_draft(id))
+            })
             .map(|(id, _)| (self.row(id), id))
             .collect();
         conflicts.sort_unstable();
@@ -2834,10 +2837,18 @@ impl Notebook {
             } else {
                 "Edit conflict"
             };
+            let keep_btn_id = (
+                ElementId::from("keep-draft"),
+                SharedString::from(id.clone()),
+            );
+            let discard_btn_id = (
+                ElementId::from("discard-draft"),
+                SharedString::from(id.clone()),
+            );
             let actions = row()
                 .child(
                     make_button(
-                        "keep-draft",
+                        keep_btn_id,
                         if deleted {
                             "Keep as new cell"
                         } else {
@@ -2849,7 +2860,7 @@ impl Notebook {
                     .disabled(!self.connected()),
                 )
                 .child(make_button(
-                    "discard-draft",
+                    discard_btn_id,
                     if deleted {
                         "Discard edits"
                     } else {
@@ -3026,13 +3037,11 @@ impl Notebook {
             && let Some(mut range) = output_copy_range.clone()
         {
             let mut view = self.output(&range, window, cx);
-            if view.error.is_some()
-                && interrupt.is_none()
+            if interrupt.is_none()
                 && let OutputOwner::Run { id: run_id } = &range.owner
+                && self.is_run_output_expired(run_id)
                 && let Some(fallback) = self.cell_fallback_range_for_run(&id, run_id)
             {
-                let expired_run_id = run_id.clone();
-                self.mark_run_output_expired(expired_run_id);
                 range = fallback;
                 view = self.output(&range, window, cx);
                 output_copy_range = Some(range.clone());
@@ -4288,6 +4297,15 @@ impl Notebook {
                 Some(Outcome::Succeeded | Outcome::Failed | Outcome::Interrupted)
             );
         let outputs = view.outputs.clone();
+        let expired_activity_output = self.is_run_output_expired(id);
+        let fallback_activity_outputs = if expired_activity_output {
+            view.run
+                .cell
+                .as_deref()
+                .and_then(|cell_id| self.cell_fallback_range_for_run(cell_id, id))
+        } else {
+            None
+        };
         let header = self.run_title(&view.run);
         let body = column()
             .flex_shrink_0()
@@ -4305,17 +4323,36 @@ impl Notebook {
             )
             .child(self.run_detail_contents(view, colors, cx))
             .when(outputs.count != 0, |detail| {
-                let view = self.output(&outputs, window, cx);
-                detail.child(output_list(
-                    self,
-                    &outputs,
-                    view,
-                    Pane::Activity,
-                    None,
-                    colors,
-                    window,
-                    cx,
-                ))
+                if let Some(fallback) = fallback_activity_outputs {
+                    let view = self.output(&fallback, window, cx);
+                    detail.child(output_list(
+                        self,
+                        &fallback,
+                        view,
+                        Pane::Activity,
+                        None,
+                        colors,
+                        window,
+                        cx,
+                    ))
+                } else if expired_activity_output {
+                    detail.child(label(
+                        crate::notebook::EXPIRED_RUN_OUTPUT_MESSAGE,
+                        colors.muted,
+                    ))
+                } else {
+                    let view = self.output(&outputs, window, cx);
+                    detail.child(output_list(
+                        self,
+                        &outputs,
+                        view,
+                        Pane::Activity,
+                        None,
+                        colors,
+                        window,
+                        cx,
+                    ))
+                }
             })
             .when(keep, |detail| {
                 detail.child(row_button_keep(id.to_owned(), cx))

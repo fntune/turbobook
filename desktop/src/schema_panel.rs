@@ -87,17 +87,84 @@ pub(crate) fn filter_tables<'a>(tables: &'a [TableSchema], query: &str) -> Vec<&
         .collect()
 }
 
-pub(crate) fn preview_sql_for_table(table: &str) -> String {
-    let plain = !table.is_empty()
-        && table
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
-    if plain {
-        format!("SELECT * FROM {table} LIMIT 50")
-    } else {
-        let escaped = table.replace('"', "\"\"");
-        format!("SELECT * FROM \"{escaped}\" LIMIT 50")
+fn parse_sql_identifier_segments(table: &str) -> (Vec<String>, bool) {
+    let mut segments = Vec::new();
+    let mut had_quotes = false;
+    let chars: Vec<char> = table.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '"' {
+            let mut seg = String::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < chars.len() {
+                if chars[j] == '"' {
+                    if j + 1 < chars.len() && chars[j + 1] == '"' {
+                        seg.push('"');
+                        j += 2;
+                    } else {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                } else {
+                    seg.push(chars[j]);
+                    j += 1;
+                }
+            }
+            if closed && (j == chars.len() || chars[j] == '.') {
+                had_quotes = true;
+                segments.push(seg);
+                if j == chars.len() {
+                    break;
+                }
+                i = j + 1;
+                if i == chars.len() {
+                    segments.push(String::new());
+                }
+                continue;
+            }
+        }
+        let mut seg = String::new();
+        while i < chars.len() && chars[i] != '.' {
+            seg.push(chars[i]);
+            i += 1;
+        }
+        segments.push(seg);
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            if i == chars.len() {
+                segments.push(String::new());
+            }
+        }
     }
+
+    (segments, had_quotes)
+}
+
+fn is_plain_sql_segment(seg: &str) -> bool {
+    let mut bytes = seg.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub(crate) fn preview_sql_for_table(table: &str) -> String {
+    let (segments, had_quotes) = parse_sql_identifier_segments(table);
+    if segments.is_empty() {
+        return "SELECT * FROM \"\" LIMIT 50".into();
+    }
+    if !had_quotes && segments.iter().all(|seg| is_plain_sql_segment(seg)) {
+        return format!("SELECT * FROM {} LIMIT 50", segments.join("."));
+    }
+    let quoted: Vec<String> = segments
+        .into_iter()
+        .map(|seg| format!("\"{}\"", seg.replace('"', "\"\"")))
+        .collect();
+    format!("SELECT * FROM {} LIMIT 50", quoted.join("."))
 }
 
 impl Notebook {
@@ -707,6 +774,37 @@ mod tests {
         assert_eq!(
             preview_sql_for_table("my table"),
             "SELECT * FROM \"my table\" LIMIT 50"
+        );
+    }
+
+    #[test]
+    fn preview_sql_quotes_multi_segment_table_names_individually() {
+        assert_eq!(preview_sql_for_table("t"), "SELECT * FROM t LIMIT 50");
+        assert_eq!(
+            preview_sql_for_table("temp.t"),
+            "SELECT * FROM temp.t LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("alpha.two words"),
+            "SELECT * FROM \"alpha\".\"two words\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("other.main.my \"tbl\""),
+            "SELECT * FROM \"other\".\"main\".\"my \"\"tbl\"\"\" LIMIT 50"
+        );
+        // Already-quoted segments (including dots or escaped quotes) remain intact.
+        assert_eq!(
+            preview_sql_for_table("\"alpha\".\"two words\""),
+            "SELECT * FROM \"alpha\".\"two words\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("\"my.schema\".\"my \"\"tbl\"\"\""),
+            "SELECT * FROM \"my.schema\".\"my \"\"tbl\"\"\" LIMIT 50"
+        );
+        // Leading-digit segments require quoting.
+        assert_eq!(
+            preview_sql_for_table("2026_sales"),
+            "SELECT * FROM \"2026_sales\" LIMIT 50"
         );
     }
 

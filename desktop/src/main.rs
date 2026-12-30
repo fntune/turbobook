@@ -225,7 +225,12 @@ fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
     let mut resolved_paths = Vec::with_capacity(launch_paths.len());
     let mut launch_guards = Vec::new();
     for raw in launch_paths {
-        let (raw, guard) = bookmarks::acquire(&raw, cx);
+        let (raw, guard) = if raw.exists() {
+            bookmarks::record(&raw, cx);
+            bookmarks::acquire_explicit(&raw, cx)
+        } else {
+            bookmarks::acquire(&raw, cx)
+        };
         if let Some(guard) = guard {
             launch_guards.push(guard);
         }
@@ -327,6 +332,10 @@ fn open_notebook(path: PathBuf, cx: &mut App) {
     open_notebook_then(path, None, cx);
 }
 
+fn open_explicit_notebook(path: PathBuf, cx: &mut App) {
+    open_notebook_then_inner(path, true, None, cx);
+}
+
 type OpenNotebookCallback =
     Box<dyn FnOnce(gpui_kit::Entity<Notebook>, &mut gpui_kit::Window, &mut App)>;
 
@@ -336,7 +345,21 @@ fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::En
 }
 
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
-    let (path, scope_guard) = bookmarks::acquire(&path, cx);
+    open_notebook_then_inner(path, false, then, cx);
+}
+
+fn open_notebook_then_inner(
+    path: PathBuf,
+    explicit: bool,
+    then: Option<OpenNotebookCallback>,
+    cx: &mut App,
+) {
+    let (path, scope_guard) = if explicit {
+        bookmarks::record(&path, cx);
+        bookmarks::acquire_explicit(&path, cx)
+    } else {
+        bookmarks::acquire(&path, cx)
+    };
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
@@ -509,7 +532,7 @@ fn pick_notebook(cx: &mut App) {
             if let Some(path) = paths.into_iter().next() {
                 cx.update(|cx| {
                     bookmarks::record(&path, cx);
-                    open_notebook(path, cx);
+                    open_explicit_notebook(path, cx);
                 });
             }
         }
@@ -1212,12 +1235,12 @@ fn run() -> anyhow::Result<()> {
                     open_restored_with_paths(launch_paths, cx);
                 } else {
                     for path in launch_paths {
-                        open_notebook(path, cx);
+                        open_explicit_notebook(path, cx);
                     }
                 }
             });
             while let Ok(path) = requests.recv().await {
-                cx.update(|cx| open_notebook(path, cx));
+                cx.update(|cx| open_explicit_notebook(path, cx));
             }
         })
         .detach();
@@ -1772,6 +1795,76 @@ mod tests {
                 ws.delete_notebook_file(&renamed, window, cx).unwrap()
             });
             assert!(!renamed.exists());
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn explicit_open_selection_prioritizes_new_file_over_historical_relocation(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let _state = StateDirGuard::new(&dir.path().join("state"));
+        let prefs_path = dir.path().join("settings.json");
+        let old_dir = dir.path().join("old_dir");
+        let new_dir = dir.path().join("new_dir");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let relocated_file = new_dir.join("demo.tb");
+        let new_file_at_old_path = old_dir.join("demo.tb");
+        std::fs::write(&relocated_file, b"{}").unwrap();
+        std::fs::write(&new_file_at_old_path, b"{}").unwrap();
+
+        let handle = cx.update(|cx| {
+            gpui_kit::init(cx);
+            preferences::load(prefs_path, cx).unwrap();
+            appearance::init(cx);
+            menu(cx);
+            let mut harness = bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(old_dir.clone(), new_dir.clone());
+            // Trigger historical relocation old_dir -> new_dir.
+            let (resolved, _) = harness.acquire_test(&old_dir.join("sibling.tb"));
+            assert_eq!(resolved, new_dir.join("sibling.tb"));
+            cx.set_global(harness);
+            appearance::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(1200.), px(760.)),
+                    ))),
+                    ..WindowOptions::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Workspace::new_offline(None, window, cx)),
+            )
+            .unwrap()
+        });
+
+        // Explicit user selection of new_file_at_old_path MUST open old_dir/demo.tb,
+        // NOT redirect to new_dir/demo.tb!
+        cx.update(|cx| {
+            open_explicit_notebook(new_file_at_old_path.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_window(handle, |root, _, cx| {
+            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
+            let ws = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<Workspace>()
+                .unwrap();
+            let opened_path = ws.read(cx).active_notebook().read(cx).path.clone();
+            assert!(
+                workspace::same_notebook_path(opened_path.as_deref(), &new_file_at_old_path),
+                "expected explicit selection {new_file_at_old_path:?}, got {opened_path:?}"
+            );
+            assert!(
+                !workspace::same_notebook_path(opened_path.as_deref(), &relocated_file),
+                "explicit selection must not be redirected to historical relocation target"
+            );
         })
         .unwrap();
     }

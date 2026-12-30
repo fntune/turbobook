@@ -1277,7 +1277,7 @@ fn save_notice_uses_the_file_name_and_expires(cx: &mut TestAppContext) {
                     path: "/notebooks/Temperatures.tb".into(),
                     drafts: vec![],
                 }),
-                false,
+                None,
                 window,
                 cx,
             );
@@ -1305,7 +1305,8 @@ fn failed_and_unconfirmed_saves_keep_the_window_open(cx: &mut TestAppContext) {
     ] {
         handle
             .update(cx, |book, window, cx| {
-                book.saved(outcome, true, window, cx);
+                let attempt_id = book.begin_close_attempt();
+                book.saved(outcome, Some(attempt_id), window, cx);
                 assert!(!book.close_after_draft);
                 assert_eq!(book.message.as_deref(), Some(expected));
             })
@@ -2875,7 +2876,7 @@ fn aborted_close_and_save_errors_clear_pending_close_and_quit(cx: &mut TestAppCo
         book
     });
     cx.run_until_parked();
-    window
+    let attempt_id = window
         .update(cx, |book, w, cx| {
             // 1. ask_close while publishing must cancel Quitting(true).
             cx.global_mut::<crate::Quitting>().0 = true;
@@ -2884,13 +2885,14 @@ fn aborted_close_and_save_errors_clear_pending_close_and_quit(cx: &mut TestAppCo
             assert!(!cx.global::<crate::Quitting>().0);
             book.publishing = false;
 
-            // 2. saved(..., close: true) when a new local draft exists must cancel pending close.
+            // 2. saved(..., close_attempt: Some(id)) when a new local draft exists must cancel pending close.
             cx.global_mut::<crate::Quitting>().0 = true;
-            book.pending_close = true;
+            let attempt_id = book.begin_close_attempt();
             book.fields["cell"].input.update(cx, |input, cx| {
                 input.set_value("x = 2", w, cx);
                 cx.emit(InputEvent::Change);
             });
+            attempt_id
         })
         .unwrap();
     cx.run_until_parked();
@@ -2903,7 +2905,7 @@ fn aborted_close_and_save_errors_clear_pending_close_and_quit(cx: &mut TestAppCo
                     revision: 1,
                     drafts: Vec::new(),
                 }),
-                true,
+                Some(attempt_id),
                 w,
                 cx,
             );
@@ -3719,8 +3721,9 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
 
     cx.update(gpui_kit::init);
     let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
-        let mut book = Notebook::unconnected(None, cx);
+        let mut book = Notebook::unconnected(Some(PathBuf::from("/tmp/demo.tb")), cx);
         let mut snap = many_cells(3);
+        snap.path = Some(PathBuf::from("/tmp/demo.tb"));
         snap.cells[0].source = "orig_0".into();
         snap.cells[1].source = "orig_1".into();
         snap.cells[2].source = "orig_2".into();
@@ -4174,6 +4177,813 @@ fn output_lru_protects_overdraw_and_skips_notify_after_offscreen_eviction(cx: &m
                 before,
                 "evicting an offscreen entry in complete_output must not remeasure/notify"
             );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reused_revision_with_different_server_text_merges_or_conflicts_without_overwriting(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(3);
+        // Server has revision 1 on all cells, but its text diverged from the local base_text
+        // (simulating a reused revision after recovery/pull/undo).
+        snap.cells[0].revision = 1;
+        snap.cells[0].source = "top_remote = 99\nmid = 2\nbottom = 3".into();
+        snap.cells[1].revision = 1;
+        snap.cells[1].source = "x = remote_conflict".into();
+        snap.cells[2].revision = 1;
+        snap.cells[2].source = "y = remote_publish_conflict".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // 1. Replace All with reused revision + non-overlapping server text -> 3-way merge!
+            let merge_entry = PendingCellReplacement {
+                id: "row-0".into(),
+                base_text: Arc::from("top = 1\nmid = 2\nbottom = 3"),
+                base_revision: Some(1),
+                source: "top = 1\nmid = 2\nbottom = 300".into(),
+                run: false,
+            };
+            let (submission, _, _, _) = book
+                .prepare_replacement_submission(merge_entry, w, cx)
+                .expect("non-overlapping same-revision edit must three-way merge");
+            match submission {
+                CellSubmission::Edit { source, .. } => {
+                    assert_eq!(source, "top_remote = 99\nmid = 2\nbottom = 300");
+                }
+                other => panic!("expected Edit submission, got {other:?}"),
+            }
+
+            // 2. Replace All with reused revision + conflicting server text -> opens conflict!
+            book.ensure_field("row-1", w, cx);
+            let conflict_entry = PendingCellReplacement {
+                id: "row-1".into(),
+                base_text: Arc::from("x = original"),
+                base_revision: Some(1),
+                source: "x = local_replace".into(),
+                run: false,
+            };
+            assert!(
+                book.prepare_replacement_submission(conflict_entry, w, cx)
+                    .is_none(),
+                "conflicting same-revision Replace All must NOT directly overwrite"
+            );
+            let conflict = book.fields["row-1"]
+                .conflict
+                .as_ref()
+                .expect("conflict UI must open");
+            assert_eq!(conflict.published.as_deref(), Some("x = remote_conflict"));
+            assert_eq!(conflict.revision, Some(1));
+
+            // 3. Save / publish_cell with reused revision + conflicting server text -> opens conflict!
+            book.ensure_field("row-2", w, cx);
+            {
+                let field = book.fields.get_mut("row-2").unwrap();
+                field.base = Arc::from("y = original");
+                field.revision = Some(1);
+                field
+                    .input
+                    .update(cx, |i, cx| i.set_value("y = local_draft", w, cx));
+            }
+            book.publish_cell("row-2".into(), false, Box::new(|_, _, _| {}), w, cx);
+            let pub_conflict = book.fields["row-2"].conflict.as_ref().expect(
+                "publish_cell must trigger conflict on reused revision with diverged source",
+            );
+            assert_eq!(
+                pub_conflict.published.as_deref(),
+                Some("y = remote_publish_conflict")
+            );
+            assert_eq!(pub_conflict.revision, Some(1));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleted_inactive_cell_with_unpublished_edits_remains_reachable_and_cleans_up_on_resolve(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Dirty an INACTIVE cell (`row-1`) while `row-0` stays active.
+            book.ensure_field("row-1", w, cx);
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.set_value("unsaved_inactive_edit", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(book.active, "row-0");
+            assert!(book.has_cell_draft("row-1"));
+
+            // Another window deletes inactive `row-1`.
+            let change = SessionChange {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence: 2,
+                },
+                kind: "cell_deleted".into(),
+                actor: None,
+                state: None,
+                cell: Some(CellChange::Delete { id: "row-1".into() }),
+                run: None,
+                edit: None,
+            };
+            book.apply(change, w, cx);
+
+            // Inactive deleted `row-1` MUST stay in displayed rows and positions so Attention
+            // can reveal it and keep/discard buttons are reachable!
+            assert!(book.cell("row-1").is_none());
+            assert!(book.rows.contains(&"row-1".to_owned()));
+            assert!(book.positions.contains_key("row-1"));
+            assert!(book.fields["row-1"].conflict.is_some());
+            assert!(book.has_draft());
+
+            // Resolving inactive deleted `row-1` with Discard removes its row and draft cleanly.
+            book.resolve_draft("row-1", false, w, cx);
+            assert!(!book.rows.contains(&"row-1".to_owned()));
+            assert!(!book.positions.contains_key("row-1"));
+            assert!(!book.fields.contains_key("row-1"));
+            assert!(!book.unpublished_fields.contains("row-1"));
+            assert!(!book.has_draft());
+            assert_eq!(book.active, "row-0");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn late_save_and_close_and_discard_and_close_replies_preserve_subsequent_typing(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::Quitting(false));
+    });
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, "x = 1"), w, cx);
+        book.enter_now("cell", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // 1. Save-and-Close: user types while Save is in flight, then even reverts to original text;
+    // late Saved reply with the stale attempt_id MUST NOT close!
+    let stale_save_attempt = window
+        .update(cx, |book, w, cx| {
+            let attempt = book.begin_close_attempt();
+            book.fields["cell"].input.update(cx, |input, cx| {
+                input.set_value("x = 2", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            attempt
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(!book.is_close_attempt_active(stale_save_attempt));
+            // Revert text back to base so has_draft() is false — stale attempt STILL must be rejected!
+            book.fields["cell"].input.update(cx, |input, cx| {
+                input.set_value("x = 1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.saved(
+                Ok(Reply::Saved {
+                    path: PathBuf::from("/tmp/demo.tb"),
+                    revision: 1,
+                    drafts: Vec::new(),
+                }),
+                Some(stale_save_attempt),
+                w,
+                cx,
+            );
+            assert!(!book.close_after_draft);
+            assert!(!book.pending_close);
+            assert!(book.active_close_attempt.is_none());
+        })
+        .unwrap();
+
+    // 2. Discard-and-Close: CloseEditor marks editors readonly while in flight; error re-enables;
+    // cancellation via typing rejects late Ok(Reply::Ok) and preserves typed edits!
+    let stale_discard_attempt = window
+        .update(cx, |book, w, cx| {
+            let attempt = book.begin_close_attempt();
+            book.close_editor_in_flight = true;
+            assert!(
+                book.source_readonly("cell"),
+                "editors must be read-only while CloseEditor is in flight"
+            );
+
+            // Simulate programmatic/queued typing cancelling the in-flight close attempt.
+            book.fields["cell"].input.update(cx, |input, cx| {
+                input.set_value("x = typed_during_close", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            attempt
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(!book.is_close_attempt_active(stale_discard_attempt));
+            assert!(
+                !book.source_readonly("cell"),
+                "cancelling close must immediately re-enable editor writability"
+            );
+
+            // Late CloseEditor Ok reply for the stale attempt must NOT close or discard typing!
+            book.finish_close_editor_reply(stale_discard_attempt, Ok(Reply::Ok), w, cx);
+            assert_eq!(
+                book.fields["cell"].input.read(cx).value(),
+                "x = typed_during_close"
+            );
+            assert!(!book.pending_close);
+            assert!(!book.close_editor_in_flight);
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Close cancelled"))
+            );
+
+            // Also verify CloseEditor error re-enables editors.
+            let attempt_err = book.begin_close_attempt();
+            book.close_editor_in_flight = true;
+            assert!(book.source_readonly("cell"));
+            book.finish_close_editor_reply(
+                attempt_err,
+                Err(anyhow::anyhow!("close refused")),
+                w,
+                cx,
+            );
+            assert!(!book.source_readonly("cell"));
+            assert!(!book.pending_close);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn expired_run_output_blocks_repeated_requests_distinguishes_transient_errors_and_checks_identity(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, ErrorCause, Outcome, SessionRefusal};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = state(1, "x = 1");
+        snap.cells[0].result_revision = Some(1);
+        snap.cells[0].result_actor = Some(Actor {
+            id: "u1".into(),
+            kind: ActorKind::Mac,
+        });
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            let cell_range = OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 1,
+                },
+                count: 1,
+            };
+            book.cell_outputs.insert("cell".into(), cell_range.clone());
+            let make_run = |id: &str, cell: Option<&str>| RunState {
+                id: id.into(),
+                cell: cell.map(Into::into),
+                revision: Some(1),
+                source: "x = 1".into(),
+                actor: Actor {
+                    id: "u1".into(),
+                    kind: ActorKind::Mac,
+                },
+                started: true,
+                outcome: Some(Outcome::Succeeded),
+                duration_ms: Some(4),
+                outputs: OutputRange {
+                    owner: OutputOwner::Run { id: id.into() },
+                    count: 1,
+                },
+            };
+
+            // run-1 completed first, then run-2 superseded it at the SAME revision and actor.
+            book.upsert_run(make_run("run-1", Some("cell")), false);
+            book.upsert_run(make_run("run-2", Some("cell")), false);
+            book.upsert_run(make_run("scratch-old", None), false);
+
+            // 1. Transient transport error must NOT permanently expire run-2.
+            let run2_owner = OutputOwner::Run { id: "run-2".into() };
+            let tok_transient = Arc::new(());
+            book.outputs.insert(
+                run2_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok_transient.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run2_owner,
+                &tok_transient,
+                Err(SessionRefusal {
+                    cause: Some(ErrorCause::Disconnected),
+                    code: "disconnected".into(),
+                    message: "socket reset".into(),
+                }
+                .into()),
+                w,
+                cx,
+            );
+            assert!(
+                !book.is_run_output_expired("run-2"),
+                "transient transport failure must not mark run permanently expired"
+            );
+
+            // 2. Permanent NotFound expiry on superseded run-1 marks it expired permanently,
+            // evicts cached outputs without dropping the expiry marker, and does NOT fall back
+            // to cell output because run-2 is now the cell's latest completed run!
+            let run1_owner = OutputOwner::Run { id: "run-1".into() };
+            let tok_expired = Arc::new(());
+            book.outputs.insert(
+                run1_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok_expired.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run1_owner,
+                &tok_expired,
+                Err(SessionRefusal {
+                    cause: None,
+                    code: "not_found".into(),
+                    message: "output reference is no longer available".into(),
+                }
+                .into()),
+                w,
+                cx,
+            );
+            assert!(book.is_run_output_expired("run-1"));
+            assert!(!book.outputs.contains_key(&run1_owner));
+            assert!(
+                book.cell_fallback_range_for_run("cell", "run-1").is_none(),
+                "superseded run-1 must NOT reuse run-2's retained cell output"
+            );
+            assert_eq!(
+                book.cell_fallback_range_for_run("cell", "run-2"),
+                Some(cell_range)
+            );
+
+            // 3. Subsequent output/Activity requests for expired run-1 MUST NOT insert a loading
+            // entry or loop, and MUST return an explicit unavailable/expired state.
+            let run1_range = OutputRange {
+                owner: run1_owner.clone(),
+                count: 1,
+            };
+            let view = book.output(&run1_range, w, cx);
+            assert!(!view.loading);
+            assert_eq!(view.error.as_deref(), Some(EXPIRED_RUN_OUTPUT_MESSAGE));
+            assert!(
+                !book.outputs.contains_key(&run1_owner),
+                "expired run lookup must never queue a new output fetch entry"
+            );
+
+            // 4. Activity panel run_detail renders explicit unavailable state without re-requesting.
+            let colors = crate::appearance::Colors::from(cx);
+            let _ = book.run_detail("run-1", colors, w, cx);
+            assert!(!book.outputs.contains_key(&run1_owner));
+            assert!(book.is_run_output_expired("run-1"));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn deleting_dirty_cell_clears_unpublished_indicator_in_either_reply_order(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // Order A: subscription CellChange::Delete arrives BEFORE local Delete reply Ok!
+    window
+        .update(cx, |book, w, cx| {
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("dirty_before_delete_0", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.ensure_field("row-1", w, cx);
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.set_value("dirty_before_delete_1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.has_cell_draft("row-0"));
+            assert!(book.has_cell_draft("row-1"));
+
+            // Subscription deletes row-0 first (retaining dirty field until reply arrives).
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-0".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(book.unpublished_fields.contains("row-0"));
+
+            // Now local Delete reply arrives -> shared cleanup clears unpublished_fields & draft!
+            book.finish_delete_cell_reply("row-0", 0, false, Ok(Reply::Ok), w, cx);
+            assert!(!book.fields.contains_key("row-0"));
+            assert!(!book.unpublished_fields.contains("row-0"));
+            assert!(!book.has_cell_draft("row-0"));
+            assert!(!book.rows.contains(&"row-0".to_owned()));
+
+            // Order B: local Delete reply arrives BEFORE subscription CellChange::Delete for row-1!
+            book.finish_delete_cell_reply("row-1", 0, false, Ok(Reply::Ok), w, cx);
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-1".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert!(!book.fields.contains_key("row-1"));
+            assert!(!book.unpublished_fields.contains("row-1"));
+            assert!(!book.has_draft());
+            assert!(!book.rows.contains(&"row-1".to_owned()));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output, Projection, SessionState, StdinPrompt};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.stdin_prompt = Some(StdinPrompt {
+            run: "run-stdin".into(),
+            prompt: "Name: ".into(),
+            password: false,
+            sequence: 7,
+        });
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_projection =
+        |session_id: &str, seq: u64, include_row1: bool, stdin_prompt: Option<StdinPrompt>| {
+            let mut cells = vec![CellState {
+                id: "row-0".into(),
+                kind: CellKind::Code,
+                source: "w0".into(),
+                revision: 1,
+                result_revision: Some(1),
+                result_actor: None,
+                previous_session: false,
+                exec_count: None,
+                exec_ms: None,
+                collapsed: false,
+                output_collapsed: false,
+                sql_connection: None,
+                sql_into: None,
+                cell_view: None,
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+            }];
+            if include_row1 {
+                cells.push(CellState {
+                    id: "row-1".into(),
+                    kind: CellKind::Code,
+                    source: "w1".into(),
+                    revision: 1,
+                    result_revision: Some(1),
+                    result_actor: None,
+                    previous_session: false,
+                    exec_count: None,
+                    exec_ms: None,
+                    collapsed: false,
+                    output_collapsed: false,
+                    sql_connection: None,
+                    sql_into: None,
+                    cell_view: None,
+                    outputs: OutputRange {
+                        owner: OutputOwner::Cell {
+                            id: "row-1".into(),
+                            generation: 1,
+                        },
+                        count: 1,
+                    },
+                });
+            }
+            Projection {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: seq,
+                },
+                state: SessionState {
+                    path: None,
+                    python: PathBuf::from("python3"),
+                    lifetime: Lifetime::Editor,
+                    revision: 1,
+                    saved_revision: 1,
+                    drafts: Vec::new(),
+                    editor_count: 1,
+                    active: None,
+                    pending: Vec::new(),
+                    pause: None,
+                    unknown_runs: Vec::new(),
+                    recovery_available: false,
+                    recovered_drafts: Vec::new(),
+                    backend: Default::default(),
+                    kernel_pid: None,
+                    kernel_rss_bytes: None,
+                    python_version: None,
+                    vars_generation: 0,
+                    stdin_prompt,
+                    drive: None,
+                },
+                cells,
+                runs: Vec::new(),
+            }
+        };
+
+    window
+        .update(cx, |book, w, cx| {
+            let widget_out = |id: &str, val: &str| {
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "application/vnd.turbobook.widget+json".to_owned(),
+                    serde_json::json!({
+                        "widget_id": id,
+                        "kind": "input",
+                        "label": id,
+                        "value": val
+                    })
+                    .to_string(),
+                );
+                PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data,
+                    ..Default::default()
+                })
+            };
+
+            // Register w_keep on row-0 and w_obsolete on row-1 via complete_output.
+            let owner0 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok0 = Arc::new(());
+            book.outputs.insert(
+                owner0.clone(),
+                LoadedOutput {
+                    pending: Some(tok0.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0,
+                &tok0,
+                Ok(vec![widget_out("w_keep", "init")]),
+                w,
+                cx,
+            );
+
+            let owner1 = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 1,
+            };
+            let tok1 = Arc::new(());
+            book.outputs.insert(
+                owner1.clone(),
+                LoadedOutput {
+                    pending: Some(tok1.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner1,
+                &tok1,
+                Ok(vec![widget_out("w_obsolete", "old")]),
+                w,
+                cx,
+            );
+
+            // Render input widget w_keep and mutate its live value + pending 80ms debounce update.
+            let colors = crate::appearance::Colors::from(cx);
+            let spec_keep = crate::widgets::WidgetSpec::Input {
+                widget_id: "w_keep".into(),
+                label: "Keep".into(),
+                value: "init".into(),
+            };
+            let _ = book.render_widget_output(&spec_keep, colors, w, cx);
+            book.widgets
+                .values
+                .insert("w_keep".into(), serde_json::json!("typed_widget_value"));
+            book.widgets.pending_updates_for_test_insert(
+                "w_keep".into(),
+                serde_json::json!("typed_widget_value"),
+                cx,
+            );
+            book.widgets
+                .values
+                .insert("w_obsolete".into(), serde_json::json!("gone"));
+
+            // Type text into active stdin_input for (run-stdin, seq 7).
+            let stdin_entity = book.ensure_stdin_input("run-stdin", 7, "Name: ", false, w, cx);
+            stdin_entity.update(cx, |input, cx| input.set_value("alice", w, cx));
+
+            // 1. Full Projection for SAME session.id: row-0 persists, row-1 is gone, stdin (run-stdin, 7) unchanged!
+            let same_proj = make_projection(
+                "test",
+                2,
+                false,
+                Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Name: ".into(),
+                    password: false,
+                    sequence: 7,
+                }),
+            );
+            book.project(same_proj, w, cx);
+
+            // w_keep live value + cached control + pending 80ms debounce MUST survive!
+            assert_eq!(
+                book.widgets.values.get("w_keep"),
+                Some(&serde_json::json!("typed_widget_value"))
+            );
+            assert!(book.widgets.has_pending_update("w_keep"));
+            assert!(book.widgets.has_debounce_task("w_keep"));
+            assert!(book.widgets.cached_input_value("w_keep", cx).is_some());
+            // Obsolete widget w_obsolete MUST be pruned!
+            assert!(!book.widgets.values.contains_key("w_obsolete"));
+            // Typed stdin text MUST survive when (run, sequence) is unchanged!
+            let (_, _, preserved_stdin) = book
+                .stdin_input
+                .as_ref()
+                .expect("stdin_input must survive same-session snapshot");
+            assert_eq!(preserved_stdin.read(cx).value(), "alice");
+
+            // 2. Full Projection for SAME session.id with DIFFERENT stdin sequence clears stdin_input.
+            let next_stdin_proj = make_projection(
+                "test",
+                3,
+                false,
+                Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Next: ".into(),
+                    password: false,
+                    sequence: 8,
+                }),
+            );
+            book.project(next_stdin_proj, w, cx);
+            assert!(book.stdin_input.is_none());
+            assert_eq!(
+                book.widgets.values.get("w_keep"),
+                Some(&serde_json::json!("typed_widget_value"))
+            );
+
+            // 3. Full Projection for a DIFFERENT session.id resets EVERYTHING!
+            let stdin_entity_2 = book.ensure_stdin_input("run-stdin", 8, "Next: ", false, w, cx);
+            stdin_entity_2.update(cx, |input, cx| input.set_value("bob", w, cx));
+            let new_session_proj = make_projection(
+                "different-session",
+                1,
+                false,
+                Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Next: ".into(),
+                    password: false,
+                    sequence: 8,
+                }),
+            );
+            book.project(new_session_proj, w, cx);
+            assert_eq!(book.widgets.tracked_widget_count(), 0);
+            assert!(!book.widgets.has_pending_update("w_keep"));
+            assert!(book.stdin_input.is_none());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn overdraw_output_protection_is_symmetric_above_and_below_viewport(cx: &mut TestAppContext) {
+    use gpui_kit::base::Root;
+
+    cx.update(gpui_kit::init);
+    let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+    let window = cx.open_window(gpui_kit::size(px(900.), px(400.)), |w, cx| {
+        book.update(cx, |book, cx| {
+            book.receive(many_cells(30), w, cx);
+            book.enter_now("row-15", false, false, w, cx);
+            book.scroll.scroll_to(ListOffset {
+                item_ix: 15,
+                offset_in_item: px(0.),
+            });
+        });
+        Root::new(book.clone(), w, cx)
+    });
+    cx.update_window(window.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, _| {
+            let protected = book
+                .protected_overdraw_row_range()
+                .expect("laid-out list must compute protected overdraw row range");
+            // Upper overdraw rows immediately above row-15 MUST be protected even when
+            // GPUI ListState::bounds_for_item returns None above the viewport!
+            for idx in 12..=14 {
+                let id = format!("row-{idx}");
+                assert!(
+                    book.cell_within_overdraw(&id),
+                    "upper overdraw row {id} must be protected (range={protected:?})"
+                );
+                let owner = OutputOwner::Cell {
+                    id: id.clone(),
+                    generation: 1,
+                };
+                book.outputs.insert(owner.clone(), LoadedOutput::default());
+                assert!(
+                    book.output_owner_pinned(&owner, w),
+                    "upper overdraw output {id} must be pinned against eviction"
+                );
+            }
+            // Symmetric lower overdraw rows below the viewport are also protected.
+            let lower_end = *protected.end();
+            assert!(
+                lower_end >= 18,
+                "lower overdraw must protect rows below viewport (range={protected:?})"
+            );
+            assert!(book.cell_within_overdraw(&format!("row-{lower_end}")));
+
+            // Far-away rows above and below the symmetric margin remain evictable.
+            assert!(!book.cell_within_overdraw("row-0"));
+            assert!(!book.cell_within_overdraw("row-29"));
         });
     })
     .unwrap();

@@ -324,6 +324,28 @@ impl WidgetHost {
         self.debounce_tasks.remove(widget_id);
     }
 
+    /// Reconcile widget state against the set of widget IDs still present in the
+    /// same session: preserve live values, cached GPUI controls, and pending 80 ms
+    /// debounced updates for widgets in `keep`, and remove only obsolete widgets.
+    pub(crate) fn retain_ids(&mut self, keep: &HashSet<String>) {
+        let mut obsolete: HashSet<String> = HashSet::new();
+        for id in self
+            .values
+            .keys()
+            .chain(self.inputs.keys())
+            .chain(self.sliders.keys())
+            .chain(self.pending_updates.keys())
+            .chain(self.debounce_tasks.keys())
+        {
+            if !keep.contains(id.as_str()) {
+                obsolete.insert(id.clone());
+            }
+        }
+        for id in obsolete {
+            self.prune_id(&id);
+        }
+    }
+
     /// Release evictable GPUI render caches for an offscreen widget while preserving
     /// its live value and any pending debounced IPC update.
     pub(crate) fn evict_render_cache(&mut self, widget_id: &str) {
@@ -352,6 +374,13 @@ impl WidgetHost {
     #[cfg(test)]
     pub(crate) fn has_debounce_task(&self, widget_id: &str) -> bool {
         self.debounce_tasks.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_input_value(&self, widget_id: &str, cx: &App) -> Option<String> {
+        self.inputs
+            .get(widget_id)
+            .map(|cached| cached.entity.read(cx).value().to_string())
     }
 
     #[cfg(test)]
