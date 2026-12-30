@@ -70,6 +70,10 @@ struct RawPreview {
     columns: Vec<PreviewColumn>,
     rows: Vec<Vec<serde_json::Value>>,
     truncated_values: usize,
+    #[serde(default)]
+    row_count_exact: Option<bool>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 pub(crate) struct Preview {
@@ -78,6 +82,7 @@ pub(crate) struct Preview {
     pub columns: Vec<PreviewColumn>,
     pub rows: Vec<Vec<SharedString>>,
     pub truncated_values: usize,
+    pub row_count_exact: bool,
 }
 
 #[derive(Deserialize)]
@@ -739,6 +744,10 @@ impl Preview {
         for (i, column) in raw.columns.iter_mut().enumerate() {
             column.index(i, &raw.rows);
         }
+        let row_count_exact = match raw.row_count_exact {
+            Some(exact) => exact,
+            None => !raw.has_more,
+        };
         Some(Self {
             total_rows: raw.total_rows,
             total_columns: raw.total_columns,
@@ -756,13 +765,16 @@ impl Preview {
                 })
                 .collect(),
             truncated_values: raw.truncated_values,
+            row_count_exact,
         })
     }
 
     pub fn caption(&self) -> String {
         let rows = self.rows.len();
         let columns = self.columns.len();
-        let row_count = if rows == self.total_rows {
+        let row_count = if !self.row_count_exact {
+            format!("{rows} rows shown, more available")
+        } else if rows == self.total_rows {
             format!("{rows} rows")
         } else {
             format!("{rows} of {} rows shown", self.total_rows)
@@ -1178,5 +1190,70 @@ mod tests {
         assert!(
             matches!(PresentedOutput::prepare(bad_chart), PresentedOutput::Text(msg) if msg.contains("Chart omitted"))
         );
+    }
+
+    #[test]
+    fn preview_caption_handles_inexact_and_exact_row_counts() {
+        let inexact_flag = Preview::parse(
+            &serde_json::json!({
+                "total_rows": 101,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "row_count_exact": false,
+                "columns": [{"name": "x", "dtype": "int"}],
+                "rows": [[1], [2]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            inexact_flag.caption(),
+            "2 rows shown, more available · 1 columns"
+        );
+
+        let has_more_only = Preview::parse(
+            &serde_json::json!({
+                "total_rows": 101,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "has_more": true,
+                "columns": [{"name": "x", "dtype": "int"}],
+                "rows": [[1], [2]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            has_more_only.caption(),
+            "2 rows shown, more available · 1 columns"
+        );
+
+        let exact_partial = Preview::parse(
+            &serde_json::json!({
+                "total_rows": 250,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "row_count_exact": true,
+                "has_more": true,
+                "columns": [{"name": "x", "dtype": "int"}],
+                "rows": [[1], [2]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(exact_partial.caption(), "2 of 250 rows shown · 1 columns");
+
+        let exact_all = Preview::parse(
+            &serde_json::json!({
+                "total_rows": 2,
+                "total_columns": 1,
+                "truncated_values": 0,
+                "columns": [{"name": "x", "dtype": "int"}],
+                "rows": [[1], [2]]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(exact_all.caption(), "2 rows · 1 columns");
     }
 }

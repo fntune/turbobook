@@ -150,19 +150,45 @@ impl Notebook {
                     });
                     this.finish_block(window, cx);
                 }
-                Ok(Reply::Ok) => this.reset_publish(),
-                Ok(_) => {
-                    this.reset_publish();
-                    this.message = Some("The server did not confirm the selected cells.".into())
-                }
-                Err(err) => {
-                    this.reset_publish();
-                    this.message = Some(format!("Could not change cells. {err}"))
-                }
+                Ok(Reply::Ok) => this.finish_publish_step(true, |_, _, _| {}, window, cx),
+                Ok(_) => this.finish_publish_step(
+                    true,
+                    |this, _, _| {
+                        this.message =
+                            Some("The server did not confirm the selected cells.".into());
+                    },
+                    window,
+                    cx,
+                ),
+                Err(err) => this.finish_publish_step(
+                    true,
+                    move |this, _, _| {
+                        this.message = Some(format!("Could not change cells. {err}"));
+                    },
+                    window,
+                    cx,
+                ),
             },
             window,
             cx,
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn arm_pending_block_for_test(
+        &mut self,
+        cursor: Cursor,
+        previous: String,
+        focus: Option<FocusHandle>,
+    ) {
+        self.publishing = true;
+        self.controls.block = Some(PendingBlock {
+            cursor,
+            selection: Vec::new(),
+            previous,
+            row: 0,
+            focus,
+        });
     }
 
     pub(super) fn finish_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -170,36 +196,42 @@ impl Notebook {
             return;
         };
         if pending.cursor.session != state.id {
-            self.reset_publish();
+            self.controls.block = None;
+            self.finish_publish_step(true, |_, _, _| {}, window, cx);
             return;
         }
         if pending.cursor.sequence > state.event {
             return;
         }
         let pending = self.controls.block.take().expect("accepted block");
-        self.publishing = false;
-        if pending.focus != window.focused(cx)
-            || (self.active != pending.previous && self.cell(&pending.previous).is_some())
-        {
-            return;
-        }
-        let target = pending
-            .selection
-            .last()
-            .cloned()
-            .or_else(|| self.cell(&pending.previous).map(|c| c.id.clone()))
-            .unwrap_or_else(|| self.rows[pending.row.min(self.rows.len() - 1)].clone());
-        if !pending.selection.is_empty() || self.cell(&pending.previous).is_none() {
-            self.controls.anchor = pending
-                .selection
-                .first()
-                .filter(|id| **id != target)
-                .cloned();
-        }
-        self.navigate_to_cell(self.row(&target), window, cx);
-        self.focus.focus(window, cx);
-        self.drain_pending_replacements(window, cx);
-        cx.notify();
+        self.finish_publish_step(
+            false,
+            move |this, window, cx| {
+                if pending.focus != window.focused(cx)
+                    || (this.active != pending.previous && this.cell(&pending.previous).is_some())
+                {
+                    return;
+                }
+                let target = pending
+                    .selection
+                    .last()
+                    .cloned()
+                    .or_else(|| this.cell(&pending.previous).map(|c| c.id.clone()))
+                    .unwrap_or_else(|| this.rows[pending.row.min(this.rows.len() - 1)].clone());
+                if !pending.selection.is_empty() || this.cell(&pending.previous).is_none() {
+                    this.controls.anchor = pending
+                        .selection
+                        .first()
+                        .filter(|id| **id != target)
+                        .cloned();
+                }
+                this.navigate_to_cell(this.row(&target), window, cx);
+                this.focus.focus(window, cx);
+                cx.notify();
+            },
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn run_selected(
@@ -256,21 +288,15 @@ impl Notebook {
             self.remote(
                 move |client| request(&client, Request::CellBlock { cells, operation }),
                 move |this, result, window, cx| {
-                    this.publishing = false;
-                    match result {
-                        Ok(Reply::Runs(runs)) => {
-                            for run in runs {
-                                if let Some(id) = run.cell {
-                                    this.track_result(&id, destination);
-                                }
-                            }
-                            this.after_run(destination, &id, &end, prior, window, cx)
-                        }
-                        _ => {
-                            this.controls.advance = 0;
-                            this.message = Some("Could not run the selection. Check the connection and selected revisions.".into());
-                        }
-                    }
+                    this.finish_selection_run_reply(
+                        result,
+                        destination,
+                        &id,
+                        &end,
+                        prior,
+                        window,
+                        cx,
+                    );
                 },
                 window,
                 cx,
@@ -283,7 +309,7 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if id.is_empty() && !self.has_draft() {
+        if id.is_empty() && !self.has_active_draft() {
             self.controls.advance = 0;
             return;
         }
@@ -306,6 +332,49 @@ impl Notebook {
             finish(self, window, cx)
         } else {
             self.publish(!is_markdown, finish, window, cx);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_selection_run_reply(
+        &mut self,
+        result: Result<Reply>,
+        destination: Destination,
+        id: &str,
+        end: &str,
+        prior: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Reply::Runs(runs)) => {
+                self.finish_publish_step(
+                    false,
+                    move |this, window, cx| {
+                        for run in runs {
+                            if let Some(cell_id) = run.cell {
+                                this.track_result(&cell_id, destination);
+                            }
+                        }
+                        this.after_run(destination, id, end, prior, window, cx);
+                    },
+                    window,
+                    cx,
+                );
+            }
+            _ => {
+                self.finish_publish_step(
+                    true,
+                    |this, _, _| {
+                        this.message = Some(
+                            "Could not run the selection. Check the connection and selected revisions."
+                                .into(),
+                        );
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -400,7 +469,9 @@ impl Notebook {
             self.runs_by_cell
                 .get(id)
                 .and_then(|r| r.latest.as_ref())
+                .filter(|run_id| !self.is_run_output_expired(run_id))
                 .and_then(|r| self.runs.get(r))
+                .filter(|view| !self.output_owner_has_error(&view.outputs.owner))
         });
         run.filter(|r| r.outputs.count > 0)
             .map(|r| r.outputs.clone())

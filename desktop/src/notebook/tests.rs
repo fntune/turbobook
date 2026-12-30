@@ -2761,11 +2761,15 @@ fn multi_cell_replace_all_and_colab_run_auto_queue_serializes_cleanly(cx: &mut T
             // Verify pending_replacements preserves distinct cells and coalesces repeated edits + run_auto.
             book.pending_replacements.push_back(PendingCellReplacement {
                 id: "row-0".into(),
+                base_text: Arc::from("alpha = 1"),
+                base_revision: Some(1),
                 source: "beta = 10".into(),
                 run: false,
             });
             book.pending_replacements.push_back(PendingCellReplacement {
                 id: "row-1".into(),
+                base_text: Arc::from("alpha = 2"),
+                base_revision: Some(1),
                 source: "beta = 20".into(),
                 run: true,
             });
@@ -2917,6 +2921,8 @@ fn disconnect_resets_loading_flags_and_receive_rejects_stale_snapshot(cx: &mut T
             book.colab_loading = true;
             book.pending_replacements.push_back(PendingCellReplacement {
                 id: "cell".into(),
+                base_text: Arc::from("latest"),
+                base_revision: Some(5),
                 source: "queued".into(),
                 run: false,
             });
@@ -3167,4 +3173,986 @@ fn variables_panel_delete_guard_matches_inherited_boundary(cx: &mut TestAppConte
             );
         })
         .unwrap();
+}
+
+#[gpui_kit::test]
+fn replace_all_concurrent_external_edit_merges_or_conflicts_without_overwriting(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].source = "alpha = 1\nkeep = 1".into();
+        snap.cells[0].revision = 1;
+        snap.cells[1].source = "alpha = 2".into();
+        snap.cells[1].revision = 1;
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Queue replacements computed against revision 1.
+            let non_overlapping = PendingCellReplacement {
+                id: "row-0".into(),
+                base_text: Arc::from("alpha = 1\nkeep = 1"),
+                base_revision: Some(1),
+                source: "beta = 1\nkeep = 1".into(),
+                run: false,
+            };
+            let overlapping = PendingCellReplacement {
+                id: "row-1".into(),
+                base_text: Arc::from("alpha = 2"),
+                base_revision: Some(1),
+                source: "beta = 2".into(),
+                run: false,
+            };
+
+            // Simulate concurrent external edits arriving before the queued edits drain.
+            book.ensure_field("row-0", w, cx);
+            book.ensure_field("row-1", w, cx);
+            book.fields["row-0"]
+                .input
+                .update(cx, |i, cx| i.set_value("beta = 1\nkeep = 1", w, cx));
+            book.fields["row-1"]
+                .input
+                .update(cx, |i, cx| i.set_value("beta = 2", w, cx));
+            let mut remote = book.state.clone().unwrap();
+            remote.event = 2;
+            remote.revision = 2;
+            remote.cells[0].revision = 2;
+            remote.cells[0].source = "alpha = 1\nkeep = 999".into();
+            remote.cells[1].revision = 2;
+            remote.cells[1].source = "gamma = 2".into();
+            book.receive(remote, w, cx);
+
+            // Non-overlapping concurrent edit on row-0 performs 3-way merge instead of overwriting.
+            let (submission, edit_id, local_submitted, _) = book
+                .prepare_replacement_submission(non_overlapping, w, cx)
+                .expect("non-overlapping concurrent edit should 3-way merge");
+            assert_eq!(edit_id, "row-0");
+            assert_eq!(local_submitted, "beta = 1\nkeep = 1");
+            match submission {
+                CellSubmission::Edit {
+                    cell,
+                    revision,
+                    source,
+                    ..
+                } => {
+                    assert_eq!(cell, "row-0");
+                    assert_eq!(revision, 2);
+                    assert_eq!(source, "beta = 1\nkeep = 999");
+                }
+                other => panic!("expected Edit submission, got {other:?}"),
+            }
+
+            // Overlapping concurrent edit on row-1 opens conflict UI instead of overwriting.
+            assert!(
+                book.prepare_replacement_submission(overlapping, w, cx)
+                    .is_none()
+            );
+            let conflict = book.fields["row-1"].conflict.as_ref().unwrap();
+            assert_eq!(conflict.published.as_deref(), Some("gamma = 2"));
+            assert_eq!(conflict.revision, Some(2));
+
+            // Advancing base_revision updates ONLY a queued replacement for the SAME cell
+            // (and never advances another cell's base_revision or an externally merged revision).
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-0".into(),
+                base_text: Arc::from("alpha = 1"),
+                base_revision: Some(1),
+                source: "delta = 1".into(),
+                run: false,
+            });
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-1".into(),
+                base_text: Arc::from("alpha = 2"),
+                base_revision: Some(1),
+                source: "delta = 2".into(),
+                run: false,
+            });
+            book.advance_same_cell_replacement_base(
+                "row-0",
+                "beta = 1",
+                &AcceptedCell {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    id: "row-0".into(),
+                    revision: 3,
+                    source: "beta = 1".into(),
+                },
+            );
+            assert_eq!(book.pending_replacements[0].base_revision, Some(3));
+            assert_eq!(book.pending_replacements[0].base_text.as_ref(), "beta = 1");
+            assert_eq!(book.pending_replacements[1].base_revision, Some(1));
+            assert_eq!(book.pending_replacements[1].base_text.as_ref(), "alpha = 2");
+
+            // If accepted.source differed from submitted (externally merged), base_revision clears
+            // to None so the next queued edit merges against the submitted pre-merge text.
+            book.advance_same_cell_replacement_base(
+                "row-0",
+                "beta = 1",
+                &AcceptedCell {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 4,
+                    },
+                    id: "row-0".into(),
+                    revision: 4,
+                    source: "beta = 1\nexternal = 9".into(),
+                },
+            );
+            assert_eq!(book.pending_replacements[0].base_revision, None);
+            assert_eq!(book.pending_replacements[0].base_text.as_ref(), "beta = 1");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn rejected_replacement_and_disconnect_retain_unpublished_fields_for_dirty_save_and_close(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(3);
+        snap.saved_revision = snap.revision;
+        snap.cells[0].source = "alpha = 1".into();
+        snap.cells[1].source = "alpha = 2".into();
+        snap.cells[2].source = "alpha = 3".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Apply multi-cell replacements across row-0, row-1, row-2 while row-0 is active.
+            book.apply_cell_text_replacement("row-0", "beta = 1".into(), w, cx);
+            book.apply_cell_text_replacement("row-1", "beta = 2".into(), w, cx);
+            book.apply_cell_text_replacement("row-2", "beta = 3".into(), w, cx);
+            // Queue row-1 and row-2 as if row-0 were in flight, then reject row-0.
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-1".into(),
+                base_text: Arc::from("alpha = 2"),
+                base_revision: Some(1),
+                source: "beta = 2".into(),
+                run: false,
+            });
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-2".into(),
+                base_text: Arc::from("alpha = 3"),
+                base_revision: Some(1),
+                source: "beta = 3".into(),
+                run: false,
+            });
+            book.publishing = true;
+            book.published(
+                Err(anyhow::anyhow!("revision conflict on row-0")),
+                Box::new(|_, _, _, _| {}),
+                w,
+                cx,
+            );
+            assert!(!book.publishing);
+            assert!(book.pending_replacements.is_empty());
+
+            // Revert active row-0 back to clean: row-1 and row-2 MUST still mark the notebook dirty!
+            book.fields["row-0"].input.update(cx, |i, cx| {
+                i.set_value("alpha = 1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(!book.has_active_draft());
+            assert!(book.has_draft());
+            assert!(book.is_dirty());
+            assert!(book.needs_close_confirmation(cx));
+            let facts = CloseFacts::new(book.state.as_ref().unwrap(), book.has_draft(), true);
+            assert!(facts.unsaved);
+            assert!(facts.needs_prompt());
+            // Save's publish_all_unpublished discovers row-1 first, then row-2.
+            assert_eq!(book.next_unpublished_cell(cx).as_deref(), Some("row-1"));
+
+            // Disconnect also retains unpublished fields until explicitly accepted or discarded.
+            book.stream_frame(Err(anyhow::anyhow!("connection dropped")), w, cx);
+            assert!(book.has_draft());
+            assert!(book.is_dirty());
+            assert!(book.unpublished_fields.contains("row-1"));
+            assert!(book.unpublished_fields.contains("row-2"));
+
+            // Explicitly accepting row-1 and row-2 clears dirty state.
+            book.reconcile_publish_reply(
+                "row-1",
+                "beta = 2".into(),
+                AcceptedCell {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    id: "row-1".into(),
+                    revision: 2,
+                    source: "beta = 2".into(),
+                },
+                w,
+                cx,
+            );
+            assert!(book.has_draft());
+            assert_eq!(book.next_unpublished_cell(cx).as_deref(), Some("row-2"));
+            book.reconcile_publish_reply(
+                "row-2",
+                "beta = 3".into(),
+                AcceptedCell {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    id: "row-2".into(),
+                    revision: 2,
+                    source: "beta = 3".into(),
+                },
+                w,
+                cx,
+            );
+            assert!(!book.has_draft());
+            assert!(!book.is_dirty());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn selection_run_and_structural_edit_completion_drain_pending_replacements(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].source = "a = 1".into();
+        snap.cells[1].source = "b = 2".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            book.drain_calls = 0;
+
+            // 1. Multi-cell selection run completion invokes unified finish_publish_step -> drains queue.
+            book.publishing = true;
+            book.finish_selection_run_reply(
+                Ok(Reply::Runs(Vec::new())),
+                Destination::Stay,
+                "row-0",
+                "row-1",
+                None,
+                w,
+                cx,
+            );
+            assert!(!book.publishing);
+            assert_eq!(book.drain_calls, 1);
+
+            // 2. Selection run error also clears publishing and drains queue.
+            book.publishing = true;
+            book.controls.advance = 2;
+            book.finish_selection_run_reply(
+                Err(anyhow::anyhow!("run failed")),
+                Destination::Next,
+                "row-0",
+                "row-1",
+                None,
+                w,
+                cx,
+            );
+            assert!(!book.publishing);
+            assert_eq!(book.controls.advance, 0);
+            assert_eq!(book.drain_calls, 2);
+
+            // 3. Structural edit (finish_block) STILL drains pending_replacements even when focus changed!
+            let other_focus = cx.focus_handle();
+            book.focus.focus(w, cx);
+            book.arm_pending_block_for_test(
+                Cursor {
+                    session: "test".into(),
+                    sequence: 1,
+                },
+                "row-0".into(),
+                Some(other_focus),
+            );
+            book.finish_block(w, cx);
+            assert!(!book.publishing);
+            assert_eq!(
+                book.drain_calls, 3,
+                "finish_block must drain pending_replacements even when focus moved away"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn export_respects_cleared_outputs_skips_managed_disk_meta_and_checks_disconnect(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, Output};
+
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let disk_path = dir.path().join("cleared.tb");
+    let mut disk_cell = StoredCell::new_with_kind(CellKind::Code, "x = 1".into());
+    disk_cell.id = "cell".into();
+    disk_cell
+        .meta
+        .insert("exec_count".into(), serde_json::json!(9));
+    disk_cell
+        .meta
+        .insert("exec_ms".into(), serde_json::json!(500));
+    disk_cell.record_result(
+        1,
+        &Actor {
+            id: "u1".into(),
+            kind: ActorKind::Mac,
+        },
+    );
+    disk_cell
+        .meta
+        .insert("custom_unmanaged".into(), serde_json::json!("preserve-me"));
+    disk_cell.meta.insert(
+        "ipynb".into(),
+        serde_json::json!({
+            "cellView": "form",
+            "tags": ["report"]
+        }),
+    );
+    disk_cell.outputs.push(Output {
+        kind: "stdout".into(),
+        text: Some("stale disk output\n".into()),
+        ..Output::default()
+    });
+    let mut disk_nb = ExportNotebook {
+        cells: vec![disk_cell],
+        ..ExportNotebook::default()
+    };
+    turbobook::storage::write_notebook(&disk_path, &mut disk_nb).unwrap();
+
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(disk_path.clone()), cx);
+        let mut snap = state(2, "x = 1");
+        snap.path = Some(disk_path.clone());
+        // Live session cleared outputs: count == 0 and no exec metadata.
+        book.receive(snap, w, cx);
+        book.cell_outputs.insert(
+            "cell".into(),
+            OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 2,
+                },
+                count: 0,
+            },
+        );
+        book
+    });
+    cx.run_until_parked();
+
+    let cleared_ipynb = dir.path().join("out_cleared.ipynb");
+    let cleared_html = dir.path().join("out_cleared.html");
+    window
+        .update(cx, |book, _, cx| {
+            let spec = book.collect_export_spec("Cleared", cx);
+            write_export_file(&cleared_ipynb, ExportFormat::Ipynb, spec).unwrap();
+            let spec = book.collect_export_spec("Cleared", cx);
+            write_export_file(&cleared_html, ExportFormat::Html, spec).unwrap();
+        })
+        .unwrap();
+
+    let ipynb: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cleared_ipynb).unwrap()).unwrap();
+    let exported_cell = &ipynb["cells"][0];
+    assert!(
+        exported_cell["outputs"].as_array().unwrap().is_empty(),
+        "cleared outputs must NOT be restored from disk"
+    );
+    assert!(exported_cell["execution_count"].is_null());
+    assert!(exported_cell["metadata"].get("cellView").is_none());
+    assert_eq!(
+        exported_cell["metadata"]["tags"],
+        serde_json::json!(["report"])
+    );
+    let html = std::fs::read_to_string(&cleared_html).unwrap();
+    assert!(!html.contains("stale disk output"));
+
+    // Now simulate unhydrated session outputs (count > 0) while disconnected.
+    let unhydrated_py = dir.path().join("out.py");
+    let unhydrated_md = dir.path().join("out.md");
+    let unhydrated_ipynb = dir.path().join("unhydrated.ipynb");
+    let unhydrated_html = dir.path().join("unhydrated.html");
+    window
+        .update(cx, |book, w, cx| {
+            book.cell_outputs.insert(
+                "cell".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "cell".into(),
+                        generation: 3,
+                    },
+                    count: 2,
+                },
+            );
+            // Python and Markdown exports skip output fetching and succeed while disconnected.
+            let py_spec = book.collect_export_spec("Demo", cx);
+            write_export_file(&unhydrated_py, ExportFormat::Py, py_spec).unwrap();
+            let md_spec = book.collect_export_spec("Demo", cx);
+            write_export_file(&unhydrated_md, ExportFormat::Md, md_spec).unwrap();
+
+            // .ipynb and .html exports fail clearly instead of silently omitting outputs.
+            let ipynb_spec = book.collect_export_spec("Demo", cx);
+            let err =
+                write_export_file(&unhydrated_ipynb, ExportFormat::Ipynb, ipynb_spec).unwrap_err();
+            assert!(err.to_string().contains("Reconnect"));
+            let html_spec = book.collect_export_spec("Demo", cx);
+            let err =
+                write_export_file(&unhydrated_html, ExportFormat::Html, html_spec).unwrap_err();
+            assert!(err.to_string().contains("Reconnect"));
+
+            // export_as also surfaces the reconnect error immediately.
+            book.export_as(ExportFormat::Ipynb, w, cx);
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Reconnect"))
+            );
+        })
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&unhydrated_py)
+            .unwrap()
+            .contains("x = 1")
+    );
+    assert!(
+        std::fs::read_to_string(&unhydrated_md)
+            .unwrap()
+            .contains("x = 1")
+    );
+}
+
+#[gpui_kit::test]
+fn equal_revision_projection_refreshes_clean_editor_for_drive_pull(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].revision = 1;
+        snap.cells[0].source = "old_clean = 1".into();
+        snap.cells[1].revision = 1;
+        snap.cells[1].source = "old_dirty = 1".into();
+        book.receive(snap, w, cx);
+        book.ensure_field("row-0", w, cx);
+        book.ensure_field("row-1", w, cx);
+        book.fields["row-1"]
+            .input
+            .update(cx, |i, cx| i.set_value("user_typing = 99", w, cx));
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Simulate Drive Pull projection where both cells still have revision == 1,
+            // but new remote source arrived.
+            let mut pulled = book.state.clone().unwrap();
+            pulled.event = 2;
+            pulled.cells[0].revision = 1;
+            pulled.cells[0].source = "pulled_from_drive = 2".into();
+            pulled.cells[1].revision = 1;
+            pulled.cells[1].source = "pulled_other = 2".into();
+            book.receive(pulled, w, cx);
+
+            // Clean editor must refresh even though cell.revision matched!
+            assert_eq!(
+                book.fields["row-0"].input.read(cx).value(),
+                "pulled_from_drive = 2"
+            );
+            assert_eq!(book.fields["row-0"].base.as_ref(), "pulled_from_drive = 2");
+
+            // Dirty editor preserves the user's in-progress local draft.
+            assert_eq!(
+                book.fields["row-1"].input.read(cx).value(),
+                "user_typing = 99"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::drive::{DriveSyncMeta, DriveSyncOutcome, DriveSyncState};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(3);
+        snap.cells[0].source = "orig_0".into();
+        snap.cells[1].source = "orig_1".into();
+        snap.cells[2].source = "orig_2".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book.ensure_field("row-2", w, cx);
+        book.fields["row-0"]
+            .input
+            .update(cx, |i, cx| i.set_value("pre_pull_draft_0", w, cx));
+        book.fields["row-1"]
+            .input
+            .update(cx, |i, cx| i.set_value("pre_pull_draft_1", w, cx));
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            let pre_pull = book.snapshot_local_drafts_for_pull(cx);
+            assert_eq!(pre_pull.len(), 2);
+
+            // 1. Failed pull must NOT discard any local draft.
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                &pre_pull,
+                Err(anyhow::anyhow!("network timeout")),
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.fields["row-0"].input.read(cx).value(),
+                "pre_pull_draft_0"
+            );
+            assert_eq!(
+                book.fields["row-1"].input.read(cx).value(),
+                "pre_pull_draft_1"
+            );
+
+            // 2. While a second pull is downloading, user types new edits into row-1 and row-2.
+            let pre_pull_2 = book.snapshot_local_drafts_for_pull(cx);
+            book.fields["row-1"]
+                .input
+                .update(cx, |i, cx| i.set_value("typed_during_download_1", w, cx));
+            book.fields["row-2"]
+                .input
+                .update(cx, |i, cx| i.set_value("typed_during_download_2", w, cx));
+
+            // Server sends pulled projection, then DriveSynced(pulled) reply confirms success.
+            let mut pulled = book.state.clone().unwrap();
+            pulled.event = 2;
+            pulled.cells[0].source = "remote_0".into();
+            pulled.cells[1].source = "remote_1".into();
+            pulled.cells[2].source = "remote_2".into();
+            book.receive(pulled, w, cx);
+
+            let outcome = DriveSyncOutcome {
+                action: "pulled".into(),
+                conflict: false,
+                local_path: PathBuf::from("/tmp/demo.tb"),
+                drive: DriveSyncMeta {
+                    file_id: "f1".into(),
+                    name: "demo.ipynb".into(),
+                    web_view_link: None,
+                    last_synced_at: None,
+                    remote_modified_time: None,
+                    head_revision_id: None,
+                    state: DriveSyncState::Synced,
+                    message: None,
+                },
+                remote: None,
+            };
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                &pre_pull_2,
+                Ok(Reply::DriveSynced(outcome)),
+                w,
+                cx,
+            );
+
+            // row-0 (untouched during download) was discarded and updated to remote_0.
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "remote_0");
+            // row-1 and row-2 (edited while downloading) MUST be preserved!
+            assert_eq!(
+                book.fields["row-1"].input.read(cx).value(),
+                "typed_during_download_1"
+            );
+            assert_eq!(
+                book.fields["row-2"].input.read(cx).value(),
+                "typed_during_download_2"
+            );
+            assert!(book.has_draft());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn consecutive_stream_chunks_sum_all_estimated_bytes(cx: &mut TestAppContext) {
+    let owner = OutputOwner::Run { id: "run-1".into() };
+    cx.update(|cx| {
+        let mut loaded = LoadedOutput::default();
+        loaded.append(
+            vec![
+                PresentedOutput::Stream(StreamChannel::Stdout, "a".repeat(100).into()),
+                PresentedOutput::Stream(StreamChannel::Stdout, "b".repeat(250).into()),
+                PresentedOutput::Stream(StreamChannel::Stdout, "c".repeat(400).into()),
+            ],
+            &owner,
+            cx,
+        );
+        assert_eq!(loaded.estimated_bytes, 750);
+    });
+}
+
+#[gpui_kit::test]
+fn repeated_runs_on_visible_cell_release_superseded_outputs_and_allow_eviction(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, Outcome};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].result_revision = Some(1);
+        snap.cells[0].result_actor = Some(Actor {
+            id: "u1".into(),
+            kind: ActorKind::Mac,
+        });
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            let make_run = |id: &str, rev: u64| RunState {
+                id: id.into(),
+                cell: Some("row-0".into()),
+                revision: Some(rev),
+                source: "x = 1".into(),
+                actor: Actor {
+                    id: "u1".into(),
+                    kind: ActorKind::Mac,
+                },
+                started: true,
+                outcome: Some(Outcome::Succeeded),
+                duration_ms: Some(10),
+                outputs: OutputRange {
+                    owner: OutputOwner::Run { id: id.into() },
+                    count: 1,
+                },
+            };
+            book.upsert_run(make_run("run-1", 1), false);
+            let owner_1 = OutputOwner::Run { id: "run-1".into() };
+            let token_1 = Arc::new(());
+            book.outputs.insert(
+                owner_1.clone(),
+                LoadedOutput {
+                    pending: Some(token_1.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner_1,
+                &token_1,
+                Ok(vec![PresentedOutput::Text("first".repeat(100).into())]),
+                w,
+                cx,
+            );
+            assert!(book.output_owner_pinned(&owner_1, w));
+
+            // Execute the same visible cell again -> run-2 supersedes run-1!
+            let change = SessionChange {
+                cursor: Cursor {
+                    session: "test".into(),
+                    sequence: 2,
+                },
+                kind: "run_completed".into(),
+                actor: None,
+                state: None,
+                cell: None,
+                run: Some(RunChange::Upsert {
+                    run: make_run("run-2", 1),
+                }),
+                edit: None,
+            };
+            book.apply(change, w, cx);
+
+            // Superseded run-1 was released immediately and is no longer pinned.
+            assert!(!book.outputs.contains_key(&owner_1));
+            assert!(!book.output_owner_pinned(&owner_1, w));
+            assert_eq!(book.cached_output_bytes, 0);
+
+            // Populate run-2: current displayed run IS pinned.
+            let owner_2 = OutputOwner::Run { id: "run-2".into() };
+            let token_2 = Arc::new(());
+            book.outputs.insert(
+                owner_2.clone(),
+                LoadedOutput {
+                    pending: Some(token_2.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner_2,
+                &token_2,
+                Ok(vec![PresentedOutput::Text("second".into())]),
+                w,
+                cx,
+            );
+            assert!(book.output_owner_pinned(&owner_2, w));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn expired_run_output_falls_back_to_retained_cell_output_when_revision_matches(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, Outcome};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = state(1, "x = 1");
+        snap.cells[0].result_revision = Some(1);
+        snap.cells[0].result_actor = Some(Actor {
+            id: "u1".into(),
+            kind: ActorKind::Mac,
+        });
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            let cell_range = OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 1,
+                },
+                count: 1,
+            };
+            book.cell_outputs.insert("cell".into(), cell_range.clone());
+            book.upsert_run(
+                RunState {
+                    id: "pruned-run".into(),
+                    cell: Some("cell".into()),
+                    revision: Some(1),
+                    source: "x = 1".into(),
+                    actor: Actor {
+                        id: "u1".into(),
+                        kind: ActorKind::Mac,
+                    },
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    duration_ms: Some(5),
+                    outputs: OutputRange {
+                        owner: OutputOwner::Run {
+                            id: "pruned-run".into(),
+                        },
+                        count: 1,
+                    },
+                },
+                false,
+            );
+
+            // Simulate server returning "output reference is no longer available" after 512-run pruning.
+            let run_owner = OutputOwner::Run {
+                id: "pruned-run".into(),
+            };
+            let token = Arc::new(());
+            book.outputs.insert(
+                run_owner.clone(),
+                LoadedOutput {
+                    pending: Some(token.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run_owner,
+                &token,
+                Err(anyhow::anyhow!("output reference is no longer available")),
+                w,
+                cx,
+            );
+
+            assert!(book.is_run_output_expired("pruned-run"));
+            assert!(!book.outputs.contains_key(&run_owner));
+            assert_eq!(book.result_range("cell"), Some(cell_range.clone()));
+            assert_eq!(
+                book.cell_fallback_range_for_run("cell", "pruned-run"),
+                Some(cell_range)
+            );
+
+            // If result_revision changes to a newer revision, old run must NOT fall back.
+            book.state.as_mut().unwrap().cells[0].result_revision = Some(2);
+            assert!(
+                book.cell_fallback_range_for_run("cell", "pruned-run")
+                    .is_none()
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_lru_eviction_preserves_live_widget_value_and_pending_ipc(cx: &mut TestAppContext) {
+    use turbobook::protocol::Output;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            let owner = OutputOwner::Cell {
+                id: "row-2".into(),
+                generation: 1,
+            };
+            let token = Arc::new(());
+            book.outputs.insert(
+                owner.clone(),
+                LoadedOutput {
+                    pending: Some(token.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            let spec_json = r#"{"widget_id":"w_live","kind":"slider","label":"LR","value":1,"min":0,"max":10,"step":1}"#;
+            let spec = crate::widgets::WidgetSpec::parse(spec_json).unwrap();
+            let widget = PresentedOutput::prepare(Output {
+                data: [("application/vnd.turbobook.widget+json".into(), spec_json.into())].into(),
+                ..Output::default()
+            });
+            book.complete_output(&owner, &token, Ok(vec![widget]), w, cx);
+            // Render the slider so its GPUI render cache is populated, then update its live value + pending IPC.
+            let _ = book.render_widget_output(&spec, crate::appearance::Colors::from(cx), w, cx);
+            assert_eq!(book.widgets.render_cache_count(), 1);
+            book.widgets
+                .values
+                .insert("w_live".into(), serde_json::json!(8));
+            book.widgets
+                .pending_updates_for_test_insert("w_live".into(), serde_json::json!(8), cx);
+
+            // LRU eviction frees the cached output + widget render cache,
+            // while preserving the live widget value and pending 80ms IPC update!
+            book.evict_cached_output(&owner);
+            assert_eq!(book.cached_output_bytes, 0);
+            assert_eq!(book.widgets.render_cache_count(), 0);
+            assert_eq!(
+                book.widgets.values.get("w_live"),
+                Some(&serde_json::json!(8))
+            );
+            assert!(book.widgets.has_pending_update("w_live"));
+            assert!(book.widgets.has_debounce_task("w_live"));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn output_lru_protects_overdraw_and_skips_notify_after_offscreen_eviction(cx: &mut TestAppContext) {
+    use gpui_kit::base::Root;
+    use std::{cell::Cell as Counter, rc::Rc};
+
+    cx.update(gpui_kit::init);
+    let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+    let window = cx.open_window(gpui_kit::size(px(900.), px(400.)), |w, cx| {
+        book.update(cx, |book, cx| {
+            book.receive(many_cells(30), w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+        });
+        Root::new(book.clone(), w, cx)
+    });
+    cx.update_window(window.into(), |_, w, cx| {
+        w.draw(cx).clear(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let notify_count = Rc::new(Counter::new(0));
+    let _obs = cx.update(|cx| {
+        let count = notify_count.clone();
+        App::observe(cx, &book, move |_, _| count.set(count.get() + 1))
+    });
+
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            // Find a row that GPUI measured in its 260px overdraw buffer (outside raw viewport).
+            let viewport = book.scroll.viewport_bounds();
+            let overdraw_row = (0..30).find_map(|i| {
+                let id = format!("row-{i}");
+                let idx = *book.positions.get(&id)?;
+                let b = book.scroll.bounds_for_item(idx)?;
+                (!b.intersects(&viewport) && book.cell_within_overdraw(&id)).then_some(id)
+            });
+            let overdraw_id =
+                overdraw_row.expect("260px overdraw buffer should contain a measured row");
+            let owner = OutputOwner::Cell {
+                id: overdraw_id,
+                generation: 1,
+            };
+            book.outputs.insert(owner.clone(), LoadedOutput::default());
+            assert!(
+                book.output_owner_pinned(&owner, w),
+                "overdraw row must be pinned against LRU eviction"
+            );
+
+            // Simulate complete_output finishing for an offscreen row (row-29) that pushes cache
+            // over MAX_CACHED_OUTPUT_BYTES: prune_output_cache evicts it and complete_output MUST
+            // return without calling remeasure or cx.notify().
+            let offscreen = OutputOwner::Cell {
+                id: "row-29".into(),
+                generation: 1,
+            };
+            assert!(!book.cell_within_overdraw("row-29"));
+            let token = Arc::new(());
+            book.outputs.insert(
+                offscreen.clone(),
+                LoadedOutput {
+                    pending: Some(token.clone()),
+                    requested: 1,
+                    estimated_bytes: MAX_CACHED_OUTPUT_BYTES + 1,
+                    ..Default::default()
+                },
+            );
+            book.cached_output_bytes = MAX_CACHED_OUTPUT_BYTES + 1;
+            book.force_output_eviction = true;
+            let before = notify_count.get();
+            book.complete_output(
+                &offscreen,
+                &token,
+                Ok(vec![PresentedOutput::Text("offscreen payload".into())]),
+                w,
+                cx,
+            );
+            assert!(
+                !book.outputs.contains_key(&offscreen),
+                "offscreen entry exceeding byte budget must be evicted"
+            );
+            assert_eq!(
+                notify_count.get(),
+                before,
+                "evicting an offscreen entry in complete_output must not remeasure/notify"
+            );
+        });
+    })
+    .unwrap();
 }

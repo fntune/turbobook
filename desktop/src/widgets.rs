@@ -3,6 +3,8 @@ use std::{
     time::Duration,
 };
 
+#[cfg(test)]
+use gpui_kit::App;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -322,9 +324,49 @@ impl WidgetHost {
         self.debounce_tasks.remove(widget_id);
     }
 
+    /// Release evictable GPUI render caches for an offscreen widget while preserving
+    /// its live value and any pending debounced IPC update.
+    pub(crate) fn evict_render_cache(&mut self, widget_id: &str) {
+        self.inputs.remove(widget_id);
+        self.sliders.remove(widget_id);
+        self.subscriptions.remove(widget_id);
+        self.subscriptions.remove(&format!("slider:{widget_id}"));
+        self.syncing.remove(widget_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn tracked_widget_count(&self) -> usize {
         self.values.len() + self.inputs.len() + self.sliders.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_cache_count(&self) -> usize {
+        self.inputs.len() + self.sliders.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_update(&self, widget_id: &str) -> bool {
+        self.pending_updates.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_debounce_task(&self, widget_id: &str) -> bool {
+        self.debounce_tasks.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_updates_for_test_insert(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        cx: &App,
+    ) {
+        self.pending_updates.insert(widget_id.clone(), value);
+        let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
+        let task = cx.background_spawn(async move {
+            timer.await;
+        });
+        self.debounce_tasks.insert(widget_id, task);
     }
 }
 

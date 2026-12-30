@@ -2890,7 +2890,7 @@ impl Notebook {
                     .get(&id)
                     .is_some_and(|range| range.count != 0)
         });
-        let earlier_source = (active && self.has_draft())
+        let earlier_source = self.has_cell_draft(&id)
             || field.conflict.is_some()
             || result.is_some_and(|cell| {
                 cell.result_revision
@@ -2962,7 +2962,9 @@ impl Notebook {
             .then(|| {
                 running
                     .filter(|_| !previous_result)
-                    .or(matching_run.filter(|_| running.is_none()))
+                    .or(matching_run.filter(|view| {
+                        running.is_none() && !self.is_run_output_expired(&view.run.id)
+                    }))
                     .map(|run| &run.outputs)
                     .or_else(|| self.cell_outputs.get(&id))
                     .cloned()
@@ -3024,6 +3026,17 @@ impl Notebook {
             && let Some(mut range) = output_copy_range.clone()
         {
             let mut view = self.output(&range, window, cx);
+            if view.error.is_some()
+                && interrupt.is_none()
+                && let OutputOwner::Run { id: run_id } = &range.owner
+                && let Some(fallback) = self.cell_fallback_range_for_run(&id, run_id)
+            {
+                let expired_run_id = run_id.clone();
+                self.mark_run_output_expired(expired_run_id);
+                range = fallback;
+                view = self.output(&range, window, cx);
+                output_copy_range = Some(range.clone());
+            }
             if view.loading
                 && interrupt.is_some()
                 && let Some(old) = &old_range

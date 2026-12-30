@@ -40,6 +40,7 @@ struct CachedParamInput {
 pub(crate) struct ColabFormUiState {
     pub mode_overrides: HashMap<String, FormDisplayMode>,
     inputs: HashMap<(String, String), CachedParamInput>,
+    pub(crate) errors: HashMap<(String, String), String>,
     form_cache: RefCell<HashMap<String, CachedColabForm>>,
 }
 
@@ -58,12 +59,14 @@ impl ColabFormUiState {
     pub(crate) fn clear_cell(&mut self, cell_id: &str) {
         self.mode_overrides.remove(cell_id);
         self.inputs.retain(|(cid, _), _| cid != cell_id);
+        self.errors.retain(|(cid, _), _| cid != cell_id);
         self.form_cache.borrow_mut().remove(cell_id);
     }
 
     pub(crate) fn clear_all(&mut self) {
         self.mode_overrides.clear();
         self.inputs.clear();
+        self.errors.clear();
         self.form_cache.borrow_mut().clear();
     }
 }
@@ -113,6 +116,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = (cell_id.to_owned(), param_name.to_owned());
         let current_source = self
             .fields
             .get(cell_id)
@@ -121,9 +125,65 @@ impl Notebook {
             .unwrap_or_default();
         let Some(updated) = rewrite_colab_param(&current_source, param_name, new_value, kind)
         else {
+            let expected = match kind {
+                ColabParamKind::Integer => "a whole integer",
+                ColabParamKind::Number | ColabParamKind::Slider { .. } => "a finite number",
+                ColabParamKind::Dropdown { .. } => "a finite number or valid option",
+                _ => "a valid value",
+            };
+            let error = format!(
+                "Invalid value for `{param_name}`: expected {expected}. Restored previous value."
+            );
+            let restored = self
+                .colab_form_for_cell(cell_id, cx)
+                .and_then(|form| {
+                    form.params
+                        .into_iter()
+                        .find(|p| p.name == param_name)
+                        .map(|p| p.value)
+                })
+                .or_else(|| {
+                    self.colab_forms
+                        .inputs
+                        .get(&key)
+                        .map(|cached| cached.last_value.clone())
+                });
+            if let Some(restored) = restored
+                && let Some(cached) = self.colab_forms.inputs.get_mut(&key)
+            {
+                cached.last_value = restored.clone();
+                cached.state.update(cx, |input, cx| {
+                    if input.value().as_ref() != restored {
+                        input.set_value(restored, window, cx);
+                    }
+                });
+            }
+            self.colab_forms.errors.insert(key, error.clone());
+            self.message = Some(error);
+            self.remeasure(cell_id);
+            cx.notify();
             return;
         };
+        let had_error = self.colab_forms.errors.remove(&key).is_some();
         if updated == current_source {
+            if let Some(live_val) = self.colab_form_for_cell(cell_id, cx).and_then(|form| {
+                form.params
+                    .into_iter()
+                    .find(|p| p.name == param_name)
+                    .map(|p| p.value)
+            }) && let Some(cached) = self.colab_forms.inputs.get_mut(&key)
+            {
+                cached.last_value = live_val.clone();
+                cached.state.update(cx, |input, cx| {
+                    if input.value().as_ref() != live_val {
+                        input.set_value(live_val, window, cx);
+                    }
+                });
+            }
+            if had_error {
+                self.remeasure(cell_id);
+                cx.notify();
+            }
             return;
         }
         self.apply_cell_text_replacement_with_run(
@@ -288,6 +348,12 @@ impl Notebook {
                 .iter()
                 .any(|p| p.name == *pname && param_uses_text_input(&p.kind))
         });
+        self.colab_forms.errors.retain(|(cid, pname), _| {
+            if cid != cell_id {
+                return true;
+            }
+            form.params.iter().any(|p| p.name == *pname)
+        });
         let mono = cx.theme().mono_font_family.clone();
         let title = form
             .title
@@ -390,23 +456,44 @@ impl Notebook {
                 window,
                 cx,
             );
+            let validation_error = self
+                .colab_forms
+                .errors
+                .get(&(cell_id.to_owned(), param.name.clone()))
+                .cloned();
             rows = rows.child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap_3()
+                    .flex_col()
+                    .gap(px(2.))
                     .min_w_0()
                     .child(
                         div()
-                            .w(px(136.))
-                            .flex_shrink_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .child(param.name.clone()),
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(136.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.))
+                                    .text_color(colors.muted)
+                                    .child(param.name.clone()),
+                            )
+                            .child(div().flex_1().min_w_0().child(control)),
                     )
-                    .child(div().flex_1().min_w_0().child(control)),
+                    .when_some(validation_error, |d, err| {
+                        d.child(
+                            div()
+                                .pl(px(148.))
+                                .text_size(px(10.))
+                                .text_color(colors.danger)
+                                .child(err),
+                        )
+                    }),
             );
         }
 
@@ -805,6 +892,111 @@ mod tests {
                         .read(cx)
                         .value()
                         .contains("x = 42")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn invalid_numeric_colab_param_shows_validation_error_and_restores_previous_value(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(
+                crate::notebook::tests::state(
+                    1,
+                    "epochs = 10 #@param {type:\"integer\"}\nlr = 0.01 #@param {type:\"number\"}",
+                ),
+                w,
+                cx,
+            );
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |book, w, cx| {
+                let form = book.colab_form_for_cell("cell", cx).unwrap();
+                let int_input =
+                    book.ensure_colab_param_input("cell", &form.params[0], false, w, cx);
+                let num_input =
+                    book.ensure_colab_param_input("cell", &form.params[1], false, w, cx);
+
+                // Commit invalid integer "abc".
+                int_input.update(cx, |input, cx| {
+                    input.set_value("abc", w, cx);
+                    cx.emit(InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    });
+                });
+                // Commit non-finite float "NaN".
+                num_input.update(cx, |input, cx| {
+                    input.set_value("NaN", w, cx);
+                    cx.emit(InputEvent::Blur);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, w, cx| {
+                let int_input = &book.colab_forms.inputs[&("cell".into(), "epochs".into())].state;
+                let num_input = &book.colab_forms.inputs[&("cell".into(), "lr".into())].state;
+                // Both inputs were restored to their last accepted values so displayed UI matches code.
+                assert_eq!(int_input.read(cx).value(), "10");
+                assert_eq!(num_input.read(cx).value(), "0.01");
+                assert!(
+                    book.colab_forms
+                        .errors
+                        .get(&("cell".into(), "epochs".into()))
+                        .is_some_and(|e| e.contains("whole integer"))
+                );
+                assert!(
+                    book.colab_forms
+                        .errors
+                        .get(&("cell".into(), "lr".into()))
+                        .is_some_and(|e| e.contains("finite number"))
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Invalid"))
+                );
+                assert!(
+                    book.fields["cell"]
+                        .input
+                        .read(cx)
+                        .value()
+                        .contains("epochs = 10")
+                );
+
+                // A subsequent valid commit clears the error and updates the code.
+                int_input.clone().update(cx, |input, cx| {
+                    input.set_value("25", w, cx);
+                    cx.emit(InputEvent::PressEnter {
+                        secondary: false,
+                        shift: false,
+                    });
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, _, cx| {
+                assert!(
+                    !book
+                        .colab_forms
+                        .errors
+                        .contains_key(&("cell".into(), "epochs".into()))
+                );
+                assert!(
+                    book.fields["cell"]
+                        .input
+                        .read(cx)
+                        .value()
+                        .contains("epochs = 25")
                 );
             })
             .unwrap();

@@ -223,8 +223,12 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
 
 fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
     let mut resolved_paths = Vec::with_capacity(launch_paths.len());
+    let mut launch_guards = Vec::new();
     for raw in launch_paths {
-        let raw = bookmarks::resolve(&raw, cx);
+        let (raw, guard) = bookmarks::acquire(&raw, cx);
+        if let Some(guard) = guard {
+            launch_guards.push(guard);
+        }
         match turbobook::absolute(&raw) {
             Ok(abs) => {
                 bookmarks::record(&abs, cx);
@@ -253,6 +257,7 @@ fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
     });
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
+        let _guards = launch_guards;
         cx.new(|cx| Workspace::new_restored_with_paths(state, resolved_paths, window, cx))
     }) {
         Ok(handle) => {
@@ -331,7 +336,7 @@ fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::En
 }
 
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
-    let path = bookmarks::resolve(&path, cx);
+    let (path, scope_guard) = bookmarks::acquire(&path, cx);
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
@@ -376,6 +381,7 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
         focus_notebook(handle, cx);
         if let Some(callback) = then {
             cx.defer(move |cx| {
+                let _guard = scope_guard;
                 let _ = handle.update(cx, |root, window, cx| {
                     if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                         && let Ok(book) = root.read(cx).view().clone().downcast::<Notebook>()
@@ -397,6 +403,7 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
         }
         let mut then = then;
         cx.defer(move |cx| {
+            let _guard = scope_guard;
             let _ = handle.update(cx, |root, window, cx| {
                 if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                     && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
@@ -417,6 +424,7 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
         return;
     }
     open(Some(path.clone()), cx);
+    let _ = scope_guard;
     if let Some(callback) = then {
         let mut then = Some(callback);
         cx.defer(move |cx| {
@@ -953,7 +961,7 @@ fn menu(cx: &mut App) {
     });
     cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.on_action(|action: &OpenRecent, cx| {
-        let path = bookmarks::resolve(&action.0, cx);
+        let (path, _guard) = bookmarks::acquire(&action.0, cx);
         if cx
             .global::<Documents>()
             .windows

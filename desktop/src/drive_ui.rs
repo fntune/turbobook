@@ -382,7 +382,6 @@ impl Notebook {
                         cx.notify();
                         return;
                     }
-                    this.discard_local_drafts_for_pull(window, cx);
                     this.execute_drive_sync(force, true, true, window, cx);
                 });
             })
@@ -411,6 +410,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pre_pull_drafts = if pull && discard_local {
+            self.snapshot_local_drafts_for_pull(cx)
+        } else {
+            std::collections::HashMap::new()
+        };
         self.message = Some(if pull {
             "Pulling from Google Drive…".into()
         } else {
@@ -428,30 +432,52 @@ impl Notebook {
                     },
                 )
             },
-            move |this, result, _, cx| {
-                match result {
-                    Ok(Reply::DriveSynced(outcome)) => {
-                        if let Some(state) = &mut this.state {
-                            state.drive = Some(outcome.drive.clone());
-                        }
-                        this.message = Some(if outcome.conflict {
-                            "Google Drive conflict: use Drive menu to Pull or Force Push.".into()
-                        } else {
-                            format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
-                        });
-                    }
-                    Ok(_) => {
-                        this.message = Some("Unexpected Drive sync response.".into());
-                    }
-                    Err(err) => {
-                        this.message = Some(format!("Google Drive sync failed: {err:#}"));
-                    }
-                }
-                cx.notify();
+            move |this, result, window, cx| {
+                this.finish_drive_sync_reply(
+                    pull,
+                    discard_local,
+                    &pre_pull_drafts,
+                    result,
+                    window,
+                    cx,
+                );
             },
             window,
             cx,
         );
+    }
+
+    pub(crate) fn finish_drive_sync_reply(
+        &mut self,
+        pull: bool,
+        discard_local: bool,
+        pre_pull_drafts: &std::collections::HashMap<String, String>,
+        result: anyhow::Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(Reply::DriveSynced(outcome)) => {
+                if pull && discard_local && !outcome.conflict {
+                    self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
+                }
+                if let Some(state) = &mut self.state {
+                    state.drive = Some(outcome.drive.clone());
+                }
+                self.message = Some(if outcome.conflict {
+                    "Google Drive conflict: use Drive menu to Pull or Force Push.".into()
+                } else {
+                    format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
+                });
+            }
+            Ok(_) => {
+                self.message = Some("Unexpected Drive sync response.".into());
+            }
+            Err(err) => {
+                self.message = Some(format!("Google Drive sync failed: {err:#}"));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_colab_download_modal(

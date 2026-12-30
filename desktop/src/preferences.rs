@@ -278,6 +278,35 @@ impl Preferences {
         self.save(cx)
     }
 
+    pub(crate) fn replace_project(mut self, old: &Path, new: &Path, cx: &mut App) -> Result<()> {
+        if old == new {
+            return Ok(());
+        }
+        let mut changed = false;
+        let mut updated = Vec::with_capacity(self.project_folders.len());
+        for folder in self.project_folders {
+            let candidate = if folder == old {
+                changed = true;
+                new.to_path_buf()
+            } else {
+                folder
+            };
+            if !updated.iter().any(|existing| existing == &candidate) {
+                updated.push(candidate);
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.project_folders = updated;
+        if cx.try_global::<PreferencesFile>().is_some() {
+            self.save(cx)
+        } else {
+            cx.set_global(self);
+            Ok(())
+        }
+    }
+
     pub(crate) fn save(self, cx: &mut App) -> Result<()> {
         let file = cx.try_global::<PreferencesFile>().context(
             "The settings file could not be loaded. Check settings.json and reopen Turbobook.",

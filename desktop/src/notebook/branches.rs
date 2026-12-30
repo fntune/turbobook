@@ -59,11 +59,16 @@ pub(super) struct Branches {
     dialog: Option<Dialog>,
     pub(super) busy: bool,
     refresh: u64,
+    compare_generation: u64,
     fetching: bool,
     refresh_pending: bool,
 }
 
 impl Branches {
+    pub(super) fn next_compare_generation(&mut self) -> u64 {
+        self.compare_generation = self.compare_generation.wrapping_add(1);
+        self.compare_generation
+    }
     pub(super) fn disconnected(&mut self) {
         self.busy = false;
         self.fetching = false;
@@ -417,7 +422,8 @@ impl Notebook {
                     && let (Some(branch), Some(data)) = (compare, state.comparison.take())
                 {
                     if let Some(info) = state.branches.iter().find(|b| b.id == branch) {
-                        let review = Review::new(info, &state.current, data);
+                        let generation = this.branches.next_compare_generation();
+                        let review = Review::new(generation, info, &state.current, data);
                         this.branch_page(Page::Compare(Box::new(review)), window, cx);
                     } else {
                         this.branch_error("This branch is unavailable.".into(), cx);
@@ -630,11 +636,11 @@ impl Notebook {
     ) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("Remove {name} from catalog?"),
+            &format!("Delete local data for {name}?"),
             Some(
-                "This removes the local checkpoint catalog entry without deleting remote Colab data.",
+                "This permanently deletes the local checkpoint data, any saved notebook copy on disk, and its catalog entry. Remote Colab data is not deleted. This cannot be undone.",
             ),
-            &["Cancel", "Remove from catalog"],
+            &["Cancel", "Delete local data"],
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
@@ -1066,7 +1072,7 @@ impl Notebook {
                 let prune_id = id.clone();
                 let prune_name = name.clone();
                 line = line.child(
-                    button("prune", "Remove from catalog…")
+                    button("prune", "Delete local data…")
                         .disabled(point.pinned)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.confirm_checkpoint_prune(&prune_name, prune_id.clone(), window, cx)
@@ -1311,11 +1317,12 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(
-            cx.pending_prompt().unwrap().0,
-            "Remove checkpoint test from catalog?"
-        );
-        cx.simulate_prompt_answer("Remove from catalog");
+        let prompt = cx.pending_prompt().unwrap();
+        assert_eq!(prompt.0, "Delete local data for checkpoint test?");
+        let detail = prompt.1.as_str();
+        assert!(detail.contains("permanently deletes"));
+        assert!(detail.contains("saved notebook copy on disk"));
+        cx.simulate_prompt_answer("Delete local data");
         cx.run_until_parked();
         // Unconnected notebook reports reconnect error from send_branch without panicking.
         window
