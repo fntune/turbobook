@@ -289,7 +289,7 @@ pub(crate) struct Notebook {
     pub colab_forms: crate::colab_forms::ColabFormUiState,
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
-    pub stdin_input: Option<(String, Entity<InputState>)>,
+    pub stdin_input: Option<(String, u64, Entity<InputState>)>,
     pub sql_into_edit: Option<(String, Entity<InputState>)>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
@@ -902,7 +902,15 @@ impl Notebook {
                 }
             }
             if stdin_changed {
-                if meta.stdin_prompt.is_none() {
+                if let Some(prompt) = &meta.stdin_prompt {
+                    if self
+                        .stdin_input
+                        .as_ref()
+                        .is_some_and(|(run, seq, _)| *run != prompt.run || *seq != prompt.sequence)
+                    {
+                        self.stdin_input = None;
+                    }
+                } else {
                     self.stdin_input = None;
                 }
                 for prompt in state.stdin_prompt.iter().chain(&meta.stdin_prompt) {
@@ -1586,13 +1594,15 @@ impl Notebook {
     pub(crate) fn ensure_stdin_input(
         &mut self,
         run: &str,
+        sequence: u64,
         prompt: &str,
         password: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some((existing_run, entity)) = &self.stdin_input
+        if let Some((existing_run, existing_seq, entity)) = &self.stdin_input
             && existing_run == run
+            && *existing_seq == sequence
         {
             return entity.clone();
         }
@@ -1616,30 +1626,52 @@ impl Notebook {
             window,
             move |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_stdin_reply(run_id.clone(), window, cx);
+                    this.submit_stdin_reply(run_id.clone(), sequence, window, cx);
                 }
             },
         )
         .detach();
         entity.read(cx).focus_handle(cx).focus(window, cx);
-        self.stdin_input = Some((run.to_owned(), entity.clone()));
+        self.stdin_input = Some((run.to_owned(), sequence, entity.clone()));
         entity
     }
 
     pub(crate) fn submit_stdin_reply(
         &mut self,
         run: String,
+        sequence: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self
-            .stdin_input
-            .take()
-            .filter(|(id, _)| *id == run)
-            .map(|(_, input)| input.read(cx).value().to_string())
-            .unwrap_or_default();
+        let Some((id, seq, input)) = self.stdin_input.take() else {
+            cx.notify();
+            return;
+        };
+        if id != run || seq != sequence {
+            self.stdin_input = Some((id, seq, input));
+            cx.notify();
+            return;
+        }
+        let active_mismatch = self
+            .state
+            .as_ref()
+            .and_then(|s| s.stdin_prompt.as_ref())
+            .is_some_and(|p| p.run != run || p.sequence != sequence);
+        if active_mismatch {
+            cx.notify();
+            return;
+        }
+        let text = input.read(cx).value().to_string();
         if self.connected() {
-            self.command(Request::StdinReply { run, text }, window, cx);
+            self.command(
+                Request::StdinReply {
+                    run,
+                    text,
+                    sequence: (sequence > 0).then_some(sequence),
+                },
+                window,
+                cx,
+            );
         } else {
             cx.notify();
         }
@@ -2219,6 +2251,17 @@ impl Notebook {
         for cell in &state.cells {
             self.sync_field(cell, window, cx);
             self.sync_cell_collapse(cell);
+        }
+        if let Some(prompt) = &state.stdin_prompt {
+            if self
+                .stdin_input
+                .as_ref()
+                .is_some_and(|(run, seq, _)| *run != prompt.run || *seq != prompt.sequence)
+            {
+                self.stdin_input = None;
+            }
+        } else {
+            self.stdin_input = None;
         }
         self.set_state(state, window, cx);
         self.reconcile_rows();
@@ -3158,23 +3201,22 @@ impl Notebook {
             .pane_focus
             .as_ref()
             .is_some_and(|pane| pane.contains_focused(window, cx));
-        let overlay_focused = self
-            .palette
-            .as_ref()
-            .is_some_and(|palette| palette.has_focus(window, cx))
-            || self
-                .find_bar
+        let overlay_focused =
+            self.palette
                 .as_ref()
-                .is_some_and(|bar| bar.has_focus(window, cx))
-            || self
-                .stdin_input
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .sql_into_edit
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
-            || self.plot_lightbox.is_some();
+                .is_some_and(|palette| palette.has_focus(window, cx))
+                || self
+                    .find_bar
+                    .as_ref()
+                    .is_some_and(|bar| bar.has_focus(window, cx))
+                || self.stdin_input.as_ref().is_some_and(|(_, _, input)| {
+                    input.read(cx).focus_handle(cx).is_focused(window)
+                })
+                || self
+                    .sql_into_edit
+                    .as_ref()
+                    .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+                || self.plot_lightbox.is_some();
         !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
     }
 

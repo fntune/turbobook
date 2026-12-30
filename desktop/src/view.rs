@@ -3076,9 +3076,17 @@ impl Notebook {
             None
         };
         let stdin_bar = stdin_prompt.map(|prompt| {
-            let input_entity =
-                self.ensure_stdin_input(&prompt.run, &prompt.prompt, prompt.password, window, cx);
+            let input_entity = self.ensure_stdin_input(
+                &prompt.run,
+                prompt.sequence,
+                &prompt.prompt,
+                prompt.password,
+                window,
+                cx,
+            );
             let run_id = prompt.run.clone();
+            let prompt_seq = prompt.sequence;
+            let prompt_key = SharedString::from(format!("{}:{}", prompt.run, prompt.sequence));
             let mono = cx.theme().mono_font_family.clone();
             let prompt_label = if prompt.prompt.trim().is_empty() {
                 if prompt.password {
@@ -3090,10 +3098,7 @@ impl Notebook {
                 prompt.prompt.trim().to_owned()
             };
             div()
-                .id((
-                    ElementId::from("stdin-prompt-bar"),
-                    SharedString::from(prompt.run.clone()),
-                ))
+                .id((ElementId::from("stdin-prompt-bar"), prompt_key.clone()))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -3122,10 +3127,7 @@ impl Notebook {
                 )
                 .child(
                     div()
-                        .id((
-                            ElementId::from("stdin-submit"),
-                            SharedString::from(prompt.run),
-                        ))
+                        .id((ElementId::from("stdin-submit"), prompt_key))
                         .h(px(24.))
                         .px_2()
                         .flex()
@@ -3141,7 +3143,7 @@ impl Notebook {
                         .text_color(colors.accent)
                         .hover(|s| s.bg(colors.accent.opacity(0.24)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.submit_stdin_reply(run_id.clone(), window, cx);
+                            this.submit_stdin_reply(run_id.clone(), prompt_seq, window, cx);
                         }))
                         .child("Send ↩"),
                 )
@@ -6435,6 +6437,7 @@ mod tests {
                     run: "run-stdin".into(),
                     prompt: "Password: ".into(),
                     password: true,
+                    sequence: 1,
                 });
                 let owner = OutputOwner::Run {
                     id: "run-stdin".into(),
@@ -6494,6 +6497,124 @@ mod tests {
             let root = root.downcast::<Root>().unwrap();
             let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
             assert!(book.read(cx).plot_lightbox.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn consecutive_stdin_prompts_reset_input_by_sequence_and_ignore_stale_submit(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use turbobook::protocol::{Run, StdinPrompt};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::appearance::init(cx);
+        });
+
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, "getpass(); input('Name: ')");
+                snap.active = Some("run-stdin".into());
+                snap.stdin_prompt = Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Password: ".into(),
+                    password: true,
+                    sequence: 1,
+                });
+                book.receive(snap, window, cx);
+                book.runs.insert(
+                    "run-stdin".into(),
+                    RunView {
+                        run: Run {
+                            id: "run-stdin".into(),
+                            cell: Some("cell".into()),
+                            revision: Some(1),
+                            source: "getpass(); input('Name: ')".into(),
+                            actor: "mac".into(),
+                            started: true,
+                            outcome: None,
+                            outputs: Vec::new(),
+                            duration_ms: None,
+                        },
+                        kind: ActorKind::Mac,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Run {
+                                id: "run-stdin".into(),
+                            },
+                            count: 0,
+                        },
+                    },
+                );
+                book
+            });
+            Root::new(book, window, cx)
+        });
+
+        // Draw prompt #1 and type a secret into it.
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            let (run, seq, input1) = book
+                .read(cx)
+                .stdin_input
+                .clone()
+                .expect("prompt 1 stdin input");
+            assert_eq!(run, "run-stdin");
+            assert_eq!(seq, 1);
+            input1.update(cx, |input, cx| input.set_value("s3cr3t", window, cx));
+            assert_eq!(input1.read(cx).value().as_ref(), "s3cr3t");
+
+            // Deliver consecutive prompt #2 on the same run; input must reset cleanly.
+            book.update(cx, |book, cx| {
+                let mut snap = book.state.clone().unwrap();
+                snap.event += 1;
+                snap.stdin_prompt = Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Name: ".into(),
+                    password: false,
+                    sequence: 2,
+                });
+                book.receive(snap, window, cx);
+                assert!(
+                    book.stdin_input.is_none(),
+                    "advancing prompt sequence must clear previous stdin input"
+                );
+            });
+
+            // Redraw to mount fresh input for prompt #2.
+            window.draw(cx).clear(cx);
+            let (run2, seq2, input2) = book
+                .read(cx)
+                .stdin_input
+                .clone()
+                .expect("prompt 2 stdin input");
+            assert_eq!(run2, "run-stdin");
+            assert_eq!(seq2, 2);
+            assert_eq!(
+                input2.read(cx).value().as_ref(),
+                "",
+                "prompt 2 must start empty instead of reusing prior password"
+            );
+            input2.update(cx, |input, cx| input.set_value("ada", window, cx));
+
+            // A stale submit carrying sequence 1 must NOT consume or clear prompt #2's input.
+            book.update(cx, |book, cx| {
+                book.submit_stdin_reply("run-stdin".into(), 1, window, cx);
+                let (_, kept_seq, kept_input) = book
+                    .stdin_input
+                    .as_ref()
+                    .expect("prompt 2 input must remain intact after stale submit");
+                assert_eq!(*kept_seq, 2);
+                assert_eq!(kept_input.read(cx).value().as_ref(), "ada");
+
+                // Submitting with matching sequence 2 consumes prompt #2 cleanly.
+                book.submit_stdin_reply("run-stdin".into(), 2, window, cx);
+                assert!(book.stdin_input.is_none());
+            });
         })
         .unwrap();
     }

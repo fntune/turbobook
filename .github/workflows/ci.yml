@@ -111,7 +111,8 @@ jobs:
           cache-dependency-path: integrations/vscode/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      # `pnpm smoke` (`scripts/smoke.mjs`) launches the VS Code GUI binary (`code --wait`)
-      # against a built `turbobook` CLI and Python environment, and `src/smoke.ts` imports
-      # the extension-host `vscode` runtime module directly (no standalone headless Node
-      # unit test suite exists), so CI validates TypeScript typechecking and esbuild bundling.
+      - run: node scripts/unit.mjs
+      # `node scripts/unit.mjs` runs the headless Node unit suites (mocking the `vscode`
+      # module). `pnpm smoke` (`scripts/smoke.mjs`) launches the VS Code GUI binary
+      # (`code --wait`) against a built `turbobook` CLI and Python environment, so CI
+      # validates TypeScript typechecking, esbuild bundling, and headless unit tests.
