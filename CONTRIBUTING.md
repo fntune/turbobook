@@ -166,7 +166,7 @@ After approval, the signing job signs the Mac app and its helper with Developer 
 
 A separate GitHub-hosted Mac downloads that ZIP by its artifact ID and repeats those checks. It checks the bundle and CLI versions and runs the bundled demo notebook. The app must also open a live editor for that notebook. This job uses the extracted, signed helper as the binary in the standalone Mac CLI tarball. The unsigned rehearsal uses the ad-hoc app helper.
 
-Assembly downloads the Mac ZIP by the same artifact ID. It compares the CLI in the staged tarball byte for byte with the helper in that ZIP. It also checks the SHA-256 digest of the staged Linux ARM64 archive against the digest from the runner that tested it. These checks must pass before assembly generates the release checksums. The publication job checks those checksums again before it creates the release.
+Assembly downloads the Mac ZIP by the same artifact ID. It compares the CLI in the staged tarball byte for byte with the helper in that ZIP. It also checks the SHA-256 digests of both staged Linux archives (`x86_64` and `arm64`) against the digests from the runners that tested them. These checks must pass before assembly generates the release checksums. The publication job checks those checksums again before it creates the release.
 
 If an asset upload fails and leaves a draft, confirm that the release for the tag is still a draft. Delete only that draft. Keep the tag at the same commit and run **Release** again with the tag selected and `dry_run` set to `false`.
 

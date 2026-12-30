@@ -581,7 +581,7 @@ impl Session {
         Err(Fault {
             cause: Some(ErrorCause::NotFound),
             code: "not_found",
-            message: "review not found".into(),
+            message: "The review has expired or the kernel changed.".into(),
         })
     }
 

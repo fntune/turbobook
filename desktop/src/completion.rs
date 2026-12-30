@@ -203,45 +203,27 @@ fn wait_for_versioned_diagnostics(
             if client.document_version() != expected_doc_version {
                 return DiagnosticsWaitOutcome::Cancelled;
             }
+            if client.is_closed() {
+                return DiagnosticsWaitOutcome::Closed;
+            }
             return match client.diagnostics_for_current_version() {
                 Some(diags) => DiagnosticsWaitOutcome::Ready(diags),
                 None => DiagnosticsWaitOutcome::Pending,
             };
         };
         let slice = remaining.min(Duration::from_millis(50));
-        // INTEGRATOR_WIRE: Once w5-core's `LspClient::wait_for_current_version_diagnostics_status`
-        // (returning `turbobook::lsp::DiagnosticsWaitResult::{Ready(diags), Pending, Closed}`)
-        // is merged into `src/lsp.rs`, replace the call and early-return check below with:
-        // ```
-        // match client.wait_for_current_version_diagnostics_status(expected_doc_version, slice) {
-        //     turbobook::lsp::DiagnosticsWaitResult::Ready(diags) => {
-        //         return DiagnosticsWaitOutcome::Ready(diags);
-        //     }
-        //     turbobook::lsp::DiagnosticsWaitResult::Closed => {
-        //         return DiagnosticsWaitOutcome::Closed;
-        //     }
-        //     turbobook::lsp::DiagnosticsWaitResult::Pending => {
-        //         if client.document_version() != expected_doc_version {
-        //             return DiagnosticsWaitOutcome::Cancelled;
-        //         }
-        //     }
-        // }
-        // ```
-        let before = Instant::now();
-        if let Some(diags) =
-            client.wait_for_current_version_diagnostics(expected_doc_version, slice)
-        {
-            return DiagnosticsWaitOutcome::Ready(diags);
-        }
-        let elapsed = before.elapsed();
-        if client.document_version() != expected_doc_version {
-            return DiagnosticsWaitOutcome::Cancelled;
-        }
-        // `wait_for_current_version_diagnostics` only returns `None` well before `slice`
-        // elapses when the LSP reader thread reached EOF (`closed == true`). Break out
-        // immediately instead of spinning in 50 ms slices for 400 ms holding the lock.
-        if slice >= Duration::from_millis(4) && elapsed < slice / 2 {
-            return DiagnosticsWaitOutcome::Closed;
+        match client.wait_for_current_version_diagnostics_status(expected_doc_version, slice) {
+            turbobook::lsp::DiagnosticsWaitResult::Ready(diags) => {
+                return DiagnosticsWaitOutcome::Ready(diags);
+            }
+            turbobook::lsp::DiagnosticsWaitResult::Closed => {
+                return DiagnosticsWaitOutcome::Closed;
+            }
+            turbobook::lsp::DiagnosticsWaitResult::Pending => {
+                if client.document_version() != expected_doc_version {
+                    return DiagnosticsWaitOutcome::Cancelled;
+                }
+            }
         }
         if Instant::now() >= deadline {
             return DiagnosticsWaitOutcome::Pending;

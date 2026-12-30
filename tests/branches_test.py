@@ -223,10 +223,12 @@ def test_branch_marks_survive_undo_and_restore_only_the_last_marked_run(cli: App
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
     assert branch.call("checkpoint", "list")["marks"] == {cell: ["total"]}
-    saved = branch.call("cell", "run", cell, "--revision", "1", "--request-id", "save")["run"]
+    # Structural undo strictly advances the deleted cell's revision to reject stale rev-1 runs.
+    branch.call("cell", "run", cell, "--revision", "1", "--request-id", "stale", code=2)
+    saved = branch.call("cell", "run", cell, "--revision", "2", "--request-id", "save")["run"]
     assert result_text(saved) == "40"
     branch.call("checkpoint", "unmark", cell)
-    later = branch.call("cell", "run", cell, "--revision", "1", "--request-id", "later")["run"]
+    later = branch.call("cell", "run", cell, "--revision", "2", "--request-id", "later")["run"]
     assert result_text(later) == "50"
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
@@ -236,7 +238,7 @@ def test_branch_marks_survive_undo_and_restore_only_the_last_marked_run(cli: App
     assert branch.status()["cells"][-1]["previous_session"]
     assert result_text(submit(branch, "total")) == "40"
     branch.call("checkpoint", "mark", cell, "total")
-    branch.call("cell", "delete", cell, "--revision", "1")
+    branch.call("cell", "delete", cell, "--revision", "2")
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
     assert not branch.call("checkpoint", "list")["marks"]

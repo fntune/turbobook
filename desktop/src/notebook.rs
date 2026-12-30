@@ -5169,6 +5169,7 @@ impl Notebook {
                         scope,
                         cell,
                         request_id,
+                        expected_cells: None,
                     },
                     window,
                     cx,

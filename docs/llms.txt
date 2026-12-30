@@ -139,7 +139,7 @@ turbobook run history [--cell ID] [--before RUN]       # list private live execu
 turbobook run history <RUN>                           # exact saved source and output previews
 turbobook run get <ID>                               # full run record and outputs
 turbobook run preview <ID>                           # bounded output previews + total output count
-turbobook run wait <ID>                              # wait for a detached run to finish or pause
+turbobook run wait <ID> [--metadata]                 # wait for a detached run to finish or pause (--metadata omits full outputs)
 turbobook run keep <ID>                              # copy experiment source into an unexecuted cell without outputs
 turbobook run interrupt <ID>                         # send KeyboardInterrupt to an active run
 turbobook run cancel <ID>                            # cancel a queued (not yet started) run
