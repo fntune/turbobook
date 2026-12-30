@@ -3,6 +3,7 @@
 import contextlib
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
@@ -63,39 +64,116 @@ class _Peer:
     ) -> None:
         self.process = process
         self.connection = connection
-        self.reader = connection.makefile("rb")
+        self.connection.setblocking(False)
+        self._recv_buf = bytearray()
         self.directory = directory
         self.cleanup_container = cleanup_container
         self.write_lock = threading.Lock()
         self.close_lock = threading.Lock()
         self.bridge_threads: tuple[threading.Thread, ...] = ()
         self.closed = False
+        self._broken = False
+
+    def _abort_transport(self) -> None:
+        self._broken = True
+        with contextlib.suppress(OSError):
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+    def read_frame(self, deadline: float | None = None) -> bytes:
+        if self._broken:
+            raise ConnectionError("The Explore runtime disconnected.")
+        while True:
+            nl = self._recv_buf.find(b"\n")
+            if nl >= 0:
+                if nl + 1 > MAX_FRAME_BYTES:
+                    raise ConnectionError("The Explore runtime disconnected.")
+                frame = bytes(self._recv_buf[: nl + 1])
+                del self._recv_buf[: nl + 1]
+                return frame
+            if len(self._recv_buf) >= MAX_FRAME_BYTES:
+                raise ConnectionError("The Explore runtime disconnected.")
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("The Explore operation timed out.")
+            else:
+                remaining = None
+            try:
+                readable, _, _ = select.select([self.connection], [], [], remaining)
+            except (OSError, ValueError) as error:
+                raise ConnectionError("The Explore runtime disconnected.") from error
+            if not readable:
+                raise TimeoutError("The Explore operation timed out.")
+            try:
+                chunk = self.connection.recv(65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if self._recv_buf:
+                    raise ConnectionError("The Explore runtime disconnected.")
+                return b""
+            self._recv_buf.extend(chunk)
 
     def read(self, deadline: float) -> dict[str, Any]:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("The Explore operation timed out.")
-        self.connection.settimeout(remaining)
-        frame = self.reader.readline(MAX_FRAME_BYTES + 1)
-        if not frame or len(frame) > MAX_FRAME_BYTES or not frame.endswith(b"\n"):
+        frame = self.read_frame(deadline)
+        if not frame:
             raise ConnectionError("The Explore runtime disconnected.")
         return json.loads(frame)
 
-    def send(self, message: dict[str, Any]) -> None:
+    def send(self, message: dict[str, Any], *, deadline: float | None = None) -> None:
         frame = _json_bytes(message) + b"\n"
         if len(frame) > MAX_FRAME_BYTES:
             raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
-        self.send_raw(frame)
+        self.send_raw(frame, deadline=deadline)
 
-    def send_raw(self, frame: bytes) -> None:
-        with self.write_lock:
-            self.connection.sendall(frame)
+    def send_raw(self, frame: bytes, *, deadline: float | None = None) -> None:
+        if deadline is None:
+            acquired = self.write_lock.acquire()
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("The Explore operation timed out.")
+            acquired = self.write_lock.acquire(timeout=remaining)
+        if not acquired:
+            raise TimeoutError("The Explore operation timed out.")
+        sent = 0
+        view = memoryview(frame)
+        try:
+            if self._broken or self.closed:
+                raise ConnectionError("The Explore runtime disconnected.")
+            while sent < len(view):
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("The Explore operation timed out.")
+                else:
+                    remaining = None
+                try:
+                    _, writable, _ = select.select([], [self.connection], [], remaining)
+                except (OSError, ValueError) as error:
+                    raise ConnectionError("The Explore runtime disconnected.") from error
+                if not writable:
+                    raise TimeoutError("The Explore operation timed out.")
+                try:
+                    written = self.connection.send(view[sent : sent + 65536])
+                except BlockingIOError:
+                    continue
+                if written == 0:
+                    raise BrokenPipeError("The Explore runtime disconnected.")
+                sent += written
+        except BaseException:
+            if 0 < sent < len(view):
+                self._abort_transport()
+            raise
+        finally:
+            self.write_lock.release()
 
     def close(self) -> None:
         with self.close_lock:
             if self.closed:
                 return
             self.closed = True
+        self._broken = True
         if self.directory is not None:
             # Signal the process group before closing the socket. On macOS, signaling it
             # while the child exits in its disconnect handler can return EPERM.
@@ -108,7 +186,6 @@ class _Peer:
                 self.process.kill()
         with contextlib.suppress(OSError):
             self.connection.shutdown(socket.SHUT_RDWR)
-        self.reader.close()
         self.connection.close()
         if self.cleanup_container is not None:
             docker, container = self.cleanup_container
@@ -332,13 +409,16 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
             if peer_closed.is_set():
                 raise ConnectionError("The sandbox runtime disconnected.")
             now = time.monotonic()
+            if now >= deadline:
+                raise TimeoutError("The sandbox checkpoint timed out.")
             if message["command"] == "checkpoint_discard":
-                wait_until = now + _DISCARD_TIMEOUT
+                wait_until = min(deadline, now + _DISCARD_TIMEOUT)
             else:
-                if now >= deadline:
-                    raise TimeoutError("The sandbox checkpoint timed out.")
                 wait_until = deadline
-            peer.send(message)
+            try:
+                peer.send(message, deadline=wait_until)
+            except TimeoutError as error:
+                raise TimeoutError("The sandbox checkpoint timed out.") from error
             expected_id = message["request_id"]
             while True:
                 remaining = wait_until - time.monotonic()
@@ -394,7 +474,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                         message = json.loads(frame)
                         cmd = message.get("command", "")
                         if cmd in _OOB_COMMANDS:
-                            peer.send_raw(frame)
+                            peer.send_raw(frame, deadline=time.monotonic() + _DISCARD_TIMEOUT)
                             continue
                         if cmd.startswith("checkpoint_"):
                             work_queue.put((frame, message))
@@ -407,6 +487,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
             with contextlib.suppress(OSError):
                 peer.connection.shutdown(socket.SHUT_RDWR)
 
+    work_thread: threading.Thread | None = None
     try:
         try:
             ready = peer.read(time.monotonic() + 14)
@@ -418,12 +499,10 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
         send(_json_bytes(ready) + b"\n")
         if ready["event"] != "ready":
             return
-        threading.Thread(target=work_loop, daemon=True).start()
+        work_thread = threading.Thread(target=work_loop, daemon=True)
+        work_thread.start()
         threading.Thread(target=commands, daemon=True).start()
-        peer.connection.settimeout(None)
-        while frame := peer.reader.readline(MAX_FRAME_BYTES + 1):
-            if len(frame) > MAX_FRAME_BYTES:
-                break
+        while frame := peer.read_frame():
             if b'"checkpoint"' in frame:
                 message = json.loads(frame)
                 if message["event"] == "checkpoint":
@@ -437,6 +516,8 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
         replies.put(None)
         work_queue.put(None)
         peer.close()
+        if work_thread is not None:
+            work_thread.join(timeout=1.0)
 
 
 class Explorer:
@@ -489,8 +570,9 @@ class Explorer:
 
     def _import(self, peer: _Peer, names: list[str]) -> dict[str, Any]:
         values, skipped = make_snapshot(self.namespace, names)
-        peer.send({"command": "install_snapshot", "values": values})
-        result = peer.read(time.monotonic() + 12)
+        deadline = time.monotonic() + 12
+        peer.send({"command": "install_snapshot", "values": values}, deadline=deadline)
+        result = peer.read(deadline)
         if result.get("event") != "snapshot_installed":
             raise RuntimeError("The Explore runtime did not confirm its inputs.")
         result["skipped"].extend(skipped)
@@ -571,9 +653,9 @@ class Explorer:
             if interrupted():
                 self.emit({"event": "finished", "run": run, "outcome": "interrupted"})
                 return
-            peer.send({"command": "execute", "run": run, "source": source})
-            sent = True
             deadline = time.monotonic() + EXPERIMENT_TIMEOUT
+            peer.send({"command": "execute", "run": run, "source": source}, deadline=deadline)
+            sent = True
             while True:
                 event = peer.read(deadline)
                 if event.get("run") != run:
@@ -607,7 +689,10 @@ class Explorer:
         if active is None or active[0] != run:
             return False
         with contextlib.suppress(OSError):
-            active[1].send({"command": "interrupt", "run": run})
+            active[1].send(
+                {"command": "interrupt", "run": run},
+                deadline=time.monotonic() + _DISCARD_TIMEOUT,
+            )
         return True
 
     def close(self) -> None:

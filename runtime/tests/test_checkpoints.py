@@ -669,3 +669,121 @@ def test_run_container_worker_drains_late_replies_and_forwards_interrupt_during_
             sock.close()
         proxy_thread.join(timeout=5)
         assert not proxy_thread.is_alive()
+
+
+def test_sandbox_stalled_socket_write_enforces_deadline_releases_lock_and_closes_transport(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    ext: dict[str, Any] = {"__name__": "_tb_container_stall_test"}
+    exec(compile(CODEC + "\n" + SOURCES[2], "<ext>", "exec"), ext)
+
+    # 1. Direct _Peer.send_raw enforces deadline on write_lock acquisition AND closes transport on partial write.
+    a_sock, b_sock = socket.socketpair()
+
+    class DummyProcess:
+        pid = os.getpid()
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    peer = ext["_Peer"](DummyProcess(), a_sock)
+    try:
+        # Lock acquisition respects deadline instead of blocking indefinitely.
+        peer.write_lock.acquire()
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            peer.send_raw(b'{"command":"interrupt"}\n', deadline=time.monotonic() + 0.1)
+        assert time.monotonic() - t0 < 0.8
+        peer.write_lock.release()
+
+        # Partial write to a stalled peer socket times out within deadline and aborts transport!
+        huge_frame = b'{"pad":"' + (b"x" * (512 * 1024)) + b'"}\n'
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            peer.send_raw(huge_frame, deadline=time.monotonic() + 0.15)
+        assert time.monotonic() - t1 < 1.0
+        assert peer._broken is True
+        # write_lock was released (interrupt/other writers are not deadlocked).
+        assert peer.write_lock.acquire(timeout=0.1)
+        peer.write_lock.release()
+        # Subsequent send immediately fails with ConnectionError because transport was aborted.
+        with pytest.raises(ConnectionError):
+            peer.send_raw(b'{"command":"ping"}\n', deadline=time.monotonic() + 0.5)
+    finally:
+        peer.close()
+        b_sock.close()
+
+    # 2. End-to-end run_container_worker checkpoint_restore (checkpoint_write) with stalled peer socket!
+    from runtime.turbobook_runtime import checkpoints
+
+    root = tmp_path / "cp_root"
+    big_val = "A" * (400 * 1024)
+    receipt = checkpoints.checkpoint_command(
+        {"blob": big_val},
+        {
+            "command": "checkpoint_capture",
+            "request_id": "seed-stall",
+            "root": str(root),
+            "checkpoint_id": "cp-stall",
+            "names": ["blob"],
+            "budget_bytes": 1024 * 1024,
+        },
+        "local",
+    )
+
+    host_sock, proxy_host_sock = socket.socketpair()
+    proxy_peer_sock, stalled_container_sock = socket.socketpair()
+    host_sock.settimeout(5)
+    stalled_container_sock.settimeout(5)
+
+    fake_peer = ext["_Peer"](DummyProcess(), proxy_peer_sock)
+    ext["_container_peer"] = lambda _launch, *, experiment: fake_peer
+    ext["EXPERIMENT_TIMEOUT"] = 0.25
+    ext["_DISCARD_TIMEOUT"] = 0.15
+
+    proxy_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(proxy_host_sock, ("", "", "")),
+        daemon=True,
+    )
+    proxy_thread.start()
+    try:
+        host_r = host_sock.makefile("rb")
+        stalled_container_sock.sendall(json.dumps({"event": "ready", "version": 1}).encode() + b"\n")
+        assert json.loads(host_r.readline())["event"] == "ready"
+
+        # Stop reading from stalled_container_sock! Send checkpoint_restore whose checkpoint_write
+        # exceeds the AF_UNIX socket buffer and stalls mid-frame.
+        t_start = time.monotonic()
+        host_sock.sendall(
+            json.dumps({
+                "command": "checkpoint_restore",
+                "request_id": "cp-stall-req",
+                "root": str(root),
+                "checkpoint_id": "cp-stall",
+                "manifest_sha256": receipt["manifest_sha256"],
+            }).encode() + b"\n"
+        )
+        ev = json.loads(host_r.readline())
+        elapsed = time.monotonic() - t_start
+        assert elapsed < 1.5, f"stalled checkpoint write took too long: {elapsed:.2f}s"
+        assert ev["event"] == "checkpoint" and ev["request_id"] == "cp-stall-req"
+        assert ev["result"] is None and "timed out" in ev["error"].lower()
+
+        # Incomplete frame write closed the transport -> proxy exits promptly!
+        proxy_thread.join(timeout=2.0)
+        assert not proxy_thread.is_alive()
+        assert fake_peer.closed is True
+    finally:
+        for sock in (host_sock, proxy_host_sock, stalled_container_sock):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        proxy_thread.join(timeout=2.0)

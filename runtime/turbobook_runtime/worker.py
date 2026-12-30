@@ -34,6 +34,7 @@ import time
 import traceback
 import types
 import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, NoReturn
 
@@ -67,6 +68,8 @@ MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
 MAX_VARS = 200
 MAX_COMPLETIONS = 100
+MAX_WIDGETS = 256
+MAX_STDIN_PROMPT_BYTES = 4096
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -1550,7 +1553,12 @@ class _TurbobookAPI:
                 self._seq += 1
                 widget_id = f"w_{self._seq}"
             widget = _Widget(self._worker, widget_id, kind, str(label), value, extra)
-            self._worker._widgets[widget_id] = widget
+            widgets = self._worker._widgets
+            if widget_id in widgets:
+                widgets.move_to_end(widget_id)
+            widgets[widget_id] = widget
+            while len(widgets) > MAX_WIDGETS:
+                widgets.popitem(last=False)
         if self._worker.capture is not None:
             self._worker.capture.display(widget)
         return widget
@@ -1622,6 +1630,51 @@ class _TurbobookAPI:
 # ---------------------------------------------------------------------------
 # SQL Cell Execution & Schema Introspection
 # ---------------------------------------------------------------------------
+
+
+def _sql_tail_state(sql: str) -> int:
+    """Return 0 if only whitespace/complete comments, 1 if in unclosed --, 2 if SQL token, 3 if unclosed /*."""
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            nl = sql.find("\n", i + 2)
+            if nl < 0:
+                return 1
+            i = nl + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end < 0:
+                return 3
+            i = end + 2
+        else:
+            return 2
+    return 0
+
+
+def _split_sqlite_statements(sql: str) -> list[str]:
+    """Split a SQLite script using stdlib sqlite3.complete_statement."""
+    import sqlite3
+
+    statements: list[str] = []
+    buf = ""
+    parts = sql.split(";")
+    for idx, part in enumerate(parts):
+        buf = part if not buf else buf + ";" + part
+        if idx == len(parts) - 1:
+            break
+        if sqlite3.complete_statement(buf + ";"):
+            if _sql_tail_state(buf) >= 2:
+                statements.append(buf.strip())
+            buf = ""
+        elif _sql_tail_state(buf) == 0:
+            buf = ""
+    if _sql_tail_state(buf) >= 2:
+        statements.append(buf.strip())
+    return statements
 
 
 def _split_sql_statements(sql: str) -> list[str]:
@@ -1718,7 +1771,7 @@ def _split_sql_statements(sql: str) -> list[str]:
                 continue
         if ch == ";":
             stmt = "".join(buf).strip()
-            if stmt:
+            if stmt and _sql_tail_state(stmt) >= 2:
                 statements.append(stmt)
             buf = []
             i += 1
@@ -1728,7 +1781,7 @@ def _split_sql_statements(sql: str) -> list[str]:
         i += 1
 
     tail = "".join(buf).strip()
-    if tail:
+    if tail and _sql_tail_state(tail) >= 2:
         statements.append(tail)
     return statements
 
@@ -1830,9 +1883,19 @@ class _SqlEngine:
         for (kind, _), conn in list(self._memory_conns.items()):
             if kind != "duckdb":
                 continue
-            for name in self._duckdb_registered.pop(id(conn), ()):
-                with contextlib.suppress(Exception):
+            tracked = self._duckdb_registered.get(id(conn))
+            if not tracked:
+                continue
+            remaining: set[str] = set()
+            for name in list(tracked):
+                try:
                     conn.unregister(name)
+                except Exception:
+                    remaining.add(name)
+            if remaining:
+                self._duckdb_registered[id(conn)] = remaining
+            else:
+                self._duckdb_registered.pop(id(conn), None)
 
     def _get_sqlite_conn(self, spec: dict[str, Any]) -> tuple[Any, bool]:
         import sqlite3
@@ -1885,20 +1948,27 @@ class _SqlEngine:
                 continue
             if _is_pandas_df(val) or _is_polars_df(val) or isinstance(val, pa_table):
                 current[name] = val
-        if track:
-            stale = self._duckdb_registered.get(id(conn), set()) - current.keys()
-            for name in stale:
+        if not track:
+            for name, val in current.items():
                 with contextlib.suppress(Exception):
-                    conn.unregister(name)
-        registered: set[str] = set()
+                    conn.register(name, val)
+            return
+        # Unregister previous views BEFORE registering replacements so a failed
+        # re-registration cannot leave an old view live or drop tracking.
+        tracked = set(self._duckdb_registered.get(id(conn), set()))
+        for name in list(tracked):
+            try:
+                conn.unregister(name)
+                tracked.discard(name)
+            except Exception:
+                pass
         for name, val in current.items():
             try:
                 conn.register(name, val)
-                registered.add(name)
+                tracked.add(name)
             except Exception:
                 pass
-        if track:
-            self._duckdb_registered[id(conn)] = registered
+        self._duckdb_registered[id(conn)] = tracked
 
     def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
         kind = spec["type"]
@@ -2069,8 +2139,13 @@ class _SqlEngine:
     ) -> None:
         spec = _normalize_connection(connection)
         kind = spec["type"]
-        statements = _split_sql_statements(sql)
-        if not statements:
+        if kind == "sqlite":
+            statements = _split_sqlite_statements(sql)
+        elif kind == "duckdb":
+            statements = []
+        else:
+            statements = _split_sql_statements(sql)
+        if kind != "duckdb" and not statements:
             return
 
         bind_into = bool(into and into.isidentifier())
@@ -2078,27 +2153,34 @@ class _SqlEngine:
         col_types: list[str] = []
         rows: list[tuple[Any, ...]] = []
         total_rows = 0
+        row_count_exact = True
         rowcount: int = -1
 
-        def _fetch(cursor: Any) -> tuple[list[tuple[Any, ...]], int]:
+        def _fetch(cursor: Any) -> tuple[list[tuple[Any, ...]], int, bool]:
             if not bind_into and callable(getattr(cursor, "fetchmany", None)):
                 fetched = [tuple(r) for r in cursor.fetchmany(MAX_TABLE_ROWS + 1)]
-                return fetched[:MAX_TABLE_ROWS], len(fetched)
+                has_more = len(fetched) > MAX_TABLE_ROWS
+                preview_rows = fetched[:MAX_TABLE_ROWS]
+                return preview_rows, len(preview_rows), not has_more
             fetched = [tuple(r) for r in cursor.fetchall()]
-            return (fetched if bind_into else fetched[:MAX_TABLE_ROWS]), len(fetched)
+            return (fetched if bind_into else fetched[:MAX_TABLE_ROWS]), len(fetched), True
 
         if kind == "sqlite":
             conn, should_close = self._get_sqlite_conn(spec)
+            cur = conn.cursor()
             try:
-                cur = conn.cursor()
-                for stmt in statements:
-                    cur.execute(stmt)
-                    if cur.description:
-                        col_names = [str(desc[0]) for desc in cur.description]
-                        rows, total_rows = _fetch(cur)
-                        col_types = _infer_column_types(col_names, rows)
-                    else:
-                        rowcount = cur.rowcount
+                try:
+                    for stmt in statements:
+                        cur.execute(stmt)
+                        if cur.description:
+                            col_names = [str(desc[0]) for desc in cur.description]
+                            rows, total_rows, row_count_exact = _fetch(cur)
+                            col_types = _infer_column_types(col_names, rows)
+                        else:
+                            rowcount = cur.rowcount
+                finally:
+                    # Finalize any active statement (e.g. INSERT ... RETURNING >101 rows) before commit.
+                    cur.close()
                 conn.commit()
             except BaseException:
                 if getattr(conn, "in_transaction", False):
@@ -2112,16 +2194,22 @@ class _SqlEngine:
         elif kind == "duckdb":
             conn, should_close = self._get_duckdb_conn(spec, namespace)
             try:
+                if callable(getattr(conn, "extract_statements", None)):
+                    statements = [st.query for st in conn.extract_statements(sql)]
+                else:
+                    statements = _split_sql_statements(sql)
+                if not statements:
+                    return
                 for stmt in statements:
                     rel = conn.execute(stmt)
-                    if rel.description:
+                    if rel is not None and getattr(rel, "description", None):
                         col_names = [str(desc[0]) for desc in rel.description]
                         col_types = [
                             str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY"
                             for desc in rel.description
                         ]
-                        rows, total_rows = _fetch(rel)
-                    else:
+                        rows, total_rows, row_count_exact = _fetch(rel)
+                    elif rel is not None:
                         rowcount = getattr(rel, "rowcount", -1)
             except BaseException:
                 with contextlib.suppress(Exception):
@@ -2136,14 +2224,18 @@ class _SqlEngine:
             try:
                 if mode == "dbapi":
                     cur = handle.cursor()
-                    for stmt in statements:
-                        cur.execute(stmt)
-                        if cur.description:
-                            col_names = [str(desc[0]) for desc in cur.description]
-                            rows, total_rows = _fetch(cur)
-                            col_types = _infer_column_types(col_names, rows)
-                        else:
-                            rowcount = cur.rowcount
+                    try:
+                        for stmt in statements:
+                            cur.execute(stmt)
+                            if cur.description:
+                                col_names = [str(desc[0]) for desc in cur.description]
+                                rows, total_rows, row_count_exact = _fetch(cur)
+                                col_types = _infer_column_types(col_names, rows)
+                            else:
+                                rowcount = cur.rowcount
+                    finally:
+                        with contextlib.suppress(Exception):
+                            cur.close()
                     if hasattr(handle, "commit"):
                         handle.commit()
                 elif mode == "sqlalchemy":
@@ -2154,7 +2246,7 @@ class _SqlEngine:
                         res = sa_conn.execute(sqlalchemy.text(stmt))
                         if res.returns_rows:
                             col_names = [str(k) for k in res.keys()]
-                            rows, total_rows = _fetch(res)
+                            rows, total_rows, row_count_exact = _fetch(res)
                             col_types = _infer_column_types(col_names, rows)
                         else:
                             rowcount = res.rowcount
@@ -2171,18 +2263,21 @@ class _SqlEngine:
                             if bind_into:
                                 rows = [tuple(r.values()) for r in res]
                                 total_rows = len(rows)
+                                row_count_exact = True
                             else:
                                 fetched = [
                                     tuple(r.values())
                                     for r in itertools.islice(res, MAX_TABLE_ROWS + 1)
                                 ]
+                                has_more = len(fetched) > MAX_TABLE_ROWS
                                 rows = fetched[:MAX_TABLE_ROWS]
                                 raw_total = getattr(res, "total_rows", None)
-                                total_rows = (
-                                    raw_total
-                                    if isinstance(raw_total, int) and raw_total >= len(fetched)
-                                    else len(fetched)
-                                )
+                                if isinstance(raw_total, int) and raw_total >= len(fetched):
+                                    total_rows = raw_total
+                                    row_count_exact = True
+                                else:
+                                    total_rows = len(rows)
+                                    row_count_exact = not has_more
                 elif mode == "clickhouse_connect":
                     for stmt in statements:
                         res = handle.query(stmt)
@@ -2194,6 +2289,7 @@ class _SqlEngine:
                             ]
                             result_rows = res.result_rows
                             total_rows = len(result_rows)
+                            row_count_exact = True
                             rows = [
                                 tuple(r)
                                 for r in (result_rows if bind_into else result_rows[:MAX_TABLE_ROWS])
@@ -2213,6 +2309,7 @@ class _SqlEngine:
                 col_names[:MAX_TABLE_COLUMNS],
                 col_types[:MAX_TABLE_COLUMNS],
                 (row[:MAX_TABLE_COLUMNS] for row in rows[:MAX_TABLE_ROWS]),
+                row_count_exact=row_count_exact,
             )
             capture.display_data({"text/plain": text, TABLE_MIME: preview})
             if bind_into:
@@ -2234,20 +2331,30 @@ class _SqlEngine:
             conn, should_close = self._get_sqlite_conn(spec)
             try:
                 cur = conn.cursor()
-                cur.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
-                    "ORDER BY name"
+                sources = (("main", "sqlite_master"),) if should_close else (
+                    ("main", "sqlite_master"),
+                    ("temp", "sqlite_temp_master"),
                 )
-                table_names = [str(row[0]) for row in cur.fetchall()]
-                for tbl in table_names:
-                    escaped = tbl.replace('"', '""')
-                    cur.execute(f'PRAGMA table_info("{escaped}")')
-                    cols = [
-                        {"name": str(row[1]), "dtype": str(row[2] or "ANY")}
-                        for row in cur.fetchall()
-                    ]
-                    tables.append({"name": tbl, "columns": cols})
+                seen_main: set[str] = set()
+                for src, master in sources:
+                    cur.execute(
+                        f"SELECT name FROM {master} "
+                        "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
+                        "ORDER BY name"
+                    )
+                    for (tbl_raw,) in cur.fetchall():
+                        tbl = str(tbl_raw)
+                        if src == "main":
+                            seen_main.add(tbl)
+                        escaped = tbl.replace('"', '""')
+                        cur.execute(f'PRAGMA {src}.table_info("{escaped}")')
+                        cols = [
+                            {"name": str(row[1]), "dtype": str(row[2] or "ANY")}
+                            for row in cur.fetchall()
+                        ]
+                        disp = f"temp.{tbl}" if src == "temp" and tbl in seen_main else tbl
+                        tables.append({"name": disp, "columns": cols})
+                cur.close()
             finally:
                 if should_close:
                     conn.close()
@@ -2257,21 +2364,43 @@ class _SqlEngine:
             conn, should_close = self._get_duckdb_conn(spec, namespace)
             try:
                 cur = conn.execute(
-                    "SELECT table_name, column_name, data_type "
+                    "SELECT table_catalog, table_schema, table_name, column_name, data_type, current_database() "
                     "FROM information_schema.columns "
                     "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
-                    "ORDER BY table_name, ordinal_position"
+                    "ORDER BY table_catalog, table_schema, table_name, ordinal_position"
                 )
-                grouped: dict[str, list[dict[str, str]]] = {}
-                for tbl, col, dtype in cur.fetchall():
-                    grouped.setdefault(str(tbl), []).append(
-                        {"name": str(col), "dtype": str(dtype)}
-                    )
-                for tbl, cols in grouped.items():
-                    tables.append({"name": tbl, "columns": cols})
+                grouped: dict[tuple[str, str, str], list[dict[str, str]]] = {}
+                def_cat = "memory"
+                for row in cur.fetchall():
+                    if len(row) >= 5:
+                        cat, sch, tbl, col, dtype = (
+                            str(row[0]),
+                            str(row[1]),
+                            str(row[2]),
+                            str(row[3]),
+                            str(row[4]),
+                        )
+                        if len(row) >= 6 and row[5] is not None:
+                            def_cat = str(row[5])
+                    else:
+                        cat, sch, tbl, col, dtype = def_cat, "main", str(row[0]), str(row[1]), str(row[2])
+                    grouped.setdefault((cat, sch, tbl), []).append({"name": col, "dtype": dtype})
+                existing: set[str] = set()
+                for (cat, sch, tbl), cols in grouped.items():
+                    if cat == def_cat:
+                        disp = tbl if sch in ("main", "") else f"{sch}.{tbl}"
+                    elif cat == "temp":
+                        if sch in ("main", ""):
+                            disp = f"temp.{tbl}" if (def_cat, "main", tbl) in grouped else tbl
+                            existing.add(tbl)
+                        else:
+                            disp = f"temp.{sch}.{tbl}"
+                    else:
+                        disp = f"{cat}.{tbl}" if sch in ("main", "") else f"{cat}.{sch}.{tbl}"
+                    existing.add(disp)
+                    tables.append({"name": disp, "columns": cols})
 
                 # Also expose registered namespace DataFrames if not already in information_schema
-                existing = set(grouped.keys())
                 for name, val in sorted(namespace.items()):
                     if name in existing or not name.isidentifier() or name.startswith("_"):
                         continue
@@ -2367,7 +2496,7 @@ class _Worker:
         self.events: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self.capture: _Capture | None = None
         self._widgets_lock = threading.Lock()
-        self._widgets: weakref.WeakValueDictionary[str, _Widget] = weakref.WeakValueDictionary()
+        self._widgets: OrderedDict[str, _Widget] = OrderedDict()
         self._tb_api = _TurbobookAPI(self)
         self._magic = _MagicRunner(self)
         self._sql = _SqlEngine()
@@ -2452,7 +2581,12 @@ class _Worker:
             self._stdin_event.clear()
             self._stdin_waiting_run = run
         self.events.put(
-            {"event": "stdin_request", "run": run, "prompt": prompt, "password": password}
+            {
+                "event": "stdin_request",
+                "run": run,
+                "prompt": _clip(prompt, MAX_STDIN_PROMPT_BYTES)[0],
+                "password": password,
+            }
         )
         try:
             while not self._stdin_event.wait(timeout=0.05):
@@ -2639,6 +2773,7 @@ class _Worker:
                             widget = self._widgets.get(widget_id)
                             if widget is not None:
                                 widget._value = new_value
+                                self._widgets.move_to_end(widget_id)
         finally:
             if self.explorer is not None:
                 self.explorer.close()

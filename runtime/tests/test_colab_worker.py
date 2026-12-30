@@ -687,6 +687,8 @@ def test_colab_sql_parity_and_schema_introspection(tmp_path: Path) -> None:
             # Infinity/NaN serialized safely as null (valid JSON).
             assert tbl["rows"][0][2] is None
             assert tbl["rows"][1][2] == 3.5
+            # SQLite column type inference matches local worker (not all "text").
+            assert [c["dtype"] for c in tbl["columns"]] == ["integer", "blob", "real"]
 
             # Failed multi-statement rolls back uncommitted writes on :memory: SQLite.
             _, fail_out = run_sql("s2", "INSERT INTO t VALUES (3, X'00', 1.0); SELECT * FROM nope;", mem)
@@ -705,17 +707,27 @@ def test_colab_sql_parity_and_schema_introspection(tmp_path: Path) -> None:
             assert len(wide_tbl["columns"]) == 32
             assert len(wide_tbl["rows"][0]) == 32
 
-            # Bounded fetchmany when into is None vs full rows when into is set.
+            # Bounded fetchmany when into is None vs exact 100 rows vs full rows when into is set.
             many_sql = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 150) SELECT n FROM c"
             outs, outcome = run_sql("s5", many_sql, mem)
             assert outcome == "succeeded"
             many_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
-            assert len(many_tbl["rows"]) == 100 and many_tbl["total_rows"] == 101
+            assert len(many_tbl["rows"]) == 100 and many_tbl["total_rows"] == 100
+            assert many_tbl["row_count_exact"] is False and many_tbl["has_more"] is True
+            assert "100+ rows" in outs[0]["data"]["text/plain"]
+
+            exact_sql = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 100) SELECT n FROM c"
+            outs, outcome = run_sql("s5b", exact_sql, mem)
+            assert outcome == "succeeded"
+            exact_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert len(exact_tbl["rows"]) == 100 and exact_tbl["total_rows"] == 100
+            assert exact_tbl["row_count_exact"] is True and exact_tbl["has_more"] is False
 
             outs, outcome = run_sql("s6", many_sql, mem, into="full_res")
             assert outcome == "succeeded"
             full_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
-            assert full_tbl["total_rows"] == 150
+            assert full_tbl["total_rows"] == 150 and full_tbl["omitted_rows"] == 50
+            assert full_tbl["row_count_exact"] is True and full_tbl["has_more"] is False
 
             # introspect_schema returns real :memory: SQLite tables.
             send({"command": "introspect_schema", "request_id": "sch1", "connection": mem})
@@ -748,6 +760,8 @@ def test_colab_sql_parity_and_schema_introspection(tmp_path: Path) -> None:
 
 
 def test_colab_png_budget_error_bounds_and_writer_loop_resilience() -> None:
+    import base64
+
     # 1.5 MiB raw PNG (~2 MiB base64) stays intact (no base64 truncation).
     medium_b64 = "A" * (1500 * 1024 * 4 // 3)
     out_ok = colab_worker._jupyter_output_to_turbobook(
@@ -755,6 +769,24 @@ def test_colab_png_budget_error_bounds_and_writer_loop_resilience() -> None:
     )
     assert out_ok is not None
     assert out_ok["data"]["image/png"] == medium_b64
+
+    # Exact 2 MiB raw PNG (2,097,152 bytes, base64 ends with '=') is accepted.
+    exact_b64 = base64.b64encode(b"\x00" * colab_worker.MAX_PNG_BYTES).decode("ascii")
+    out_exact = colab_worker._jupyter_output_to_turbobook(
+        "display_data", {"data": {"image/png": exact_b64, "text/plain": "exact"}}, []
+    )
+    assert out_exact is not None
+    assert out_exact["data"]["image/png"] == exact_b64
+
+    # 2 MiB + 1 byte raw PNG (2,097,153 bytes, SAME b64 length without '=') MUST be rejected!
+    plus1_b64 = base64.b64encode(b"\x00" * (colab_worker.MAX_PNG_BYTES + 1)).decode("ascii")
+    assert len(plus1_b64) == len(exact_b64) == colab_worker.MAX_PNG_B64_BYTES
+    out_plus1 = colab_worker._jupyter_output_to_turbobook(
+        "display_data", {"data": {"image/png": plus1_b64, "text/plain": "plus1"}}, []
+    )
+    assert out_plus1 is not None
+    assert "image/png" not in out_plus1["data"]
+    assert "exceeds 2 MiB limit" in out_plus1["data"]["text/plain"]
 
     # Oversized >2 MiB raw PNG is cleanly omitted with explanation instead of corrupting base64.
     oversized_b64 = "A" * (colab_worker.MAX_PNG_B64_BYTES + 100)
@@ -832,7 +864,15 @@ def test_colab_early_interrupt_and_stdin_run_guard() -> None:
 def test_colab_keyring_no_argv_secret_linux_secret_tool_and_atomic_write(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    secret_json = json.dumps({"access_token": "tok-super-secret", "refresh_token": "ref-secret"})
+    import ctypes
+    import time
+
+    # >2,500-byte OAuth JSON exceeds `security -i`'s 4 KiB hex-line buffer; Security.framework handles it!
+    secret_json = json.dumps({
+        "access_token": "tok-super-secret-" + "X" * 2400,
+        "refresh_token": "ref-secret-" + "Y" * 400,
+    })
+    assert len(secret_json.encode("utf-8")) > 2500
     calls: list[tuple[list[str], str | None]] = []
 
     def fake_run(args: list[str], **kwargs: Any) -> Any:
@@ -841,15 +881,90 @@ def test_colab_keyring_no_argv_secret_linux_secret_tool_and_atomic_write(
 
     monkeypatch.setattr(colab_worker.subprocess, "run", fake_run)
 
-    # macOS: secret passed via stdin hex to `security -i`, NEVER in argv!
-    monkeypatch.setattr(colab_worker.sys, "platform", "darwin")
-    assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", secret_json)
-    argv, stdin_data = calls[-1]
-    assert argv == ["security", "-i"]
-    assert "tok-super-secret" not in " ".join(argv)
-    assert stdin_data is not None and secret_json.encode("utf-8").hex() in stdin_data
+    # macOS: uses Security.framework ctypes API directly (ZERO subprocess calls, arbitrary length).
+    if sys.platform == "darwin":
+        assert colab_worker._macos_keychain() is not None
 
-    # Linux: secret-tool store via stdin and secret-tool clear on logout (failure raises).
+    store: dict[tuple[bytes, bytes], bytes] = {}
+    items_by_id: dict[int, tuple[bytes, bytes]] = {}
+    freed_ptrs: list[int] = []
+    released_items: list[int] = []
+    buffers: dict[int, Any] = {}
+    next_id = [100]
+
+    class FakeSec:
+        def SecKeychainAddGenericPassword(
+            self, _kc: Any, sl: int, svc: bytes, al: int, acct: bytes, dl: int, data: bytes, _out: Any,
+        ) -> int:
+            key = (svc[:sl], acct[:al])
+            if key in store:
+                return -25299  # errSecDuplicateItem
+            store[key] = data[:dl]
+            return 0
+
+        def SecKeychainFindGenericPassword(
+            self, _kc: Any, sl: int, svc: bytes, al: int, acct: bytes, plen: Any, pdata: Any, item: Any,
+        ) -> int:
+            key = (svc[:sl], acct[:al])
+            if key not in store:
+                return -25300  # errSecItemNotFound
+            val = store[key]
+            if plen is not None and pdata is not None:
+                buf = ctypes.create_string_buffer(val, len(val))
+                addr = ctypes.addressof(buf)
+                buffers[addr] = buf
+                plen._obj.value = len(val)
+                pdata._obj.value = addr
+            if item is not None:
+                next_id[0] += 1
+                items_by_id[next_id[0]] = key
+                item._obj.value = next_id[0]
+            return 0
+
+        def SecKeychainItemModifyAttributesAndData(
+            self, item: Any, _attr: Any, dl: int, data: bytes,
+        ) -> int:
+            key = items_by_id[item.value]
+            store[key] = data[:dl]
+            return 0
+
+        def SecKeychainItemDelete(self, item: Any) -> int:
+            key = items_by_id[item.value]
+            store.pop(key, None)
+            return 0
+
+        def SecKeychainItemFreeContent(self, _attr: Any, pdata: Any) -> int:
+            freed_ptrs.append(pdata.value)
+            buffers.pop(pdata.value, None)
+            return 0
+
+    class FakeCF:
+        def CFRelease(self, item: Any) -> None:
+            released_items.append(item.value)
+
+    monkeypatch.setattr(colab_worker.sys, "platform", "darwin")
+    monkeypatch.setattr(colab_worker, "_macos_keychain", lambda: (FakeSec(), FakeCF()))
+    assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", secret_json)
+    assert calls == []  # NO subprocess / `security -i` spawned!
+    assert colab_worker._read_keyring_secret("turbobook-google-oauth", "oauth_token") == secret_json
+
+    # Duplicate write updates existing entry via SecKeychainItemModifyAttributesAndData.
+    updated_json = json.dumps({"access_token": "tok-new-" + "Z" * 2800})
+    assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", updated_json)
+    assert colab_worker._read_keyring_secret("turbobook-google-oauth", "oauth_token") == updated_json
+    assert released_items and freed_ptrs
+
+    # Fallback file save deletes any stale keychain entry so the newer fallback file wins on read!
+    monkeypatch.setenv("TURBOBOOK_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(colab_worker, "_write_keyring_secret", lambda *_a: False)
+    colab_worker._save_custom_oauth_token({"access_token": "fallback-fresh-token", "expiry": time.time() + 3600})
+    assert colab_worker._read_keyring_secret("turbobook-google-oauth", "oauth_token") is None
+    tok, _meta = colab_worker._resolve_custom_oauth_token() or ("", {})
+    assert tok == "fallback-fresh-token"
+    monkeypatch.undo()
+    monkeypatch.setattr(colab_worker.subprocess, "run", fake_run)
+
+    # Linux: secret-tool store via stdin and secret-tool clear on logout.
     monkeypatch.setattr(colab_worker.sys, "platform", "linux")
     monkeypatch.setattr(colab_worker.shutil, "which", lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None)
     assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", secret_json)
@@ -864,7 +979,33 @@ def test_colab_keyring_no_argv_secret_linux_secret_tool_and_atomic_write(
     assert colab_worker.KEYRING_TB_SERVICE in calls[-1][0]
     assert colab_worker.KEYRING_COLAB_CLI_SERVICE not in calls[-1][0]
 
-    monkeypatch.setattr(colab_worker.subprocess, "run", lambda *_a, **_kw: Mock(returncode=1))
+    # Linux already-signed-out: `secret-tool clear` exits 1 with empty stderr and `lookup` confirms absent -> succeeds!
+    def fake_already_signed_out(args: list[str], **_kw: Any) -> Any:
+        if args[:2] == ["secret-tool", "clear"]:
+            return Mock(returncode=1, stdout="", stderr="")
+        if args[:2] == ["secret-tool", "lookup"]:
+            return Mock(returncode=1, stdout="", stderr="")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(colab_worker.subprocess, "run", fake_already_signed_out)
+    assert colab_worker._api_auth_logout({}) == {"logged_out": True}
+
+    # Linux genuine OS/keyring error (non-empty stderr) still raises RuntimeError!
+    monkeypatch.setattr(
+        colab_worker.subprocess,
+        "run",
+        lambda *_a, **_kw: Mock(returncode=1, stdout="", stderr="Cannot autolaunch D-Bus without X11"),
+    )
+    with pytest.raises(RuntimeError, match="Could not remove saved Google OAuth credentials"):
+        colab_worker._api_auth_logout({})
+
+    # Linux clear exits 1 with empty stderr while secret still exists on lookup -> raises RuntimeError!
+    def fake_still_present(args: list[str], **_kw: Any) -> Any:
+        if args[:2] == ["secret-tool", "clear"]:
+            return Mock(returncode=1, stdout="", stderr="")
+        return Mock(returncode=0, stdout='{"access_token":"still-there"}', stderr="")
+
+    monkeypatch.setattr(colab_worker.subprocess, "run", fake_still_present)
     with pytest.raises(RuntimeError, match="Could not remove saved Google OAuth credentials"):
         colab_worker._api_auth_logout({})
 
@@ -892,6 +1033,7 @@ def test_pkce_oauth_ignores_favicon_and_keeps_first_callback(
         json.dumps({"installed": {"client_id": "cid-123"}}), encoding="utf-8"
     )
     monkeypatch.setattr(colab_worker, "_write_keyring_secret", lambda *_a: False)
+    monkeypatch.setattr(colab_worker, "_delete_keyring_secret", lambda *_a: True)
 
     def fake_browser(url: str) -> bool:
         qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
@@ -1087,6 +1229,341 @@ def test_drive_upload_conflict_modified_time_fallback_and_missing_meta_refusal(
     })
     assert res3["conflict"] is False
     patch_mock.assert_called_once()
+
+
+def test_colab_named_memory_isolation_returning_commit_splitter_duckdb_and_schemas(tmp_path: Path) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+
+    # Connection names are hashed to opaque IDs and never forwarded verbatim to remote kernels.
+    c_a = colab_worker._colab_connection({"name": "secret-conn-a", "type": "sqlite", "path": ":memory:"})
+    c_b = colab_worker._colab_connection({"name": "secret-conn-b", "type": "sqlite", "path": ":memory:"})
+    assert c_a["id"] != c_b["id"]
+    assert "secret-conn-a" not in json.dumps(c_a)
+
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child = socket.socketpair()
+        host.settimeout(15)
+        env = {**os.environ, **server.env_vars()}
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(child.fileno())],
+            pass_fds=(child.fileno(),),
+            env=env,
+        )
+        child.close()
+        reader = host.makefile("rb")
+
+        def send(obj: dict[str, Any]) -> None:
+            host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+        def recv() -> dict[str, Any]:
+            line = reader.readline()
+            assert line, "colab worker disconnected"
+            return json.loads(line.decode("utf-8"))
+
+        def run_py(run: str, source: str) -> tuple[list[dict[str, Any]], str]:
+            send({"command": "execute", "run": run, "source": source})
+            outs = []
+            while True:
+                ev = recv()
+                if ev["event"] == "finished":
+                    return outs, ev["outcome"]
+                if ev["event"] == "output":
+                    outs.append(ev["output"])
+
+        def run_sql(run: str, sql: str, conn: dict[str, Any], into: str | None = None) -> tuple[list[dict[str, Any]], str]:
+            send({"command": "execute_sql", "run": run, "sql": sql, "connection": conn, "into": into})
+            outs = []
+            while True:
+                ev = recv()
+                if ev["event"] == "finished":
+                    return outs, ev["outcome"]
+                if ev["event"] == "output":
+                    outs.append(ev["output"])
+
+        try:
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+
+            # 1. Named :memory: SQLite AND DuckDB connections are strictly isolated.
+            sq_a = {"name": "conn_a", "type": "sqlite", "path": ":memory:"}
+            sq_b = {"name": "conn_b", "type": "sqlite", "path": ":memory:"}
+            _, out_a = run_sql("iso-sq-1", "CREATE TABLE only_a (x INT); INSERT INTO only_a VALUES (7);", sq_a)
+            assert out_a == "succeeded"
+            outs_a, out_a2 = run_sql("iso-sq-2", "SELECT x FROM only_a", sq_a)
+            assert out_a2 == "succeeded"
+            assert json.loads(outs_a[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[7]]
+            _, out_b = run_sql("iso-sq-3", "SELECT x FROM only_a", sq_b)
+            assert out_b == "failed"
+
+            send({"command": "introspect_schema", "request_id": "iso-sch-a", "connection": sq_a})
+            assert [t["name"] for t in recv()["tables"]] == ["only_a"]
+            send({"command": "introspect_schema", "request_id": "iso-sch-b", "connection": sq_b})
+            assert recv()["tables"] == []
+
+            ddb_a = {"name": "ddb_a", "type": "duckdb", "path": ":memory:"}
+            ddb_b = {"name": "ddb_b", "type": "duckdb", "path": ":memory:"}
+            _, out_da = run_sql("iso-ddb-1", "CREATE TABLE ddb_only_a (x INT); INSERT INTO ddb_only_a VALUES (9);", ddb_a)
+            assert out_da == "succeeded"
+            _, out_db = run_sql("iso-ddb-2", "SELECT * FROM ddb_only_a", ddb_b)
+            assert out_db == "failed"
+
+            # 2. SQLite INSERT ... RETURNING >101 rows commits ALL 102 rows (file-backed).
+            ret_db = tmp_path / "colab_returning.sqlite"
+            ret_conn = {"name": "ret_file", "type": "sqlite", "path": str(ret_db)}
+            _, out_rc = run_sql("ret-1", "CREATE TABLE items (x INTEGER)", ret_conn)
+            assert out_rc == "succeeded"
+            outs_ri, out_ri = run_sql(
+                "ret-2",
+                "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 102) "
+                "INSERT INTO items SELECT x FROM s RETURNING x",
+                ret_conn,
+            )
+            assert out_ri == "succeeded", outs_ri
+            ret_tbl = json.loads(outs_ri[0]["data"]["application/vnd.turbobook.table+json"])
+            assert len(ret_tbl["rows"]) == 100 and ret_tbl["row_count_exact"] is False and ret_tbl["has_more"] is True
+            outs_cnt, out_cnt = run_sql("ret-3", "SELECT COUNT(*) AS n FROM items", ret_conn)
+            assert out_cnt == "succeeded"
+            assert json.loads(outs_cnt[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[102]]
+
+            # 3. SQLite splitter handles [a;b], `a;b`, and CREATE TRIGGER ... BEGIN ...; END;.
+            adv_conn = {"name": "adv_sq", "type": "sqlite", "path": ":memory:"}
+            outs_adv, out_adv = run_sql(
+                "adv-1",
+                "CREATE TABLE br ([a;b] INTEGER, `c;d` TEXT); "
+                "CREATE TABLE log (v INTEGER); "
+                "CREATE TRIGGER tr AFTER INSERT ON br BEGIN INSERT INTO log VALUES (NEW.[a;b]); INSERT INTO log VALUES (NEW.[a;b] * 10); END; "
+                "INSERT INTO br VALUES (3, 'ok'); "
+                "SELECT [a;b], `c;d` FROM br; -- trailing; comment",
+                adv_conn,
+            )
+            assert out_adv == "succeeded", outs_adv
+            assert json.loads(outs_adv[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[3, "ok"]]
+            outs_log, out_log = run_sql("adv-2", "SELECT v FROM log ORDER BY v", adv_conn)
+            assert out_log == "succeeded"
+            assert json.loads(outs_log[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[3], [30]]
+
+            # 4. SQLite type inference for int/real/blob/text/null/mixed.
+            outs_ty, out_ty = run_sql(
+                "ty-1",
+                "SELECT 1 AS a, 2.5 AS b, X'ab' AS c, 'hi' AS d, NULL AS e, 1 AS m "
+                "UNION ALL SELECT 2, 3.5, X'cd', 'lo', NULL, 2.5",
+                adv_conn,
+            )
+            assert out_ty == "succeeded", outs_ty
+            ty_tbl = json.loads(outs_ty[0]["data"]["application/vnd.turbobook.table+json"])
+            assert [c["dtype"] for c in ty_tbl["columns"]] == ["integer", "real", "blob", "text", "null", "real"]
+
+            # 5. SQLite persistent schema includes sqlite_temp_master without colliding with main.
+            _, out_st = run_sql(
+                "st-1",
+                "CREATE TABLE main_t (id INT); CREATE TEMP TABLE tmp_only (v TEXT); CREATE TEMP TABLE main_t (shadow REAL);",
+                sq_b,
+            )
+            assert out_st == "succeeded"
+            send({"command": "introspect_schema", "request_id": "st-sch", "connection": sq_b})
+            st_by_name = {t["name"]: [c["name"] for c in t["columns"]] for t in recv()["tables"]}
+            assert st_by_name["main_t"] == ["id"]
+            assert st_by_name["tmp_only"] == ["v"]
+            assert st_by_name["temp.main_t"] == ["shadow"]
+
+            # 6. DuckDB trailing SQL comment & comment-only query do not crash.
+            outs_tc, out_tc = run_sql("ddb-tc", "SELECT 42 AS v; -- trailing comment", ddb_b)
+            assert out_tc == "succeeded", outs_tc
+            assert json.loads(outs_tc[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[42]]
+            _, out_co = run_sql("ddb-co", "-- comment only", ddb_b)
+            assert out_co == "succeeded"
+
+            # 7. DuckDB schema inspection separates same-named tables across schemas.
+            _, out_ms = run_sql(
+                "ddb-ms",
+                "CREATE TABLE x (a INT); CREATE SCHEMA other; CREATE TABLE other.x (b VARCHAR);",
+                ddb_b,
+            )
+            assert out_ms == "succeeded"
+            send({"command": "introspect_schema", "request_id": "ddb-ms-sch", "connection": ddb_b})
+            ddb_by_name = {t["name"]: [c["name"] for c in t["columns"]] for t in recv()["tables"]}
+            assert ddb_by_name["x"] == ["a"]
+            assert ddb_by_name["other.x"] == ["b"]
+
+            # 8. DuckDB failed DF re-registration unregisters old [41] view immediately!
+            _, out_df1 = run_py("df-1", 'import pandas as pd; df = pd.DataFrame({"x": [41]})')
+            assert out_df1 == "succeeded"
+            outs_dfq1, out_dfq1 = run_sql("df-q1", "SELECT * FROM df", ddb_b)
+            assert out_dfq1 == "succeeded", outs_dfq1
+            assert json.loads(outs_dfq1[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[41]]
+
+            _, out_df2 = run_py("df-2", "df = pd.DataFrame()")
+            assert out_df2 == "succeeded"
+            _, out_dfq2 = run_sql("df-q2", "SELECT * FROM df", ddb_b)
+            assert out_dfq2 == "failed"
+
+            _, out_df3 = run_py("df-3", "del df")
+            assert out_df3 == "succeeded"
+            _, out_dfq3 = run_sql("df-q3", "SELECT * FROM df", ddb_b)
+            assert out_dfq3 == "failed"
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+
+
+def test_colab_experiment_interrupt_atomic_with_active_publish() -> None:
+    with socket.socket() as conn:
+        parent = colab_worker._ColabKernelBridge(conn, snapshot_codec="codec")
+        parent.exploration_enabled = True
+        child = colab_worker._ColabKernelBridge(conn, snapshot_codec="codec", exploration=True)
+        child.events = parent.events
+        child.ws = Mock()
+
+        # Case 1: interrupt fires inside _import_exploration right before active_exploration publish.
+        def import_then_interrupt(_child: Any, _names: list[str]) -> dict[str, Any]:
+            parent._interrupt_run("race-1")
+            return {"imported": ["x"], "skipped": []}
+
+        parent._new_exploration = Mock(return_value=child)
+        parent._import_exploration = import_then_interrupt  # type: ignore[method-assign]
+        parent._cleanup_exploration = Mock()
+        parent._handle_experiment("race-1", "", "print('never')", ["x"])
+        child.ws.send_text.assert_not_called()
+        ev = parent.events.get_nowait()
+        assert ev == {"event": "finished", "run": "race-1", "outcome": "interrupted"}
+
+        # Case 2: interrupt fires immediately after active_exploration is published, before child._handle_execute sends.
+        child2 = colab_worker._ColabKernelBridge(conn, snapshot_codec="codec", exploration=True)
+        child2.events = parent.events
+        child2.ws = Mock()
+        orig_exec = child2._handle_execute
+
+        def exec_after_interrupt(run: str, source: str) -> None:
+            parent._interrupt_run(run)
+            orig_exec(run, source)
+
+        child2._handle_execute = exec_after_interrupt  # type: ignore[method-assign]
+        parent._new_exploration = Mock(return_value=child2)
+        parent._handle_experiment("race-2", "", "print('never')", [])
+        child2.ws.send_text.assert_not_called()
+        ev2 = parent.events.get_nowait()
+        assert ev2 is not None and ev2["event"] == "finished" and ev2["outcome"] == "interrupted"
+
+
+def test_colab_proxy_snapshot_consistency_across_concurrent_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_http: list[tuple[str, str]] = []
+    seen_ws: list[tuple[str, str]] = []
+
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.kernel_id = "k-1"
+        snapshots = iter([
+            colab_worker._ProxyConnection("https://host-1.invalid", "tok-1", 1000.0),
+            colab_worker._ProxyConnection("https://host-2.invalid", "tok-2", 2000.0),
+            colab_worker._ProxyConnection("https://host-3.invalid", "tok-3", 3000.0),
+            colab_worker._ProxyConnection("https://host-4.invalid", "tok-4", 4000.0),
+            colab_worker._ProxyConnection("https://host-5.invalid", "tok-5", 5000.0),
+        ])
+        bridge._proxy_conn = lambda: next(snapshots)  # type: ignore[method-assign]
+
+        def fake_http(_method: str, url: str, *, headers: dict[str, str] | None = None, **_kw: Any) -> Any:
+            seen_http.append((url, (headers or {}).get("X-Colab-Runtime-Proxy-Token", "")))
+            return {"id": "k-new"}
+
+        def fake_ws(url: str, *, headers: dict[str, str] | None = None, **_kw: Any) -> Any:
+            seen_ws.append((url, (headers or {}).get("X-Colab-Runtime-Proxy-Token", "")))
+            return Mock()
+
+        monkeypatch.setattr(colab_worker, "_http_json", fake_http)
+        monkeypatch.setattr(colab_worker, "_WebSocketClient", fake_ws)
+
+        bridge._create_kernel()
+        bridge._open_kernel_and_ws(restart=True)
+        bridge._delete_exploration_kernel("k-new")
+        bridge._handle_interrupt()
+
+        # Every HTTP call paired its URL host number with the exact matching token number!
+        assert len(seen_http) == 4
+        for url, tok in seen_http:
+            host_num = url.split("host-")[1].split(".")[0]
+            assert tok == f"tok-{host_num}", (url, tok)
+        # WS call paired host, query token, and header token from ONE snapshot!
+        assert len(seen_ws) == 1
+        ws_url, ws_hdr_tok = seen_ws[0]
+        ws_num = ws_url.split("host-")[1].split(".")[0]
+        assert ws_hdr_tok == f"tok-{ws_num}"
+        assert f"colab-runtime-proxy-token=tok-{ws_num}" in ws_url
+
+
+def test_colab_schema_truncation_missing_marker_and_oversized_stdin_prompt() -> None:
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock()
+
+        # 1. >1 MiB schema stream marks RPC truncated and emits explicit error (NOT tables: []).
+        def send_huge_schema(raw_msg: str) -> None:
+            mid = json.loads(raw_msg)["header"]["msg_id"]
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "stream"},
+                "parent_header": {"msg_id": mid},
+                "content": {"text": "__TB_SCHEMA__" + "x" * (colab_worker.MAX_TEXT_BYTES + 100)},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "execute_reply"},
+                "parent_header": {"msg_id": mid},
+                "content": {"status": "ok"},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "status"},
+                "parent_header": {"msg_id": mid},
+                "content": {"execution_state": "idle"},
+            })
+
+        bridge.ws.send_text.side_effect = send_huge_schema
+        bridge._handle_introspect_schema("req-trunc", {"type": "sqlite", "path": ":memory:"})
+        ev_trunc = bridge.events.get_nowait()
+        assert ev_trunc is not None and ev_trunc["event"] == "schema"
+        assert ev_trunc["tables"] == [] and "1 MiB" in ev_trunc["error"]
+
+        # 2. Missing __TB_SCHEMA__ marker emits explicit error (NOT silent tables: []).
+        def send_no_marker(raw_msg: str) -> None:
+            mid = json.loads(raw_msg)["header"]["msg_id"]
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "stream"},
+                "parent_header": {"msg_id": mid},
+                "content": {"text": "some unrelated stdout\n"},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "execute_reply"},
+                "parent_header": {"msg_id": mid},
+                "content": {"status": "ok"},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "status"},
+                "parent_header": {"msg_id": mid},
+                "content": {"execution_state": "idle"},
+            })
+
+        bridge.ws.send_text.side_effect = send_no_marker
+        bridge._handle_introspect_schema("req-miss", {"type": "sqlite", "path": ":memory:"})
+        ev_miss = bridge.events.get_nowait()
+        assert ev_miss is not None and ev_miss["event"] == "schema"
+        assert ev_miss["tables"] == [] and "marker" in ev_miss["error"]
+
+        # 3. Oversized stdin prompt (>8 MiB when JSON-escaped) is bounded to 4 KiB and NEVER dropped!
+        bridge._active_run = "run-stdin"
+        bridge._active_msg_id = "msg-stdin"
+        huge_prompt = "\x00" * 2_000_000  # 12 MiB if JSON-escaped unclipped!
+        bridge._dispatch_jupyter_msg({
+            "header": {"msg_type": "input_request"},
+            "parent_header": {"msg_id": "msg-stdin"},
+            "content": {"prompt": huge_prompt, "password": False},
+        })
+        ev_stdin = bridge.events.get_nowait()
+        assert ev_stdin is not None and ev_stdin["event"] == "stdin_request"
+        assert len(ev_stdin["prompt"].encode("utf-8")) <= colab_worker.MAX_STDIN_PROMPT_BYTES + 32
+        frame = bridge._encode_event_frame(ev_stdin)
+        assert frame is not None and len(frame) < colab_worker.MAX_FRAME_BYTES
 
 
 if __name__ == "__main__":

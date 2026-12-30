@@ -1199,7 +1199,9 @@ def test_duckdb_unregisters_deleted_and_reset_dataframes(monkeypatch: pytest.Mon
     assert fake_conn.last_rel.fetchmany_sizes == [101]
     preview = json.loads(emitted[-1]["output"]["data"][TABLE_MIME])
     assert len(preview["rows"]) == 100
-    assert preview["total_rows"] == 101 and preview["omitted_rows"] == 1
+    assert preview["total_rows"] == 100 and preview["omitted_rows"] == 0
+    assert preview["row_count_exact"] is False and preview["has_more"] is True
+    assert "100+ rows" in emitted[-1]["output"]["data"]["text/plain"]
 
     # Deleting `df_a` and rebinding `df_b` to a non-DF unregisters both on next query.
     del ns["df_a"]
@@ -1228,8 +1230,25 @@ def test_sqlite_bounded_fetchmany_without_into_and_full_with_into(worker: Worker
     assert outcome == "succeeded", outputs
     table = json.loads(outputs[0]["data"][TABLE_MIME])
     assert len(table["rows"]) == 100
-    assert table["total_rows"] == 101
-    assert table["omitted_rows"] == 1
+    assert table["total_rows"] == 100
+    assert table["omitted_rows"] == 0
+    assert table["row_count_exact"] is False
+    assert table["has_more"] is True
+    assert "100+ rows" in outputs[0]["data"]["text/plain"]
+
+    # Exact 100-row query reports exact count with has_more=False.
+    worker.execute_sql(
+        "b-exact-100",
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100) SELECT x FROM cnt",
+        connection=mem_conn,
+    )
+    outputs_eq, outcome_eq, _ = worker.collect("b-exact-100")
+    assert outcome_eq == "succeeded", outputs_eq
+    table_eq = json.loads(outputs_eq[0]["data"][TABLE_MIME])
+    assert len(table_eq["rows"]) == 100
+    assert table_eq["total_rows"] == 100
+    assert table_eq["row_count_exact"] is True
+    assert table_eq["has_more"] is False
 
     worker.execute_sql(
         "b-with-into",
@@ -1241,29 +1260,241 @@ def test_sqlite_bounded_fetchmany_without_into_and_full_with_into(worker: Worker
     assert outcome == "succeeded", outputs
     table2 = json.loads(outputs[0]["data"][TABLE_MIME])
     assert table2["total_rows"] == 250
+    assert table2["omitted_rows"] == 150
+    assert table2["row_count_exact"] is True
+    assert table2["has_more"] is False
     worker.execute("b-len", "len(all_rows)")
     outputs, outcome, _ = worker.collect("b-len")
     assert outcome == "succeeded" and outputs[0]["text"] == "250"
 
 
-def test_widgets_weak_cleanup_preserves_live_widgets(worker: WorkerClient) -> None:
+def test_widgets_strong_bounded_registry_preserves_unassigned_and_reassigned(worker: WorkerClient) -> None:
+    # Unassigned displayed widget and reassigned variable widget BOTH stay alive across GC and receive updates.
     worker.execute(
         "wg1",
-        """w = _tb.slider("Alpha", 0, 10, value=1)
+        """import gc, weakref
+u_ref = weakref.ref(_tb.slider("Demo", 0, 10, value=1))
+w = _tb.slider("Alpha", 0, 10, value=1)
+old_ref = weakref.ref(w)
 w = _tb.slider("Alpha", 0, 10, value=2)
-import gc; gc.collect()
+gc.collect()
 w""",
     )
     outputs, outcome, _ = worker.collect("wg1")
     assert outcome == "succeeded", outputs
-    p1 = json.loads(outputs[0]["data"][WIDGET_MIME])
-    p2 = json.loads(outputs[1]["data"][WIDGET_MIME])
-    # Live widget updates normally; replaced widget is eligible for GC without breaking active one.
-    worker.send_raw({"command": "widget_update", "widget_id": p1["widget_id"], "value": 9})
-    worker.send_raw({"command": "widget_update", "widget_id": p2["widget_id"], "value": 7})
-    worker.execute("wg2", "w.value")
+    p_unassigned = json.loads(outputs[0]["data"][WIDGET_MIME])
+    p_old = json.loads(outputs[1]["data"][WIDGET_MIME])
+    p_new = json.loads(outputs[2]["data"][WIDGET_MIME])
+    worker.send_raw({"command": "widget_update", "widget_id": p_unassigned["widget_id"], "value": 8})
+    worker.send_raw({"command": "widget_update", "widget_id": p_old["widget_id"], "value": 9})
+    worker.send_raw({"command": "widget_update", "widget_id": p_new["widget_id"], "value": 7})
+    worker.execute("wg2", "(u_ref() is not None, u_ref().value, old_ref() is not None, old_ref().value, w.value)")
     outputs, outcome, _ = worker.collect("wg2")
-    assert outcome == "succeeded" and outputs[0]["text"] == "7"
+    assert outcome == "succeeded", outputs
+    assert outputs[0]["text"] == "(True, 8, True, 9, 7)"
+
+    # Bounded cap evicts oldest past MAX_WIDGETS, and %reset clears strong refs.
+    worker.execute(
+        "wg-cap",
+        """for i in range(260):
+    _tb.slider(f"S{i}", 0, 10, value=i)
+import gc; gc.collect()""",
+    )
+    _, outcome, _ = worker.collect("wg-cap")
+    assert outcome == "succeeded"
+    worker.execute("wg-cap-check", "(u_ref() is None, old_ref() is None)")
+    outputs, outcome, _ = worker.collect("wg-cap-check")
+    assert outcome == "succeeded", outputs
+    assert outputs[-1]["text"] == "(True, True)"
+
+    worker.execute("wg-pre-reset", 'kept = _tb.slider("ResetMe", 0, 10, value=3)')
+    outputs, outcome, _ = worker.collect("wg-pre-reset")
+    assert outcome == "succeeded", outputs
+    wid = json.loads(outputs[0]["data"][WIDGET_MIME])["widget_id"]
+    worker.execute("wg-reset", "%reset -f")
+    _, outcome, _ = worker.collect("wg-reset")
+    assert outcome == "succeeded"
+    # Sending update for cleared widget is safely ignored without error.
+    worker.send_raw({"command": "widget_update", "widget_id": wid, "value": 5})
+    worker.execute("wg-after", "1 + 1")
+    outputs, outcome, _ = worker.collect("wg-after")
+    assert outcome == "succeeded" and outputs[0]["text"] == "2"
+
+
+def test_duckdb_failed_reregistration_unregisters_stale_view_and_keeps_tracking(
+    worker: WorkerClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("duckdb")
+    pytest.importorskip("pandas")
+
+    # End-to-end live DuckDB regression: [41] -> empty DF -> del df -> %reset -f.
+    worker.execute("ddb-init", 'import pandas as pd; df = pd.DataFrame({"x": [41]})')
+    _, outcome, _ = worker.collect("ddb-init")
+    assert outcome == "succeeded"
+
+    worker.execute_sql("ddb-q1", "SELECT * FROM df", connection=None)
+    outputs, outcome, _ = worker.collect("ddb-q1")
+    assert outcome == "succeeded", outputs
+    assert json.loads(outputs[0]["data"][TABLE_MIME])["rows"] == [[41]]
+
+    # Replacing with empty DataFrame fails registration; old view MUST be unregistered immediately!
+    worker.execute("ddb-empty", "df = pd.DataFrame()")
+    _, outcome, _ = worker.collect("ddb-empty")
+    assert outcome == "succeeded"
+
+    worker.execute_sql("ddb-q2", "SELECT * FROM df", connection=None)
+    _, outcome, _ = worker.collect("ddb-q2")
+    assert outcome == "failed"
+
+    # After deleting variable AND after %reset -f, SELECT * FROM df still fails.
+    worker.execute("ddb-del", "del df")
+    _, outcome, _ = worker.collect("ddb-del")
+    assert outcome == "succeeded"
+
+    worker.execute_sql("ddb-q3", "SELECT * FROM df", connection=None)
+    _, outcome, _ = worker.collect("ddb-q3")
+    assert outcome == "failed"
+
+    worker.execute("ddb-reset", "%reset -f")
+    _, outcome, _ = worker.collect("ddb-reset")
+    assert outcome == "succeeded"
+
+    worker.execute_sql("ddb-q4", "SELECT * FROM df", connection=None)
+    _, outcome, _ = worker.collect("ddb-q4")
+    assert outcome == "failed"
+
+    # Unit test: if unregister fails, keep view tracked so subsequent sync/reset retries unregister.
+    mod = _load_worker_module()
+
+    class FlakyDuckDBConn:
+        def __init__(self) -> None:
+            self.fail_unreg = True
+            self.fail_reg = False
+            self.views: set[str] = set()
+            self.unreg_attempts: list[str] = []
+
+        def register(self, name: str, _obj: Any) -> None:
+            if self.fail_reg:
+                raise RuntimeError("empty df")
+            self.views.add(name)
+
+        def unregister(self, name: str) -> None:
+            self.unreg_attempts.append(name)
+            if self.fail_unreg:
+                raise RuntimeError("transient unregister error")
+            self.views.discard(name)
+
+    class FakeDF:
+        pass
+
+    fake_pd = type(sys)("pandas")
+    fake_pd.DataFrame = FakeDF  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pandas", fake_pd)
+
+    conn = FlakyDuckDBConn()
+    engine = mod._SqlEngine()
+    engine._memory_conns[("duckdb", ":memory:")] = conn
+    ns: dict[str, Any] = {"df": FakeDF()}
+    engine._register_namespace_dataframes(conn, ns, track=True)
+    assert engine._duckdb_registered[id(conn)] == {"df"}
+
+    # Unregister fails AND re-register fails: "df" MUST remain tracked!
+    conn.fail_reg = True
+    engine._register_namespace_dataframes(conn, ns, track=True)
+    assert "df" in engine._duckdb_registered[id(conn)]
+    assert "df" in conn.views
+
+    # Once unregister recovers, reset_namespace_bindings removes it cleanly.
+    conn.fail_unreg = False
+    engine.reset_namespace_bindings()
+    assert "df" not in conn.views
+    assert id(conn) not in engine._duckdb_registered
+
+
+def test_sqlite_insert_returning_over_101_rows_commits_and_splits_advanced_syntax(
+    worker: WorkerClient, tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "returning.sqlite"
+    file_conn = {"name": "ret_file", "type": "sqlite", "path": str(db_file)}
+    worker.execute_sql("r-create", "CREATE TABLE items (x INTEGER)", connection=file_conn)
+    _, outcome, _ = worker.collect("r-create")
+    assert outcome == "succeeded"
+
+    worker.execute_sql(
+        "r-ins",
+        "WITH RECURSIVE s(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM s WHERE x < 102) "
+        "INSERT INTO items SELECT x FROM s RETURNING x",
+        connection=file_conn,
+    )
+    outputs, outcome, _ = worker.collect("r-ins")
+    assert outcome == "succeeded", outputs
+    tbl = json.loads(outputs[0]["data"][TABLE_MIME])
+    assert len(tbl["rows"]) == 100 and tbl["row_count_exact"] is False and tbl["has_more"] is True
+
+    # All 102 rows MUST have been committed to the file-backed SQLite database!
+    worker.execute_sql("r-cnt", "SELECT COUNT(*) AS n FROM items", connection=file_conn)
+    outputs, outcome, _ = worker.collect("r-cnt")
+    assert outcome == "succeeded", outputs
+    assert json.loads(outputs[0]["data"][TABLE_MIME])["rows"] == [[102]]
+
+    # SQLite splitter handles [a;b], `a;b`, and CREATE TRIGGER ... BEGIN ...; END; + trailing comment.
+    mem_conn = {"name": "adv_sq", "type": "sqlite", "path": ":memory:"}
+    worker.execute_sql(
+        "sq-adv",
+        "CREATE TABLE br ([a;b] INTEGER, `c;d` TEXT); "
+        "CREATE TABLE log (v INTEGER); "
+        "CREATE TRIGGER tr AFTER INSERT ON br BEGIN INSERT INTO log VALUES (NEW.[a;b]); INSERT INTO log VALUES (NEW.[a;b] * 10); END; "
+        "INSERT INTO br VALUES (3, 'ok'); "
+        "SELECT [a;b], `c;d` FROM br; -- trailing comment",
+        connection=mem_conn,
+    )
+    outputs, outcome, _ = worker.collect("sq-adv")
+    assert outcome == "succeeded", outputs
+    assert json.loads(outputs[0]["data"][TABLE_MIME])["rows"] == [[3, "ok"]]
+
+    worker.execute_sql("sq-log", "SELECT v FROM log ORDER BY v", connection=mem_conn)
+    outputs, outcome, _ = worker.collect("sq-log")
+    assert outcome == "succeeded", outputs
+    assert json.loads(outputs[0]["data"][TABLE_MIME])["rows"] == [[3], [30]]
+
+
+def test_duckdb_trailing_comment_and_multischema_plus_sqlite_temp_schema(worker: WorkerClient) -> None:
+    pytest.importorskip("duckdb")
+    # DuckDB trailing comment & multi-schema inspection
+    worker.execute_sql("ddb-tc", "SELECT 42 AS v; -- trailing comment", connection=None)
+    outputs, outcome, _ = worker.collect("ddb-tc")
+    assert outcome == "succeeded", outputs
+    assert json.loads(outputs[0]["data"][TABLE_MIME])["rows"] == [[42]]
+
+    worker.execute_sql(
+        "ddb-ms",
+        "CREATE TABLE dup_t (a INTEGER); CREATE SCHEMA other; CREATE TABLE other.dup_t (b VARCHAR);",
+        connection=None,
+    )
+    _, outcome, _ = worker.collect("ddb-ms")
+    assert outcome == "succeeded"
+
+    worker.send_raw({"command": "introspect_schema", "request_id": "ddb-ms-sch", "connection": None})
+    sch = worker.read()
+    by_name = {t["name"]: [c["name"] for c in t["columns"]] for t in sch["tables"]}
+    assert by_name["dup_t"] == ["a"]
+    assert by_name["other.dup_t"] == ["b"]
+
+    # SQLite persistent :memory: schema includes temp tables without merging with main.
+    mem_conn = {"name": "tmp_sch", "type": "sqlite", "path": ":memory:"}
+    worker.execute_sql(
+        "sq-tmp",
+        "CREATE TABLE main_t (id INTEGER); CREATE TEMP TABLE temp_only (v TEXT); CREATE TEMP TABLE main_t (shadow REAL);",
+        connection=mem_conn,
+    )
+    _, outcome, _ = worker.collect("sq-tmp")
+    assert outcome == "succeeded"
+    worker.send_raw({"command": "introspect_schema", "request_id": "sq-tmp-sch", "connection": mem_conn})
+    sch_sq = worker.read()
+    sq_by_name = {t["name"]: [c["name"] for c in t["columns"]] for t in sch_sq["tables"]}
+    assert sq_by_name["main_t"] == ["id"]
+    assert sq_by_name["temp_only"] == ["v"]
+    assert sq_by_name["temp.main_t"] == ["shadow"]
 
 
 def test_colab_table_formatter_supports_polars() -> None:
