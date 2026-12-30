@@ -1847,6 +1847,62 @@ def test_sqlite_splitter_trigger_body_is_linear_in_complete_statement_bytes(
     assert total_bytes <= len(sql) + 16, f"Expected O(N) bytes <= {len(sql) + 16}, got {total_bytes}"
 
 
+def test_sqlite_splitter_trigger_body_end_identifier_and_alias_stay_linear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    mod = _load_worker_module()
+    body = " ".join("SELECT end FROM t;" for _ in range(2048))
+    sql = (
+        f"CREATE TRIGGER tr_end AFTER INSERT ON t BEGIN "
+        f"SELECT 1 AS end; "
+        f"SELECT CASE WHEN 1 THEN end ELSE 2 END FROM t; "
+        f"{body} /* comment */ END; "
+        f"CREATE TRIGGER tr_alias AFTER INSERT ON t BEGIN SELECT 1 AS end; SELECT 2 AS end; END; "
+        f"SELECT 7;"
+    )
+    orig_complete = sqlite3.complete_statement
+    calls = 0
+    total_bytes = 0
+
+    def counting_complete(s: str) -> bool:
+        nonlocal calls, total_bytes
+        calls += 1
+        total_bytes += len(s)
+        return orig_complete(s)
+
+    monkeypatch.setattr(sqlite3, "complete_statement", counting_complete)
+    stmts = mod._split_sqlite_statements(sql)
+    assert len(stmts) == 3
+    assert stmts[0].startswith("CREATE TRIGGER tr_end") and stmts[0].endswith("END")
+    assert stmts[1].startswith("CREATE TRIGGER tr_alias") and stmts[1].endswith("END")
+    assert stmts[2] == "SELECT 7"
+    assert calls == 3, f"Expected 3 complete_statement calls, got {calls}"
+    assert total_bytes <= len(sql) + 16, f"Expected O(N) bytes <= {len(sql) + 16}, got {total_bytes}"
+
+    # Verify SQLite executes split triggers containing `SELECT end FROM t;` and `SELECT 1 AS end;`.
+    monkeypatch.setattr(sqlite3, "complete_statement", orig_complete)
+    exec_sql = (
+        'CREATE TABLE t ("end" INTEGER); '
+        'CREATE TABLE log (v INTEGER); '
+        'CREATE TRIGGER tr_exec AFTER INSERT ON t BEGIN '
+        'INSERT INTO log SELECT "end" FROM t; '
+        'SELECT 1 AS end; '
+        'SELECT end FROM (SELECT 9 AS end); '
+        'END; '
+        'INSERT INTO t VALUES (5); '
+        'SELECT v FROM log;'
+    )
+    parts = mod._split_sqlite_statements(exec_sql)
+    assert len(parts) == 5
+    with sqlite3.connect(":memory:") as db:
+        cur = db.cursor()
+        for stmt in parts:
+            cur.execute(stmt)
+        assert cur.fetchall() == [(5,)]
+
+
 def test_reserved_sql_keywords_generate_valid_preview_sql(worker: WorkerClient) -> None:
     pytest.importorskip("duckdb")
     mod = _load_worker_module()

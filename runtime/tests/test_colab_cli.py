@@ -446,3 +446,169 @@ def test_personal_cli_credential_refresh_and_listing_honor_tb_deadline_epoch_ms(
     with pytest.raises(TimeoutError, match="deadline"):
         session_obj.get("https://colab.invalid/assignments")
     assert len(seen_session_calls) == 2
+
+    # 5. 2-tuple timeout containing None does not raise TypeError.
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 5.0) * 1000)))
+    session_obj.get("https://colab.invalid/assignments", timeout=(10.0, None))
+    t3 = seen_session_calls[-1]["timeout"]
+    assert isinstance(t3, tuple) and 0.5 < t3[0] <= 4.5 and 0.5 < t3[1] <= 4.5
+
+
+def test_personal_cli_redirects_respect_tb_deadline_epoch_ms_mock_session(
+    auth_worker: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    # Pure-stdlib test of Session.send() redirect clamping (works even when `requests` is absent).
+    hops_sent: list[tuple[str, float]] = []
+
+    class FakeRedirectSession:
+        def request(self, method: str, url: str, **kwargs: object) -> str:
+            return self.send((method, url), **kwargs)
+
+        def send(self, req: tuple[str, str], **kwargs: object) -> str:
+            timeout = float(kwargs["timeout"])  # type: ignore[arg-type]
+            hops_sent.append((req[1], timeout))
+            delay = 0.92
+            if delay > timeout:
+                time.sleep(timeout)
+                raise TimeoutError("hop timed out")
+            time.sleep(delay)
+            hop_idx = int(req[1].rsplit("/hop", 1)[1])
+            if hop_idx < 3:
+                # Mimic requests.Session.resolve_redirects passing original timeout to self.send().
+                return self.send((req[0], f"https://example.invalid/hop{hop_idx + 1}"), timeout=kwargs["timeout"])
+            return "final-ok"
+
+    # 1. Assignment listing session aborts strictly before 2.5s deadline across 0.92s 307 hops.
+    sess = auth_worker._wrap_deadline_session(FakeRedirectSession())
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.5) * 1000)))
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        sess.request("GET", "https://example.invalid/hop0")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5, f"Exceeded 2.5s deadline: {elapsed:.2f}s"
+    assert all(url != "https://example.invalid/hop3" for url, _ in hops_sent)
+    assert len(hops_sent) == 2 and hops_sent[1][1] < hops_sent[0][1]
+
+    # 2. _DeadlineTransport wraps inner.session.send() too.
+    hops_sent.clear()
+    inner = SimpleNamespace(session=FakeRedirectSession())
+    inner_call = lambda url, **kw: inner.session.request("POST", url, **kw)
+    inner_call.session = inner.session  # type: ignore[attr-defined]
+    transport = auth_worker._DeadlineTransport(inner_call)
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.5) * 1000)))
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        transport("https://example.invalid/hop0")
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5, f"Exceeded 2.5s deadline: {elapsed:.2f}s"
+    assert all(url != "https://example.invalid/hop3" for url, _ in hops_sent)
+
+
+def test_personal_cli_real_http_307_redirects_abort_before_tb_deadline_epoch_ms(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+    import threading
+    import time
+
+    pytest.importorskip("requests")
+    google_requests = pytest.importorskip("google.auth.transport.requests")
+    google_creds = pytest.importorskip("google.oauth2.credentials")
+    google_exc = pytest.importorskip("google.auth.exceptions")
+
+    seen_paths: list[str] = []
+
+    class Slow307Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            seen_paths.append(self.path)
+            if self.path in ("/hop0", "/hop1", "/hop2"):
+                time.sleep(0.92)
+                nxt = f"/hop{int(self.path[-1]) + 1}"
+                try:
+                    self.send_response(307)
+                    self.send_header("Location", nxt)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except OSError:
+                    pass
+                return
+            body = json.dumps({"access_token": "late-tok", "expires_in": 3600, "assignments": []}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+        do_GET = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), Slow307Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 1. Assignment listing via real AuthorizedSession wrapped by _runtime_access aborts before 2.5s.
+        def fake_client(_env: object, session: object) -> object:
+            return SimpleNamespace(list_assignments=lambda: session.get(f"{base}/hop0"))  # type: ignore[attr-defined]
+
+        monkeypatch.setattr(auth_worker, "google_colab", SimpleNamespace(Client=fake_client, Prod=lambda: sentinel.prod))
+        monkeypatch.setattr(auth_worker, "Credentials", google_creds.Credentials, raising=False)
+        monkeypatch.setattr(auth_worker, "AuthorizedSession", google_requests.AuthorizedSession, raising=False)
+        monkeypatch.setattr(auth_worker, "resolve_access_token", Mock(return_value=("tok", {"source": auth_worker.COLAB_CLI_SOURCE})))
+
+        seen_paths.clear()
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.5) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker.api_list_runtimes({})
+        elapsed_list = time.monotonic() - t0
+        assert elapsed_list < 2.5, f"Assignment listing exceeded 2.5s deadline: {elapsed_list:.2f}s"
+        assert "/hop3" not in seen_paths, f"Should have aborted before /hop3: {seen_paths}"
+
+        # 2. Credential refresh via real Credentials.refresh(_DeadlineTransport(GoogleRequest())) aborts before 2.5s.
+        monkeypatch.undo()
+        local_creds = google_creds.Credentials(
+            token=None,
+            refresh_token="rtok",
+            token_uri=f"{base}/hop0",
+            client_id="cid",
+            client_secret="csec",
+        )
+        creds_cls = SimpleNamespace(from_authorized_user_info=lambda _info: local_creds)
+        monkeypatch.setattr(auth_worker, "google_colab", sentinel.installed_cli)
+        monkeypatch.setattr(auth_worker, "keyring", keyring, raising=False)
+        monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+        monkeypatch.setattr(auth_worker, "Credentials", creds_cls, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleRequest", google_requests.Request, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleAuthError", google_exc.GoogleAuthError, raising=False)
+        keyring.get_password.return_value = json.dumps({
+            "client_id": "cid",
+            "client_secret": "csec",
+            "refresh_token": "rtok",
+        })
+
+        seen_paths.clear()
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.5) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker._resolve_colab_cli_token()
+        elapsed_refresh = time.monotonic() - t0
+        assert elapsed_refresh < 2.5, f"Credential refresh exceeded 2.5s deadline: {elapsed_refresh:.2f}s"
+        assert "/hop0" in seen_paths and "/hop3" not in seen_paths, f"Should have aborted before /hop3: {seen_paths}"
+    finally:
+        srv.shutdown()
+        srv.server_close()

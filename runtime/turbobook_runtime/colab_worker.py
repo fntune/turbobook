@@ -1,6 +1,6 @@
 """Self-contained Google Colab & Drive bridge worker for Turbobook."""
 
-import base64, contextlib, datetime, hashlib, http.server, importlib.util, json, logging, os, queue, re, secrets, shutil, socket, ssl, struct, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid, webbrowser
+import base64, contextlib, datetime, hashlib, http.server, importlib.util, json, logging, os, queue, re, secrets, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid, webbrowser
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
@@ -36,7 +36,7 @@ MAX_EVALUE_BYTES, MAX_TB_LINE_BYTES, MAX_TB_LINES, MAX_STDIN_PROMPT_BYTES, MAX_W
 PROXY_REFRESH_MARGIN_SECS, MAX_EXPLORATIONS, EXPERIMENT_TIMEOUT = 300, 4, 120.0
 _SQL_ERROR = "Colab supports DuckDB and SQLite with a runtime file path or :memory: only."
 KERNEL_CREATE_TIMEOUT, KERNEL_CHANNEL_TIMEOUT, KERNEL_DELETE_TIMEOUT, KERNEL_CHECK_TIMEOUT = 30.0, 20.0, 8.0, 3.0
-INTERRUPT_TIMEOUT, INTERRUPT_DRAIN_TIMEOUT = 10.0, 12.0
+INTERRUPT_TIMEOUT, INTERRUPT_DRAIN_TIMEOUT, DELETE_POLL_TIMEOUT = 10.0, 12.0, 3.0
 
 _URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@?#]+:)[^/\s@?#]+(@)")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
@@ -91,37 +91,52 @@ def _remaining_timeout(default_s: float, reserve_s: float = 1.0) -> float:
     return min(default_s, rem)
 
 
+def _clamp_timeout(t: Any, default_s: float) -> Any:
+    if isinstance(t, tuple) and len(t) == 2:
+        rem = _remaining_timeout(default_s)
+        return tuple(min(float(x), rem) if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0 else rem for x in t)
+    return _remaining_timeout(float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and t > 0 else default_s)
+
+
+def _wrap_deadline_session(session: Any, default_s: float = 30.0) -> Any:
+    if session is None or getattr(session, "_tb_dl", False):
+        return session
+    orig_req, orig_send = getattr(session, "request", None), getattr(session, "send", None)
+    if not (callable(orig_req) or callable(orig_send)):
+        return session
+    session._tb_dl = True
+    if callable(orig_req):
+        def _req(method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+            kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), default_s)
+            return orig_req(method, url, *args, **kwargs)
+        session.request = _req
+    if callable(orig_send):
+        def _send(request: Any, **kwargs: Any) -> Any:
+            kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), default_s)
+            try:
+                return orig_send(request, **kwargs)
+            except Exception as err:
+                rto = getattr(getattr(sys.modules.get("requests"), "exceptions", None), "Timeout", ())
+                if _deadline_epoch_s() is not None and rto and isinstance(err, rto):
+                    raise TimeoutError("Colab operation timed out before deadline.") from err
+                raise
+        session.send = _send
+    _wrap_deadline_session(getattr(session, "_auth_request_session", None), default_s)
+    _wrap_deadline_session(getattr(getattr(session, "_auth_request", None), "session", None), default_s)
+    return session
+
+
 class _DeadlineTransport:
     def __init__(self, inner: Any, default_s: float = 15.0) -> None:
         self._inner, self._default_s = inner, default_s
+        _wrap_deadline_session(getattr(inner, "session", None), default_s)
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        t = kwargs.get("timeout")
-        base = float(t) if isinstance(t, (int, float)) and t > 0 else self._default_s
-        kwargs["timeout"] = _remaining_timeout(base)
+        kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), self._default_s)
         return self._inner(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
-
-
-def _wrap_deadline_session(session: Any, default_s: float = 30.0) -> Any:
-    orig = getattr(session, "request", None)
-    if not callable(orig):
-        return session
-
-    def _req(method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
-        t = kwargs.get("timeout")
-        if isinstance(t, tuple) and len(t) == 2:
-            rem = _remaining_timeout(default_s)
-            kwargs["timeout"] = (min(float(t[0]), rem), min(float(t[1]), rem))
-        else:
-            base = float(t) if isinstance(t, (int, float)) and t > 0 else default_s
-            kwargs["timeout"] = _remaining_timeout(base)
-        return orig(method, url, *args, **kwargs)
-
-    session.request = _req
-    return session
 
 
 def _clip(text: str, limit: int = MAX_TEXT_BYTES) -> str:
@@ -144,8 +159,6 @@ def _parse_iso_timestamp(value: str | None) -> float | None:
     except ValueError:
         return None
 
-
-# Hybrid Google Auth Discovery
 
 
 def _macos_keychain() -> tuple[Any, Any] | None:
@@ -531,8 +544,6 @@ def _run_pkce_oauth_login() -> dict[str, Any]:
     return {"authenticated": True, "source": "turbobook-oauth"}
 
 
-# HTTP Helper for Colaboratory & Google Drive APIs
-
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
@@ -591,12 +602,12 @@ def _http_bytes(
         detail = ""
         with contextlib.suppress(Exception):
             detail = err.read().decode("utf-8", errors="replace")[:512]
+        with contextlib.suppress(Exception):
+            err.close()
         raise RuntimeError(_scrub_text(f"HTTP {err.code} {err.reason}: {detail}".strip(), secrets_to_scrub)) from None
     except Exception as err:
         raise RuntimeError(_scrub_text(str(err), secrets_to_scrub)) from None
 
-
-# Pure-Stdlib RFC 6455 WebSocket Client (ws:// and wss://)
 
 
 class _WebSocketClient:
@@ -868,7 +879,7 @@ def _valid_runtime_name(raw: Any) -> str:
     return name
 
 
-def api_get_runtime(params: dict[str, Any], *, include_token: bool = False) -> dict[str, Any]:
+def api_get_runtime(params: dict[str, Any], *, include_token: bool = False, timeout: float = 30.0) -> dict[str, Any]:
     runtime_name = _valid_runtime_name(params.get("runtime_name"))
     token, client = _runtime_access(params)
     if client is not None:
@@ -876,15 +887,10 @@ def api_get_runtime(params: dict[str, Any], *, include_token: bool = False) -> d
     else:
         url = f"{_colab_api_base()}/v1beta/{runtime_name}"
         try:
-            data = _http_json("GET", url, headers=_colab_headers(token), secrets_to_scrub=[token], allow_redirects=False)
+            data = _http_json("GET", url, headers=_colab_headers(token), timeout=timeout, secrets_to_scrub=[token], allow_redirects=False)
         except _HttpRequestError as err:
             if not include_token:
-                return {
-                    "found": False,
-                    "runtime_not_found": err.status == HTTPStatus.NOT_FOUND,
-                    "runtime_name": runtime_name,
-                    "error": str(err),
-                }
+                return {"found": False, "runtime_not_found": err.status == HTTPStatus.NOT_FOUND, "runtime_name": runtime_name, "error": str(err)}
             raise
     if include_token:
         return {"found": True, "runtime_name": runtime_name, "runtime": data, "personal": client is not None}
@@ -898,7 +904,19 @@ def api_delete_runtime(params: dict[str, Any]) -> dict[str, Any]:
         client.unassign(_cli_assignment(client, runtime_name).endpoint)
     else:
         url = f"{_colab_api_base()}/v1beta/{runtime_name}"
-        _http_json("DELETE", url, headers=_colab_headers(token), secrets_to_scrub=[token])
+        status, data = _http_json("DELETE", url, headers=_colab_headers(token), secrets_to_scrub=[token], include_http_status=True, allow_redirects=False)
+        is_lro_pending = isinstance(data, dict) and (data.get("done") is False or (isinstance(data.get("name"), str) and "operations/" in data["name"] and data.get("done") is not True))
+        if status == HTTPStatus.ACCEPTED or is_lro_pending:
+            end = time.monotonic() + _remaining_timeout(DELETE_POLL_TIMEOUT)
+            while True:
+                if api_get_runtime({"runtime_name": runtime_name, "token": token}, timeout=max(0.1, end - time.monotonic())).get("runtime_not_found") is True:
+                    return {"deleted": runtime_name}
+                if (rem := end - time.monotonic()) <= 0:
+                    break
+                time.sleep(min(0.25, rem))
+            raise RuntimeError(f"Colab did not confirm deletion of {runtime_name}; runtime may still be active.")
+        if status not in (HTTPStatus.OK, HTTPStatus.NO_CONTENT) or not isinstance(data, dict) or data.get("error"):
+            raise RuntimeError(f"Colab runtime deletion failed (HTTP {status}).")
     return {"deleted": runtime_name}
 
 
@@ -1028,8 +1046,6 @@ def _api_auth_logout(_: dict[str, Any]) -> dict[str, Any]:
     return {"logged_out": True}
 
 
-# Remote Colab Jupyter Kernel Worker (Turbobook Socketpair Protocol)
-
 _REMOTE_INFO_CODE = (
     'import json as _j, os as _o, resource as _r, sys as _s\n'
     '_m = _r.getrusage(_r.RUSAGE_SELF).ru_maxrss * (1024 if _s.platform.startswith("linux") else 1)\n'
@@ -1038,263 +1054,247 @@ _REMOTE_INFO_CODE = (
     '"rss_bytes": int(_m)}))'
 )
 
-_REMOTE_VARS_CODE = r"""
-import json as _j, reprlib as _rl, types as _t
+_REMOTE_VARS_CODE = r"""import json as _j, reprlib as _rl, types as _t
 _rp = _rl.Repr()
 _rp.maxlevel, _rp.maxtuple, _rp.maxlist, _rp.maxarray = 3, 6, 6, 6
 _rp.maxdict, _rp.maxset, _rp.maxfrozenset, _rp.maxdeque = 4, 6, 6, 6
 _rp.maxstring, _rp.maxlong, _rp.maxother = 96, 40, 120
 _sk, _out = {"In", "Out", "get_ipython", "exit", "quit", "open", "display"}, []
 for _k, _v in list(globals().items()):
-    if _k.startswith("_") or _k in _sk or isinstance(_v, _t.ModuleType): continue
-    _ty, _mod, _sh, _cs = type(_v).__name__, getattr(type(_v), "__module__", None), None, []
-    try:
-        if hasattr(_v, "shape") and isinstance(_v.shape, tuple): _sh = f"({', '.join(str(x) for x in _v.shape)})"
-        elif isinstance(_v, (list, tuple, dict, set)): _sh = f"({len(_v)},)"
-    except Exception: pass
-    try:
-        if hasattr(_v, "schema") and hasattr(_v.schema, "items"): _cs = [[str(c), str(d)] for c, d in list(_v.schema.items())[:32]]
-        elif hasattr(_v, "dtypes") and hasattr(_v, "columns"): _cs = [[str(c), str(d)] for c, d in zip(list(_v.columns)[:32], list(_v.dtypes)[:32])]
-    except Exception: pass
-    try: _pv = " ".join(_rp.repr(_v).splitlines())[:160]
-    except Exception: _pv = f"<{_ty}>"
-    _out.append({"name": _k, "type_name": _ty, "module": _mod if _mod != "builtins" else None, "shape": _sh, "preview": _pv, "columns": _cs})
-    if len(_out) >= 200: break
-print("__TB_VARS__" + _j.dumps(_out))
-""".strip()
+ if _k.startswith("_") or _k in _sk or isinstance(_v, _t.ModuleType): continue
+ _ty, _mod, _sh, _cs = type(_v).__name__, getattr(type(_v), "__module__", None), None, []
+ try:
+  if hasattr(_v, "shape") and isinstance(_v.shape, tuple): _sh = f"({', '.join(str(x) for x in _v.shape)})"
+  elif isinstance(_v, (list, tuple, dict, set)): _sh = f"({len(_v)},)"
+ except Exception: pass
+ try:
+  if hasattr(_v, "schema") and hasattr(_v.schema, "items"): _cs = [[str(c), str(d)] for c, d in list(_v.schema.items())[:32]]
+  elif hasattr(_v, "dtypes") and hasattr(_v, "columns"): _cs = [[str(c), str(d)] for c, d in zip(list(_v.columns)[:32], list(_v.dtypes)[:32])]
+ except Exception: pass
+ try: _pv = " ".join(_rp.repr(_v).splitlines())[:160]
+ except Exception: _pv = f"<{_ty}>"
+ _out.append({"name": _k, "type_name": _ty, "module": _mod if _mod != "builtins" else None, "shape": _sh, "preview": _pv, "columns": _cs})
+ if len(_out) >= 200: break
+print("\n__TB_VARS__" + _j.dumps(_out), flush=True)""".strip()
 
-_REMOTE_SQL_HELPERS = r"""
-import contextlib as _cl, datetime as _dt, decimal as _dec, json as _j, math as _m
+_REMOTE_SQL_HELPERS = r"""import contextlib as _cl, datetime as _dt, decimal as _dec, json as _j, math as _m
 import numbers as _num, os as _os, sqlite3 as _sq, sys as _sys, urllib.parse as _up
-
 def _sql_st(s):
-    i, n = 0, len(s)
-    while i < n:
-        c = s[i]
-        if c.isspace(): i += 1
-        elif c == "-" and i + 1 < n and s[i + 1] == "-":
-            j = s.find("\n", i + 2)
-            if j < 0: return 1
-            i = j + 1
-        elif c == "/" and i + 1 < n and s[i + 1] == "*":
-            j = s.find("*/", i + 2)
-            if j < 0: return 3
-            i = j + 2
-        else: return 2
-    return 0
-
+ i, n = 0, len(s)
+ while i < n:
+  c = s[i]
+  if c.isspace(): i += 1
+  elif c == "-" and i + 1 < n and s[i + 1] == "-":
+   j = s.find("\n", i + 2)
+   if j < 0: return 1
+   i = j + 1
+  elif c == "/" and i + 1 < n and s[i + 1] == "*":
+   j = s.find("*/", i + 2)
+   if j < 0: return 3
+   i = j + 2
+  else: return 2
+ return 0
 def _split_sq(s):
-    out, n, i, st, tok, trig, dep, dot = [], len(s), 0, 0, False, 0, 0, False
-    while i < n:
-        c = s[i]
-        if c.isspace(): i += 1
-        elif c == "-" and i + 1 < n and s[i + 1] == "-":
-            j = s.find("\n", i + 2); i = n if j < 0 else j + 1
-        elif c == "/" and i + 1 < n and s[i + 1] == "*":
-            j = s.find("*/", i + 2)
-            if j < 0: tok, i = True, n
-            else: i = j + 2
-        elif c in ("'", '"', "`"):
-            tok, dot = True, False
-            if trig in (0, 1, 2, 5, 6): trig = -1
-            i += 1
-            while i < n:
-                j = s.find(c, i)
-                if j < 0: i = n; break
-                i = j + 2 if j + 1 < n and s[j + 1] == c else j + 1
-                if i == j + 1: break
-        elif c == "[":
-            tok, dot = True, False
-            if trig in (0, 1, 2, 5, 6): trig = -1
-            j = s.find("]", i + 1); i = n if j < 0 else j + 1
-        elif c == ";":
-            dot = False
-            if tok:
-                if dep == 0:
-                    if _sq.complete_statement(s[st:i + 1]):
-                        out.append(s[st:i].strip()); st, tok, trig, dep = i + 1, False, 0, 0
-                    elif trig == 4: dep = 1
-            else: st, trig, dep = i + 1, 0, 0
-            i += 1
-        elif c.isalpha() or c == "_":
-            j = i + 1
-            while j < n and (s[j].isalnum() or s[j] in "_$"): j += 1
-            w, tok = s[i:j].upper(), True
-            if not dot:
-                if trig == 0: trig = 1 if w == "CREATE" else (5 if w == "EXPLAIN" else -1)
-                elif trig == 5: trig = 6 if w == "QUERY" else (1 if w == "CREATE" else -1)
-                elif trig == 6: trig = 0 if w == "PLAN" else -1
-                elif trig == 1: trig = 3 if w == "TRIGGER" else (2 if w in ("TEMP", "TEMPORARY") else -1)
-                elif trig == 2: trig = 3 if w == "TRIGGER" else -1
-                elif trig == 3 and w == "BEGIN": trig, dep = 4, 1
-                elif trig == 4:
-                    if w == "CASE": dep += 1
-                    elif w == "END" and dep > 0: dep -= 1
-            dot, i = False, j
-        elif c.isdigit():
-            tok, dot = True, False
-            if trig in (0, 1, 2, 5, 6): trig = -1
-            j = i + 1
-            while j < n and (s[j].isalnum() or s[j] == "_"): j += 1
-            i = j
-        else:
-            tok, dot = True, c == "."
-            if trig in (0, 1, 2, 5, 6): trig = -1
-            i += 1
-    if tok and st < n: out.append(s[st:].strip())
-    return out
-
+ out, n, i, st, tok, trig, dep, dot, bs = [], len(s), 0, 0, False, 0, 0, False, False
+ while i < n:
+  c = s[i]
+  if c.isspace(): i += 1
+  elif c == "-" and i + 1 < n and s[i + 1] == "-":
+   j = s.find("\n", i + 2); i = n if j < 0 else j + 1
+  elif c == "/" and i + 1 < n and s[i + 1] == "*":
+   j = s.find("*/", i + 2)
+   if j < 0: tok, i = True, n
+   else: i = j + 2
+  elif c in ("'", '"', "`"):
+   tok, dot, bs = True, False, False
+   if trig in (0, 1, 2, 5, 6): trig = -1
+   i += 1
+   while i < n:
+    j = s.find(c, i)
+    if j < 0: i = n; break
+    i = j + 2 if j + 1 < n and s[j + 1] == c else j + 1
+    if i == j + 1: break
+  elif c == "[":
+   tok, dot, bs = True, False, False
+   if trig in (0, 1, 2, 5, 6): trig = -1
+   j = s.find("]", i + 1); i = n if j < 0 else j + 1
+  elif c == ";":
+   dot = False
+   if tok:
+    if dep == 0:
+     if _sq.complete_statement(s[st:i + 1]):
+      out.append(s[st:i].strip()); st, tok, trig, dep, bs = i + 1, False, 0, 0, False
+     elif trig == 4: dep, bs = 1, True
+    elif trig == 4: dep, bs = 1, True
+   else: st, trig, dep, bs = i + 1, 0, 0, False
+   i += 1
+  elif c.isalpha() or c == "_":
+   j = i + 1
+   while j < n and (s[j].isalnum() or s[j] in "_$"): j += 1
+   w, tok = s[i:j].upper(), True
+   if not dot:
+    if trig == 0: trig = 1 if w == "CREATE" else (5 if w == "EXPLAIN" else -1)
+    elif trig == 5: trig = 6 if w == "QUERY" else (1 if w == "CREATE" else -1)
+    elif trig == 6: trig = 0 if w == "PLAN" else -1
+    elif trig == 1: trig = 3 if w == "TRIGGER" else (2 if w in ("TEMP", "TEMPORARY") else -1)
+    elif trig == 2: trig = 3 if w == "TRIGGER" else -1
+    elif trig == 3 and w == "BEGIN": trig, dep, bs = 4, 1, True
+    elif trig == 4:
+     if w == "CASE": dep += 1
+     elif w == "END":
+      if dep > 1: dep -= 1
+      elif dep == 1 and bs: dep = 0
+     bs = False
+   else: bs = False
+   dot, i = False, j
+  elif c.isdigit():
+   tok, dot, bs = True, False, False
+   if trig in (0, 1, 2, 5, 6): trig = -1
+   j = i + 1
+   while j < n and (s[j].isalnum() or s[j] == "_"): j += 1
+   i = j
+  else:
+   tok, dot, bs = True, c == ".", False
+   if trig in (0, 1, 2, 5, 6): trig = -1
+   i += 1
+ if tok and st < n: out.append(s[st:].strip())
+ return out
 def _infer_t(cols, rows):
-    out, smp = [], rows[:100]
-    for i in range(len(cols)):
-        s = set()
-        for r in smp:
-            v = r[i] if i < len(r) else None
-            if v is None: continue
-            s.add("boolean" if isinstance(v, bool) else "integer" if isinstance(v, int)
-                  else "real" if isinstance(v, float) else "blob" if isinstance(v, (bytes, bytearray, memoryview))
-                  else "timestamp" if isinstance(v, (_dt.date, _dt.datetime)) else "text")
-        out.append("null" if not s else next(iter(s)) if len(s) == 1 else "real" if s == {"integer", "real"} else "text")
-    return out
-
+ out, smp = [], rows[:100]
+ for i in range(len(cols)):
+  s = set()
+  for r in smp:
+   v = r[i] if i < len(r) else None
+   if v is None: continue
+   s.add("boolean" if isinstance(v, bool) else "integer" if isinstance(v, int)
+ else "real" if isinstance(v, float) else "blob" if isinstance(v, (bytes, bytearray, memoryview))
+ else "timestamp" if isinstance(v, (_dt.date, _dt.datetime)) else "text")
+  out.append("null" if not s else next(iter(s)) if len(s) == 1 else "real" if s == {"integer", "real"} else "text")
+ return out
 def _clip_s(t, lim):
-    e = t[:lim].encode("utf-8", errors="replace")
-    if len(t) > lim or len(e) > lim:
-        return e[:max(lim - 3, 0)].decode("utf-8", errors="ignore") + "…", True
-    return e.decode("utf-8"), False
-
+ e = t[:lim].encode("utf-8", errors="replace")
+ if len(t) > lim or len(e) > lim:
+  return e[:max(lim - 3, 0)].decode("utf-8", errors="ignore") + "…", True
+ return e.decode("utf-8"), False
 def _enc_s(v):
-    return _j.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8", errors="replace")
-
+ return _j.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8", errors="replace")
 def _scalar_s(v):
-    pd = _sys.modules.get("pandas")
-    if v is None or v is getattr(pd, "NA", None) or v is getattr(pd, "NaT", None): return None, False
-    np = _sys.modules.get("numpy")
-    if isinstance(v, bool) or isinstance(v, getattr(np, "bool_", ())): return bool(v), False
-    if isinstance(v, _num.Integral):
-        iv = int(v)
-        if -(2**53 - 1) <= iv <= 2**53 - 1: return iv, False
-        return _clip_s(str(iv), 1024) if iv.bit_length() <= 4096 else (("-…" if iv < 0 else "…"), True)
-    if isinstance(v, _num.Real):
-        fv = float(v); return (fv if _m.isfinite(fv) else None), False
-    if isinstance(v, _dec.Decimal): return _clip_s(str(v), 1024)
-    if isinstance(v, (_dt.date, _dt.time)): return _clip_s(v.isoformat(), 1024)
-    if isinstance(v, (bytes, bytearray, memoryview)):
-        raw = bytes(v); c = raw[:256]; t, tr = _clip_s(repr(c), 1024)
-        return t, tr or len(raw) > len(c)
-    return _clip_s(v if isinstance(v, str) else repr(v), 1024)
-
+ pd = _sys.modules.get("pandas")
+ if v is None or v is getattr(pd, "NA", None) or v is getattr(pd, "NaT", None): return None, False
+ np = _sys.modules.get("numpy")
+ if isinstance(v, bool) or isinstance(v, getattr(np, "bool_", ())): return bool(v), False
+ if isinstance(v, _num.Integral):
+  iv = int(v)
+  if -(2**53 - 1) <= iv <= 2**53 - 1: return iv, False
+  return _clip_s(str(iv), 1024) if iv.bit_length() <= 4096 else (("-…" if iv < 0 else "…"), True)
+ if isinstance(v, _num.Real):
+  fv = float(v); return (fv if _m.isfinite(fv) else None), False
+ if isinstance(v, _dec.Decimal): return _clip_s(str(v), 1024)
+ if isinstance(v, (_dt.date, _dt.time)): return _clip_s(v.isoformat(), 1024)
+ if isinstance(v, (bytes, bytearray, memoryview)):
+  raw = bytes(v); c = raw[:256]; t, tr = _clip_s(repr(c), 1024)
+  return t, tr or len(raw) > len(c)
+ return _clip_s(v if isinstance(v, str) else repr(v), 1024)
 def _table_s(tot, ncols, names, types, rows, exact=True):
-    cols = [{"name": _clip_s(str(n), 256)[0], "dtype": _clip_s(str(t), 128)[0]} for n, t in zip(names[:32], types[:32])]
-    vals = []
-    p = {"total_rows": tot, "total_columns": ncols, "columns": cols, "rows": vals,
-         "omitted_rows": tot, "omitted_columns": max(0, ncols - len(cols)), "truncated_values": 0,
-         "row_count_exact": exact, "has_more": not exact}
-    av = 256 * 1024 - len(_enc_s(p)) - 32
-    for r in rows[:100]:
-        sc = [_scalar_s(v) for v in r[:32]]
-        cv = [v for v, _ in sc]
-        av -= len(_enc_s(cv)) + 1
-        if av < 0: break
-        vals.append(cv); p["truncated_values"] += sum(tr for _, tr in sc)
-    p["omitted_rows"] = max(0, tot - len(vals))
-    rl = f"{tot:,}" if exact else f"{len(vals):,}+"
-    tr = [f"{rl} rows × {ncols:,} columns", " | ".join(_clip_s(c["name"], 24)[0] for c in cols[:8])]
-    tr.extend(" | ".join(_clip_s("null" if v is None else str(v), 24)[0] for v in r[:8]) for r in vals[:8])
-    if not exact or tot > 8 or ncols > 8 or p["truncated_values"]: tr.append("… (preview)")
-    return "\n".join(tr), _enc_s(p).decode("utf-8")
-
+ cols = [{"name": _clip_s(str(n), 256)[0], "dtype": _clip_s(str(t), 128)[0]} for n, t in zip(names[:32], types[:32])]
+ vals = []
+ p = {"total_rows": tot, "total_columns": ncols, "columns": cols, "rows": vals,
+ "omitted_rows": tot, "omitted_columns": max(0, ncols - len(cols)), "truncated_values": 0,
+ "row_count_exact": exact, "has_more": not exact}
+ av = 256 * 1024 - len(_enc_s(p)) - 32
+ for r in rows[:100]:
+  sc = [_scalar_s(v) for v in r[:32]]
+  cv = [v for v, _ in sc]
+  av -= len(_enc_s(cv)) + 1
+  if av < 0: break
+  vals.append(cv); p["truncated_values"] += sum(tr for _, tr in sc)
+ p["omitted_rows"] = max(0, tot - len(vals))
+ rl = f"{tot:,}" if exact else f"{len(vals):,}+"
+ tr = [f"{rl} rows × {ncols:,} columns", " | ".join(_clip_s(c["name"], 24)[0] for c in cols[:8])]
+ tr.extend(" | ".join(_clip_s("null" if v is None else str(v), 24)[0] for v in r[:8]) for r in vals[:8])
+ if not exact or tot > 8 or ncols > 8 or p["truncated_values"]: tr.append("… (preview)")
+ return "\n".join(tr), _enc_s(p).decode("utf-8")
 def _ns_dfs(ns):
-    ts = tuple(t for t in (getattr(_sys.modules.get(l), c, None)
-               for l, c in (("pandas", "DataFrame"), ("polars", "DataFrame"), ("pyarrow", "Table"))) if t is not None)
-    return {k: v for k, v in list(ns.items()) if k.isidentifier() and not k.startswith("_") and isinstance(v, ts)}
-
+ ts = tuple(t for t in (getattr(_sys.modules.get(l), c, None)
+ for l, c in (("pandas", "DataFrame"), ("polars", "DataFrame"), ("pyarrow", "Table"))) if t is not None)
+ return {k: v for k, v in list(ns.items()) if k.isidentifier() and not k.startswith("_") and isinstance(v, ts)}
 def _ddb_tx(c):
-    if not (callable(getattr(c, "extract_statements", None)) and callable(getattr(c, "rollback", None))): return False
-    try:
-        r1, r2 = c.execute("SELECT txid_current()").fetchall(), c.execute("SELECT txid_current()").fetchall()
-        return len(r1) == 1 and len(r2) == 1 and r1[0][0] == r2[0][0]
-    except Exception as e:
-        m = str(e).lower(); return "transaction" in m or "aborted" in m
-
+ if not (callable(getattr(c, "extract_statements", None)) and callable(getattr(c, "rollback", None))): return False
+ try:
+  r1, r2 = c.execute("SELECT txid_current()").fetchall(), c.execute("SELECT txid_current()").fetchall()
+  return len(r1) == 1 and len(r2) == 1 and r1[0][0] == r2[0][0]
+ except Exception as e:
+  m = str(e).lower(); return "transaction" in m or "aborted" in m
 def _ddb_views(c):
-    if not (callable(getattr(c, "extract_statements", None)) and callable(getattr(c, "rollback", None))): return None
-    try: return {str(r[0]) for r in c.execute("SELECT view_name FROM duckdb_views() WHERE database_name='temp' AND schema_name='main'").fetchall()}
-    except Exception: return None
-
+ if not (callable(getattr(c, "extract_statements", None)) and callable(getattr(c, "rollback", None))): return None
+ try: return {str(r[0]) for r in c.execute("SELECT view_name FROM duckdb_views() WHERE database_name='temp' AND schema_name='main'").fetchall()}
+ except Exception: return None
 def _reconcile_ddb(c, ns, clear_all=False):
-    rm = ns.setdefault("__turbobook_duckdb_reg__", {})
-    reg = rm.get(id(c))
-    if not reg: return
-    in_tx = _ddb_tx(c)
-    keep = set() if clear_all or ns is None else set(_ns_dfs(ns))
-    rem, unreg = set(reg), set()
-    for k in list(rem):
-        if k in keep: continue
-        with _cl.suppress(Exception): c.unregister(k); unreg.add(k)
-    if unreg and not in_tx:
-        vs = _ddb_views(c)
-        for k in unreg:
-            if vs is None or k not in vs: rem.discard(k)
-    if rem: rm[id(c)] = rem
-    else: rm.pop(id(c), None)
-
+ rm = ns.setdefault("__turbobook_duckdb_reg__", {})
+ reg = rm.get(id(c))
+ if not reg: return
+ in_tx = _ddb_tx(c)
+ keep = set() if clear_all or ns is None else set(_ns_dfs(ns))
+ rem, unreg = set(reg), set()
+ for k in list(rem):
+  if k in keep: continue
+  with _cl.suppress(Exception): c.unregister(k); unreg.add(k)
+ if unreg and not in_tx:
+  vs = _ddb_views(c)
+  for k in unreg:
+   if vs is None or k not in vs: rem.discard(k)
+ if rem: rm[id(c)] = rem
+ else: rm.pop(id(c), None)
 def _sync_ddb(conn, ns, track):
-    rm = ns.setdefault("__turbobook_duckdb_reg__", {})
-    cur = _ns_dfs(ns)
-    if not track:
-        for k, v in cur.items():
-            with _cl.suppress(Exception): conn.register(k, v)
-        return
-    reg, in_tx = set(rm.get(id(conn), ())), _ddb_tx(conn)
-    unreg, uerr, rerr = set(), {}, {}
-    for k in list(reg):
-        try: conn.unregister(k); unreg.add(k)
-        except Exception as e: uerr[k] = e
-    if unreg and not in_tx:
-        vs = _ddb_views(conn)
-        for k in unreg:
-            if vs is None or k not in vs: reg.discard(k)
-            else: uerr[k] = RuntimeError("view remained registered in DuckDB catalog")
-    for k, v in cur.items():
-        try: conn.register(k, v); reg.add(k); uerr.pop(k, None)
-        except Exception as e: rerr[k] = e
-    if reg: rm[id(conn)] = reg
-    else: rm.pop(id(conn), None)
-    if uerr:
-        bad = next(iter(uerr)); det = rerr.get(bad) or uerr[bad]
-        raise RuntimeError(f"Failed to synchronize DuckDB DataFrame view {bad!r}: {det}") from det
-
+ rm = ns.setdefault("__turbobook_duckdb_reg__", {})
+ cur = _ns_dfs(ns)
+ if not track:
+  for k, v in cur.items():
+   with _cl.suppress(Exception): conn.register(k, v)
+  return
+ reg, in_tx = set(rm.get(id(conn), ())), _ddb_tx(conn)
+ unreg, uerr, rerr = set(), {}, {}
+ for k in list(reg):
+  try: conn.unregister(k); unreg.add(k)
+  except Exception as e: uerr[k] = e
+ if unreg and not in_tx:
+  vs = _ddb_views(conn)
+  for k in unreg:
+   if vs is None or k not in vs: reg.discard(k)
+   else: uerr[k] = RuntimeError("view remained registered in DuckDB catalog")
+ for k, v in cur.items():
+  try: conn.register(k, v); reg.add(k); uerr.pop(k, None)
+  except Exception as e: rerr[k] = e
+ if reg: rm[id(conn)] = reg
+ else: rm.pop(id(conn), None)
+ if uerr:
+  bad = next(iter(uerr)); det = rerr.get(bad) or uerr[bad]
+  raise RuntimeError(f"Failed to synchronize DuckDB DataFrame view {bad!r}: {det}") from det
 _SQL_KW = frozenset("add all alter analyse analyze and anti any array as asc asof asymmetric at authorization autoincrement between binary both by case cast check collate collation column commit concurrently constraint create cross default deferrable delete desc describe distinct do drop else end escape except exists false fetch for foreign freeze from full glob group having ilike in index initially inner insert intersect into is isnull join lambda lateral leading left like limit natural not nothing notnull null offset on only or order outer overlaps pivot pivot_longer pivot_wider placing positional primary qualify references returning right select semi set show similar some summarize symmetric table tablesample then to trailing transaction true union unique unpack unpivot update using values variadic verbose when where window with".split())
-
 def _plain_id(s):
-    return bool(s) and s[0].isascii() and (s[0].isalpha() or s[0] == "_") and all(c.isascii() and (c.isalnum() or c == "_") for c in s) and s.lower() not in _SQL_KW
-
+ return bool(s) and s[0].isascii() and (s[0].isalpha() or s[0] == "_") and all(c.isascii() and (c.isalnum() or c == "_") for c in s) and s.lower() not in _SQL_KW
 def _q_id(s):
-    return '"' + s.replace('"', '""') + '"'
-
+ return '"' + s.replace('"', '""') + '"'
 def _fmt_tbl(parts):
-    return ".".join(p if _plain_id(p) else _q_id(p) for p in parts)
-
+ return ".".join(p if _plain_id(p) else _q_id(p) for p in parts)
 def _open_sql(kind, path, ns, *, cid=":memory:", create=True, readonly=False):
-    conns = ns.setdefault("__turbobook_sql_conns__", {})
-    if path == ":memory:":
-        key = (kind, cid)
-        c = conns.get(key)
-        if c is None and create:
-            if kind == "sqlite": c = _sq.connect(":memory:")
-            else:
-                import duckdb as _d
-                c = _d.connect(":memory:")
-            conns[key] = c
-        return c, False
-    if readonly and not _os.path.exists(path): return None, False
-    if kind == "sqlite":
-        if readonly: return _sq.connect("file:" + _up.quote(path, safe="/") + "?mode=ro", uri=True), True
-        return _sq.connect(path), True
+ conns = ns.setdefault("__turbobook_sql_conns__", {})
+ if path == ":memory:":
+  key = (kind, cid)
+  c = conns.get(key)
+  if c is None and create:
+   if kind == "sqlite": c = _sq.connect(":memory:")
+   else:
     import duckdb as _d
-    return (_d.connect(path, read_only=True) if readonly else _d.connect(path)), True
-""".strip()
+    c = _d.connect(":memory:")
+   conns[key] = c
+  return c, False
+ if readonly and not _os.path.exists(path): return None, False
+ if kind == "sqlite":
+  if readonly: return _sq.connect("file:" + _up.quote(path, safe="/") + "?mode=ro", uri=True), True
+  return _sq.connect(path), True
+ import duckdb as _d
+ return (_d.connect(path, read_only=True) if readonly else _d.connect(path)), True""".strip()
 
 
 _JSON_MIMES = frozenset((
@@ -1567,10 +1567,11 @@ class _ColabKernelBridge:
             active_run = self._active_run if pid == self._active_msg_id else None
         if rpc is not None:
             if mt == "stream":
-                text = str(cnt.get("text", ""))
-                rpc["stream_size"] = rpc.get("stream_size", 0) + len(text)
-                if rpc["stream_size"] <= MAX_TEXT_BYTES: rpc.setdefault("stdout", []).append(text)
-                else: rpc["truncated"] = True
+                if cnt.get("name", "stdout") == "stdout":
+                    text = str(cnt.get("text", ""))
+                    rpc["stream_size"] = rpc.get("stream_size", 0) + len(text.encode("utf-8", errors="replace"))
+                    if rpc["stream_size"] <= MAX_TEXT_BYTES: rpc.setdefault("stdout", []).append(text)
+                    else: rpc["truncated"] = True
             elif mt == "complete_reply": rpc["reply"] = cnt; rpc["done"].set()
             elif mt == "execute_reply": rpc["reply"] = cnt
             elif mt == "status" and cnt.get("execution_state") == "idle": rpc["idle"] = True
@@ -1622,7 +1623,7 @@ class _ColabKernelBridge:
                 msg_id=msg_id,
             )
             completed = done.wait(timeout=timeout)
-            if checked and (not completed or slot["reply"] is None or slot["reply"].get("status") != "ok"):
+            if checked and (not completed or not slot.get("idle") or slot["reply"] is None or slot["reply"].get("status") != "ok"):
                 raise RuntimeError("Colab could not complete the runtime operation.")
             if checked and slot.get("truncated"):
                 raise RuntimeError("Colab runtime response exceeded the 1 MiB output limit.")
@@ -1692,11 +1693,16 @@ class _ColabKernelBridge:
                 self._interrupt_cv.wait(timeout=rem)
             if self._inflight_interrupts > 0:
                 self._interrupt_unconfirmed = True
-            need_drain = self._drain_interrupt and not (self.exploration and self._interrupt_unconfirmed)
+            need_drain = self._drain_interrupt and not self._interrupt_unconfirmed
             self._drain_interrupt = False
-        if need_drain and self.ws is not None and not self.stop_event.is_set():
-            with contextlib.suppress(Exception):
-                self._silent_exec("pass", timeout=3.0)
+        if need_drain and not self.stop_event.is_set():
+            if self.ws is None:
+                with self._lock: self._interrupt_unconfirmed = True
+                return
+            try:
+                self._silent_exec("pass", timeout=min(3.0, INTERRUPT_DRAIN_TIMEOUT), checked=True)
+            except Exception:
+                with self._lock: self._interrupt_unconfirmed = True
 
     def _send_tracked_interrupt(self) -> None:
         with self._lock:
@@ -1720,12 +1726,16 @@ class _ColabKernelBridge:
                 self._active_outcome = "interrupted"
                 self.events.put({"event": "finished", "run": run, "outcome": "interrupted", "rss_bytes": None if self.exploration else self._last_rss})
                 return
-            tainted = self.exploration and self._interrupt_unconfirmed
+            tainted = self._interrupt_unconfirmed
             if not tainted:
                 self._active_run, self._active_msg_id, self._active_sent, self._stdin_waiting_run = run, msg_id, False, None
         try:
             if tainted:
-                raise RuntimeError("Exploration kernel has an unconfirmed interrupt and cannot be reused.")
+                raise RuntimeError(
+                    "Exploration kernel has an unconfirmed interrupt and cannot be reused."
+                    if self.exploration
+                    else "Colab kernel has an unconfirmed interrupt; restart or reconnect the kernel before running more cells."
+                )
             self._send_jupyter(
                 "shell", "execute_request",
                 {"code": source, "silent": False, "store_history": not self.exploration, "user_expressions": {}, "allow_stdin": not self.exploration, "stop_on_error": True},
@@ -1756,6 +1766,10 @@ class _ColabKernelBridge:
             self.events.put({"event": "finished", "run": run, "outcome": self._active_outcome, "rss_bytes": None if self.exploration else self._last_rss})
 
     def _explore_eval(self, body: str, *, timeout: float = 10.0) -> dict[str, Any]:
+        self._await_and_drain_interrupts()
+        with self._lock:
+            if self._interrupt_unconfirmed:
+                raise RuntimeError("Colab kernel has an unconfirmed interrupt; restart or reconnect the kernel before continuing.")
         code = f"exec({body!r}, {{'notebook_ns': globals()}})"
         stdout = self._silent_exec(code, timeout=timeout, checked=True)
         for line in reversed(stdout.splitlines()):
@@ -1885,7 +1899,9 @@ class _ColabKernelBridge:
         if child is None:
             raise ValueError("This exploration is not open.")
         child._await_and_drain_interrupts()
-        if child._interrupt_unconfirmed:
+        with child._lock:
+            tainted = child._interrupt_unconfirmed
+        if tainted:
             self.explorations.pop(identifier, None)
             self._remove_exploration(child)
             child = self._new_exploration()
@@ -2033,11 +2049,12 @@ class _ColabKernelBridge:
     def _handle_inspect_vars(self, request_id: str) -> None:
         variables: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
-            out = self._silent_exec(_REMOTE_VARS_CODE, timeout=6.0)
-            for line in reversed(out.splitlines()):
-                if line.startswith("__TB_VARS__"):
-                    variables = json.loads(line[len("__TB_VARS__") :])
-                    break
+            out = self._silent_exec(_REMOTE_VARS_CODE, timeout=6.0, checked=True)
+            lines = [ln for ln in out.splitlines() if ln]
+            if lines and lines[-1].startswith("__TB_VARS__"):
+                parsed = json.loads(lines[-1][len("__TB_VARS__") :])
+                if isinstance(parsed, list):
+                    variables = parsed
         self.events.put({"event": "variables", "request_id": request_id, "variables": variables})
 
     def _handle_complete(self, request_id: str, code: str, line: int, col: int) -> None:
@@ -2085,8 +2102,7 @@ class _ColabKernelBridge:
             self.events.put({"event": "finished", "run": run, "outcome": "failed"})
             return
         payload = json.dumps({"sql": sql, "connection": connection, "into": into})
-        body = _REMOTE_SQL_HELPERS + "\n" + r"""
-from IPython.display import display as _disp
+        body = _REMOTE_SQL_HELPERS + "\n" + r"""from IPython.display import display as _disp
 req = _j.loads(_req_json)
 spec = req["connection"]
 kind, path, cid, into = spec["type"], spec["path"], spec["id"], req.get("into")
@@ -2094,71 +2110,70 @@ bind = bool(into and into.isidentifier())
 cols, types, rows, tot, exact, rc = [], [], [], 0, True, -1
 stmts = _split_sq(req["sql"]) if kind == "sqlite" else None
 if kind == "duckdb" or stmts:
-    c, close = _open_sql(kind, path, notebook_ns, cid=cid)
-    try:
-        if kind == "sqlite":
-            cur = c.cursor()
-            try:
-                for s in stmts:
-                    cur.execute(s)
-                    if cur.description:
-                        cols = [str(d[0]) for d in cur.description]
-                        f = [tuple(r) for r in (cur.fetchall() if bind else cur.fetchmany(101))]
-                        exact = bind or len(f) <= 100
-                        rows = f if bind else f[:100]
-                        tot = len(f) if exact else len(rows)
-                        types = _infer_t(cols, rows)
-                    else: rc = cur.rowcount
-            finally:
-                cur.close()
-            c.commit()
-        else:
-            _sync_ddb(c, notebook_ns, track=not close)
-            in_tx = (not close) and _ddb_tx(c)
-            stmts = ([(st.query, getattr(getattr(st, "type", None), "name", "")) for st in c.extract_statements(req["sql"])]
-                     if hasattr(c, "extract_statements")
-                     else ([(req["sql"], "")] if _sql_st(req["sql"]) >= 2 else []))
-            for s, st_t in stmts:
-                rel = c.execute(s)
-                if rel is not None and getattr(rel, "description", None):
-                    cols = [str(d[0]) for d in rel.description]
-                    types = [str(d[1]) if len(d) > 1 and d[1] is not None else "ANY" for d in rel.description]
-                    f = [tuple(r) for r in (rel.fetchall() if bind else rel.fetchmany(101))]
-                    exact = bind or len(f) <= 100
-                    if not exact and callable(getattr(rel, "abort", None)):
-                        with _cl.suppress(Exception): rel.abort()
-                    rows = f if bind else f[:100]
-                    tot = len(f) if exact else len(rows)
-                elif rel is not None: rc = getattr(rel, "rowcount", -1)
-                if not close and (in_tx or st_t == "TRANSACTION"):
-                    now_tx = _ddb_tx(c)
-                    if not now_tx:
-                        _reconcile_ddb(c, notebook_ns, clear_all=True)
-                        _sync_ddb(c, notebook_ns, track=True)
-                    in_tx = now_tx
-    except BaseException:
-        rb = False
-        if kind != "sqlite" or getattr(c, "in_transaction", False):
-            try: c.rollback(); rb = True
-            except Exception: pass
-        if kind == "duckdb" and not close:
-            _reconcile_ddb(c, notebook_ns, clear_all=rb)
-        raise
-    finally:
-        if close: c.close()
-    if cols:
-        txt, tbl = _table_s(tot, len(cols), cols, types, rows, exact=exact)
-        _disp({"application/vnd.turbobook.table+json": tbl, "text/plain": txt}, raw=True)
-        if bind:
-            try:
-                import pandas as _pd
-                notebook_ns[into] = _pd.DataFrame(rows, columns=cols)
-            except ImportError:
-                notebook_ns[into] = [dict(zip(cols, r)) for r in rows]
-    elif stmts:
-        print(f"OK ({rc} rows affected)" if rc >= 0 else "OK")
-        if bind: notebook_ns[into] = []
-""".strip()
+ c, close = _open_sql(kind, path, notebook_ns, cid=cid)
+ try:
+  if kind == "sqlite":
+   cur = c.cursor()
+   try:
+    for s in stmts:
+     cur.execute(s)
+     if cur.description:
+      cols = [str(d[0]) for d in cur.description]
+      f = [tuple(r) for r in (cur.fetchall() if bind else cur.fetchmany(101))]
+      exact = bind or len(f) <= 100
+      rows = f if bind else f[:100]
+      tot = len(f) if exact else len(rows)
+      types = _infer_t(cols, rows)
+     else: rc = cur.rowcount
+   finally:
+    cur.close()
+   c.commit()
+  else:
+   _sync_ddb(c, notebook_ns, track=not close)
+   in_tx = (not close) and _ddb_tx(c)
+   stmts = ([(st.query, getattr(getattr(st, "type", None), "name", "")) for st in c.extract_statements(req["sql"])]
+ if hasattr(c, "extract_statements")
+ else ([(req["sql"], "")] if _sql_st(req["sql"]) >= 2 else []))
+   for s, st_t in stmts:
+    rel = c.execute(s)
+    if rel is not None and getattr(rel, "description", None):
+     cols = [str(d[0]) for d in rel.description]
+     types = [str(d[1]) if len(d) > 1 and d[1] is not None else "ANY" for d in rel.description]
+     f = [tuple(r) for r in (rel.fetchall() if bind else rel.fetchmany(101))]
+     exact = bind or len(f) <= 100
+     if not exact and callable(getattr(rel, "abort", None)):
+      with _cl.suppress(Exception): rel.abort()
+     rows = f if bind else f[:100]
+     tot = len(f) if exact else len(rows)
+    elif rel is not None: rc = getattr(rel, "rowcount", -1)
+    if not close and (in_tx or st_t == "TRANSACTION"):
+     now_tx = _ddb_tx(c)
+     if not now_tx:
+      _reconcile_ddb(c, notebook_ns, clear_all=True)
+      _sync_ddb(c, notebook_ns, track=True)
+     in_tx = now_tx
+ except BaseException:
+  rb = False
+  if kind != "sqlite" or getattr(c, "in_transaction", False):
+   try: c.rollback(); rb = True
+   except Exception: pass
+  if kind == "duckdb" and not close:
+   _reconcile_ddb(c, notebook_ns, clear_all=rb)
+  raise
+ finally:
+  if close: c.close()
+ if cols:
+  txt, tbl = _table_s(tot, len(cols), cols, types, rows, exact=exact)
+  _disp({"application/vnd.turbobook.table+json": tbl, "text/plain": txt}, raw=True)
+  if bind:
+   try:
+    import pandas as _pd
+    notebook_ns[into] = _pd.DataFrame(rows, columns=cols)
+   except ImportError:
+    notebook_ns[into] = [dict(zip(cols, r)) for r in rows]
+ elif stmts:
+  print(f"OK ({rc} rows affected)" if rc >= 0 else "OK")
+  if bind: notebook_ns[into] = []""".strip()
         self._handle_execute(run, f"exec({body!r}, {{'notebook_ns': globals(), '_req_json': {payload!r}}})")
 
     def _handle_introspect_schema(self, request_id: str, connection: dict[str, Any] | None) -> None:
@@ -2168,84 +2183,82 @@ if kind == "duckdb" or stmts:
             self.events.put({"event": "schema", "request_id": request_id, "tables": [], "error": _SQL_ERROR})
             return
         payload = json.dumps(spec)
-        body = _REMOTE_SQL_HELPERS + "\n" + r"""
-spec = _j.loads(_spec_json)
+        body = _REMOTE_SQL_HELPERS + "\n" + r"""spec = _j.loads(_spec_json)
 kind, path, cid, tables = spec["type"], spec["path"], spec["id"], []
 c, close = _open_sql(kind, path, notebook_ns, cid=cid, create=False, readonly=True)
 if kind == "sqlite":
-    if c is not None:
-        try:
-            cur = c.cursor()
-            srcs = (("main", "sqlite_master"),) if close else (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
-            raw = []
-            for src, mst in srcs:
-                cur.execute(f"SELECT name FROM {mst} WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
-                for (n,) in cur.fetchall():
-                    sn = str(n); esc = sn.replace('"', '""')
-                    cur.execute(f'PRAGMA {src}.table_info("{esc}")')
-                    raw.append((src, sn, [{"name": str(r[1]), "dtype": str(r[2] or "ANY")} for r in cur.fetchall()]))
-            cur.close()
-            ms = {t.lower() for s, t, _ in raw if s == "main"}
-            ts = {t.lower() for s, t, _ in raw if s == "temp"}
-            for src, sn, cs in raw:
-                amb = (src == "main" and sn.lower() in ts) or (src == "temp" and sn.lower() in ms)
-                tables.append({"name": _fmt_tbl((src, sn) if amb else (sn,)), "catalog": None, "schema": src, "table": sn, "columns": cs})
-        finally:
-            if close: c.close()
+ if c is not None:
+  try:
+   cur = c.cursor()
+   srcs = (("main", "sqlite_master"),) if close else (("main", "sqlite_master"), ("temp", "sqlite_temp_master"))
+   raw = []
+   for src, mst in srcs:
+    cur.execute(f"SELECT name FROM {mst} WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    for (n,) in cur.fetchall():
+     sn = str(n); esc = sn.replace('"', '""')
+     cur.execute(f'PRAGMA {src}.table_info("{esc}")')
+     raw.append((src, sn, [{"name": str(r[1]), "dtype": str(r[2] or "ANY")} for r in cur.fetchall()]))
+   cur.close()
+   ms = {t.lower() for s, t, _ in raw if s == "main"}
+   ts = {t.lower() for s, t, _ in raw if s == "temp"}
+   for src, sn, cs in raw:
+    amb = (src == "main" and sn.lower() in ts) or (src == "temp" and sn.lower() in ms)
+    tables.append({"name": _fmt_tbl((src, sn) if amb else (sn,)), "catalog": None, "schema": src, "table": sn, "columns": cs})
+  finally:
+   if close: c.close()
 else:
-    grouped, cur_cat, cur_sch, all_cats, def_sch, tmp_sch = {}, "memory", "main", set(), set(), set()
-    if c is not None:
-        try:
-            _sync_ddb(c, notebook_ns, track=not close)
-            cur = c.execute("SELECT table_catalog, table_schema, table_name, column_name, data_type, current_catalog(), current_schema() FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_catalog, table_schema, table_name, ordinal_position")
-            for cat, sch, t, col, dt, dcat, dsch in cur.fetchall():
-                if dcat is not None: cur_cat = str(dcat)
-                if dsch is not None: cur_sch = str(dsch)
-                grouped.setdefault((str(cat), str(sch), str(t)), []).append({"name": str(col), "dtype": str(dt)})
-            all_cats = {k[0].lower() for k in grouped} | {cur_cat.lower(), "temp"}
-            def_sch = {k[1].lower() for k in grouped if k[0] == cur_cat}
-            tmp_sch = {k[1].lower() for k in grouped if k[0] == "temp"}
-            with _cl.suppress(Exception):
-                for sc, ss in c.execute("SELECT catalog_name, schema_name FROM information_schema.schemata").fetchall():
-                    scl, ssl = str(sc).lower(), str(ss).lower(); all_cats.add(scl)
-                    if scl == cur_cat.lower(): def_sch.add(ssl)
-                    elif scl == "temp": tmp_sch.add(ssl)
-        finally:
-            if close: c.close()
-    cur_m = {t.lower() for cat, sch, t in grouped if cat == cur_cat and (sch or "main") == cur_sch}
-    main_m = {t.lower() for cat, sch, t in grouped if cat == cur_cat and (sch or "main") == "main"}
-    tmp_m = {t.lower() for cat, sch, t in grouped if cat == "temp" and (sch or "main") == "main"}
-    tmp_p = {((sch or "main").lower(), t.lower()) for cat, sch, t in grouped if cat == "temp"}
-    seen_tmp = set()
-    for (cat, sch, t), cs in grouped.items():
-        sn = sch or "main"
-        if cat == cur_cat:
-            if sn == cur_sch:
-                if t.lower() in tmp_m: parts = (cat, sn, t)
-                elif cur_sch != "main" and t.lower() in main_m:
-                    parts = (cat, sn, t) if (sn.lower() in all_cats or (sn.lower(), t.lower()) in tmp_p) else (sn, t)
-                else: parts = (t,)
-            else:
-                parts = (cat, sn, t) if (sn.lower() in all_cats or (sn.lower(), t.lower()) in tmp_p) else (sn, t)
-        elif cat == "temp":
-            if sn == "main":
-                seen_tmp.add(t.lower())
-                parts = ("temp", sn, t) if "temp" in def_sch else (("temp", t) if t.lower() in (cur_m | main_m) else (t,))
-            else: parts = ("temp", sn, t)
-        else:
-            parts = ((cat, sn, t) if cat.lower() in (def_sch | tmp_sch) else (cat, t)) if sn == "main" else (cat, sn, t)
-        tables.append({"name": _fmt_tbl(parts), "catalog": cat, "schema": sn, "table": t, "columns": cs})
-    seen = {tb["name"].lower() for tb in tables} | seen_tmp
-    if path == ":memory:":
-        for k, v in sorted(notebook_ns.items()):
-            if k.lower() in seen or not k.isidentifier() or k.startswith("_"): continue
-            parts = ("temp", "main", k) if "temp" in def_sch else (("temp", k) if k.lower() in (cur_m | main_m) else (k,))
-            if hasattr(v, "schema") and hasattr(v.schema, "items"):
-                tables.append({"name": _fmt_tbl(parts), "catalog": "temp", "schema": "main", "table": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in list(v.schema.items())[:200]]})
-            elif hasattr(v, "dtypes") and hasattr(v, "columns"):
-                tables.append({"name": _fmt_tbl(parts), "catalog": "temp", "schema": "main", "table": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in zip(list(v.columns)[:200], list(v.dtypes)[:200])]})
-print("__TB_SCHEMA__" + _j.dumps(tables))
-""".strip()
+ grouped, cur_cat, cur_sch, all_cats, def_sch, tmp_sch = {}, "memory", "main", set(), set(), set()
+ if c is not None:
+  try:
+   _sync_ddb(c, notebook_ns, track=not close)
+   cur = c.execute("SELECT table_catalog, table_schema, table_name, column_name, data_type, current_catalog(), current_schema() FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_catalog, table_schema, table_name, ordinal_position")
+   for cat, sch, t, col, dt, dcat, dsch in cur.fetchall():
+    if dcat is not None: cur_cat = str(dcat)
+    if dsch is not None: cur_sch = str(dsch)
+    grouped.setdefault((str(cat), str(sch), str(t)), []).append({"name": str(col), "dtype": str(dt)})
+   all_cats = {k[0].lower() for k in grouped} | {cur_cat.lower(), "temp"}
+   def_sch = {k[1].lower() for k in grouped if k[0] == cur_cat}
+   tmp_sch = {k[1].lower() for k in grouped if k[0] == "temp"}
+   with _cl.suppress(Exception):
+    for sc, ss in c.execute("SELECT catalog_name, schema_name FROM information_schema.schemata").fetchall():
+     scl, ssl = str(sc).lower(), str(ss).lower(); all_cats.add(scl)
+     if scl == cur_cat.lower(): def_sch.add(ssl)
+     elif scl == "temp": tmp_sch.add(ssl)
+  finally:
+   if close: c.close()
+ cur_m = {t.lower() for cat, sch, t in grouped if cat == cur_cat and (sch or "main") == cur_sch}
+ main_m = {t.lower() for cat, sch, t in grouped if cat == cur_cat and (sch or "main") == "main"}
+ tmp_m = {t.lower() for cat, sch, t in grouped if cat == "temp" and (sch or "main") == "main"}
+ tmp_p = {((sch or "main").lower(), t.lower()) for cat, sch, t in grouped if cat == "temp"}
+ seen_tmp = set()
+ for (cat, sch, t), cs in grouped.items():
+  sn = sch or "main"
+  if cat == cur_cat:
+   if sn == cur_sch:
+    if t.lower() in tmp_m: parts = (cat, sn, t)
+    elif cur_sch != "main" and t.lower() in main_m:
+     parts = (cat, sn, t) if (sn.lower() in all_cats or (sn.lower(), t.lower()) in tmp_p) else (sn, t)
+    else: parts = (t,)
+   else:
+    parts = (cat, sn, t) if (sn.lower() in all_cats or (sn.lower(), t.lower()) in tmp_p) else (sn, t)
+  elif cat == "temp":
+   if sn == "main":
+    seen_tmp.add(t.lower())
+    parts = ("temp", sn, t) if "temp" in def_sch else (("temp", t) if t.lower() in (cur_m | main_m) else (t,))
+   else: parts = ("temp", sn, t)
+  else:
+   parts = ((cat, sn, t) if cat.lower() in (def_sch | tmp_sch) else (cat, t)) if sn == "main" else (cat, sn, t)
+  tables.append({"name": _fmt_tbl(parts), "catalog": cat, "schema": sn, "table": t, "columns": cs})
+ seen = {tb["name"].lower() for tb in tables} | seen_tmp
+ if path == ":memory:":
+  for k, v in sorted(notebook_ns.items()):
+   if k.lower() in seen or not k.isidentifier() or k.startswith("_"): continue
+   parts = ("temp", "main", k) if "temp" in def_sch else (("temp", k) if k.lower() in (cur_m | main_m) else (k,))
+   if hasattr(v, "schema") and hasattr(v.schema, "items"):
+    tables.append({"name": _fmt_tbl(parts), "catalog": "temp", "schema": "main", "table": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in list(v.schema.items())[:200]]})
+   elif hasattr(v, "dtypes") and hasattr(v, "columns"):
+    tables.append({"name": _fmt_tbl(parts), "catalog": "temp", "schema": "main", "table": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in zip(list(v.columns)[:200], list(v.dtypes)[:200])]})
+print("__TB_SCHEMA__" + _j.dumps(tables))""".strip()
         try:
             out = self._silent_exec(f"exec({body!r}, {{'notebook_ns': globals(), '_spec_json': {payload!r}}})", timeout=6.0, checked=True)
             tables: list[dict[str, Any]] | None = None

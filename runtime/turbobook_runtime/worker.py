@@ -1471,7 +1471,7 @@ def _split_sqlite_statements(sql: str) -> list[str]:
     import sqlite3
 
     out: list[str] = []
-    n, i, start, tok, trig, depth, dot = len(sql), 0, 0, False, 0, 0, False
+    n, i, start, tok, trig, depth, dot, bs = len(sql), 0, 0, False, 0, 0, False, False
     while i < n:
         ch = sql[i]
         if ch.isspace():
@@ -1486,7 +1486,7 @@ def _split_sqlite_statements(sql: str) -> list[str]:
             else:
                 i = end + 2
         elif ch in ("'", '"', "`"):
-            tok, dot = True, False
+            tok, dot, bs = True, False, False
             if trig in (0, 1, 2, 5, 6):
                 trig = -1
             i += 1
@@ -1499,7 +1499,7 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 if i == j + 1:
                     break
         elif ch == "[":
-            tok, dot = True, False
+            tok, dot, bs = True, False, False
             if trig in (0, 1, 2, 5, 6):
                 trig = -1
             end = sql.find("]", i + 1)
@@ -1510,11 +1510,13 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 if depth == 0:
                     if sqlite3.complete_statement(sql[start : i + 1]):
                         out.append(sql[start:i].strip())
-                        start, tok, trig, depth = i + 1, False, 0, 0
+                        start, tok, trig, depth, bs = i + 1, False, 0, 0, False
                     elif trig == 4:
-                        depth = 1
+                        depth, bs = 1, True
+                elif trig == 4:
+                    depth, bs = 1, True
             else:
-                start, trig, depth = i + 1, 0, 0
+                start, trig, depth, bs = i + 1, 0, 0, False
             i += 1
         elif ch.isalpha() or ch == "_":
             j = i + 1
@@ -1533,15 +1535,21 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 elif trig == 2:
                     trig = 3 if w == "TRIGGER" else -1
                 elif trig == 3 and w == "BEGIN":
-                    trig, depth = 4, 1
+                    trig, depth, bs = 4, 1, True
                 elif trig == 4:
                     if w == "CASE":
                         depth += 1
-                    elif w == "END" and depth > 0:
-                        depth -= 1
+                    elif w == "END":
+                        if depth > 1:
+                            depth -= 1
+                        elif depth == 1 and bs:
+                            depth = 0
+                    bs = False
+            else:
+                bs = False
             dot, i = False, j
         elif ch.isdigit():
-            tok, dot = True, False
+            tok, dot, bs = True, False, False
             if trig in (0, 1, 2, 5, 6):
                 trig = -1
             j = i + 1
@@ -1549,7 +1557,7 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 j += 1
             i = j
         else:
-            tok, dot = True, ch == "."
+            tok, dot, bs = True, ch == ".", False
             if trig in (0, 1, 2, 5, 6):
                 trig = -1
             i += 1

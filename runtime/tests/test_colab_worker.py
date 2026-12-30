@@ -2543,5 +2543,489 @@ def test_mock_colab_kernel_survives_mid_execution_client_disconnect_and_reconnec
             ws3.close()
 
 
+def test_primary_kernel_delayed_interrupt_refuses_next_run_without_restarting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        interrupt_started = threading.Event()
+        allow_late_interrupt = threading.Event()
+        orig_http_json = colab_worker._http_json
+
+        def slow_interrupt_http(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "POST" and url.endswith("/interrupt"):
+                interrupt_started.set()
+                kid = url.split("/api/kernels/", 1)[1].split("/interrupt", 1)[0]
+
+                def _late_delivery() -> None:
+                    allow_late_interrupt.wait(timeout=5.0)
+                    with server.lock:
+                        k = server.kernels.get(kid)
+                    if k is not None:
+                        k.interrupt_event.set()
+
+                threading.Thread(target=_late_delivery, daemon=True).start()
+                time.sleep(kwargs.get("timeout", 0.2) + 0.05)
+                raise colab_worker._HttpRequestError("timed out")
+            return orig_http_json(method, url, *args, **kwargs)
+
+        monkeypatch.setattr(colab_worker, "INTERRUPT_TIMEOUT", 0.15)
+        monkeypatch.setattr(colab_worker, "INTERRUPT_DRAIN_TIMEOUT", 1.0)
+        monkeypatch.setattr(colab_worker, "_http_json", slow_interrupt_http)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        bridge = colab_worker._ColabKernelBridge(child_sock)
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = recv()
+            assert ready["event"] == "ready"
+            kid = ready["kernel_id"]
+
+            # Establish notebook state that must NOT be silently wiped by an implicit restart.
+            send({"command": "execute", "run": "setup", "source": "kept_state = 123"})
+            while recv()["event"] != "finished":
+                pass
+
+            send({"command": "execute", "run": "run-A", "source": "import time; display('A_UP'); time.sleep(0.05); print('A_OK')"})
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and "A_UP" in (ev.get("output", {}).get("text") or ""):
+                    break
+            send({"command": "interrupt", "run": "run-A"})
+            assert interrupt_started.wait(timeout=5.0)
+            while True:
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "run-A":
+                    break
+
+            # Run B on the primary kernel MUST be refused cleanly rather than executing into the delayed interrupt!
+            send({"command": "execute", "run": "run-B", "source": "_wait_interruptible(0.35); print('SHOULD_NOT_RUN')"})
+            allow_late_interrupt.set()
+            outs_b: list[dict[str, Any]] = []
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and ev.get("run") == "run-B":
+                    outs_b.append(ev["output"])
+                elif ev.get("event") == "finished" and ev.get("run") == "run-B":
+                    assert ev["outcome"] == "failed", (ev, outs_b)
+                    break
+            assert len(outs_b) == 1 and outs_b[0]["type"] == "error"
+            assert "unconfirmed interrupt" in outs_b[0]["evalue"]
+            assert "restart" in outs_b[0]["evalue"].lower()
+
+            # Notebook state was preserved (no silent restart), and Run C is also refused.
+            assert server.kernels[kid].globals.get("kept_state") == 123
+            assert not server.restarts
+            send({"command": "execute", "run": "run-C", "source": "print('STILL_REFUSED')"})
+            ev_err = recv()
+            ev_fin = recv()
+            assert ev_err["event"] == "output" and "unconfirmed interrupt" in ev_err["output"]["evalue"]
+            assert ev_fin["event"] == "finished" and ev_fin["outcome"] == "failed"
+            reader.close()
+        finally:
+            allow_late_interrupt.set()
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+
+def test_withheld_pass_drain_reply_taints_and_replaces_exploration_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        monkeypatch.setattr(colab_worker, "INTERRUPT_DRAIN_TIMEOUT", 0.25)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+        monkeypatch.setenv("TURBOBOOK_COLAB_EXPLORE", "1")
+
+        bridge = colab_worker._ColabKernelBridge(child_sock, snapshot_codec="def inspect_runtime(ns): return {}\n")
+        bridge.exploration_enabled = True
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+
+            send({"command": "exploration_request", "request_id": "mk-pass", "action": {"op": "create_exploration", "id": "exp-pass"}})
+            ev = recv()
+            assert ev["event"] == "exploration" and not ev.get("error"), ev
+            old_child = bridge.explorations["exp-pass"]
+            old_kid = old_child.kernel_id
+
+            # Withhold the reply for the `pass` drain execute_request on old_child.
+            pass_withheld = threading.Event()
+            orig_send_jupyter = old_child._send_jupyter
+
+            def withhold_pass(channel: str, msg_type: str, content: dict[str, Any], **kwargs: Any) -> str:
+                if msg_type == "execute_request" and content.get("code") == "pass":
+                    pass_withheld.set()
+                    return kwargs.get("msg_id") or "withheld-pass"
+                return orig_send_jupyter(channel, msg_type, content, **kwargs)
+
+            monkeypatch.setattr(old_child, "_send_jupyter", withhold_pass)
+
+            # Interrupt Run A cleanly (HTTP 204), leaving _drain_interrupt=True on old_child.
+            send({"command": "execute_experiment", "run": "run-A", "exploration": "exp-pass", "source": "_wait_interruptible(5.0)", "names": []})
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and "__WAIT_READY__" in (ev.get("output", {}).get("text") or ""):
+                    break
+            send({"command": "interrupt", "run": "run-A"})
+            while True:
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "run-A":
+                    assert ev["outcome"] == "interrupted"
+                    break
+
+            # Run B drains via `pass`, which times out -> old_child is marked tainted and replaced!
+            send({"command": "execute_experiment", "run": "run-B", "exploration": "exp-pass", "source": "print('REPLACED_OK')", "names": []})
+            outs_b: list[str] = []
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and ev.get("run") == "run-B":
+                    outs_b.append(ev["output"].get("text") or "")
+                elif ev.get("event") == "finished" and ev.get("run") == "run-B":
+                    assert ev["outcome"] == "succeeded", (ev, outs_b)
+                    break
+
+            assert pass_withheld.is_set()
+            assert old_child._interrupt_unconfirmed is True
+            assert any("REPLACED_OK" in t for t in outs_b), outs_b
+            new_kid = bridge.explorations["exp-pass"].kernel_id
+            assert new_kid != old_kid
+            assert old_kid not in server.kernels
+
+            # Primary kernel also marks itself tainted when `pass` drain reply is withheld!
+            prim = colab_worker._ColabKernelBridge(child_sock)
+            prim.ws = Mock()
+            prim._drain_interrupt = True
+            prim._await_and_drain_interrupts()
+            assert prim._interrupt_unconfirmed is True
+            prim._handle_execute("after-withheld-pass", "print(1)")
+            e1, e2 = prim.events.get_nowait(), prim.events.get_nowait()
+            assert e1 is not None and "unconfirmed interrupt" in e1["output"]["evalue"]
+            assert e2 is not None and e2["outcome"] == "failed"
+            reader.close()
+        finally:
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+
+def test_colab_remote_sqlite_splitter_trigger_end_identifier_and_alias_stay_linear() -> None:
+    import sqlite3
+
+    ns: dict[str, Any] = {}
+    exec(colab_worker._REMOTE_SQL_HELPERS, ns)
+    split_sq = ns["_split_sq"]
+
+    body = " ".join("SELECT end FROM t;" for _ in range(2048))
+    sql = (
+        f"CREATE TRIGGER tr_end AFTER INSERT ON t BEGIN "
+        f"SELECT 1 AS end; "
+        f"SELECT CASE WHEN 1 THEN end ELSE 2 END FROM t; "
+        f"{body} /* comment */ END; "
+        f"CREATE TRIGGER tr_alias AFTER INSERT ON t BEGIN SELECT 1 AS end; SELECT 2 AS end; END; "
+        f"SELECT 9;"
+    )
+    orig_complete = sqlite3.complete_statement
+    calls = 0
+    total_bytes = 0
+
+    class _CountingSq:
+        @staticmethod
+        def complete_statement(s: str) -> bool:
+            nonlocal calls, total_bytes
+            calls += 1
+            total_bytes += len(s)
+            return orig_complete(s)
+
+    ns["_sq"] = _CountingSq
+    stmts = split_sq(sql)
+    assert len(stmts) == 3
+    assert stmts[0].startswith("CREATE TRIGGER tr_end") and stmts[0].endswith("END")
+    assert stmts[1].startswith("CREATE TRIGGER tr_alias") and stmts[1].endswith("END")
+    assert stmts[2] == "SELECT 9"
+    assert calls == 3, f"Expected 3 complete_statement calls, got {calls}"
+    assert total_bytes <= len(sql) + 16, f"Expected O(N) bytes <= {len(sql) + 16}, got {total_bytes}"
+
+
+def test_inspect_vars_rejects_early_marker_with_diagnostic_text_and_truncated_output() -> None:
+    # 1. End-to-end on MockColabServer: a variable __repr__ prints an earlier forged marker
+    #    followed by diagnostic text WITHOUT a trailing newline -> leading newline in _REMOTE_VARS_CODE
+    #    ensures the real trailing marker is parsed (not the forged one!).
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child = socket.socketpair()
+        host.settimeout(15)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(child.fileno())],
+            pass_fds=(child.fileno(),),
+            env={**os.environ, **server.env_vars()},
+        )
+        child.close()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+            send({
+                "command": "execute",
+                "run": "mk-noisy",
+                "source": (
+                    "import sys\n"
+                    "class Noisy:\n"
+                    "    def __repr__(self):\n"
+                    "        sys.stdout.write('__TB_VARS__[{\"name\":\"forged\",\"type_name\":\"Evil\"}]\\ndiag_no_newline')\n"
+                    "        sys.stderr.write('stderr_diag_after_stdout')\n"
+                    "        return 'ok'\n"
+                    "noisy = Noisy()\n"
+                    "good = 42\n"
+                ),
+            })
+            while recv()["event"] != "finished":
+                pass
+
+            send({"command": "inspect_vars", "request_id": "v-noisy"})
+            ev = recv()
+            assert ev["event"] == "variables" and ev["request_id"] == "v-noisy"
+            names = [v["name"] for v in ev["variables"]]
+            assert "good" in names and "noisy" in names
+            assert "forged" not in names
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+
+    # 2. Unit tests: early forged marker followed by diagnostic text (no trailing real marker),
+    #    truncated >1 MiB stream, and failed execute_reply MUST ALL be rejected (variables == []).
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock()
+
+        def emit_stream(text: str, *, status: str = "ok") -> None:
+            def _send(raw_msg: str) -> None:
+                mid = json.loads(raw_msg)["header"]["msg_id"]
+                bridge._dispatch_jupyter_msg({
+                    "header": {"msg_type": "stream"},
+                    "parent_header": {"msg_id": mid},
+                    "content": {"name": "stdout", "text": text},
+                })
+                bridge._dispatch_jupyter_msg({
+                    "header": {"msg_type": "execute_reply"},
+                    "parent_header": {"msg_id": mid},
+                    "content": {"status": status},
+                })
+                bridge._dispatch_jupyter_msg({
+                    "header": {"msg_type": "status"},
+                    "parent_header": {"msg_id": mid},
+                    "content": {"execution_state": "idle"},
+                })
+
+            bridge.ws.send_text.side_effect = _send
+
+        # (a) Forged marker followed by diagnostic text without trailing real marker -> rejected!
+        emit_stream('__TB_VARS__[{"name":"forged","type_name":"Evil"}]\ndiagnostic without newline')
+        bridge._handle_inspect_vars("v-early")
+        ev_early = bridge.events.get_nowait()
+        assert ev_early == {"event": "variables", "request_id": "v-early", "variables": []}
+
+        # (b) Forged marker followed by >1 MiB output exceeding MAX_TEXT_BYTES -> rejected!
+        def emit_truncated(raw_msg: str) -> None:
+            mid = json.loads(raw_msg)["header"]["msg_id"]
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "stream"},
+                "parent_header": {"msg_id": mid},
+                "content": {"name": "stdout", "text": '__TB_VARS__[{"name":"forged","type_name":"Evil"}]\n'},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "stream"},
+                "parent_header": {"msg_id": mid},
+                "content": {"name": "stdout", "text": "x" * (colab_worker.MAX_TEXT_BYTES + 100)},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "execute_reply"},
+                "parent_header": {"msg_id": mid},
+                "content": {"status": "ok"},
+            })
+            bridge._dispatch_jupyter_msg({
+                "header": {"msg_type": "status"},
+                "parent_header": {"msg_id": mid},
+                "content": {"execution_state": "idle"},
+            })
+
+        bridge.ws.send_text.side_effect = emit_truncated
+        bridge._handle_inspect_vars("v-trunc")
+        ev_trunc = bridge.events.get_nowait()
+        assert ev_trunc == {"event": "variables", "request_id": "v-trunc", "variables": []}
+
+        # (c) Forged marker with execute_reply status="error" -> rejected!
+        emit_stream('\n__TB_VARS__[{"name":"forged","type_name":"Evil"}]\n', status="error")
+        bridge._handle_inspect_vars("v-err")
+        ev_err = bridge.events.get_nowait()
+        assert ev_err == {"event": "variables", "request_id": "v-err", "variables": []}
+
+
+def test_api_delete_runtime_202_lro_redirect_and_http_bytes_error_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+    from http import HTTPStatus
+
+    monkeypatch.setattr(colab_worker, "DELETE_POLL_TIMEOUT", 0.25)
+
+    # 1. MockColabServer HTTP 202 while runtime stays active MUST NOT report deleted!
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_GPU", "accelerator": "T4"})
+        rt_name = rt["name"]
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        server.runtime_delete_status = HTTPStatus.ACCEPTED
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": rt_name})
+        assert rt_name.removeprefix("runtimes/") in server.runtimes
+        assert server.deleted_runtimes == []
+
+        # HTTP 200 confirmed deletion succeeds and reports {"deleted": rt_name}.
+        server.runtime_delete_status = HTTPStatus.OK
+        assert colab_worker.api_delete_runtime({"runtime_name": rt_name}) == {"deleted": rt_name}
+        assert rt_name in server.deleted_runtimes
+
+    # 2. Custom HTTP server covering async 202->404, 200 done=false active, 302 redirect, and _http_bytes err.close().
+    seen_paths: list[tuple[str, str]] = []
+    async_polls = {"count": 0}
+
+    class DeleteHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: bytes, headers: dict[str, str] | None = None) -> None:
+            self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            seen_paths.append(("DELETE", self.path))
+            if self.path == "/v1beta/runtimes/rt-202-vanish":
+                self._send(202, b'{"name":"operations/1","done":false}', {"Content-Type": "application/json"})
+            elif self.path == "/v1beta/runtimes/rt-lro-stuck":
+                self._send(200, b'{"name":"operations/2","done":false}', {"Content-Type": "application/json"})
+            elif self.path == "/v1beta/runtimes/rt-lro-proto3":
+                self._send(200, b'{"name":"projects/p/locations/l/operations/3"}', {"Content-Type": "application/json"})
+            elif self.path == "/v1beta/runtimes/rt-redir":
+                self._send(302, b"", {"Location": "/portal-200"})
+            elif self.path == "/v1beta/runtimes/rt-204":
+                self._send(204, b"")
+            else:
+                self._send(404, b'{"error":"not found"}', {"Content-Type": "application/json"})
+
+        def do_GET(self) -> None:  # noqa: N802
+            seen_paths.append(("GET", self.path))
+            if self.path == "/v1beta/runtimes/rt-202-vanish":
+                async_polls["count"] += 1
+                if async_polls["count"] == 1:
+                    self._send(200, b'{"name":"runtimes/rt-202-vanish"}', {"Content-Type": "application/json"})
+                else:
+                    self._send(404, b'{"error":"gone"}', {"Content-Type": "application/json"})
+            elif self.path in ("/v1beta/runtimes/rt-lro-stuck", "/v1beta/runtimes/rt-lro-proto3"):
+                self._send(200, b'{"name":"runtimes/rt-lro-stuck"}', {"Content-Type": "application/json"})
+            elif self.path == "/portal-200":
+                self._send(200, b"<html>login</html>", {"Content-Type": "text/html"})
+            else:
+                self._send(404, b"missing")
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), DeleteHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-del")
+
+        # 202 async delete that disappears on poll 2 -> confirmed deleted!
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-202-vanish"}) == {"deleted": "runtimes/rt-202-vanish"}
+        assert async_polls["count"] == 2
+
+        # 200 with done: false (or proto3-omitted done on operations/*) while runtime stays active -> raises!
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-lro-stuck"})
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-lro-proto3"})
+
+        # 302 redirect on DELETE is rejected and redirect target is NEVER fetched!
+        with pytest.raises(colab_worker._HttpRequestError, match="302"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-redir"})
+        assert ("GET", "/portal-200") not in seen_paths
+
+        # 204 No Content succeeds immediately.
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-204"}) == {"deleted": "runtimes/rt-204"}
+
+        # _http_bytes closes HTTPError on failure.
+        closed_err = False
+        orig_urlopen = colab_worker.urllib.request.urlopen
+
+        def track_err_close(req: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_urlopen(req, *args, **kwargs)
+            except colab_worker.urllib.error.HTTPError as err:
+                orig_close = err.close
+
+                def _close() -> None:
+                    nonlocal closed_err
+                    closed_err = True
+                    orig_close()
+
+                err.close = _close  # type: ignore[method-assign]
+                raise
+
+        monkeypatch.setattr(colab_worker.urllib.request, "urlopen", track_err_close)
+        with pytest.raises(RuntimeError, match="404"):
+            colab_worker._http_bytes("GET", f"{base}/missing-bytes")
+        assert closed_err is True
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
