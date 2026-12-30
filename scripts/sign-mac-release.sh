@@ -17,8 +17,10 @@ if [[ -n "${APPLE_NOTARY_KEY:-}${APPLE_NOTARY_KEY_ID:-}${APPLE_NOTARY_ISSUER_ID:
     : "${APPLE_NOTARY_KEY:?A notarization API key is required}"
     : "${APPLE_NOTARY_KEY_ID:?A notarization API key ID is required}"
     : "${APPLE_NOTARY_ISSUER_ID:?A notarization API issuer ID is required}"
+elif [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+    :
 else
-    : "${APPLE_NOTARY_APPLE_ID:?An Apple ID or notarization API credentials are required}"
+    : "${APPLE_NOTARY_APPLE_ID:?An Apple ID or notarization API credentials are required (or set APPLE_NOTARY_PROFILE)}"
     : "${APPLE_NOTARY_PASSWORD:?An app-specific password is required}"
     : "${APPLE_NOTARY_TEAM_ID:?An Apple Developer team ID is required}"
 fi
@@ -67,7 +69,13 @@ if [[ -n "${APPLE_NOTARY_KEY:-}" ]]; then
     key_path="$work/notary-key.p8"
     printf '%s' "$APPLE_NOTARY_KEY" | tr -d '[:space:]' | base64 --decode > "$key_path"
     notary_args=(--key "$key_path" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
+elif [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+    notary_args=(--keychain-profile "$APPLE_NOTARY_PROFILE")
+    if [[ -n "${APPLE_NOTARY_KEYCHAIN:-}" ]]; then
+        notary_args+=(--keychain "$APPLE_NOTARY_KEYCHAIN")
+    fi
 else
+    printf 'warning: APPLE_NOTARY_PASSWORD is passed via CLI arguments to notarytool; prefer APPLE_NOTARY_KEY or APPLE_NOTARY_PROFILE.\n' >&2
     notary_args=(--apple-id "$APPLE_NOTARY_APPLE_ID" --password "$APPLE_NOTARY_PASSWORD" --team-id "$APPLE_NOTARY_TEAM_ID")
 fi
 

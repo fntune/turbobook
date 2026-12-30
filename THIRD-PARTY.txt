@@ -13,7 +13,7 @@ Mac app only
 gpui-kit 0.9.1 and gpui-base 0.9.1
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>
 https://github.com/longbridge/gpui-kit
-Turbobook modified gpui-base to limit text layout to the visible editor area.
+Turbobook modified gpui-base to limit text layout to the visible editor area, cull hidden table preview rows and columns, and simplify dense area chart polylines.
 
 gpui-pre-macos 0.3.12
 Copyright 2022 - 2025 Zed Industries, Inc.

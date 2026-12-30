@@ -149,6 +149,18 @@ turbobook run table <ID> [--output N]                # print structured table pr
 
 turbobook queue                                      # inspect {active, pending, pause}
 turbobook queue resume <PAUSE>                       # resume queue paused after run_failed or worker_lost
+turbobook review [ID] [--decision allow|add|run|reject]  # inspect pending agent requests or submit a decision
+```
+
+### Runtime Introspection, SQL, Completions, Examples & MCP
+
+```sh
+turbobook vars                                       # inspect live user variables in the running Python kernel
+turbobook connections                                # list configured SQL connections (redacted metadata only)
+turbobook schema <CONNECTION> [--refresh]            # inspect cached or live table/column schema for a SQL connection
+turbobook complete <CELL> <LINE> <COL>               # fetch live runtime completions at 0-based line and column
+turbobook example <demo|checkpoints> [-o|--output FILE]  # write a bundled example notebook without overwriting
+turbobook mcp --project <DIR> --scope-file <FILE> [--managed]  # serve live notebook tools over MCP stdio (see Section 4)
 ```
 
 ### Event Stream, Persistence, `.ipynb` Bridge, Verification & Recovery
@@ -172,6 +184,7 @@ For a project the user has selected, set `GOOGLE_CLOUD_QUOTA_PROJECT` to the pro
 turbobook colab auth [--login|--logout|--import-oauth FILE]
 turbobook colab specs                               # list CPU, GPU, and TPU runtime specifications
 turbobook colab runtimes                            # list runtimes in the current Google account
+turbobook colab start [--gpu MODEL | --tpu MODEL] [--high-mem]  # provision a new Colab runtime (CPU, GPU, or TPU)
 turbobook session start train.ipynb --gpu T4        # start a session and attach it to a new T4 runtime
 turbobook --notebook train.ipynb colab attach <ID>   # attach an existing runtime by ID
 turbobook --notebook train.ipynb colab upload weights.txt content/weights.txt

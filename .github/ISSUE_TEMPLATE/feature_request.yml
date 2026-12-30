@@ -24,6 +24,6 @@ body:
   - type: checkboxes
     id: roadmap
     attributes:
-      label: Roadmap
+      label: Existing issues
       options:
-        - label: I checked the Status section of the README, and this isn't already listed as planned.
+        - label: I searched existing issues and docs (`README.md`, `docs/`) and this isn't already tracked or implemented.

@@ -312,7 +312,7 @@ def main() -> int:
     if args.signed_mac_app and args.linux_package is None:
         parser.error("--signed-mac-app requires --linux-package")
 
-    sshd = shutil.which("sshd")
+    sshd = shutil.which("sshd") or shutil.which("sshd", path="/usr/sbin:/sbin")
     ssh = shutil.which("ssh")
     if not ssh:
         raise RuntimeError("The SSH acceptance test requires an OpenSSH client")

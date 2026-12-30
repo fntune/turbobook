@@ -12,4 +12,4 @@ esac
 mkdir -p "$dest"
 install -m 644 "$repo/LICENSE" "$dest/$license"
 install -m 644 "$repo/THIRD-PARTY.txt" "$dest/THIRD-PARTY.txt"
-install -m 644 "$repo/desktop/vendor/gpui-base/LICENSE-APACHE" "$dest/LICENSE-APACHE.txt"
+install -m 644 "$repo/LICENSE-APACHE.txt" "$dest/LICENSE-APACHE.txt"

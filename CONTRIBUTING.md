@@ -44,6 +44,11 @@ These mirror the checks CI runs on every pull request.
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --no-default-features
+# macOS only:
+cargo clippy --locked --features mac-app-store --all-targets -- -D warnings
+cargo test --locked --features mac-app-store
 cargo build --locked --release --bin turbobook
 ```
 
@@ -55,14 +60,14 @@ Run the Python suite at the repository root. Set `TURBOBOOK_TEST_BINARY` to sele
 # Full Python worker + CLI/session/stream/MCP/terminal suite via uv
 export TURBOBOOK_TEST_BINARY="$PWD/target/release/turbobook"
 uv run --no-project \
-  --with pytest --with pandas --with polars --with matplotlib --with duckdb --with pyarrow \
-  pytest
+  --with pytest --with pandas --with polars --with matplotlib --with duckdb --with pyarrow --with ipython \
+  python -m pytest
 
 # Fast worker-only unit tests
-uv run --no-project --with pytest --with matplotlib pytest runtime/tests/test_worker.py
+uv run --no-project --with pytest --with matplotlib --with ipython python -m pytest runtime/tests/test_worker.py
 ```
 
-If your active environment has the packages above, use `python -m pytest`. DuckDB requires PyArrow to read the Polars table in the SQL integration test.
+If your active environment has the packages above, use `python -m pytest` (or bare `pytest`, since `pyproject.toml` sets `pythonpath = ["."]`). DuckDB requires PyArrow to read the Polars table in the SQL integration test, and IPython exercises the Colab/IPython chart and table formatters.
 
 ### Native macOS GPUI app (macOS)
 
@@ -70,6 +75,10 @@ If your active environment has the packages above, use `python -m pytest`. DuckD
 cargo fmt --manifest-path desktop/Cargo.toml -- --check
 cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path desktop/Cargo.toml
+cargo clippy --locked --manifest-path desktop/Cargo.toml --features mac-app-store --all-targets -- -D warnings
+cargo test --locked --manifest-path desktop/Cargo.toml --features mac-app-store
+cargo clippy --locked --manifest-path desktop/Cargo.toml --features scroll-benchmark --all-targets -- -D warnings
+cargo clippy --locked --manifest-path desktop/Cargo.toml --features agent-benchmark --all-targets -- -D warnings
 ./scripts/bundle-mac.sh
 ```
 
@@ -77,7 +86,9 @@ cargo test --locked --manifest-path desktop/Cargo.toml
 
 ```bash
 sh -n scripts/install.sh
-bash -n scripts/bundle-mac.sh
+for script in scripts/*.sh desktop/store/verify.sh; do
+  bash -n "$script"
+done
 
 # VS Code extension
 (cd integrations/vscode && pnpm install --frozen-lockfile && pnpm build)
@@ -87,20 +98,24 @@ bash -n scripts/bundle-mac.sh
 
 | Path | What it is |
 |------|------------|
-| `src/main.rs`, `src/cli.rs` | CLI entrypoint and subcommands (`session`, `cell`, `eval`, `run`, `queue`, `watch`, `save`, `import`, `export`, `verify`, `recover`, `mcp`) |
-| `src/session.rs`, `src/session/` | Shared live Python session daemon and push delta event stream (`stream.rs`) |
-| `src/terminal.rs`, `src/terminal/` | Inline terminal notebook UI, syntax highlighter (`highlight.rs`), output renderer (`output.rs`), and `/` command palette (`palette.rs`) |
+| `src/main.rs`, `src/cli.rs`, `src/cli/branches.rs` | CLI entrypoint and subcommands (`session`, `cell`, `checkpoint`, `branch`, `eval`, `run`, `queue`, `review`, `watch`, `save`, `import`, `export`, `vars`, `connections`, `schema`, `complete`, `verify`, `recover`, `colab`, `drive`, `example`, `analytics`, `mcp`) |
+| `src/session.rs`, `src/session/` | Shared live Python session daemon, delta event stream (`stream.rs`), branch/checkpoint state (`branches/`), execution history (`executions.rs`), explorations (`experiments.rs`), and agent reviews (`reviews.rs`) |
+| `src/agent_runtime/` | Managed ACP and CLI coding-agent adapters (`codex`, `claude`, `agy`, `grok`, `fx`), thread storage, recovery, conversation forking, and hosted turn processes |
+| `src/terminal.rs`, `src/terminal/` | Inline terminal notebook UI (REPL and `Ctrl+G` Overview), syntax highlighter (`highlight.rs`), output renderer (`output.rs`), and `/` command palette (`palette.rs`) |
 | `src/editor.rs` | Modal Vim editing state backed by `modalkit` |
-| `src/mcp.rs` | MCP server (`turbobook mcp`) for coding agents |
+| `src/mcp.rs`, `src/mcp/guided.rs` | External 40-tool MCP server (`turbobook mcp`) and 16-tool managed agent dispatcher (`--managed`) |
+| `src/colab.rs`, `src/colab_forms.rs`, `src/drive.rs` | Google Colab runtime bridge, `#@param` form parser/rewriter, and Google Drive sync |
+| `src/branches.rs`, `src/guided.rs`, `src/history.rs`, `src/hosting.rs` | Notebook branch/checkpoint models, agent approval policies, private execution history, and SSH remote session transport |
+| `src/connections.rs`, `src/lsp.rs`, `src/export.rs`, `src/analytics.rs` | SQL connection registry and schema cache, Python LSP shadow-document host, multi-format exporter (`py`, `md`, `html`, `ipynb`), and opt-in PostHog analytics |
 | `src/worker.rs` | Rust transport for the embedded Python worker |
 | `src/storage.rs`, `src/ipynb.rs`, `src/journal.rs`, `src/protocol.rs` | `.tb` file format, `.ipynb` import/export, crash recovery journal, and wire protocol |
-| `desktop/` | Native macOS GPUI app (`turbobook-mac`) and `Info.plist` |
-| `runtime/turbobook_runtime/worker.py` | Embedded Python execution worker (standard library only; optional rich-output hooks for user packages) |
-| `runtime/tests/` | Python worker unit tests |
-| `tests/` | End-to-end integration tests for sessions, delta streaming, MCP, regressions, and terminal PTY |
+| `desktop/` | Native macOS GPUI app (`turbobook-mac`), `Info.plist`, Mac App Store assets (`store/`), and vendored GPUI patches (`vendor/`) |
+| `runtime/turbobook_runtime/` | Embedded Python execution worker (`worker.py`, stdlib-only core), Colab bridge (`colab_worker.py`), charts (`charts.py`), tables (`tables.py`), isolated explorations (`exploration.py`, `exploration_state.py`), checkpoints (`checkpoints.py`), and `Dockerfile` |
+| `runtime/tests/` | Python worker, Colab, chart, exploration, and checkpoint unit tests |
+| `tests/` | End-to-end integration tests for sessions, branches, Colab/Drive, guided agents, delta streaming, MCP, release scripts, desktop frame recording, SSH, and terminal PTY |
 | `integrations/vscode/`, `integrations/zed/` | Editor adapters that attach to live shared sessions |
-| `docs/` | Keybinding reference, `.tb` file format spec, native notebook guide, and README visuals |
-| `scripts/` | One-line CLI installer (`install.sh`), macOS bundle script (`bundle-mac.sh`), SVG renderer (`ansi2svg.py`), and desktop recovery checks (`desktop/`) |
+| `docs/` | Keybinding reference, `.tb` file format spec, agent reference (`llms.txt`), native notebook, agent workflow, branches, runtime connections, analytics, and GPUI performance docs |
+| `scripts/` | CLI installer (`install.sh`), macOS bundling/icon/signing/store scripts (`bundle-mac.sh`, `build-mac-icon.sh`, `archive-mac-store.sh`, `export-mac-store.sh`, `sign-mac-*.sh`, `verify-mac-*.sh`, `test-mac-release.sh`), Linux packaging/tests (`package-cli.sh`, `package-linux-arm64.sh`, `test-linux-arm64-package.py`), SSH test (`test-ssh-host.py`), licenses (`install-licenses.sh`), release metadata (`release-metadata.py`), visuals (`ansi2svg.py`, `hero.sh`, `demo.py`), and desktop diagnostics (`desktop/`) |
 
 ## Making changes
 
@@ -121,7 +136,7 @@ Push a `v*` tag on a commit in `main` to publish a release. Use `v` followed by 
 
 A tag such as `v0.3.0-beta.1` creates a GitHub prerelease and keeps it out of the latest-release download. The Mac app uses `0.3.0` as the bundle version shown to users. The release tag and Cargo versions keep the full `0.3.0-beta.1` version.
 
-The release requires the same Linux, macOS, and VS Code checks as pull requests. These checks run on the commit that produces the archives. A native Linux ARM64 runner extracts the CLI tarball, compares its Docker runtime recipe to the source file, and tests the extracted binary with Python 3.12. The workflow stops before signing if a check, build, or Linux ARM64 package test fails.
+The release requires the same Linux, macOS, and VS Code checks as pull requests. These checks run on the commit that produces the archives. Native Linux x86-64 and ARM64 runners extract their respective CLI tarballs, compare the packaged Docker runtime recipe to the source file, and test each extracted binary with Python 3.12. The workflow stops before signing if a check, build, or Linux package test fails.
 
 Run either rehearsal from **Actions → Release → Run workflow**.
 
@@ -141,7 +156,7 @@ The `.github/workflows/release.yml` workflow builds and publishes:
 Configure the GitHub environment `mac-release` with a required reviewer and deployment access for `main` and `v*` tags. Use repository rules to restrict release tag creation to trusted maintainers and block tag updates and deletions. Store Apple credentials only in this environment.
 
 - Set `APPLE_DEVELOPER_IDENTITY` to the full Developer ID Application certificate name, including the team ID. Set `APPLE_CERT_P12` to the base64-encoded PKCS#12 certificate and private key. Set `APPLE_CERT_P12_PASSWORD` if the file has a password.
-- For Apple notarization, set `APPLE_NOTARY_KEY` to the base64-encoded team API private key and set `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`. You can also use `APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, and `APPLE_NOTARY_TEAM_ID` for Apple ID authentication with an app-specific password.
+- For Apple notarization, prefer `APPLE_NOTARY_KEY` (base64-encoded team API private key) with `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`, or a stored `notarytool` keychain profile via `APPLE_NOTARY_PROFILE` (with optional `APPLE_NOTARY_KEYCHAIN`). Legacy Apple ID authentication (`APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, `APPLE_NOTARY_TEAM_ID`) is still supported as a fallback, but passes `--password` on the command line and logs a warning.
 
 Set the public repository variables `TURBOBOOK_POSTHOG_KEY` and `TURBOBOOK_POSTHOG_HOST` to include the PostHog project configuration in release builds.
 
