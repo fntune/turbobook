@@ -1,9 +1,12 @@
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window,
+    Subscription, Task, Window,
     component::{
         ActiveTheme as _, Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -183,6 +186,16 @@ impl WidgetSpec {
         }
     }
 
+    pub(crate) fn widget_id(&self) -> Option<&str> {
+        match self {
+            Self::Input { widget_id, .. }
+            | Self::Select { widget_id, .. }
+            | Self::Slider { widget_id, .. }
+            | Self::Checkbox { widget_id, .. } => Some(widget_id.as_str()),
+            Self::Progress { .. } | Self::Markdown { .. } => None,
+        }
+    }
+
     pub(crate) fn plain_summary(&self) -> String {
         match self {
             Self::Input { label, value, .. } => format!("{label}: {value}"),
@@ -251,12 +264,40 @@ pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) 
     }
 }
 
+const WIDGET_UPDATE_DEBOUNCE: Duration = Duration::from_millis(80);
+
+struct CachedInputWidget {
+    entity: gpui_kit::Entity<InputState>,
+    last_spec_value: String,
+}
+
+struct CachedSliderWidget {
+    entity: gpui_kit::Entity<SliderState>,
+    min: f64,
+    max: f64,
+    step: f64,
+    is_int: bool,
+    last_spec_value: f64,
+}
+
+impl CachedSliderWidget {
+    fn config_matches(&self, min: f64, max: f64, step: f64, is_int: bool) -> bool {
+        self.min.to_bits() == min.to_bits()
+            && self.max.to_bits() == max.to_bits()
+            && self.step.to_bits() == step.to_bits()
+            && self.is_int == is_int
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct WidgetHost {
     pub values: HashMap<String, Value>,
-    inputs: HashMap<String, gpui_kit::Entity<InputState>>,
-    sliders: HashMap<String, gpui_kit::Entity<SliderState>>,
+    inputs: HashMap<String, CachedInputWidget>,
+    sliders: HashMap<String, CachedSliderWidget>,
     subscriptions: HashMap<String, Subscription>,
+    syncing: HashSet<String>,
+    pending_updates: HashMap<String, Value>,
+    debounce_tasks: HashMap<String, Task<()>>,
 }
 
 impl WidgetHost {
@@ -265,10 +306,62 @@ impl WidgetHost {
         self.inputs.clear();
         self.sliders.clear();
         self.subscriptions.clear();
+        self.syncing.clear();
+        self.pending_updates.clear();
+        self.debounce_tasks.clear();
+    }
+
+    pub(crate) fn prune_id(&mut self, widget_id: &str) {
+        self.values.remove(widget_id);
+        self.inputs.remove(widget_id);
+        self.sliders.remove(widget_id);
+        self.subscriptions.remove(widget_id);
+        self.subscriptions.remove(&format!("slider:{widget_id}"));
+        self.syncing.remove(widget_id);
+        self.pending_updates.remove(widget_id);
+        self.debounce_tasks.remove(widget_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_widget_count(&self) -> usize {
+        self.values.len() + self.inputs.len() + self.sliders.len()
     }
 }
 
 impl Notebook {
+    pub(crate) fn schedule_widget_update(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.widgets.values.insert(widget_id.clone(), value.clone());
+        if !self.connected() {
+            cx.notify();
+            return;
+        }
+        self.widgets
+            .pending_updates
+            .insert(widget_id.clone(), value);
+        let id = widget_id.clone();
+        let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.widgets.debounce_tasks.remove(&id);
+                if let Some(pending) = this.widgets.pending_updates.remove(&id)
+                    && this.connected()
+                {
+                    let request = widget_update_request(id, pending);
+                    this.command(request, window, cx);
+                }
+            });
+        });
+        self.widgets.debounce_tasks.insert(widget_id, task);
+        cx.notify();
+    }
+
     pub(crate) fn send_widget_update(
         &mut self,
         widget_id: String,
@@ -276,6 +369,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.widgets.debounce_tasks.remove(&widget_id);
+        self.widgets.pending_updates.remove(&widget_id);
         self.widgets.values.insert(widget_id.clone(), value.clone());
         if self.connected() {
             let request = widget_update_request(widget_id, value);
@@ -298,16 +393,33 @@ impl Notebook {
                 label,
                 value,
             } => {
-                let current_val = self
-                    .widgets
-                    .values
-                    .get(widget_id)
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| value.clone());
-                let input_entity = if let Some(existing) = self.widgets.inputs.get(widget_id) {
-                    existing.clone()
+                let input_entity = if let Some(existing) = self.widgets.inputs.get_mut(widget_id) {
+                    let entity = existing.entity.clone();
+                    if existing.last_spec_value != *value {
+                        existing.last_spec_value.clone_from(value);
+                        self.widgets.debounce_tasks.remove(widget_id);
+                        self.widgets.pending_updates.remove(widget_id);
+                        self.widgets
+                            .values
+                            .insert(widget_id.clone(), Value::String(value.clone()));
+                        self.widgets.syncing.insert(widget_id.clone());
+                        let next_val = value.clone();
+                        entity.update(cx, |state, cx| {
+                            if state.value().as_ref() != next_val {
+                                state.set_value(next_val, window, cx);
+                            }
+                        });
+                        self.widgets.syncing.remove(widget_id);
+                    }
+                    entity
                 } else {
+                    let current_val = self
+                        .widgets
+                        .values
+                        .get(widget_id)
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| value.clone());
                     let entity =
                         cx.new(|cx| InputState::new(window, cx).default_value(current_val));
                     let id_for_sub = widget_id.clone();
@@ -315,24 +427,54 @@ impl Notebook {
                         &entity,
                         window,
                         move |this, state, event: &InputEvent, window, cx| {
-                            if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                                let next = state.read(cx).value().to_string();
-                                if this.widgets.values.get(&id_for_sub).and_then(Value::as_str)
-                                    != Some(next.as_str())
-                                {
-                                    this.send_widget_update(
-                                        id_for_sub.clone(),
-                                        Value::String(next),
-                                        window,
-                                        cx,
-                                    );
+                            if this.widgets.syncing.contains(&id_for_sub) {
+                                return;
+                            }
+                            match event {
+                                InputEvent::Change => {
+                                    let next = state.read(cx).value().to_string();
+                                    if this.widgets.values.get(&id_for_sub).and_then(Value::as_str)
+                                        != Some(next.as_str())
+                                    {
+                                        this.schedule_widget_update(
+                                            id_for_sub.clone(),
+                                            Value::String(next),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 }
+                                InputEvent::PressEnter { .. } => {
+                                    let next = state.read(cx).value().to_string();
+                                    let has_pending =
+                                        this.widgets.pending_updates.contains_key(&id_for_sub);
+                                    if has_pending
+                                        || this
+                                            .widgets
+                                            .values
+                                            .get(&id_for_sub)
+                                            .and_then(Value::as_str)
+                                            != Some(next.as_str())
+                                    {
+                                        this.send_widget_update(
+                                            id_for_sub.clone(),
+                                            Value::String(next),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                _ => {}
                             }
                         },
                     );
-                    self.widgets
-                        .inputs
-                        .insert(widget_id.clone(), entity.clone());
+                    self.widgets.inputs.insert(
+                        widget_id.clone(),
+                        CachedInputWidget {
+                            entity: entity.clone(),
+                            last_spec_value: value.clone(),
+                        },
+                    );
                     self.widgets.subscriptions.insert(widget_id.clone(), sub);
                     entity
                 };
@@ -470,20 +612,63 @@ impl Notebook {
                 step,
                 is_int,
             } => {
-                let current = self
+                let recreate_slider = self
                     .widgets
-                    .values
+                    .sliders
                     .get(widget_id)
-                    .and_then(Value::as_f64)
-                    .unwrap_or(*value)
-                    .clamp(*min, *max);
-                let slider_entity = if let Some(existing) = self.widgets.sliders.get(widget_id) {
-                    existing.clone()
+                    .is_some_and(|cached| !cached.config_matches(*min, *max, *step, *is_int));
+                if recreate_slider {
+                    let old_spec = self
+                        .widgets
+                        .sliders
+                        .remove(widget_id)
+                        .map(|c| c.last_spec_value);
+                    self.widgets
+                        .subscriptions
+                        .remove(&format!("slider:{widget_id}"));
+                    self.widgets.debounce_tasks.remove(widget_id);
+                    self.widgets.pending_updates.remove(widget_id);
+                    if old_spec.is_some_and(|prev| (prev - *value).abs() > 1e-12) {
+                        self.widgets
+                            .values
+                            .insert(widget_id.clone(), slider_json_value(*value, *is_int));
+                    } else if let Some(existing_val) =
+                        self.widgets.values.get(widget_id).and_then(Value::as_f64)
+                    {
+                        let clamped = existing_val.clamp(*min, *max);
+                        self.widgets
+                            .values
+                            .insert(widget_id.clone(), slider_json_value(clamped, *is_int));
+                    }
+                }
+                let slider_entity = if let Some(existing) = self.widgets.sliders.get_mut(widget_id)
+                {
+                    let entity = existing.entity.clone();
+                    if (existing.last_spec_value - *value).abs() > 1e-12 {
+                        existing.last_spec_value = *value;
+                        let clamped = value.clamp(*min, *max);
+                        self.widgets.debounce_tasks.remove(widget_id);
+                        self.widgets.pending_updates.remove(widget_id);
+                        self.widgets
+                            .values
+                            .insert(widget_id.clone(), slider_json_value(clamped, *is_int));
+                        self.widgets.syncing.insert(widget_id.clone());
+                        entity.update(cx, |s, cx| s.set_value(clamped as f32, window, cx));
+                        self.widgets.syncing.remove(widget_id);
+                    }
+                    entity
                 } else {
+                    let current_init = self
+                        .widgets
+                        .values
+                        .get(widget_id)
+                        .and_then(Value::as_f64)
+                        .unwrap_or(*value)
+                        .clamp(*min, *max);
                     let min_f = *min as f32;
                     let max_f = *max as f32;
                     let step_f = *step as f32;
-                    let val_f = current as f32;
+                    let val_f = current_init as f32;
                     let entity = cx.new(|_| {
                         SliderState::new()
                             .min(min_f)
@@ -497,29 +682,80 @@ impl Notebook {
                         &entity,
                         window,
                         move |this, _, event: &SliderEvent, window, cx| {
-                            let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
-                            let next = f64::from(val.end());
-                            let json_val = slider_json_value(next, slider_is_int);
-                            let unchanged = this
-                                .widgets
-                                .values
-                                .get(&id_for_sub)
-                                .and_then(Value::as_f64)
-                                .is_some_and(|prev| (prev - next).abs() < 1e-4);
-                            if !unchanged && this.widgets.values.get(&id_for_sub) != Some(&json_val)
-                            {
-                                this.send_widget_update(id_for_sub.clone(), json_val, window, cx);
+                            if this.widgets.syncing.contains(&id_for_sub) {
+                                return;
+                            }
+                            match event {
+                                SliderEvent::Change(val) => {
+                                    let next = f64::from(val.end());
+                                    let json_val = slider_json_value(next, slider_is_int);
+                                    let unchanged = this
+                                        .widgets
+                                        .values
+                                        .get(&id_for_sub)
+                                        .and_then(Value::as_f64)
+                                        .is_some_and(|prev| (prev - next).abs() < 1e-4);
+                                    if !unchanged
+                                        && this.widgets.values.get(&id_for_sub) != Some(&json_val)
+                                    {
+                                        this.schedule_widget_update(
+                                            id_for_sub.clone(),
+                                            json_val,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
+                                SliderEvent::Release(val) => {
+                                    let next = f64::from(val.end());
+                                    let json_val = slider_json_value(next, slider_is_int);
+                                    let has_pending =
+                                        this.widgets.pending_updates.contains_key(&id_for_sub);
+                                    let unchanged = this
+                                        .widgets
+                                        .values
+                                        .get(&id_for_sub)
+                                        .and_then(Value::as_f64)
+                                        .is_some_and(|prev| (prev - next).abs() < 1e-4);
+                                    if has_pending
+                                        || (!unchanged
+                                            && this.widgets.values.get(&id_for_sub)
+                                                != Some(&json_val))
+                                    {
+                                        this.send_widget_update(
+                                            id_for_sub.clone(),
+                                            json_val,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }
                             }
                         },
                     );
-                    self.widgets
-                        .sliders
-                        .insert(widget_id.clone(), entity.clone());
+                    self.widgets.sliders.insert(
+                        widget_id.clone(),
+                        CachedSliderWidget {
+                            entity: entity.clone(),
+                            min: *min,
+                            max: *max,
+                            step: *step,
+                            is_int: *is_int,
+                            last_spec_value: *value,
+                        },
+                    );
                     self.widgets
                         .subscriptions
                         .insert(format!("slider:{widget_id}"), sub);
                     entity
                 };
+                let current = self
+                    .widgets
+                    .values
+                    .get(widget_id)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(*value)
+                    .clamp(*min, *max);
                 let dec_id = widget_id.clone();
                 let inc_id = widget_id.clone();
                 let dec_slider = slider_entity.clone();
@@ -591,9 +827,11 @@ impl Notebook {
                                                 window,
                                                 cx,
                                             );
+                                            this.widgets.syncing.insert(dec_id.clone());
                                             dec_slider.update(cx, |s, cx| {
                                                 s.set_value(next as f32, window, cx)
                                             });
+                                            this.widgets.syncing.remove(&dec_id);
                                         }))
                                         .child("−"),
                                     )
@@ -637,9 +875,11 @@ impl Notebook {
                                                 window,
                                                 cx,
                                             );
+                                            this.widgets.syncing.insert(inc_id.clone());
                                             inc_slider.update(cx, |s, cx| {
                                                 s.set_value(next as f32, window, cx)
                                             });
+                                            this.widgets.syncing.remove(&inc_id);
                                         }))
                                         .child("+"),
                                     ),

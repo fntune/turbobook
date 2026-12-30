@@ -33,6 +33,7 @@ pub(crate) struct SchemaPanelState {
     pub expanded_tables: HashSet<(String, String)>,
     pub filter: Option<gpui_kit::Entity<InputState>>,
     pub loaded: bool,
+    pub loading: bool,
     pub error: Option<String>,
     filter_sub: Option<Subscription>,
 }
@@ -100,83 +101,101 @@ pub(crate) fn preview_sql_for_table(table: &str) -> String {
 }
 
 impl Notebook {
-    pub(crate) fn refresh_schema_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (conns, schemas, error) = load_connections_and_schemas(None, None);
-        if self.schema_panel.expanded_connections.is_empty()
-            && let Some(first) = conns.first()
-        {
-            self.schema_panel
-                .expanded_connections
-                .insert(first.name.clone());
+    fn ensure_schema_loaded(
+        &mut self,
+        introspect_after: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.schema_panel.loading && !introspect_after {
+            return;
         }
-        self.schema_panel.connections = conns;
-        self.schema_panel.schemas = schemas;
-        self.schema_panel.error = error;
-        self.schema_panel.loaded = true;
-        if self.connected() {
-            let targets: Vec<String> = self
-                .schema_panel
-                .connections
-                .iter()
-                .filter(|c| self.schema_panel.expanded_connections.contains(&c.name))
-                .map(|c| c.name.clone())
-                .collect();
-            for conn_name in targets {
-                let req_conn = conn_name.clone();
-                self.request_remote(
-                    move |client| {
-                        request(
-                            &client,
-                            Request::IntrospectSchema {
-                                connection: req_conn,
-                                refresh: true,
+        self.schema_panel.loading = true;
+        let bg = cx.background_spawn(async move { load_connections_and_schemas(None, None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let (conns, schemas, error) = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.schema_panel.loading = false;
+                if this.schema_panel.expanded_connections.is_empty()
+                    && let Some(first) = conns.first()
+                {
+                    this.schema_panel
+                        .expanded_connections
+                        .insert(first.name.clone());
+                }
+                this.schema_panel.connections = conns;
+                this.schema_panel.schemas = schemas;
+                this.schema_panel.error = error;
+                this.schema_panel.loaded = true;
+                if introspect_after && this.connected() {
+                    let targets: Vec<String> = this
+                        .schema_panel
+                        .connections
+                        .iter()
+                        .filter(|c| this.schema_panel.expanded_connections.contains(&c.name))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    for conn_name in targets {
+                        let req_conn = conn_name.clone();
+                        this.request_remote(
+                            move |client| {
+                                request(
+                                    &client,
+                                    Request::IntrospectSchema {
+                                        connection: req_conn,
+                                        refresh: true,
+                                    },
+                                )
                             },
-                        )
-                    },
-                    move |this, result, _, cx| {
-                        match result {
-                            Ok(Reply::Schema(cache)) => {
-                                this.schema_panel.schemas.insert(conn_name, cache);
-                                this.schema_panel.error = None;
-                            }
-                            Ok(_) => {
-                                this.schema_panel.error =
-                                    Some("Unexpected reply introspecting schema.".into());
-                            }
-                            Err(err) => {
-                                this.schema_panel.error = Some(format!("{err:#}"));
-                            }
-                        }
-                        cx.notify();
-                    },
-                    window,
-                    cx,
-                );
-            }
-        }
+                            move |this, result, _, cx| {
+                                match result {
+                                    Ok(Reply::Schema(cache)) => {
+                                        this.schema_panel.schemas.insert(conn_name, cache);
+                                        this.schema_panel.error = None;
+                                    }
+                                    Ok(_) => {
+                                        this.schema_panel.error =
+                                            Some("Unexpected reply introspecting schema.".into());
+                                    }
+                                    Err(err) => {
+                                        this.schema_panel.error = Some(format!("{err:#}"));
+                                    }
+                                }
+                                cx.notify();
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_schema_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_schema_loaded(true, window, cx);
         cx.notify();
     }
 
-    pub(crate) fn available_sql_connections(&mut self) -> Vec<String> {
-        if !self.schema_panel.loaded {
-            let (conns, schemas, error) = load_connections_and_schemas(None, None);
-            if self.schema_panel.expanded_connections.is_empty()
-                && let Some(first) = conns.first()
-            {
-                self.schema_panel
-                    .expanded_connections
-                    .insert(first.name.clone());
-            }
-            self.schema_panel.connections = conns;
-            self.schema_panel.schemas = schemas;
-            self.schema_panel.error = error;
-            self.schema_panel.loaded = true;
+    pub(crate) fn available_sql_connections(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if !self.schema_panel.loaded && !self.schema_panel.loading {
+            self.ensure_schema_loaded(false, window, cx);
         }
-        self.schema_panel
-            .connections
-            .iter()
-            .map(|c| c.name.clone())
-            .collect()
+        if self.schema_panel.connections.is_empty() {
+            vec!["local".into()]
+        } else {
+            self.schema_panel
+                .connections
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        }
     }
 
     pub(crate) fn insert_sql_preview_cell(
@@ -202,19 +221,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.schema_panel.loaded {
-            let (conns, schemas, error) = load_connections_and_schemas(None, None);
-            if self.schema_panel.expanded_connections.is_empty()
-                && let Some(first) = conns.first()
-            {
-                self.schema_panel
-                    .expanded_connections
-                    .insert(first.name.clone());
-            }
-            self.schema_panel.connections = conns;
-            self.schema_panel.schemas = schemas;
-            self.schema_panel.error = error;
-            self.schema_panel.loaded = true;
+        if !self.schema_panel.loaded && !self.schema_panel.loading {
+            self.ensure_schema_loaded(false, window, cx);
         }
         if self.schema_panel.filter.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
@@ -279,6 +287,16 @@ impl Notebook {
                     .text_xs()
                     .text_color(colors.danger)
                     .child(err.clone()),
+            );
+        }
+
+        if self.schema_panel.loading && !self.schema_panel.loaded {
+            tree = tree.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Loading connections…"),
             );
         }
 

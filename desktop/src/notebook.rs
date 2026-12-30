@@ -1,4 +1,5 @@
 use crate::connection::explain;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -23,8 +24,8 @@ use turbobook::{
     editor::{Editor, Mode, merge_sources},
     protocol::{
         AcceptedCell, ActorKind, Cell, CellChange, CellKind, CellSubmission, Draft, Lifetime,
-        MoveTarget, OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange, RunScope,
-        RunState, SessionChange, Snapshot, StreamFrame,
+        MoveTarget, Output, OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange,
+        RunScope, RunState, SessionChange, Snapshot, StreamFrame,
     },
 };
 
@@ -78,6 +79,8 @@ impl gpui_kit::Global for SharedCellClipboard {}
 pub(crate) const EMPTY_CELL: &str = "";
 
 const PREVIEW_FIELDS: usize = 64;
+const MAX_CACHED_OUTPUT_OWNERS: usize = 128;
+const MAX_CACHED_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) struct Field {
     pub input: Entity<EditorState>,
@@ -151,6 +154,8 @@ struct LoadedOutput {
     received: usize,
     requested: usize,
     error: Option<String>,
+    estimated_bytes: usize,
+    widget_ids: Vec<String>,
 }
 
 impl LoadedOutput {
@@ -158,6 +163,14 @@ impl LoadedOutput {
         self.received += outputs.len();
         let mut outputs = outputs.into_iter().peekable();
         while let Some(output) = outputs.next() {
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_add(output.estimated_bytes());
+            if let Some(widget_id) = output.widget_id()
+                && !self.widget_ids.iter().any(|id| id == widget_id)
+            {
+                self.widget_ids.push(widget_id.to_owned());
+            }
             let PresentedOutput::Stream(channel, text) = output else {
                 self.has_copyable_result = self.has_copyable_result || output.has_copyable_text();
                 self.values.push(OutputItem::Result(Arc::new(output)));
@@ -220,6 +233,12 @@ struct PublishedAction {
     finish: CellAction,
 }
 
+struct PendingCellReplacement {
+    id: String,
+    source: String,
+    run: bool,
+}
+
 pub(crate) struct Notebook {
     #[cfg(target_os = "macos")]
     input_presentation: crate::presentation::InputPresentation,
@@ -255,6 +274,8 @@ pub(crate) struct Notebook {
     pub lsp: crate::completion::LspManager,
     pub widgets: crate::widgets::WidgetHost,
     pub plot_lightbox: Option<crate::output::Plot>,
+    pub(crate) plot_lightbox_focus: FocusHandle,
+    plot_lightbox_return_focus: Option<FocusHandle>,
     pub colab_runtimes: Vec<turbobook::colab::ColabRuntime>,
     pub colab_loading: bool,
     pub colab_forms: crate::colab_forms::ColabFormUiState,
@@ -280,6 +301,8 @@ pub(crate) struct Notebook {
     viewport_width: Pixels,
     estimate_heights: bool,
     outputs: HashMap<OutputOwner, LoadedOutput>,
+    output_lru: VecDeque<OutputOwner>,
+    cached_output_bytes: usize,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
     stream_text: HashMap<OutputOwner, String>,
     pending_draft: Option<LocalDraft>,
@@ -289,8 +312,10 @@ pub(crate) struct Notebook {
     stream_task: Option<Task<()>>,
     publishing: bool,
     after_publish: Option<PublishedAction>,
+    pending_replacements: VecDeque<PendingCellReplacement>,
     closing: bool,
     close_after_draft: bool,
+    pending_close: bool,
     recovering: bool,
 }
 
@@ -422,6 +447,8 @@ impl Notebook {
             lsp: Default::default(),
             widgets: Default::default(),
             plot_lightbox: None,
+            plot_lightbox_focus: cx.focus_handle(),
+            plot_lightbox_return_focus: None,
             colab_runtimes: Vec::new(),
             colab_loading: false,
             colab_forms: Default::default(),
@@ -447,6 +474,8 @@ impl Notebook {
             viewport_width: px(0.),
             estimate_heights: false,
             outputs: HashMap::new(),
+            output_lru: VecDeque::new(),
+            cached_output_bytes: 0,
             stream_lines: HashMap::new(),
             stream_text: HashMap::new(),
             pending_draft: None,
@@ -458,8 +487,10 @@ impl Notebook {
             stream_task: None,
             publishing: false,
             after_publish: None,
+            pending_replacements: VecDeque::new(),
             closing: false,
             close_after_draft: false,
+            pending_close: false,
             recovering: false,
         }
     }
@@ -549,9 +580,13 @@ impl Notebook {
         self.reset_experiment_history();
         self.sending_draft = false;
         self.close_after_draft = false;
+        self.pending_close = false;
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
+        self.variables_panel.loading = false;
+        self.colab_loading = false;
+        self.pending_replacements.clear();
         self.reset_publish();
     }
 
@@ -615,7 +650,11 @@ impl Notebook {
                 Some(false)
             }
             Err(error) => {
+                let had_pending_close = self.pending_close || self.close_after_draft;
                 self.disconnect_session();
+                if had_pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
                 self.connection_error(&error);
                 None
             }
@@ -635,11 +674,15 @@ impl Notebook {
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
         self.outputs.clear();
+        self.output_lru.clear();
+        self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
         self.widgets.clear();
+        self.colab_forms.clear_all();
         self.stdin_input = None;
         self.plot_lightbox = None;
+        self.plot_lightbox_return_focus = None;
         self.lsp.clear_popups();
         if new_session {
             self.controls = keys::Controls::default();
@@ -728,9 +771,7 @@ impl Notebook {
                     if let Some(old) = replaced
                         && old.owner != cell.outputs.owner
                     {
-                        self.outputs.remove(&old.owner);
-                        self.stream_lines.remove(&old.owner);
-                        self.stream_text.remove(&old.owner);
+                        self.remove_cached_output(&old.owner);
                     }
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
@@ -750,9 +791,7 @@ impl Notebook {
                     self.collapsed_outputs.remove(&id);
                     self.colab_forms.clear_cell(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
-                        self.outputs.remove(&output.owner);
-                        self.stream_lines.remove(&output.owner);
-                        self.stream_text.remove(&output.owner);
+                        self.remove_cached_output(&output.owner);
                     }
                     if let Some(index) = self.positions.get(&id).copied()
                         && state.cells.get(index).is_some_and(|cell| cell.id == id)
@@ -951,11 +990,103 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> OutputView {
         self.hydrate_output(range, window, cx);
+        self.touch_output_lru(&range.owner);
         let entry = &self.outputs[&range.owner];
         OutputView {
             values: entry.values.clone(),
             loading: entry.error.is_none() && entry.received == 0 && range.count != 0,
             error: entry.error.clone(),
+        }
+    }
+
+    fn touch_output_lru(&mut self, owner: &OutputOwner) {
+        if let Some(pos) = self
+            .output_lru
+            .iter()
+            .rposition(|existing| existing == owner)
+        {
+            if pos + 1 == self.output_lru.len() {
+                return;
+            }
+            if let Some(moved) = self.output_lru.remove(pos) {
+                self.output_lru.push_back(moved);
+            }
+        } else {
+            self.output_lru.push_back(owner.clone());
+        }
+    }
+
+    fn remove_cached_output(&mut self, owner: &OutputOwner) {
+        self.output_lru.retain(|existing| existing != owner);
+        self.stream_lines.remove(owner);
+        self.stream_text.remove(owner);
+        if let Some(removed) = self.outputs.remove(owner) {
+            self.cached_output_bytes = self
+                .cached_output_bytes
+                .saturating_sub(removed.estimated_bytes);
+            for widget_id in removed.widget_ids {
+                let still_referenced = self
+                    .outputs
+                    .values()
+                    .any(|entry| entry.widget_ids.iter().any(|id| id == &widget_id));
+                if !still_referenced {
+                    self.widgets.prune_id(&widget_id);
+                }
+            }
+        }
+    }
+
+    fn output_owner_pinned(&self, owner: &OutputOwner, window: &Window) -> bool {
+        let Some(entry) = self.outputs.get(owner) else {
+            return false;
+        };
+        if entry.pending.is_some() {
+            return true;
+        }
+        match owner {
+            OutputOwner::Cell { id, .. } => {
+                self.active == *id
+                    || self.cell_maybe_visible(id)
+                    || self.controls.inspecting_cell(id)
+            }
+            OutputOwner::Run { id } => {
+                if self.shell.selected_run.as_deref() == Some(id.as_str())
+                    || self.reviewing_run(id, window)
+                {
+                    return true;
+                }
+                let Some(view) = self.runs.get(id) else {
+                    return false;
+                };
+                if view.run.outcome.is_none() || self.controls.inspecting(&view.run) {
+                    return true;
+                }
+                view.run
+                    .cell
+                    .as_deref()
+                    .is_some_and(|cell| self.active == cell || self.cell_maybe_visible(cell))
+            }
+        }
+    }
+
+    fn prune_output_cache(&mut self, window: &Window) {
+        if !self.connected() {
+            return;
+        }
+        while self.outputs.len() > MAX_CACHED_OUTPUT_OWNERS
+            || self.cached_output_bytes > MAX_CACHED_OUTPUT_BYTES
+        {
+            let Some(victim) = self
+                .output_lru
+                .iter()
+                .find(|owner| {
+                    self.outputs.contains_key(*owner) && !self.output_owner_pinned(owner, window)
+                })
+                .cloned()
+            else {
+                break;
+            };
+            self.remove_cached_output(&victim);
         }
     }
 
@@ -1106,7 +1237,10 @@ impl Notebook {
                         }
                     }
                 }
+                let before_bytes = entry.estimated_bytes;
                 entry.append(outputs, owner, cx);
+                let added_bytes = entry.estimated_bytes.saturating_sub(before_bytes);
+                self.cached_output_bytes = self.cached_output_bytes.saturating_add(added_bytes);
                 entry.error = None;
             }
             Err(error) => entry.error = Some(explain(NotebookAction::ReadOutput, &error)),
@@ -1117,6 +1251,8 @@ impl Notebook {
             && !gained_stream_text
             && entry.error.is_none()
             && entry.values.len() == before_items;
+        self.touch_output_lru(owner);
+        self.prune_output_cache(window);
         let preview_changed = self.finish_output_preview(owner, window, cx);
         // When streaming appends to an already-capped TranscriptPane, Transcript::extend
         // already notified that standalone TranscriptPane entity; skip Notebook-level
@@ -2056,7 +2192,10 @@ impl Notebook {
                         }
                     }
                     Err(error) => {
-                        this.close_after_draft = false;
+                        let was_closing = std::mem::take(&mut this.close_after_draft);
+                        if was_closing || this.pending_close {
+                            this.cancel_pending_close(window, cx);
+                        }
                         this.message = Some(explain(NotebookAction::StoreDraft, &error));
                         cx.notify();
                     }
@@ -2239,32 +2378,47 @@ impl Notebook {
     }
 
     pub fn pick_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose Python 3.12 or later".into()),
-        });
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.connect(Some(path), window, cx);
-                    }
-                }
-                Err(error) => {
-                    this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                    cx.notify();
-                }
-                Ok(None) => {}
+        #[cfg(feature = "mac-app-store")]
+        {
+            let _ = window;
+            self.message = Some(
+                "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
+                    .into(),
+            );
+            cx.notify();
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Python 3.12 or later".into()),
             });
-        })
-        .detach();
+            cx.spawn_in(window, async move |weak, cx| {
+                let Ok(result) = result.await else { return };
+                let _ = weak.update_in(cx, |this, window, cx| match result {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.connect(Some(path), window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                });
+            })
+            .detach();
+        }
     }
 
     fn publish(&mut self, run: bool, finish: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.publishing {
+        if self.publishing || !self.pending_replacements.is_empty() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             return;
         }
         let id = self.active.clone();
@@ -2283,6 +2437,9 @@ impl Notebook {
             return;
         }
         if composing(&field.input, window, cx) {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             return;
         }
         let run_id = run.then(|| uuid::Uuid::new_v4().to_string());
@@ -2326,6 +2483,9 @@ impl Notebook {
             }
         };
         if !self.connected() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("Reconnect before publishing your draft.".into());
             cx.notify();
             return;
@@ -2338,6 +2498,8 @@ impl Notebook {
                 }
                 if this.reconcile_publish_reply(&id, draft, accepted, window, cx) {
                     finish(this, window, cx);
+                } else if this.pending_close {
+                    this.cancel_pending_close(window, cx);
                 }
             }),
             window,
@@ -2374,7 +2536,12 @@ impl Notebook {
         }) {
             Ok(accepted) => accepted,
             Err(error) => {
+                let had_pending_close = self.pending_close;
                 self.reset_publish();
+                self.pending_replacements.clear();
+                if had_pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
                 if let Some(cell) = self.cell(&self.active).cloned() {
                     self.sync_field(&cell, window, cx);
                 }
@@ -2445,7 +2612,12 @@ impl Notebook {
             return;
         };
         if state.id != action.accepted.cursor.session {
+            let had_pending_close = self.pending_close;
             self.reset_publish();
+            self.pending_replacements.clear();
+            if had_pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("The session changed while processing the cell edit.".into());
             return;
         }
@@ -2459,9 +2631,13 @@ impl Notebook {
             self.message = None;
             finish(self, accepted, window, cx);
         } else {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message =
                 Some("The cell was deleted while the session processed the edit.".into());
         }
+        self.drain_pending_replacements(window, cx);
     }
 
     fn reset_publish(&mut self) {
@@ -2477,6 +2653,9 @@ impl Notebook {
         revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close {
+            self.cancel_pending_close_deferred(cx);
+        }
         if let Some(field) = self.fields.get_mut(id) {
             field.conflict = Some(Conflict {
                 published,
@@ -2495,20 +2674,28 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.publishing {
+        if self.publishing || !self.pending_replacements.is_empty() {
             return;
         }
-        let Some(field) = self.fields.get_mut(id) else {
+        if !self.fields.contains_key(id) {
             return;
-        };
-        if take_draft && self.connection.is_none() {
+        }
+        if take_draft && !self.connected() {
             self.message = Some("Reconnect to Python before keeping your edits.".into());
             cx.notify();
             return;
         }
-        let conflict = field.conflict.as_ref();
-        if conflict.is_none_or(|conflict| conflict.revision.is_none()) {
+        let conflict_revision = self
+            .fields
+            .get(id)
+            .and_then(|field| field.conflict.as_ref())
+            .and_then(|conflict| conflict.revision);
+        let Some(conflict_rev) = conflict_revision else {
             if take_draft {
+                let field = &self.fields[id];
+                if composing(&field.input, window, cx) {
+                    return;
+                }
                 let source = field.input.read(cx).value().to_string();
                 let id = id.to_owned();
                 self.submit_cell(
@@ -2532,26 +2719,82 @@ impl Notebook {
                 self.discard_deleted(id, window, cx);
             }
             return;
-        }
-        let conflict = field
-            .conflict
-            .take()
-            .expect("published conflict has a revision");
-        let published = conflict.published.expect("published conflict has source");
-        field.revision = conflict.revision;
-        field.base = Arc::from(published.as_str());
-        self.message = None;
-        if take_draft {
-            self.note_draft(window, cx);
-            self.publish(false, Box::new(|_, _, _| {}), window, cx);
-        } else {
-            let offset = replace_source(&field.input, &published, window, cx);
+        };
+        if !take_draft {
+            let latest = self
+                .cell(id)
+                .map(|cell| (cell.revision, cell.source.clone()));
+            let Some(field) = self.fields.get_mut(id) else {
+                return;
+            };
+            let conflict = field
+                .conflict
+                .take()
+                .expect("published conflict has a revision");
+            let published = conflict.published.expect("published conflict has source");
+            let (revision, source) = latest.unwrap_or((conflict_rev, published));
+            field.revision = Some(revision);
+            field.base = Arc::from(source.as_str());
+            let offset = replace_source(&field.input, &source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
-            field.sync_editor(&published, offset);
+            field.sync_editor(&source, offset);
+            self.message = None;
             self.remeasure(id);
-            self.note_draft(window, cx);
+            if self.active == id {
+                self.note_draft(window, cx);
+            }
             cx.notify();
+            return;
         }
+        let field = &self.fields[id];
+        if composing(&field.input, window, cx) {
+            return;
+        }
+        let Some(live_cell) = self.cell(id).cloned() else {
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: None,
+                    revision: None,
+                });
+            }
+            self.remeasure(id);
+            self.message = Some("This cell was deleted while resolving the conflict.".into());
+            cx.notify();
+            return;
+        };
+        if live_cell.revision > conflict_rev {
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: Some(live_cell.source),
+                    revision: Some(live_cell.revision),
+                });
+            }
+            self.remeasure(id);
+            self.message = Some(
+                "Another edit arrived on this cell. Review the latest version before keeping your edits."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let draft = self.fields[id].input.read(cx).value().to_string();
+        let target_id = id.to_owned();
+        let submitted = draft.clone();
+        self.message = None;
+        self.submit_cell(
+            CellSubmission::Edit {
+                cell: target_id.clone(),
+                revision: conflict_rev,
+                source: draft,
+                run: None,
+            },
+            Box::new(move |this, accepted, window, cx| {
+                this.reconcile_publish_reply(&target_id, submitted, accepted, window, cx);
+                this.remeasure(&target_id);
+            }),
+            window,
+            cx,
+        );
     }
 
     fn discard_deleted(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2590,7 +2833,8 @@ impl Notebook {
             || self
                 .sql_into_edit
                 .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window));
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self.plot_lightbox.is_some();
         !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
     }
 
@@ -2863,6 +3107,17 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_cell_text_replacement_with_run(id, new_source, false, window, cx);
+    }
+
+    pub(crate) fn apply_cell_text_replacement_with_run(
+        &mut self,
+        id: &str,
+        new_source: String,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.inherited_cell(id) {
             return;
         }
@@ -2876,28 +3131,84 @@ impl Notebook {
         if self.active == id {
             self.note_draft(window, cx);
         }
-        if self.connected()
-            && let Some(cell) = self.cell(id)
-        {
+        if self.connected() && self.cell(id).is_some() {
+            if let Some(existing) = self
+                .pending_replacements
+                .iter_mut()
+                .find(|entry| entry.id == id)
+            {
+                existing.source = new_source;
+                existing.run |= run;
+            } else {
+                self.pending_replacements.push_back(PendingCellReplacement {
+                    id: id.to_owned(),
+                    source: new_source,
+                    run,
+                });
+            }
+            self.drain_pending_replacements(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn drain_pending_replacements(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while !self.publishing && self.connected() {
+            let Some(next) = self.pending_replacements.pop_front() else {
+                break;
+            };
+            if self.inherited_cell(&next.id) {
+                continue;
+            }
+            let Some(cell) = self.cell(&next.id) else {
+                continue;
+            };
             let revision = cell.revision;
-            let cell_id = id.to_owned();
-            let submitted = new_source.clone();
+            let same_source = cell.source == next.source;
+            if same_source && !next.run {
+                if let Some(field) = self.fields.get_mut(&next.id)
+                    && field.input.read(cx).text() == next.source.as_str()
+                {
+                    field.base = Arc::from(next.source.as_str());
+                    field.revision = Some(revision);
+                    field.conflict = None;
+                }
+                if self.active == next.id {
+                    self.note_draft(window, cx);
+                }
+                continue;
+            }
+            let run = next.run;
+            let run_id = run.then(|| uuid::Uuid::new_v4().to_string());
+            let cell_id = next.id.clone();
+            let submitted = next.source.clone();
             let edit_id = cell_id.clone();
-            self.submit_cell(
+            let submission = if same_source {
+                CellSubmission::Run {
+                    cell: cell_id,
+                    revision,
+                    request_id: run_id.expect("run requested"),
+                }
+            } else {
                 CellSubmission::Edit {
                     cell: cell_id,
                     revision,
-                    source: new_source,
-                    run: None,
-                },
+                    source: next.source,
+                    run: run_id,
+                }
+            };
+            self.submit_cell(
+                submission,
                 Box::new(move |this, accepted, window, cx| {
+                    if run {
+                        this.controls.latest = Some(accepted.id.clone());
+                    }
                     this.reconcile_publish_reply(&edit_id, submitted, accepted, window, cx);
                 }),
                 window,
                 cx,
             );
+            break;
         }
-        cx.notify();
     }
 
     pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2981,11 +3292,20 @@ impl Notebook {
                 this.colab_loading = false;
                 match result {
                     Ok(Reply::Snapshot(snapshot)) => {
+                        let stale = this
+                            .state
+                            .as_ref()
+                            .is_some_and(|old| old.id == snapshot.id && old.event > snapshot.event);
                         let label = snapshot
                             .backend
                             .display_label()
                             .unwrap_or_else(|| "Local Python".to_owned());
-                        this.state = Some(snapshot);
+                        if !stale {
+                            this.receive(snapshot, window, cx);
+                        }
+                        this.widgets.clear();
+                        this.variables_panel.reset();
+                        this.maybe_refresh_variables(window, cx);
                         this.message = Some(format!("Kernel switched to {label}"));
                         this.refresh_colab_runtimes(window, cx);
                     }
@@ -3204,13 +3524,6 @@ impl Notebook {
         let suggested = format!("{stem}.{}", format.extension());
         let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
         let title = stem.to_owned();
-        let saved_tb_source = self.path.clone().filter(|p| {
-            self.remote.is_none()
-                && !self.is_dirty()
-                && p.is_file()
-                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tb"))
-        });
-        let live_cells = self.collect_live_cells(cx);
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(answer) = answer.await else { return };
             let dest = match answer {
@@ -3224,20 +3537,17 @@ impl Notebook {
                     return;
                 }
             };
+            let Ok(spec) = weak.update_in(cx, |this, _, cx| this.collect_export_spec(&title, cx))
+            else {
+                return;
+            };
             let export_dest = dest.clone();
             let result = cx
-                .background_spawn(async move {
-                    write_export_file(
-                        &export_dest,
-                        format,
-                        &title,
-                        saved_tb_source.as_deref(),
-                        live_cells,
-                    )
-                })
+                .background_spawn(async move { write_export_file(&export_dest, format, spec) })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
+                    crate::bookmarks::record(&dest, cx);
                     this.message = None;
                     let name = dest
                         .file_name()
@@ -3255,14 +3565,15 @@ impl Notebook {
         .detach();
     }
 
-    fn collect_live_cells(&self, cx: &App) -> Vec<StoredCell> {
-        let Some(state) = &self.state else {
-            return Vec::new();
-        };
-        state
-            .cells
-            .iter()
-            .map(|cell| {
+    fn collect_export_spec(&self, title: &str, cx: &App) -> ExportSpec {
+        let local_source = self
+            .path
+            .clone()
+            .filter(|p| self.remote.is_none() && p.is_file());
+        let client = self.connection_client();
+        let mut cells = Vec::new();
+        if let Some(state) = &self.state {
+            for cell in &state.cells {
                 let source = self
                     .fields
                     .get(&cell.id)
@@ -3270,12 +3581,72 @@ impl Notebook {
                     .unwrap_or_else(|| cell.source.clone());
                 let mut stored = StoredCell::new_with_kind(cell.kind, source);
                 stored.id.clone_from(&cell.id);
+                stored.set_source_revision(cell.revision);
+                if let (Some(result_rev), Some(actor)) =
+                    (cell.result_revision, cell.result_actor.as_ref())
+                {
+                    stored.record_result(result_rev, actor);
+                }
+                if let Some(exec_count) = cell.exec_count {
+                    stored
+                        .meta
+                        .insert("exec_count".into(), serde_json::Value::from(exec_count));
+                }
+                if let Some(exec_ms) = cell.exec_ms {
+                    stored
+                        .meta
+                        .insert("exec_ms".into(), serde_json::Value::from(exec_ms));
+                }
                 if cell.kind == CellKind::Sql {
                     stored.set_sql_connection(cell.sql_connection.clone());
                     stored.set_sql_into(cell.sql_into.clone());
                 }
-                stored
-            })
+                stored.set_collapsed(self.collapsed_cells.contains(&cell.id) || cell.collapsed);
+                stored.set_output_collapsed(
+                    self.collapsed_outputs.contains(&cell.id) || cell.output_collapsed,
+                );
+                if let Some(view) = &cell.cell_view {
+                    let ipynb = stored
+                        .meta
+                        .entry("ipynb".to_owned())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(obj) = ipynb.as_object_mut() {
+                        obj.insert("cellView".into(), serde_json::Value::String(view.clone()));
+                    }
+                }
+                let output_range = self.cell_outputs.get(&cell.id).cloned();
+                let inline_outputs = cell.outputs.clone();
+                cells.push(ExportCellSpec {
+                    stored,
+                    output_range,
+                    inline_outputs,
+                });
+            }
+        }
+        if let Some(field) = self.fields.get(EMPTY_CELL) {
+            let draft = field.input.read(cx).value().to_string();
+            if !draft.trim().is_empty() {
+                cells.push(ExportCellSpec {
+                    stored: StoredCell::new_with_kind(CellKind::Code, draft),
+                    output_range: None,
+                    inline_outputs: Vec::new(),
+                });
+            }
+        }
+        ExportSpec {
+            title: title.to_owned(),
+            local_source,
+            client,
+            cells,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_live_cells(&self, cx: &App) -> Vec<StoredCell> {
+        self.collect_export_spec("", cx)
+            .cells
+            .into_iter()
+            .map(|cell| cell.stored)
             .collect()
     }
 
@@ -3915,28 +4286,40 @@ impl Notebook {
     }
 
     pub fn switch_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose Python 3.12 or later".into()),
-        });
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.restart_kernel(Some(path), window, cx);
-                    }
-                }
-                Err(error) => {
-                    this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                    cx.notify();
-                }
-                Ok(None) => {}
+        #[cfg(feature = "mac-app-store")]
+        {
+            let _ = window;
+            self.message = Some(
+                "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
+                    .into(),
+            );
+            cx.notify();
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Python 3.12 or later".into()),
             });
-        })
-        .detach();
+            cx.spawn_in(window, async move |weak, cx| {
+                let Ok(result) = result.await else { return };
+                let _ = weak.update_in(cx, |this, window, cx| match result {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.restart_kernel(Some(path), window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn delete_cell(
@@ -4126,9 +4509,34 @@ impl Notebook {
         }
     }
 
-    pub fn source_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_plot_lightbox(
+        &mut self,
+        plot: crate::output::Plot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plot_lightbox.is_none() {
+            self.plot_lightbox_return_focus = window.focused(cx);
+        }
+        self.plot_lightbox = Some(plot);
+        self.plot_lightbox_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_plot_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.plot_lightbox.take().is_some() {
+            if let Some(prior) = self.plot_lightbox_return_focus.take() {
+                prior.focus(window, cx);
+            } else {
+                self.focus_active_cell(window, cx);
+            }
             cx.notify();
+        }
+    }
+
+    pub fn source_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plot_lightbox.is_some() {
+            self.close_plot_lightbox(window, cx);
             cx.stop_propagation();
         } else if self.sql_into_edit.is_some() {
             self.cancel_sql_into(cx);
@@ -4147,7 +4555,15 @@ impl Notebook {
         let modifiers = key.modifiers;
         let no_mods =
             !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
-        if self.branch_dialog_open() && self.palette.is_none() && self.plot_lightbox.is_none() {
+        if self.plot_lightbox.is_some() {
+            if key.key == "escape" && no_mods {
+                self.close_plot_lightbox(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.branch_dialog_open() && self.palette.is_none() {
             if self.review_key(event, window, cx) {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -4156,13 +4572,6 @@ impl Notebook {
                 cx.stop_propagation();
                 window.prevent_default();
             }
-            return;
-        }
-        if self.plot_lightbox.is_some() && key.key == "escape" && no_mods {
-            self.plot_lightbox = None;
-            cx.notify();
-            window.prevent_default();
-            cx.stop_propagation();
             return;
         }
         if self.controls.overlay.is_some() {
@@ -4645,6 +5054,85 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn discard_local_drafts_for_pull(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_draft = None;
+        self.draft_timer.take();
+        self.pending_replacements.clear();
+        let mut updates: Vec<(String, Option<(u64, String)>)> = Vec::new();
+        for (id, field) in &self.fields {
+            if field.dirty(id, cx) || field.conflict.is_some() {
+                let server = self
+                    .cell(id)
+                    .map(|cell| (cell.revision, cell.source.clone()));
+                updates.push((id.clone(), server));
+            }
+        }
+        for (id, server) in updates {
+            let Some(field) = self.fields.get_mut(&id) else {
+                continue;
+            };
+            field.conflict = None;
+            let (revision, source) = match server {
+                Some((rev, src)) => (Some(rev), src),
+                None => (None, String::new()),
+            };
+            field.revision = revision;
+            field.base = Arc::from(source.as_str());
+            let offset = replace_source(&field.input, &source, window, cx);
+            field.lines = visual_line_count(field.input.read(cx));
+            field.sync_editor(&source, offset);
+            self.remeasure(&id);
+        }
+        self.note_draft(window, cx);
+    }
+
+    pub(crate) fn save_then(
+        &mut self,
+        after: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.connected() || self.state.is_none() {
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
+        self.publish(
+            false,
+            Box::new(move |this, window, cx| {
+                let Some(revision) = this.state.as_ref().map(|state| state.revision) else {
+                    return;
+                };
+                let save = Self::save_request(revision, None, false);
+                this.remote(
+                    move |client| request(&client, save),
+                    move |this, result, window, cx| match result {
+                        Ok(Reply::Saved { path, .. }) => {
+                            crate::bookmarks::record(&path, cx);
+                            crate::refresh_recent(cx);
+                            this.message = None;
+                            after(this, path, window, cx);
+                        }
+                        Ok(_) => {
+                            this.message = Some("The session did not confirm the save.".into());
+                        }
+                        Err(error) => {
+                            this.message = Some(explain(NotebookAction::Save, &error));
+                        }
+                    },
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+    }
+
     pub fn save(
         &mut self,
         save_as: bool,
@@ -4652,7 +5140,13 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if close {
+            self.pending_close = true;
+        }
         if !self.connected() || self.state.is_none() {
+            if close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("Reconnect to Python before saving this notebook.".into());
             cx.notify();
             return;
@@ -4707,16 +5201,26 @@ impl Notebook {
                 .unwrap_or("Untitled.tb");
             let answer = cx.prompt_for_new_path(&directory, Some(suggested));
             cx.spawn_in(window, async move |weak, cx| {
-                let Ok(answer) = answer.await else { return };
+                let Ok(answer) = answer.await else {
+                    if close {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            this.cancel_pending_close(window, cx)
+                        });
+                    }
+                    return;
+                };
                 let _ = weak.update_in(cx, |this, window, cx| match answer {
-                    Ok(Some(path)) => this.save_snapshot_with_options(
-                        Some(path),
-                        true,
-                        close,
-                        strip_outputs,
-                        window,
-                        cx,
-                    ),
+                    Ok(Some(path)) => {
+                        crate::bookmarks::record(&path, cx);
+                        this.save_snapshot_with_options(
+                            Some(path),
+                            true,
+                            close,
+                            strip_outputs,
+                            window,
+                            cx,
+                        )
+                    }
                     Err(error) => {
                         if close {
                             this.cancel_pending_close(window, cx);
@@ -4756,8 +5260,19 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let Some(revision) = self.state.as_ref().map(|state| state.revision) else {
+            if close {
+                self.cancel_pending_close(window, cx);
+            }
             return;
         };
+        if !self.connected() {
+            if close {
+                self.cancel_pending_close(window, cx);
+            }
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
         let mut save = Self::save_request(revision, path, overwrite);
         if let Request::Save {
             strip_outputs: flag,
@@ -4783,6 +5298,7 @@ impl Notebook {
     ) {
         match result {
             Ok(Reply::Saved { path, .. }) => {
+                crate::bookmarks::record(&path, cx);
                 crate::refresh_recent(cx);
                 self.message = None;
                 let name = path
@@ -4790,10 +5306,14 @@ impl Notebook {
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy();
                 self.show_timed_notice(format!("Saved {name}"), window, cx);
-                if close && !self.has_draft() {
-                    self.close_after_draft = true;
-                    if !self.finish_close_after_save(window, cx) {
-                        self.schedule_draft(window, cx);
+                if close {
+                    if self.has_draft() {
+                        self.cancel_pending_close(window, cx);
+                    } else {
+                        self.close_after_draft = true;
+                        if !self.finish_close_after_save(window, cx) {
+                            self.schedule_draft(window, cx);
+                        }
                     }
                 }
             }
@@ -4812,26 +5332,47 @@ impl Notebook {
         }
     }
 
-    fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_pending_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_close_deferred(cx);
+    }
+
+    fn cancel_pending_close_deferred(&mut self, cx: &mut Context<Self>) {
+        self.pending_close = false;
+        self.close_after_draft = false;
         crate::cancel_quit(cx);
         if let Some(workspace) = self
             .workspace
             .as_ref()
             .and_then(gpui_kit::WeakEntity::upgrade)
         {
-            window.defer(cx, move |_, cx| {
+            cx.defer(move |cx| {
                 workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
             });
         }
     }
 
-    pub(crate) fn shutdown_lsp(&mut self, cx: &App) {
+    pub(crate) fn cleanup_before_tab_replace(&mut self, window: &Window, cx: &mut App) {
         self.lsp.shutdown(cx);
+        self.detach_agent_window(window, cx);
+    }
+
+    pub(crate) fn needs_close_confirmation(&self) -> bool {
+        if self.closing
+            || self.close_after_draft
+            || self.publishing
+            || !self.pending_replacements.is_empty()
+        {
+            return true;
+        }
+        self.state.as_ref().is_some_and(|state| {
+            CloseFacts::new(state, self.has_draft(), self.connected()).needs_prompt()
+        })
     }
 
     fn finish_close_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.close_after_draft && self.draft_saved.is_none() && !self.sending_draft {
             self.close_after_draft = false;
+            self.pending_close = false;
             self.finish_close(window, cx);
             true
         } else {
@@ -4843,8 +5384,8 @@ impl Notebook {
         if self.closing || self.close_after_draft {
             return false;
         }
-        if self.publishing {
-            crate::cancel_quit(cx);
+        if self.publishing || !self.pending_replacements.is_empty() {
+            self.cancel_pending_close(window, cx);
             self.message = Some("The session is publishing the current cell.".into());
             cx.notify();
             return false;
@@ -4852,16 +5393,42 @@ impl Notebook {
         self.closing = true;
         cx.defer_in(window, |this, window, cx| {
             this.closing = false;
-            this.check_agent_before_leaving(window, cx, Box::new(Self::confirm_close));
+            let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+            let entered_flag = entered.clone();
+            this.check_agent_before_leaving(
+                window,
+                cx,
+                Box::new(move |this, window, cx| {
+                    entered_flag.set(true);
+                    this.confirm_close(window, cx);
+                }),
+            );
+            if !entered.get() && !this.closing {
+                this.cancel_pending_close(window, cx);
+            }
         });
         false
     }
 
     fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.check_agent_before_leaving(window, cx, Box::new(Self::remove_window));
+        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let entered_flag = entered.clone();
+        self.check_agent_before_leaving(
+            window,
+            cx,
+            Box::new(move |this, window, cx| {
+                entered_flag.set(true);
+                this.remove_window(window, cx);
+            }),
+        );
+        if !entered.get() && !self.closing {
+            self.cancel_pending_close(window, cx);
+        }
     }
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = false;
+        self.close_after_draft = false;
         self.lsp.shutdown(cx);
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
@@ -4919,26 +5486,29 @@ impl Notebook {
                 }
                 match choice {
                     Some(CloseChoice::Save) => this.save(false, true, window, cx),
-                    Some(CloseChoice::Reconnect) => this.connect(None, window, cx),
+                    Some(CloseChoice::Reconnect) => {
+                        this.cancel_pending_close(window, cx);
+                        this.connect(None, window, cx);
+                    }
                     Some(CloseChoice::Close { discard }) => {
                         let discard = *discard;
+                        this.pending_close = true;
+                        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let entered_flag = entered.clone();
                         this.check_agent_before_leaving(
                             window,
                             cx,
                             Box::new(move |this, window, cx| {
+                                entered_flag.set(true);
                                 this.close_editor(discard, window, cx);
                             }),
                         );
+                        if !entered.get() && !this.closing {
+                            this.cancel_pending_close(window, cx);
+                        }
                     }
                     _ => {
-                        if let Some(workspace) = this
-                            .workspace
-                            .as_ref()
-                            .and_then(gpui_kit::WeakEntity::upgrade)
-                        {
-                            workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
-                        }
-                        crate::cancel_quit(cx);
+                        this.cancel_pending_close(window, cx);
                     }
                 }
             });
@@ -4951,12 +5521,22 @@ impl Notebook {
             self.remove_window(window, cx);
             return;
         }
+        self.pending_close = true;
         self.remote(
             move |client| request(&client, Request::CloseEditor { discard }),
             |this, result, window, cx| match result {
-                Ok(Reply::Ok) => this.finish_close(window, cx),
-                Ok(_) => this.message = Some("The session did not confirm the close.".into()),
-                Err(error) => this.message = Some(explain(NotebookAction::Close, &error)),
+                Ok(Reply::Ok) => {
+                    this.pending_close = false;
+                    this.finish_close(window, cx);
+                }
+                Ok(_) => {
+                    this.cancel_pending_close(window, cx);
+                    this.message = Some("The session did not confirm the close.".into());
+                }
+                Err(error) => {
+                    this.cancel_pending_close(window, cx);
+                    this.message = Some(explain(NotebookAction::Close, &error));
+                }
             },
             window,
             cx,
@@ -5182,35 +5762,91 @@ pub(crate) fn merge_sources_pair(top: &str, bottom: &str) -> String {
     }
 }
 
-fn write_export_file(
-    dest: &Path,
-    format: ExportFormat,
-    title: &str,
-    saved_tb_source: Option<&Path>,
-    cells: Vec<StoredCell>,
-) -> Result<()> {
+struct ExportCellSpec {
+    stored: StoredCell,
+    output_range: Option<OutputRange>,
+    inline_outputs: Vec<Output>,
+}
+
+struct ExportSpec {
+    title: String,
+    local_source: Option<PathBuf>,
+    client: Option<Client>,
+    cells: Vec<ExportCellSpec>,
+}
+
+fn hydrate_export_notebook(spec: ExportSpec) -> Result<ExportNotebook> {
+    let mut notebook = ExportNotebook::default();
+    let mut disk_cells: HashMap<String, StoredCell> = HashMap::new();
+    if let Some(src) = spec.local_source.as_deref()
+        && let Ok((disk, _)) = turbobook::storage::read_notebook(src)
+    {
+        notebook.metadata = disk.metadata;
+        notebook.extra = disk.extra;
+        for cell in disk.cells {
+            disk_cells.insert(cell.id.clone(), cell);
+        }
+    }
+    let mut hydrated_cells = Vec::with_capacity(spec.cells.len());
+    for mut cell_spec in spec.cells {
+        let disk_match = disk_cells.remove(&cell_spec.stored.id);
+        if let Some(ref disk_cell) = disk_match {
+            for (k, v) in &disk_cell.meta {
+                cell_spec
+                    .stored
+                    .meta
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            for (k, v) in &disk_cell.extra {
+                cell_spec
+                    .stored
+                    .extra
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        let outputs = if let (Some(range), Some(client)) =
+            (cell_spec.output_range.as_ref(), spec.client.as_ref())
+            && range.count > 0
+        {
+            let mut fetched = Vec::with_capacity(range.count);
+            for index in 0..range.count {
+                fetched.push(client.fetch_output(range, index)?);
+            }
+            fetched
+        } else if !cell_spec.inline_outputs.is_empty() {
+            cell_spec.inline_outputs
+        } else if let Some(disk_cell) = disk_match {
+            disk_cell.outputs
+        } else {
+            Vec::new()
+        };
+        cell_spec.stored.outputs = outputs;
+        hydrated_cells.push(cell_spec.stored);
+    }
+    notebook.cells = hydrated_cells;
+    Ok(notebook)
+}
+
+fn write_export_file(dest: &Path, format: ExportFormat, spec: ExportSpec) -> Result<()> {
+    let title = spec.title.clone();
+    let notebook = hydrate_export_notebook(spec)?;
     match format {
         ExportFormat::Ipynb => {
-            if let Some(src) = saved_tb_source {
-                turbobook::ipynb::export_ipynb(src, Some(dest), true)?;
-                return Ok(());
-            }
-            let bytes = turbobook::ipynb::build_ipynb_bytes(&ExportNotebook {
-                cells,
-                ..Default::default()
-            })?;
+            let bytes = turbobook::ipynb::build_ipynb_bytes(&notebook)?;
             turbobook::write_atomic(dest, &bytes)?;
         }
         ExportFormat::Py => {
-            let text = export_cells_py(&cells);
+            let text = export_cells_py(&notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
         ExportFormat::Md => {
-            let text = export_cells_md(&cells);
+            let text = export_cells_md(&notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
         ExportFormat::Html => {
-            let text = export_cells_html(title, &cells);
+            let text = export_cells_html(&title, &notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
     }
@@ -5301,29 +5937,379 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+fn render_inline_markdown_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            out.push_str("<code>");
+            out.push_str(&escape_html(&after[..end]));
+            out.push_str("</code>");
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            out.push_str("<strong>");
+            out.push_str(&render_inline_markdown_html(&after[..end]));
+            out.push_str("</strong>");
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && !after.starts_with('*')
+            && let Some(end) = after.find('*')
+            && end > 0
+        {
+            out.push_str("<em>");
+            out.push_str(&render_inline_markdown_html(&after[..end]));
+            out.push_str("</em>");
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some(mid) = after.find("](")
+            && let Some(close) = after[mid + 2..].find(')')
+        {
+            let label = &after[..mid];
+            let url = after[mid + 2..mid + 2 + close].trim();
+            let safe_url = url.starts_with("https://")
+                || url.starts_with("http://")
+                || url.starts_with("mailto:")
+                || url.starts_with('#')
+                || (!url.is_empty() && !url.contains(':'));
+            if safe_url {
+                out.push_str("<a href=\"");
+                out.push_str(&escape_html(url));
+                out.push_str("\">");
+                out.push_str(&escape_html(label));
+                out.push_str("</a>");
+                rest = &after[mid + 2 + close + 1..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn render_markdown_html(source: &str) -> String {
+    let mut out = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            let lang = fence_rest.trim();
+            i += 1;
+            let mut code = String::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                if !code.is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            if lang.is_empty() {
+                out.push_str("<pre><code>");
+            } else {
+                out.push_str("<pre><code class=\"language-");
+                out.push_str(&escape_html(lang));
+                out.push_str("\">");
+            }
+            out.push_str(&escape_html(&code));
+            out.push_str("</code></pre>\n");
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            out.push_str("<hr>\n");
+            i += 1;
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let text = trimmed[hashes + 1..].trim();
+            out.push_str(&format!(
+                "<h{hashes}>{}</h{hashes}>\n",
+                render_inline_markdown_html(text)
+            ));
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            out.push_str("<blockquote><p>");
+            let mut first = true;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some(content) = t.strip_prefix("> ").or_else(|| (t == ">").then_some(""))
+                else {
+                    break;
+                };
+                if !first {
+                    out.push_str("<br>");
+                }
+                out.push_str(&render_inline_markdown_html(content));
+                first = false;
+                i += 1;
+            }
+            out.push_str("</p></blockquote>\n");
+            continue;
+        }
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            out.push_str("<ul>\n");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some(item) = t
+                    .strip_prefix("- ")
+                    .or_else(|| t.strip_prefix("* "))
+                    .or_else(|| t.strip_prefix("+ "))
+                else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_markdown_html(item));
+                out.push_str("</li>\n");
+                i += 1;
+            }
+            out.push_str("</ul>\n");
+            continue;
+        }
+        fn ordered_item(s: &str) -> Option<&str> {
+            let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && s[digits..].starts_with(". ") {
+                Some(&s[digits + 2..])
+            } else {
+                None
+            }
+        }
+        if ordered_item(trimmed).is_some() {
+            out.push_str("<ol>\n");
+            while i < lines.len() {
+                let Some(item) = ordered_item(lines[i].trim()) else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_markdown_html(item));
+                out.push_str("</li>\n");
+                i += 1;
+            }
+            out.push_str("</ol>\n");
+            continue;
+        }
+        out.push_str("<p>");
+        let mut first = true;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("```")
+                || t.starts_with("> ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("+ ")
+                || ordered_item(t).is_some()
+                || matches!(t, "---" | "***" | "___")
+                || {
+                    let h = t.bytes().take_while(|&b| b == b'#').count();
+                    (1..=6).contains(&h) && t.as_bytes().get(h) == Some(&b' ')
+                }
+            {
+                break;
+            }
+            if !first {
+                out.push_str("<br>");
+            }
+            out.push_str(&render_inline_markdown_html(t));
+            first = false;
+            i += 1;
+        }
+        out.push_str("</p>\n");
+    }
+    out
+}
+
+fn render_output_html(output: &Output) -> String {
+    if let Some(widget_json) = output.data.get("application/vnd.turbobook.widget+json")
+        && let Some(spec) = crate::widgets::WidgetSpec::parse(widget_json)
+    {
+        return format!(
+            "<div class=\"out widget\">{}</div>\n",
+            escape_html(&spec.plain_summary())
+        );
+    }
+    if let Some(table_json) = output.data.get("application/vnd.turbobook.table+json")
+        && let Some(preview) = crate::output::Preview::parse(table_json)
+    {
+        let mut html = String::from("<div class=\"out table-wrap\"><table><thead><tr>");
+        for col in &preview.columns {
+            html.push_str("<th>");
+            html.push_str(&escape_html(&col.name));
+            html.push_str("</th>");
+        }
+        html.push_str("</tr></thead><tbody>");
+        for (row_ix, row) in preview.rows.iter().enumerate() {
+            html.push_str("<tr>");
+            for (col_ix, cell) in row.iter().enumerate() {
+                let shown = preview
+                    .columns
+                    .get(col_ix)
+                    .map(|c| c.display(row_ix, cell))
+                    .unwrap_or_else(|| cell.clone());
+                html.push_str("<td>");
+                html.push_str(&escape_html(shown.as_ref()));
+                html.push_str("</td>");
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</tbody></table>");
+        let caption = preview.caption();
+        if !caption.is_empty() {
+            html.push_str("<div class=\"out-caption\">");
+            html.push_str(&escape_html(&caption));
+            html.push_str("</div>");
+        }
+        html.push_str("</div>\n");
+        return html;
+    }
+    if let Some(png_b64) = output.data.get("image/png") {
+        let cleaned: String = png_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if !cleaned.is_empty() {
+            return format!(
+                "<div class=\"out image\"><img src=\"data:image/png;base64,{}\" alt=\"Cell output image\"></div>\n",
+                escape_html(&cleaned)
+            );
+        }
+    }
+    if let Some(svg) = output.data.get("image/svg+xml")
+        && !svg.trim().is_empty()
+    {
+        let encoded = BASE64_STANDARD.encode(svg.as_bytes());
+        return format!(
+            "<div class=\"out image\"><img src=\"data:image/svg+xml;base64,{encoded}\" alt=\"Cell output SVG\"></div>\n"
+        );
+    }
+    if let Some(md) = output.data.get("text/markdown")
+        && !md.trim().is_empty()
+    {
+        return format!("<div class=\"out md\">{}</div>\n", render_markdown_html(md));
+    }
+    if let Some(latex) = output.data.get("text/latex")
+        && !latex.trim().is_empty()
+    {
+        return format!("<pre class=\"out latex\">{}</pre>\n", escape_html(latex));
+    }
+    if let Some(json_str) = output.data.get("application/json") {
+        let pretty = serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| json_str.clone());
+        return format!("<pre class=\"out json\">{}</pre>\n", escape_html(&pretty));
+    }
+    if output.kind == "error" || !output.traceback.is_empty() || output.ename.is_some() {
+        let text = if !output.traceback.is_empty() {
+            crate::output::strip_ansi(&output.traceback.concat())
+        } else if let (Some(name), Some(val)) = (&output.ename, &output.evalue) {
+            format!("{name}: {val}")
+        } else {
+            output
+                .ename
+                .clone()
+                .or_else(|| output.text.clone())
+                .unwrap_or_else(|| "Error".into())
+        };
+        return format!("<pre class=\"out error\">{}</pre>\n", escape_html(&text));
+    }
+    let text = output
+        .text
+        .as_deref()
+        .or_else(|| output.data.get("text/plain").map(String::as_str))
+        .unwrap_or_default();
+    if text.is_empty() {
+        return String::new();
+    }
+    let clean = crate::output::strip_ansi(text);
+    let class = match (output.kind.as_str(), output.name.as_deref()) {
+        ("stderr", _) | ("stream", Some("stderr")) => "out stream stderr",
+        ("stdout", _) | ("stream", Some("stdout")) => "out stream stdout",
+        _ => "out text",
+    };
+    format!("<pre class=\"{class}\">{}</pre>\n", escape_html(&clean))
+}
+
 pub(crate) fn export_cells_html(title: &str, cells: &[StoredCell]) -> String {
     let mut body = String::new();
-    for StoredCell { kind, source, .. } in cells {
-        match kind {
+    for cell in cells {
+        match cell.kind {
             CellKind::Markdown => {
-                body.push_str("<section class=\"cell md\"><pre class=\"md-src\">");
-                body.push_str(&escape_html(source));
-                body.push_str("</pre></section>\n");
+                body.push_str("<section class=\"cell md\"><div class=\"md-body\">\n");
+                body.push_str(&render_markdown_html(&cell.source));
+                body.push_str("</div></section>\n");
             }
-            CellKind::Code => {
-                body.push_str("<section class=\"cell code\"><pre><code>");
-                body.push_str(&escape_html(source));
-                body.push_str("</code></pre></section>\n");
-            }
-            CellKind::Sql => {
-                body.push_str("<section class=\"cell code sql\"><pre><code>");
-                body.push_str(&escape_html(source));
-                body.push_str("</code></pre></section>\n");
+            CellKind::Code | CellKind::Sql => {
+                let is_sql = cell.kind == CellKind::Sql;
+                let class = if is_sql { "cell code sql" } else { "cell code" };
+                body.push_str(&format!("<section class=\"{class}\">"));
+                let mut meta_parts = Vec::new();
+                if let Some(count) = cell.exec_count() {
+                    meta_parts.push(format!("[{count}]"));
+                }
+                if is_sql {
+                    meta_parts.push("SQL".into());
+                    if let Some(conn) = cell.sql_connection() {
+                        meta_parts.push(format!("connection: {conn}"));
+                    }
+                    if let Some(into) = cell.sql_into() {
+                        meta_parts.push(format!("into: {into}"));
+                    }
+                }
+                if !meta_parts.is_empty() {
+                    body.push_str("<div class=\"cell-meta\">");
+                    body.push_str(&escape_html(&meta_parts.join(" · ")));
+                    body.push_str("</div>");
+                }
+                body.push_str("<pre class=\"source\"><code>");
+                body.push_str(&escape_html(&cell.source));
+                body.push_str("</code></pre>");
+                if !cell.outputs.is_empty() {
+                    let mut rendered_outputs = String::new();
+                    for out in &cell.outputs {
+                        rendered_outputs.push_str(&render_output_html(out));
+                    }
+                    if !rendered_outputs.is_empty() {
+                        body.push_str("<div class=\"outputs\">\n");
+                        body.push_str(&rendered_outputs);
+                        body.push_str("</div>");
+                    }
+                }
+                body.push_str("</section>\n");
             }
         }
     }
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff}}.cell{{margin:0 0 12px;border:1px solid rgba(0,0,0,.1);border-radius:0}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code{{background:#f7f7f8}}.md-src{{font-family:inherit;white-space:pre-wrap}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff;line-height:1.55}}.cell{{margin:0 0 14px;border:1px solid rgba(0,0,0,.1);border-radius:0}}.cell-meta{{padding:6px 12px;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#666;border-bottom:1px solid rgba(0,0,0,.08);background:#f2f2f4}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code>.source{{background:#f7f7f8}}.md-body{{padding:12px 16px}}.md-body h1,.md-body h2,.md-body h3{{margin:.6em 0 .35em}}.md-body p{{margin:.45em 0}}.md-body code{{background:#f2f2f4;padding:1px 4px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.md-body pre{{background:#f7f7f8;border:1px solid rgba(0,0,0,.08);margin:.5em 0}}.md-body blockquote{{margin:.5em 0;padding-left:12px;border-left:3px solid rgba(0,0,0,.18);color:#555}}.outputs{{border-top:1px solid rgba(0,0,0,.08);background:#fff}}.out{{padding:10px 12px;border-top:1px solid rgba(0,0,0,.05)}}.out:first-child{{border-top:none}}.out.stderr{{color:#8a4b00;background:#fffaf0}}.out.error{{color:#a81c1c;background:#fff5f5}}.out.image img{{max-width:100%;height:auto;display:block}}.out.table-wrap{{overflow:auto}}.out.table-wrap table{{border-collapse:collapse;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%}}.out.table-wrap th,.out.table-wrap td{{border:1px solid rgba(0,0,0,.1);padding:4px 8px;text-align:left}}.out.table-wrap th{{background:#f5f5f7}}.out-caption{{font-size:11px;color:#666;margin-top:6px}}.out.widget{{font-size:12.5px;color:#333;background:#f9f9fb}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
         escape_html(title)
     )
 }

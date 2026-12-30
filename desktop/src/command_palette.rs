@@ -46,6 +46,7 @@ pub(crate) enum PaletteAction {
     RestartKernel,
     RestartAndRunAll,
     ClearOutputs,
+    #[cfg(not(feature = "mac-app-store"))]
     SwitchInterpreter,
     ConnectColabDefault,
     SwitchLocalPython,
@@ -305,6 +306,7 @@ pub(crate) fn command_catalog() -> Vec<PaletteItem> {
             tag: Some("Kernel"),
             action: PaletteAction::ClearOutputs,
         },
+        #[cfg(not(feature = "mac-app-store"))]
         PaletteItem {
             label: "Switch Interpreter…".into(),
             detail: None,
@@ -740,6 +742,7 @@ impl Notebook {
             PaletteAction::RestartKernel => self.restart_kernel(None, window, cx),
             PaletteAction::RestartAndRunAll => self.restart_and_run_all(window, cx),
             PaletteAction::ClearOutputs => self.clear_outputs(None, window, cx),
+            #[cfg(not(feature = "mac-app-store"))]
             PaletteAction::SwitchInterpreter => self.switch_interpreter(window, cx),
             PaletteAction::ConnectColabDefault => self.connect_colab_default(window, cx),
             PaletteAction::SwitchLocalPython => self.switch_backend(

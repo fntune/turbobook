@@ -1,6 +1,7 @@
 mod agent_runtime;
 mod agent_ui;
 mod appearance;
+mod bookmarks;
 mod chart;
 mod colab_forms;
 mod command_palette;
@@ -107,7 +108,7 @@ struct OpenRecent(PathBuf);
 struct OpenUrl(&'static str);
 
 #[derive(Default)]
-struct Quitting(bool);
+pub(crate) struct Quitting(pub(crate) bool);
 impl Global for Quitting {}
 
 pub(crate) fn cancel_quit(cx: &mut App) {
@@ -220,15 +221,39 @@ fn open(path: Option<PathBuf>, cx: &mut App) {
     }
 }
 
-fn open_restored(cx: &mut App) {
+fn open_restored_with_paths(launch_paths: Vec<PathBuf>, cx: &mut App) {
+    let mut resolved_paths = Vec::with_capacity(launch_paths.len());
+    for raw in launch_paths {
+        let raw = bookmarks::resolve(&raw, cx);
+        match turbobook::absolute(&raw) {
+            Ok(abs) => {
+                bookmarks::record(&abs, cx);
+                if abs.is_file()
+                    && let Err(error) = turbobook::client::record_recent(&abs)
+                {
+                    eprintln!("Turbobook recent notebooks: {error:#}");
+                }
+                resolved_paths.push(abs);
+            }
+            Err(error) => show_file_error(
+                connection::explain(turbobook::feedback::Action::Open, &error),
+                cx,
+            ),
+        }
+    }
+    if !resolved_paths.is_empty() {
+        refresh_recent(cx);
+    }
     let state = workspace_state::WorkspaceState::current(cx);
-    let active_path = state
-        .active_tab_path
-        .clone()
-        .filter(|_| state.active_remote.is_none());
+    let active_path = resolved_paths.last().cloned().or_else(|| {
+        state
+            .active_tab_path
+            .clone()
+            .filter(|_| state.active_remote.is_none())
+    });
     let options = workspace_window_options(cx);
     match appearance::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new_restored(state, window, cx))
+        cx.new(|cx| Workspace::new_restored_with_paths(state, resolved_paths, window, cx))
     }) {
         Ok(handle) => {
             cx.global_mut::<Documents>()
@@ -246,6 +271,16 @@ pub(crate) fn open_remote_notebook(
     path: Option<PathBuf>,
     cx: &mut App,
 ) {
+    open_remote_notebook_then(connection, path, None, cx);
+}
+
+#[allow(dead_code)]
+pub(crate) fn open_remote_notebook_then(
+    connection: turbobook::hosting::SshConnection,
+    path: Option<PathBuf>,
+    then: Option<OpenNotebookCallback>,
+    cx: &mut App,
+) {
     if cx.global::<Documents>().windows.is_empty() {
         open(None, cx);
     }
@@ -261,14 +296,18 @@ pub(crate) fn open_remote_notebook(
                 .is_some()
         });
     if let Some(handle) = target {
+        let mut then = then;
         cx.defer(move |cx| {
             let _ = handle.update(cx, |root, window, cx| {
                 if let Ok(root) = root.downcast::<gpui_kit::base::Root>()
                     && let Ok(workspace) = root.read(cx).view().clone().downcast::<Workspace>()
                 {
-                    workspace.update(cx, |ws, cx| {
-                        ws.open_remote_notebook(connection, path, window, cx);
+                    let book = workspace.update(cx, |ws, cx| {
+                        ws.open_remote_notebook_tab(connection, path, window, cx)
                     });
+                    if let Some(callback) = then.take() {
+                        callback(book, window, cx);
+                    }
                     window.activate_window();
                 }
             });
@@ -289,6 +328,7 @@ fn workspace_in_window(handle: AnyWindowHandle, cx: &App) -> Option<gpui_kit::En
 }
 
 pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallback>, cx: &mut App) {
+    let path = bookmarks::resolve(&path, cx);
     let path = match turbobook::absolute(&path) {
         Ok(path) => path,
         Err(error) => {
@@ -299,6 +339,7 @@ pub(crate) fn open_notebook_then(path: PathBuf, then: Option<OpenNotebookCallbac
             return;
         }
     };
+    bookmarks::record(&path, cx);
     // A workspace can outlive its original tab. Only live tabs identify its documents.
     let mut target_workspace = None;
     let mut matched = false;
@@ -455,7 +496,10 @@ fn pick_notebook(cx: &mut App) {
     cx.spawn(async move |cx| match result.await {
         Ok(Ok(Some(paths))) => {
             if let Some(path) = paths.into_iter().next() {
-                cx.update(|cx| open_notebook(path, cx));
+                cx.update(|cx| {
+                    bookmarks::record(&path, cx);
+                    open_notebook(path, cx);
+                });
             }
         }
         Ok(Err(error)) => cx.update(|cx| {
@@ -906,15 +950,15 @@ fn menu(cx: &mut App) {
     });
     cx.on_action(|_: &Quit, cx| request_quit(cx));
     cx.on_action(|action: &OpenRecent, cx| {
-        let path = &action.0;
+        let path = bookmarks::resolve(&action.0, cx);
         if cx
             .global::<Documents>()
             .windows
             .iter()
-            .any(|(_, open)| open.as_ref() == Some(path))
+            .any(|(_, open)| open.as_ref() == Some(&path))
             || path.is_file()
         {
-            open_notebook(path.clone(), cx);
+            open_notebook(path, cx);
         } else {
             let detail = format!(
                 "{} is unavailable. Use Open Notebook to choose its current location.",
@@ -1040,21 +1084,28 @@ fn install_menus(cx: &mut App) {
             MenuItem::action("Find Next", FindNext),
             MenuItem::action("Find Previous", FindPrevious),
         ]),
-        Menu::new("Kernel").items([
-            MenuItem::action("Run All Cells", RunAllCells),
-            MenuItem::action("Restart Kernel", RestartKernel),
-            MenuItem::action("Restart & Run All", RestartAndRunAll),
-            MenuItem::action("Clear All Outputs", ClearAllOutputs),
-            MenuItem::separator(),
-            MenuItem::action("Connect Google Colab", ConnectColabDefault),
-            MenuItem::action("Switch to Local Python", SwitchLocalPython),
-            MenuItem::action("Mount Google Drive Cell", MountColabDrive),
-            MenuItem::action("Upload File to Colab…", UploadToColab),
-            MenuItem::action("Download from Colab…", DownloadFromColab),
-            MenuItem::action("Colab Settings…", OpenColabSettings),
-            MenuItem::separator(),
-            MenuItem::action("Switch Interpreter…", SwitchInterpreter),
-        ]),
+        Menu::new("Kernel").items({
+            #[allow(unused_mut)]
+            let mut items = vec![
+                MenuItem::action("Run All Cells", RunAllCells),
+                MenuItem::action("Restart Kernel", RestartKernel),
+                MenuItem::action("Restart & Run All", RestartAndRunAll),
+                MenuItem::action("Clear All Outputs", ClearAllOutputs),
+                MenuItem::separator(),
+                MenuItem::action("Connect Google Colab", ConnectColabDefault),
+                MenuItem::action("Switch to Local Python", SwitchLocalPython),
+                MenuItem::action("Mount Google Drive Cell", MountColabDrive),
+                MenuItem::action("Upload File to Colab…", UploadToColab),
+                MenuItem::action("Download from Colab…", DownloadFromColab),
+                MenuItem::action("Colab Settings…", OpenColabSettings),
+            ];
+            #[cfg(not(feature = "mac-app-store"))]
+            {
+                items.push(MenuItem::separator());
+                items.push(MenuItem::action("Switch Interpreter…", SwitchInterpreter));
+            }
+            items
+        }),
         Menu::new("View").items([
             MenuItem::action("Command Palette…", OpenCommandPalette),
             MenuItem::action("Quick Open…", OpenQuickOpen),
@@ -1115,6 +1166,7 @@ fn run() -> anyhow::Result<()> {
         if let Err(error) = preferences::init(cx) {
             eprintln!("Turbobook settings: {error:#}");
         }
+        bookmarks::init(cx);
         if let Err(error) = workspace_state::init(cx) {
             eprintln!("Turbobook workspace state: {error:#}");
         }
@@ -1137,15 +1189,20 @@ fn run() -> anyhow::Result<()> {
         }
         cx.spawn(async move |cx| {
             cx.update(|cx| {
+                let mut launch_paths = Vec::new();
                 if let Some(path) = path {
-                    open_notebook(path, cx);
+                    launch_paths.push(path);
                 }
                 // AppKit can deliver document URLs before the launch callback.
                 while let Ok(path) = requests.try_recv() {
-                    open_notebook(path, cx);
+                    launch_paths.push(path);
                 }
                 if cx.windows().is_empty() {
-                    open_restored(cx);
+                    open_restored_with_paths(launch_paths, cx);
+                } else {
+                    for path in launch_paths {
+                        open_notebook(path, cx);
+                    }
                 }
             });
             while let Ok(path) = requests.recv().await {

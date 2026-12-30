@@ -151,6 +151,36 @@ impl Drop for Connection {
     }
 }
 
+const RECONNECT_BURST_LIMIT: usize = 3;
+const RECONNECT_BURST_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct ReconnectLimiter {
+    recent: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl ReconnectLimiter {
+    fn new() -> Self {
+        Self {
+            recent: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        while let Some(&oldest) = self.recent.front() {
+            if now.saturating_duration_since(oldest) >= RECONNECT_BURST_WINDOW {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent.len() >= RECONNECT_BURST_LIMIT {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 fn receive(
     client: Client,
     attachment: Attachment,
@@ -161,6 +191,7 @@ fn receive(
     let mut attachment = Some(attachment);
     let mut cursor = None;
     let mut resumed = false;
+    let mut limiter = ReconnectLimiter::new();
     loop {
         let failure = match subscription.recv() {
             Ok(Some(frame)) => {
@@ -173,7 +204,9 @@ fn receive(
                         cursor = Some(change.cursor.clone());
                         resumed = false;
                     }
-                    StreamFrame::Resumed(_) => {}
+                    StreamFrame::Resumed(_) => {
+                        resumed = false;
+                    }
                 }
                 if sender.send_blocking(Ok(frame)).is_err() {
                     return;
@@ -183,7 +216,10 @@ fn receive(
             Ok(None) => anyhow!("The session closed its connection."),
             Err(error) => error,
         };
-        if resumed || reader.lock().expect("subscription reader lock").closed {
+        if resumed
+            || reader.lock().expect("subscription reader lock").closed
+            || !limiter.allow(std::time::Instant::now())
+        {
             let _ = sender.send_blocking(Err(failure));
             return;
         }
@@ -230,4 +266,20 @@ pub(crate) fn request(client: &Client, request: Request) -> Result<Reply> {
 pub(crate) fn explain(action: turbobook::feedback::Action, error: &anyhow::Error) -> String {
     eprintln!("Turbobook: {error:#}");
     action.message(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_limiter_blocks_rapid_loops_but_allows_spaced_recoveries() {
+        let mut limiter = ReconnectLimiter::new();
+        let t0 = std::time::Instant::now();
+        assert!(limiter.allow(t0));
+        assert!(limiter.allow(t0 + std::time::Duration::from_millis(100)));
+        assert!(limiter.allow(t0 + std::time::Duration::from_millis(200)));
+        assert!(!limiter.allow(t0 + std::time::Duration::from_millis(300)));
+        assert!(limiter.allow(t0 + RECONNECT_BURST_WINDOW + std::time::Duration::from_millis(10)));
+    }
 }

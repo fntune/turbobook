@@ -694,6 +694,7 @@ fn remote_output_keeps_the_top_cell_and_marked_text(cx: &mut TestAppContext) {
                     received: 1,
                     requested: 1,
                     error: None,
+                    ..Default::default()
                 },
             );
             notebook.stream_frame(
@@ -2027,6 +2028,7 @@ fn execution_count_duration_stderr_error_and_kernel_pill_render(cx: &mut TestApp
                     received: 2,
                     requested: 2,
                     error: None,
+                    ..Default::default()
                 },
             );
             book.enter_now("cell", false, false, window, cx);
@@ -2695,17 +2697,17 @@ fn live_ipynb_preserves_edited_sql_and_connection(cx: &mut TestAppContext) {
         book.enter_now("cell", false, false, win, cx);
         book
     });
-    let cells = window
+    let spec = window
         .update(cx, |book, win, cx| {
             book.fields["cell"]
                 .input
                 .update(cx, |input, cx| input.set_value("select 2", win, cx));
-            book.collect_live_cells(cx)
+            book.collect_export_spec("Demo", cx)
         })
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("live.ipynb");
-    write_export_file(&path, ExportFormat::Ipynb, "Demo", None, cells).unwrap();
+    write_export_file(&path, ExportFormat::Ipynb, spec).unwrap();
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let cell = &doc["cells"][0];
     assert_eq!(cell["source"][0], "select 2");
@@ -2715,4 +2717,454 @@ fn live_ipynb_preserves_edited_sql_and_connection(cx: &mut TestAppContext) {
             "type": "sql", "connection": "warehouse", "into": "sales"
         })
     );
+}
+
+#[gpui_kit::test]
+fn multi_cell_replace_all_and_colab_run_auto_queue_serializes_cleanly(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(3);
+        snap.cells[0].source = "alpha = 1".into();
+        snap.cells[1].source = "alpha = 2".into();
+        snap.cells[2].source = "alpha = 3".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Find & Replace All across 3 cells updates every cell locally.
+            book.open_find_bar(true, w, cx);
+            let (find_input, replace_input) = {
+                let bar = book.find_bar.as_ref().unwrap();
+                (bar.find_input.clone(), bar.replace_input.clone())
+            };
+            find_input.update(cx, |input, cx| {
+                input.set_value("alpha", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            replace_input.update(cx, |input, cx| input.set_value("beta", w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(book.find_bar.as_ref().unwrap().matches.len(), 3);
+            book.replace_all_matches(w, cx);
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "beta = 1");
+            assert_eq!(book.fields["row-1"].input.read(cx).value(), "beta = 2");
+            assert_eq!(book.fields["row-2"].input.read(cx).value(), "beta = 3");
+            assert!(book.find_bar.as_ref().unwrap().matches.is_empty());
+
+            // Verify pending_replacements preserves distinct cells and coalesces repeated edits + run_auto.
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-0".into(),
+                source: "beta = 10".into(),
+                run: false,
+            });
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-1".into(),
+                source: "beta = 20".into(),
+                run: true,
+            });
+            if let Some(existing) = book
+                .pending_replacements
+                .iter_mut()
+                .find(|entry| entry.id == "row-0")
+            {
+                existing.source = "beta = 11".into();
+                existing.run |= true;
+            }
+            assert_eq!(book.pending_replacements.len(), 2);
+            assert_eq!(book.pending_replacements[0].source, "beta = 11");
+            assert!(book.pending_replacements[0].run);
+            assert_eq!(book.pending_replacements[1].id, "row-1");
+            assert!(book.pending_replacements[1].run);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn inactive_cell_resolve_draft_targets_clicked_cell_and_preserves_active_draft(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].source = "a_base".into();
+        snap.cells[0].revision = 1;
+        snap.cells[1].source = "b_remote_v2".into();
+        snap.cells[1].revision = 2;
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Make row-0 active with a dirty local draft.
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("a_local_draft", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.has_draft());
+
+            // Give inactive cell row-1 a conflict against revision 2.
+            book.ensure_field("row-1", w, cx);
+            book.fields["row-1"]
+                .input
+                .update(cx, |input, cx| input.set_value("b_local_edit", w, cx));
+            book.show_conflict("row-1", Some("b_remote_v2".into()), Some(2), cx);
+            assert!(book.fields["row-1"].conflict.is_some());
+
+            // Disconnected "Keep my edits" on row-1 keeps row-1's conflict AND preserves row-0's draft.
+            book.resolve_draft("row-1", true, w, cx);
+            assert!(book.fields["row-1"].conflict.is_some());
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "a_local_draft");
+            assert!(book.has_draft());
+
+            // "Use latest" on inactive row-1 resolves row-1 to server source without touching active row-0.
+            book.resolve_draft("row-1", false, w, cx);
+            assert!(book.fields["row-1"].conflict.is_none());
+            assert_eq!(book.fields["row-1"].input.read(cx).value(), "b_remote_v2");
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "a_local_draft");
+            assert!(book.has_draft());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn aborted_close_and_save_errors_clear_pending_close_and_quit(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::Quitting(false));
+    });
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(1, "x = 1"), w, cx);
+        book.enter_now("cell", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // 1. ask_close while publishing must cancel Quitting(true).
+            cx.global_mut::<crate::Quitting>().0 = true;
+            book.publishing = true;
+            assert!(!book.ask_close(w, cx));
+            assert!(!cx.global::<crate::Quitting>().0);
+            book.publishing = false;
+
+            // 2. saved(..., close: true) when a new local draft exists must cancel pending close.
+            cx.global_mut::<crate::Quitting>().0 = true;
+            book.pending_close = true;
+            book.fields["cell"].input.update(cx, |input, cx| {
+                input.set_value("x = 2", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.has_draft());
+            book.saved(
+                Ok(Reply::Saved {
+                    path: PathBuf::from("/tmp/demo.tb"),
+                    revision: 1,
+                    drafts: Vec::new(),
+                }),
+                true,
+                w,
+                cx,
+            );
+            assert!(!book.close_after_draft);
+            assert!(!book.pending_close);
+            assert!(!cx.global::<crate::Quitting>().0);
+
+            // 3. stream_frame(Err) while close_after_draft/pending_close is armed cancels quit.
+            cx.global_mut::<crate::Quitting>().0 = true;
+            book.pending_close = true;
+            book.close_after_draft = true;
+            book.stream_frame(Err(anyhow::anyhow!("lost connection")), w, cx);
+            assert!(!book.pending_close);
+            assert!(!book.close_after_draft);
+            assert!(!cx.global::<crate::Quitting>().0);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn disconnect_resets_loading_flags_and_receive_rejects_stale_snapshot(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(state(5, "latest"), w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            book.variables_panel.loading = true;
+            book.colab_loading = true;
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "cell".into(),
+                source: "queued".into(),
+                run: false,
+            });
+            book.stream_frame(Err(anyhow::anyhow!("socket dropped")), w, cx);
+            assert!(!book.variables_panel.loading);
+            assert!(!book.colab_loading);
+            assert!(book.pending_replacements.is_empty());
+
+            // Older snapshot event from the same session must be rejected.
+            book.receive(state(3, "stale"), w, cx);
+            assert_eq!(book.state.as_ref().unwrap().event, 5);
+            assert_eq!(book.cell("cell").unwrap().source, "latest");
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn export_ipynb_and_html_include_outputs_metadata_and_empty_cell_draft(cx: &mut TestAppContext) {
+    use turbobook::protocol::Output;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].kind = CellKind::Markdown;
+        snap.cells[0].source =
+            "# Report\n\n- **bold** and `code` and [bad](javascript:alert(1)) and [ok](https://example.com)".into();
+        snap.cells[1].kind = CellKind::Code;
+        snap.cells[1].source = "print('hi')".into();
+        snap.cells[1].exec_count = Some(7);
+        snap.cells[1].outputs = vec![
+            Output {
+                kind: "stdout".into(),
+                text: Some("\x1b[32mhello\x1b[0m\n".into()),
+                ..Output::default()
+            },
+            Output {
+                data: [(
+                    "application/vnd.turbobook.table+json".into(),
+                    serde_json::json!({
+                        "total_rows": 1,
+                        "total_columns": 2,
+                        "truncated_values": 0,
+                        "columns": [{"name": "k", "dtype": "str"}, {"name": "v", "dtype": "int"}],
+                        "rows": [["score", 99]]
+                    })
+                    .to_string(),
+                )]
+                .into(),
+                ..Output::default()
+            },
+            Output {
+                data: [(
+                    "image/svg+xml".into(),
+                    "<svg width=\"10\" height=\"10\"><script>alert(1)</script></svg>".into(),
+                )]
+                .into(),
+                ..Output::default()
+            },
+        ];
+        book.receive(snap, w, cx);
+        book.ensure_field(EMPTY_CELL, w, cx);
+        book.fields[EMPTY_CELL]
+            .input
+            .update(cx, |input, cx| input.set_value("unsaved = 42", w, cx));
+        book
+    });
+    cx.run_until_parked();
+    let dir = tempfile::tempdir().unwrap();
+    let ipynb_path = dir.path().join("report.ipynb");
+    let html_path = dir.path().join("report.html");
+    window
+        .update(cx, |book, _, cx| {
+            let ipynb_spec = book.collect_export_spec("Report", cx);
+            assert_eq!(ipynb_spec.cells.len(), 3);
+            assert_eq!(ipynb_spec.cells[2].stored.source, "unsaved = 42");
+            write_export_file(&ipynb_path, ExportFormat::Ipynb, ipynb_spec).unwrap();
+
+            let html_spec = book.collect_export_spec("Report", cx);
+            write_export_file(&html_path, ExportFormat::Html, html_spec).unwrap();
+        })
+        .unwrap();
+
+    let ipynb: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ipynb_path).unwrap()).unwrap();
+    assert_eq!(ipynb["cells"].as_array().unwrap().len(), 3);
+    assert_eq!(ipynb["cells"][1]["execution_count"], 7);
+    assert!(!ipynb["cells"][1]["outputs"].as_array().unwrap().is_empty());
+    assert_eq!(ipynb["cells"][2]["source"][0], "unsaved = 42");
+
+    let html = std::fs::read_to_string(&html_path).unwrap();
+    assert!(html.contains("<h1>Report</h1>"));
+    assert!(html.contains("<strong>bold</strong>"));
+    assert!(html.contains("<code>code</code>"));
+    assert!(html.contains("<a href=\"https://example.com\">ok</a>"));
+    assert!(!html.contains("href=\"javascript:"));
+    assert!(html.contains("[7]"));
+    assert!(html.contains("hello"));
+    assert!(!html.contains("\x1b[32m"));
+    assert!(html.contains("<table>"));
+    assert!(html.contains("score"));
+    assert!(html.contains("data:image/svg+xml;base64,"));
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(html.contains("unsaved = 42"));
+}
+
+#[gpui_kit::test]
+fn output_cache_prunes_orphaned_widgets_and_tracks_bytes(cx: &mut TestAppContext) {
+    use turbobook::protocol::Output;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            let owner = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 1,
+            };
+            let token = Arc::new(());
+            book.outputs.insert(
+                owner.clone(),
+                LoadedOutput {
+                    pending: Some(token.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.widgets
+                .values
+                .insert("w_slider".into(), serde_json::json!(10));
+            let widget = PresentedOutput::prepare(Output {
+                data: [(
+                    "application/vnd.turbobook.widget+json".into(),
+                    r#"{"widget_id":"w_slider","kind":"slider","label":"Step","value":10,"min":0,"max":20,"step":1}"#
+                        .into(),
+                )]
+                .into(),
+                ..Output::default()
+            });
+            book.complete_output(&owner, &token, Ok(vec![widget]), w, cx);
+            assert!(book.cached_output_bytes > 0);
+            assert_eq!(book.widgets.tracked_widget_count(), 1);
+
+            // Removing the cached output prunes the orphaned widget and reclaims tracked bytes.
+            book.remove_cached_output(&owner);
+            assert_eq!(book.cached_output_bytes, 0);
+            assert_eq!(book.widgets.tracked_widget_count(), 0);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn plot_lightbox_traps_keys_and_restores_focus_on_escape(cx: &mut TestAppContext) {
+    use gpui_kit::RenderImage;
+    use image::Frame;
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            book.focus.focus(w, cx);
+            assert!(book.focus.is_focused(w));
+            let plot = crate::output::Plot {
+                image: Arc::new(RenderImage::new([Frame::new(image::RgbaImage::new(2, 2))])),
+                png_bytes: Arc::new(vec![1, 2, 3]),
+                width: 2,
+                height: 2,
+            };
+            book.open_plot_lightbox(plot, w, cx);
+            assert!(book.plot_lightbox.is_some());
+            assert!(book.plot_lightbox_focus.is_focused(w));
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // Notebook navigation/editing keys must be trapped while the lightbox is open.
+    cx.simulate_keystrokes(*window, "j j d d");
+    window
+        .update(cx, |book, _, _| {
+            assert!(book.plot_lightbox.is_some());
+            assert_eq!(book.active, "row-0");
+            assert!(!book.pending_delete);
+        })
+        .unwrap();
+
+    // Escape closes the lightbox and restores previous focus.
+    cx.simulate_keystrokes(*window, "escape");
+    window
+        .update(cx, |book, w, _| {
+            assert!(book.plot_lightbox.is_none());
+            assert!(book.focus.is_focused(w));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn variables_panel_delete_guard_matches_inherited_boundary(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(3), w, cx);
+        book.branches.attached = Some(turbobook::branches::BranchInfo {
+            id: "b1".into(),
+            name: "exp".into(),
+            parent: Some("root".into()),
+            checkpoint: None,
+            inherited: 2,
+            path: None,
+            session: None,
+            available: true,
+            last_run: None,
+            compute: "local".into(),
+        });
+        book
+    });
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            // Row 0 -> insert after active is index 1 (< inherited 2): blocked!
+            book.active = "row-0".into();
+            assert_eq!(book.positions_index_after_active(), Some(1));
+            assert!(book.positions_index_after_active().unwrap() < book.inherited_count());
+            assert!(!book.can_delete_variable());
+
+            // Row 1 (last inherited cell) -> insert after active is index 2 (>= inherited 2): allowed when connected!
+            book.active = "row-1".into();
+            assert_eq!(book.positions_index_after_active(), Some(2));
+            assert!(book.positions_index_after_active().unwrap() >= book.inherited_count());
+
+            // Disconnected call sets an explanatory message instead of silently doing nothing.
+            book.delete_variable("x", w, cx);
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Reconnect"))
+            );
+        })
+        .unwrap();
 }

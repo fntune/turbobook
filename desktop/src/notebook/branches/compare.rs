@@ -16,6 +16,7 @@ pub(super) struct Review {
     current: ListState,
     other: ListState,
     prepared: HashMap<(Side, usize), Vec<Arc<PresentedOutput>>>,
+    preparing: HashSet<(Side, usize)>,
 }
 
 impl Review {
@@ -36,6 +37,7 @@ impl Review {
             other: column(data.other.len()),
             data,
             prepared: HashMap::new(),
+            preparing: HashSet::new(),
         };
         review.align();
         review
@@ -305,20 +307,55 @@ impl Notebook {
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(cell.source.clone()),
             );
-        let outputs = review
-            .prepared
-            .entry((side, index))
-            .or_insert_with(|| {
-                std::mem::take(&mut cell.outputs)
+        let (prepared_outputs, pending_raw) =
+            if let Some(ready) = review.prepared.get(&(side, index)) {
+                (Some(ready.clone()), None)
+            } else if review.preparing.contains(&(side, index)) {
+                (None, None)
+            } else if cell.outputs.is_empty() {
+                review.prepared.insert((side, index), Vec::new());
+                (Some(Vec::new()), None)
+            } else {
+                review.preparing.insert((side, index));
+                (None, Some(std::mem::take(&mut cell.outputs)))
+            };
+        if let Some(raw_outputs) = pending_raw {
+            let bg = cx.background_spawn(async move {
+                raw_outputs
                     .into_iter()
                     .map(|output| Arc::new(PresentedOutput::prepare_saved(output)))
-                    .collect()
+                    .collect::<Vec<_>>()
+            });
+            cx.spawn_in(window, async move |weak, cx| {
+                let prepared = bg.await;
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    if let Some(review) = this.review_mut() {
+                        review.preparing.remove(&(side, index));
+                        review.prepared.insert((side, index), prepared);
+                        let scroll = match side {
+                            Side::Current => &review.current,
+                            Side::Other => &review.other,
+                        };
+                        scroll.remeasure_items(index..index + 1);
+                        cx.notify();
+                    }
+                });
             })
-            .clone();
-        for (i, output) in outputs.into_iter().enumerate() {
-            result = result.child(div().id(("review-output", i)).child(
-                crate::view::render_output_item(self, output, None, i, colors, window, cx),
-            ));
+            .detach();
+        }
+        if let Some(outputs) = prepared_outputs {
+            for (i, output) in outputs.into_iter().enumerate() {
+                result = result.child(div().id(("review-output", i)).child(
+                    crate::view::render_output_item(self, output, None, i, colors, window, cx),
+                ));
+            }
+        } else {
+            result = result.child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Preparing output…"),
+            );
         }
         result.into_any_element()
     }
@@ -327,7 +364,7 @@ impl Notebook {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use base64::engine::general_purpose::STANDARD;
     use gpui_kit::TestAppContext;
     use serde_json::json;
     use std::io::Cursor;

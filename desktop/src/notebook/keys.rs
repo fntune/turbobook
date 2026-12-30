@@ -198,6 +198,7 @@ impl Notebook {
         }
         self.navigate_to_cell(self.row(&target), window, cx);
         self.focus.focus(window, cx);
+        self.drain_pending_replacements(window, cx);
         cx.notify();
     }
 
@@ -436,6 +437,13 @@ impl Controls {
     pub(super) fn inspecting(&self, run: &Run) -> bool {
         matches!(self.overlay.as_ref().map(|o| &o.content),
             Some(Inspector::Output(id)) if run.cell.as_ref()==Some(id))
+    }
+
+    pub(super) fn inspecting_cell(&self, cell_id: &str) -> bool {
+        matches!(
+            self.overlay.as_ref().map(|o| &o.content),
+            Some(Inspector::Output(id)) if id == cell_id
+        )
     }
 
     pub(super) fn reset_requests(&mut self) {

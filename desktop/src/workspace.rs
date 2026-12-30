@@ -69,26 +69,38 @@ impl Workspace {
     }
 
     #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn new_restored_offline_with_paths(
+        state: WorkspaceState,
+        launch_paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::build_restored(state, launch_paths, true, window, cx);
+        this.offline = true;
+        this
+    }
+
+    #[cfg(test)]
     pub(crate) fn new_restored_offline(
         state: WorkspaceState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::build_restored(state, true, window, cx);
-        this.offline = true;
-        this
+        Self::new_restored_offline_with_paths(state, Vec::new(), window, cx)
     }
 
     pub(crate) fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(path, false, window, cx)
     }
 
-    pub(crate) fn new_restored(
+    pub(crate) fn new_restored_with_paths(
         state: WorkspaceState,
+        launch_paths: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::build_restored(state, false, window, cx)
+        Self::build_restored(state, launch_paths, false, window, cx)
     }
 
     fn build(
@@ -162,6 +174,7 @@ impl Workspace {
 
     fn build_restored(
         state: WorkspaceState,
+        launch_paths: Vec<PathBuf>,
         offline: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -215,19 +228,24 @@ impl Workspace {
             let Some(path) = saved.path.as_ref() else {
                 continue;
             };
+            let path = crate::bookmarks::resolve(path, cx);
             if !path.is_file() {
                 continue;
             }
             if seen_paths
                 .iter()
-                .any(|existing| same_notebook_path(Some(existing.as_path()), path))
+                .any(|existing| same_notebook_path(Some(existing.as_path()), &path))
             {
                 continue;
             }
             seen_paths.push(path.clone());
-            let explicit_project = saved.project.as_ref().filter(|dir| dir.is_dir()).cloned();
+            let explicit_project = saved
+                .project
+                .as_ref()
+                .map(|dir| crate::bookmarks::resolve(dir, cx))
+                .filter(|dir| dir.is_dir());
             let project =
-                resolve_project(path, explicit_project.as_deref(), cx).or(explicit_project);
+                resolve_project(&path, explicit_project.as_deref(), cx).or(explicit_project);
             let id = next_id;
             next_id += 1;
             let notebook = Self::create_tab_notebook(
@@ -252,12 +270,50 @@ impl Workspace {
             });
         }
 
+        let mut requested_active: Option<usize> = None;
+        let had_launch_paths = !launch_paths.is_empty();
+        for raw_path in launch_paths {
+            let path = crate::bookmarks::resolve(&raw_path, cx);
+            if let Some(existing_idx) = tabs.iter().position(|tab| {
+                let book = tab.notebook.read(cx);
+                book.remote.is_none() && same_notebook_path(book.path.as_deref(), &path)
+            }) {
+                requested_active = Some(existing_idx);
+                continue;
+            }
+            seen_paths.push(path.clone());
+            let project = resolve_project(&path, None, cx);
+            let id = next_id;
+            next_id += 1;
+            let notebook = Self::create_tab_notebook(
+                Some(path),
+                project.clone(),
+                chrome,
+                offline,
+                workspace_weak.clone(),
+                window,
+                cx,
+            );
+            let observer = cx.observe(&notebook, |this, _, cx| {
+                this.sync_active_metadata(cx);
+                cx.notify();
+            });
+            last_tab_by_project.insert(project.clone(), id);
+            tabs.push(TabEntry {
+                id,
+                notebook,
+                project,
+                _observer: observer,
+            });
+            requested_active = Some(tabs.len() - 1);
+        }
+
         if tabs.is_empty() {
             let fallback_project = state
                 .active_project
                 .as_ref()
-                .filter(|dir| dir.is_dir())
-                .cloned();
+                .map(|dir| crate::bookmarks::resolve(dir, cx))
+                .filter(|dir| dir.is_dir());
             let id = next_id;
             next_id += 1;
             let notebook = Self::create_tab_notebook(
@@ -282,7 +338,7 @@ impl Workspace {
             });
         }
 
-        let active =
+        let active = requested_active.unwrap_or_else(|| {
             tabs.iter()
                 .position(|tab| {
                     let book = tab.notebook.read(cx);
@@ -296,7 +352,8 @@ impl Workspace {
                             })
                     }
                 })
-                .unwrap_or(0);
+                .unwrap_or(0)
+        });
         let active_project = tabs[active].project.clone().or_else(|| {
             tabs[active]
                 .notebook
@@ -326,6 +383,9 @@ impl Workspace {
             #[cfg(test)]
             offline,
         };
+        if had_launch_paths && !offline {
+            this.persist_state(cx);
+        }
         this.update_window_title(window, cx);
         this
     }
@@ -376,22 +436,22 @@ impl Workspace {
         })
     }
 
-    pub(crate) fn open_remote_notebook(
+    pub(crate) fn open_remote_notebook_tab(
         &mut self,
         connection: turbobook::hosting::SshConnection,
         path: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Entity<Notebook> {
         if let Some(path) = &path
-            && let Some(id) = self.tabs.iter().find_map(|tab| {
+            && let Some((id, notebook)) = self.tabs.iter().find_map(|tab| {
                 let book = tab.notebook.read(cx);
                 (book.remote_connection() == Some(&connection) && book.path.as_ref() == Some(path))
-                    .then_some(tab.id)
+                    .then(|| (tab.id, tab.notebook.clone()))
             })
         {
             self.select_tab(id, window, cx);
-            return;
+            return notebook;
         }
         let chrome = self.current_chrome_state(cx);
         let id = self.next_id;
@@ -414,7 +474,7 @@ impl Workspace {
         });
         self.tabs.push(TabEntry {
             id,
-            notebook,
+            notebook: notebook.clone(),
             project: None,
             _observer: observer,
         });
@@ -425,6 +485,11 @@ impl Workspace {
         self.persist_state(cx);
         self.focus_active(window, cx);
         self.notify_all(cx);
+        notebook
+    }
+
+    fn cleanup_tab_notebook(notebook: &Entity<Notebook>, window: &Window, cx: &mut App) {
+        notebook.update(cx, |book, cx| book.cleanup_before_tab_replace(window, cx));
     }
 
     fn spawn_notebook(
@@ -737,9 +802,7 @@ impl Workspace {
                 cx.notify();
             });
             let id = self.tabs[idx].id;
-            self.tabs[idx].notebook.update(cx, |old, cx| {
-                old.shutdown_lsp(cx);
-            });
+            Self::cleanup_tab_notebook(&self.tabs[idx].notebook, window, cx);
             self.tabs[idx] = TabEntry {
                 id,
                 notebook,
@@ -792,11 +855,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if let Some(idx) = self.tabs.iter().position(|tab| {
+        let open_index = self.tabs.iter().position(|tab| {
             let book = tab.notebook.read(cx);
             book.remote.is_none() && same_notebook_path(book.path.as_deref(), target)
-        }) {
+        });
+        if let Some(idx) = open_index
+            && self.tabs[idx].notebook.read(cx).is_dirty()
+        {
+            bail!("Save or discard unsaved changes before deleting.");
+        }
+        if target.exists() {
+            fs::remove_file(target).with_context(|| format!("Delete {}", target.display()))?;
+        }
+        if let Some(idx) = open_index {
             let closed = self.tabs[idx].notebook.clone();
+            Self::cleanup_tab_notebook(&closed, window, cx);
             if self.tabs.len() == 1 {
                 // Replace with an empty untitled tab so deleting a file doesn't unexpectedly kill the whole window.
                 let chrome = self.current_chrome_state(cx);
@@ -820,9 +893,6 @@ impl Workspace {
             } else {
                 self.finish_tab_closed(&closed, window, cx);
             }
-        }
-        if target.exists() {
-            fs::remove_file(target).with_context(|| format!("Delete {}", target.display()))?;
         }
         self.invalidate_scans();
         self.persist_state(cx);
@@ -867,7 +937,7 @@ impl Workspace {
         if book.read(cx).has_draft() {
             return;
         }
-        book.update(cx, |book, cx| book.shutdown_lsp(cx));
+        Self::cleanup_tab_notebook(&book, window, cx);
         if index == self.active {
             self.finish_tab_closed(&book, window, cx);
         } else {
@@ -982,6 +1052,7 @@ impl Workspace {
                 this.sync_active_metadata(cx);
                 cx.notify();
             });
+            Self::cleanup_tab_notebook(&self.tabs[0].notebook, window, cx);
             self.tabs[0] = TabEntry {
                 id,
                 notebook,
@@ -1116,6 +1187,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let root = folder.canonicalize().unwrap_or(folder);
+        crate::bookmarks::record(&root, cx);
         if let Err(error) = Preferences::current(cx).remember_project(&root, cx) {
             eprintln!("Turbobook project folder: {error:#}");
         }
@@ -1159,6 +1231,26 @@ impl Workspace {
             return true;
         }
         self.closing_window = true;
+        // Evaluate any dirty/prompting tabs first so cancelling on a later dirty tab never closes earlier clean tabs.
+        if let Some(prompt_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.notebook.read(cx).needs_close_confirmation())
+            && prompt_index != self.active
+        {
+            let chrome = self.current_chrome_state(cx);
+            self.active = prompt_index;
+            self.active_project = self.tabs[prompt_index].project.clone();
+            self.last_tab_by_project
+                .insert(self.active_project.clone(), self.tabs[prompt_index].id);
+            let next_book = self.tabs[prompt_index].notebook.clone();
+            next_book.update(cx, |book, cx| {
+                book.apply_chrome_state(chrome);
+                cx.notify();
+            });
+            self.update_window_title(window, cx);
+            self.notify_all(cx);
+        }
         let notebook = self.tabs[self.active].notebook.clone();
         notebook.update(cx, |book, cx| book.ask_close(window, cx))
     }
@@ -1184,15 +1276,21 @@ impl Workspace {
             window.remove_window();
             return;
         }
-        // Prefer another tab in the same project; otherwise fall back to neighbor.
-        let next_index = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, tab)| tab.project == closed_project)
-            .min_by_key(|(i, _)| i.abs_diff(index))
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| index.min(self.tabs.len() - 1));
+        let next_index = if self.closing_window {
+            self.tabs
+                .iter()
+                .position(|tab| tab.notebook.read(cx).needs_close_confirmation())
+                .unwrap_or_else(|| index.min(self.tabs.len() - 1))
+        } else {
+            // Prefer another tab in the same project; otherwise fall back to neighbor.
+            self.tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, tab)| tab.project == closed_project)
+                .min_by_key(|(i, _)| i.abs_diff(index))
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| index.min(self.tabs.len() - 1))
+        };
         self.active = next_index;
         self.active_project = self.tabs[next_index].project.clone();
         self.last_tab_by_project
@@ -1423,5 +1521,166 @@ fn collect_notebooks(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if out.len() >= MAX_PROJECT_NOTEBOOKS {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace_state::{SavedTab, WorkspaceState};
+    use gpui_kit::{TestAppContext, px, size};
+
+    #[gpui_kit::test]
+    fn restore_with_launch_paths_preserves_saved_tabs_and_deduplicates(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.tb");
+        let b = dir.path().join("b.tb");
+        let c = dir.path().join("c.tb");
+        fs::write(&a, "{}").unwrap();
+        fs::write(&b, "{}").unwrap();
+        fs::write(&c, "{}").unwrap();
+
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(a.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(b.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(b.clone()),
+            ..WorkspaceState::default()
+        };
+
+        // Launching a new file appends it and selects it while preserving saved tabs.
+        let win1 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline_with_paths(saved.clone(), vec![c.clone()], w, cx)
+        });
+        win1.update(cx, |ws, _, cx| {
+            assert_eq!(ws.tabs.len(), 3);
+            assert!(same_notebook_path(
+                ws.tabs[ws.active].notebook.read(cx).path.as_deref(),
+                &c
+            ));
+        })
+        .unwrap();
+
+        // Launching an already-restored file deduplicates and selects the existing tab.
+        let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline_with_paths(saved, vec![a.clone()], w, cx)
+        });
+        win2.update(cx, |ws, _, cx| {
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(same_notebook_path(
+                ws.tabs[ws.active].notebook.read(cx).path.as_deref(),
+                &a
+            ));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delete_notebook_file_blocks_dirty_tab_and_preserves_file_on_disk(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("dirty.tb");
+        fs::write(&file, "{}").unwrap();
+        let saved = WorkspaceState {
+            open_tabs: vec![SavedTab {
+                path: Some(file.clone()),
+                project: None,
+                remote: None,
+            }],
+            ..WorkspaceState::default()
+        };
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+        win.update(cx, |ws, w, cx| {
+            ws.tabs[0].notebook.update(cx, |book, cx| {
+                let mut snap = crate::notebook::tests::state(1, "x = 1");
+                snap.path = Some(file.clone());
+                book.receive(snap, w, cx);
+                book.enter_now("cell", false, false, w, cx);
+                book.fields["cell"]
+                    .input
+                    .update(cx, |input, cx| input.set_value("x = 2", w, cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        win.update(cx, |ws, w, cx| {
+            let err = ws.delete_notebook_file(&file, w, cx).unwrap_err();
+            assert!(err.to_string().contains("unsaved changes"));
+            assert!(file.exists(), "dirty file must remain on disk");
+            assert_eq!(ws.tabs.len(), 1);
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &file
+            ));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ask_close_window_prioritizes_dirty_tab_before_closing_clean_tabs(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let clean_path = dir.path().join("clean.tb");
+        let dirty_path = dir.path().join("dirty.tb");
+        fs::write(&clean_path, "{}").unwrap();
+        fs::write(&dirty_path, "{}").unwrap();
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(clean_path.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(dirty_path.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(clean_path.clone()),
+            ..WorkspaceState::default()
+        };
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+        win.update(cx, |ws, w, cx| {
+            // Active tab 0 is clean; tab 1 is dirty and has an active draft.
+            assert_eq!(ws.active, 0);
+            ws.tabs[1].notebook.update(cx, |book, cx| {
+                let mut snap = crate::notebook::tests::state(2, "x = 1");
+                snap.saved_revision = 1;
+                book.receive(snap, w, cx);
+                book.enter_now("cell", false, false, w, cx);
+                book.fields["cell"]
+                    .input
+                    .update(cx, |input, cx| input.set_value("x = 2", w, cx));
+            });
+            assert!(!ws.tabs[0].notebook.read(cx).needs_close_confirmation());
+            assert!(ws.tabs[1].notebook.read(cx).needs_close_confirmation());
+
+            // Starting window close switches to the dirty tab first without closing tab 0.
+            assert!(!ws.ask_close_window(w, cx));
+            assert_eq!(ws.active, 1);
+            assert_eq!(ws.tabs.len(), 2);
+            assert!(ws.closing_window);
+
+            // Cancelling close clears closing_window while both tabs remain intact.
+            ws.cancel_closing_window();
+            assert!(!ws.closing_window);
+            assert_eq!(ws.tabs.len(), 2);
+        })
+        .unwrap();
     }
 }

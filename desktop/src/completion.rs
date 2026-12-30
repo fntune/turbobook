@@ -92,8 +92,10 @@ pub(crate) struct LspManager {
     client: Option<Arc<Mutex<LspClient>>>,
     backend: LspBackend,
     python: Option<PathBuf>,
+    config_generation: u64,
     start_attempted: bool,
     starting: bool,
+    sync_pending: bool,
     synced_fingerprint: u64,
     pub diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     diagnostics_version: u64,
@@ -104,6 +106,15 @@ pub(crate) struct LspManager {
     completion_seq: u64,
 }
 
+fn shutdown_client_in_bg(client: Arc<Mutex<LspClient>>, cx: &App) {
+    cx.background_spawn(async move {
+        if let Ok(mut guard) = client.lock() {
+            let _ = guard.shutdown();
+        }
+    })
+    .detach();
+}
+
 impl LspManager {
     pub(crate) fn clear_popups(&mut self) {
         self.popover = None;
@@ -112,20 +123,18 @@ impl LspManager {
     }
 
     pub(crate) fn shutdown(&mut self, cx: &App) {
+        self.config_generation = self.config_generation.wrapping_add(1);
         self.sync_task.take();
         if let Some(client) = self.client.take() {
-            cx.background_spawn(async move {
-                if let Ok(mut guard) = client.lock() {
-                    let _ = guard.shutdown();
-                }
-            })
-            .detach();
+            shutdown_client_in_bg(client, cx);
         }
         self.start_attempted = false;
         self.starting = false;
+        self.sync_pending = false;
         self.synced_fingerprint = 0;
         self.diagnostics.clear();
         self.diagnostics_version = 0;
+        self.hover = None;
     }
 }
 
@@ -384,7 +393,11 @@ impl Notebook {
         let desired = current_lsp_backend(cx);
         let python = self.state.as_ref().map(|s| s.python.clone());
         if desired == LspBackend::Off {
-            if self.lsp.client.is_some() || !self.lsp.diagnostics.is_empty() {
+            if self.lsp.backend != LspBackend::Off
+                || self.lsp.client.is_some()
+                || self.lsp.starting
+                || !self.lsp.diagnostics.is_empty()
+            {
                 self.lsp.shutdown(cx);
             }
             self.lsp.backend = LspBackend::Off;
@@ -397,34 +410,79 @@ impl Notebook {
         }
     }
 
+    fn install_lsp_client(&mut self, client: Arc<Mutex<LspClient>>, cx: &App) {
+        if let Some(old) = self.lsp.client.replace(client)
+            && !Arc::ptr_eq(&old, self.lsp.client.as_ref().unwrap())
+        {
+            shutdown_client_in_bg(old, cx);
+        }
+    }
+
     pub(crate) fn schedule_lsp_sync(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.sync_lsp_preferences(cx);
         let backend = self.lsp.backend;
         if backend == LspBackend::Off || !self.connected() {
             return;
         }
-        let cells = self.collect_python_shadow_cells(cx);
-        if cells.is_empty() {
-            return;
+        if self.lsp.client.is_none() {
+            if self.lsp.starting {
+                // Retain edits made while the language server is starting so we resync once ready.
+                self.lsp.sync_pending = true;
+                return;
+            }
+            if self.lsp.start_attempted {
+                // Startup already failed for this config generation; skip scanning cells on edits.
+                return;
+            }
         }
-        let fp = fingerprint_cells(&cells);
-        if self.lsp.client.is_some() && self.lsp.synced_fingerprint == fp {
-            return;
-        }
-        if (self.lsp.start_attempted || self.lsp.starting) && self.lsp.client.is_none() {
-            return;
-        }
-        let root_dir = self.lsp_root_dir(cx);
-        let python = self.lsp.python.clone();
-        let existing_client = self.lsp.client.clone();
-        if existing_client.is_none() {
-            self.lsp.starting = true;
-        }
-        let prev_diag_ver = self.lsp.diagnostics_version;
+        let config_gen = self.lsp.config_generation;
         let timer = cx.background_executor().timer(Duration::from_millis(350));
         let bg = cx.background_executor().clone();
         self.lsp.sync_task = Some(cx.spawn_in(window, async move |weak, cx| {
             timer.await;
+            let Ok(Some((cells, fp, existing_client, root_dir, python, prev_diag_ver))) = weak
+                .update_in(cx, |this, _, cx| {
+                    this.sync_lsp_preferences(cx);
+                    if this.lsp.config_generation != config_gen
+                        || this.lsp.backend == LspBackend::Off
+                        || !this.connected()
+                    {
+                        return None;
+                    }
+                    if this.lsp.client.is_none() {
+                        if this.lsp.starting {
+                            this.lsp.sync_pending = true;
+                            return None;
+                        }
+                        if this.lsp.start_attempted {
+                            return None;
+                        }
+                    }
+                    let cells = this.collect_python_shadow_cells(cx);
+                    if cells.is_empty() {
+                        return None;
+                    }
+                    let fp = fingerprint_cells(&cells);
+                    if this.lsp.client.is_some() && this.lsp.synced_fingerprint == fp {
+                        return None;
+                    }
+                    let existing_client = this.lsp.client.clone();
+                    if existing_client.is_none() {
+                        this.lsp.starting = true;
+                    }
+                    this.lsp.sync_pending = false;
+                    Some((
+                        cells,
+                        fp,
+                        existing_client,
+                        this.lsp_root_dir(cx),
+                        this.lsp.python.clone(),
+                        this.lsp.diagnostics_version,
+                    ))
+                })
+            else {
+                return;
+            };
             let result = bg
                 .spawn(async move {
                     let client = match existing_client {
@@ -450,20 +508,17 @@ impl Notebook {
                     Some((client, diags, next_ver))
                 })
                 .await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.lsp.config_generation != config_gen || this.lsp.backend == LspBackend::Off {
+                    if let Some((client, _, _)) = result {
+                        shutdown_client_in_bg(client, cx);
+                    }
+                    return;
+                }
                 this.lsp.starting = false;
                 this.lsp.start_attempted = true;
                 if let Some((client, diags, next_ver)) = result {
-                    if let Some(old) = this.lsp.client.replace(client)
-                        && !Arc::ptr_eq(&old, this.lsp.client.as_ref().unwrap())
-                    {
-                        cx.background_spawn(async move {
-                            if let Ok(mut guard) = old.lock() {
-                                let _ = guard.shutdown();
-                            }
-                        })
-                        .detach();
-                    }
+                    this.install_lsp_client(client, cx);
                     this.lsp.synced_fingerprint = fp;
                     if let Some(diags) = diags {
                         this.lsp.diagnostics_version = next_ver;
@@ -472,6 +527,11 @@ impl Notebook {
                             cx.notify();
                         }
                     }
+                    if std::mem::take(&mut this.lsp.sync_pending) {
+                        this.schedule_lsp_sync(window, cx);
+                    }
+                } else {
+                    this.lsp.sync_pending = false;
                 }
             });
         }));
@@ -525,6 +585,7 @@ impl Notebook {
         let runtime_client = self.connection_client();
         let has_published_cell = self.cell(&cell_id).is_some();
         let backend = self.lsp.backend;
+        let config_gen = self.lsp.config_generation;
         let lsp_client = self.lsp.client.clone();
         let shadow_cells = self.collect_python_shadow_cells(cx);
         let will_start_lsp = backend != LspBackend::Off
@@ -593,21 +654,31 @@ impl Notebook {
                 Vec::new()
             };
 
-            let merged = merge_and_dedup(runtime_items, lsp_items, &prefix_bg);
-            (merged, started_client, shadow_fp)
+            let merged = merge_and_dedup(runtime_items.clone(), lsp_items, &prefix_bg);
+            let runtime_only = merge_and_dedup(runtime_items, Vec::new(), &prefix_bg);
+            (merged, runtime_only, started_client, shadow_fp)
         });
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (merged, started_client, fp) = task.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
-                if will_start_lsp {
-                    this.lsp.starting = false;
-                    this.lsp.start_attempted = true;
-                }
-                if let Some(client) = started_client {
-                    this.lsp.client = Some(client);
-                    this.lsp.start_attempted = true;
-                    this.lsp.synced_fingerprint = fp;
+            let (merged, runtime_only, started_client, fp) = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let config_valid =
+                    this.lsp.config_generation == config_gen && this.lsp.backend != LspBackend::Off;
+                if config_valid {
+                    if will_start_lsp {
+                        this.lsp.starting = false;
+                        this.lsp.start_attempted = true;
+                    }
+                    if let Some(client) = started_client {
+                        this.install_lsp_client(client, cx);
+                        this.lsp.start_attempted = true;
+                        this.lsp.synced_fingerprint = fp;
+                        if std::mem::take(&mut this.lsp.sync_pending) {
+                            this.schedule_lsp_sync(window, cx);
+                        }
+                    }
+                } else if let Some(client) = started_client {
+                    shutdown_client_in_bg(client, cx);
                 }
                 let Some(popover) = this.lsp.popover.as_mut() else {
                     return;
@@ -615,11 +686,12 @@ impl Notebook {
                 if popover.request_seq != seq {
                     return;
                 }
+                let items = if config_valid { merged } else { runtime_only };
                 popover.loading = false;
-                if merged.is_empty() {
+                if items.is_empty() {
                     this.lsp.popover = None;
                 } else {
-                    popover.items = merged;
+                    popover.items = items;
                     popover.selected = 0;
                 }
                 cx.notify();
@@ -688,6 +760,7 @@ impl Notebook {
         let shadow_cells = self.collect_python_shadow_cells(cx);
         let shadow_fp = fingerprint_cells(&shadow_cells);
         let prev_fp = self.lsp.synced_fingerprint;
+        let config_gen = self.lsp.config_generation;
         let lsp_client = self.lsp.client.clone();
         let allow_start = lsp_client.is_none() && !self.lsp.starting && !self.lsp.start_attempted;
         if allow_start {
@@ -722,15 +795,24 @@ impl Notebook {
 
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.lsp.config_generation != config_gen || this.lsp.backend == LspBackend::Off {
+                    if let Some((_, Some(client), _)) = result {
+                        shutdown_client_in_bg(client, cx);
+                    }
+                    return;
+                }
                 if allow_start {
                     this.lsp.starting = false;
                     this.lsp.start_attempted = true;
                 }
                 if let Some((hover, started_client, fp)) = result {
                     if let Some(client) = started_client {
-                        this.lsp.client = Some(client);
+                        this.install_lsp_client(client, cx);
                         this.lsp.synced_fingerprint = fp;
+                        if std::mem::take(&mut this.lsp.sync_pending) {
+                            this.schedule_lsp_sync(window, cx);
+                        }
                     }
                     this.lsp.hover = hover
                         .filter(|content| !content.trim().is_empty())
@@ -760,6 +842,7 @@ impl Notebook {
         let shadow_cells = self.collect_python_shadow_cells(cx);
         let shadow_fp = fingerprint_cells(&shadow_cells);
         let prev_fp = self.lsp.synced_fingerprint;
+        let config_gen = self.lsp.config_generation;
         let lsp_client = self.lsp.client.clone();
         let allow_start = lsp_client.is_none() && !self.lsp.starting && !self.lsp.start_attempted;
         if allow_start {
@@ -795,6 +878,12 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                if this.lsp.config_generation != config_gen || this.lsp.backend == LspBackend::Off {
+                    if let Some((_, Some(client), _)) = result {
+                        shutdown_client_in_bg(client, cx);
+                    }
+                    return;
+                }
                 if allow_start {
                     this.lsp.starting = false;
                     this.lsp.start_attempted = true;
@@ -803,8 +892,11 @@ impl Notebook {
                     return;
                 };
                 if let Some(client) = started_client {
-                    this.lsp.client = Some(client);
+                    this.install_lsp_client(client, cx);
                     this.lsp.synced_fingerprint = fp;
+                    if std::mem::take(&mut this.lsp.sync_pending) {
+                        this.schedule_lsp_sync(window, cx);
+                    }
                 }
                 match location {
                     Some(LspLocation::Cell {
@@ -815,6 +907,7 @@ impl Notebook {
                         this.jump_to_cell_position(&target_cell, line, col, window, cx);
                     }
                     Some(LspLocation::External { path, line, col }) => {
+                        #[cfg(not(feature = "mac-app-store"))]
                         let _ = std::process::Command::new("open").arg(&path).spawn();
                         this.message = Some(format!(
                             "Definition: {}:{}:{}",

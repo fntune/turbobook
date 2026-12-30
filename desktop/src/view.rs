@@ -1353,9 +1353,8 @@ pub(crate) fn render_output_item(
                         .aspect_ratio(ratio)
                         .max_h(px(MAX_OUTPUT_HEIGHT))
                         .overflow_hidden()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.plot_lightbox = Some(img_zoom_plot.clone());
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_plot_lightbox(img_zoom_plot.clone(), window, cx);
                         }))
                         .child(
                             img(plot.image.clone())
@@ -1384,9 +1383,8 @@ pub(crate) fn render_output_item(
                                 .text_size(px(10.))
                                 .text_color(colors.foreground)
                                 .hover(|s| s.bg(colors.ink(0.10)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plot_lightbox = Some(zoom_plot.clone());
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_plot_lightbox(zoom_plot.clone(), window, cx);
                                 }))
                                 .child(Icon::new(IconName::Maximize).size(px(10.)))
                                 .child("Zoom"),
@@ -2320,7 +2318,7 @@ impl Notebook {
         let sql_connection = self.cell(&id).and_then(|cell| cell.sql_connection.clone());
         let sql_into = self.cell(&id).and_then(|cell| cell.sql_into.clone());
         let sql_connections = if is_sql {
-            self.available_sql_connections()
+            self.available_sql_connections(window, cx)
         } else {
             Vec::new()
         };
@@ -4535,7 +4533,6 @@ impl Notebook {
                     )
                     .separator();
 
-                let sandbox = weak.clone();
                 let local = weak.clone();
                 if active_colab_runtime.is_none() {
                     menu = menu.item(
@@ -4552,19 +4549,23 @@ impl Notebook {
                             }),
                     );
                 }
-                menu = menu.item(
-                    PopupMenuItem::new("Local sandbox · No network")
-                        .disabled(!connected)
-                        .on_click(move |_, window, cx| {
-                            let _ = sandbox.update(cx, |this, cx| {
-                                this.switch_backend(
-                                    turbobook::colab::KernelTarget::Sandbox,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                );
+                #[cfg(not(feature = "mac-app-store"))]
+                {
+                    let sandbox = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Local sandbox · No network")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ = sandbox.update(cx, |this, cx| {
+                                    this.switch_backend(
+                                        turbobook::colab::KernelTarget::Sandbox,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
                 // Google Colab section
                 if let Some(current_rt) = active_colab_runtime.clone() {
                     let w_local = weak.clone();
@@ -4676,40 +4677,48 @@ impl Notebook {
                     )
                     .separator();
 
-                if !discovered.is_empty() {
-                    let active_canon = if active_python.as_os_str().is_empty() {
-                        None
-                    } else {
-                        std::fs::canonicalize(&active_python).ok()
-                    };
-                    for item in discovered.iter().take(6) {
-                        let is_active = !is_colab
-                            && !active_python.as_os_str().is_empty()
-                            && (active_python == item.path
-                                || active_canon.as_ref().is_some_and(|canon| {
-                                    std::fs::canonicalize(&item.path)
-                                        .is_ok_and(|other| &other == canon)
-                                }));
-                        let prefix = if is_active { "✓ " } else { "" };
-                        let title = format!("{prefix}Python {} · {}", item.version, item.label);
-                        let target = item.path.clone();
-                        let wk = weak.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| {
-                                let path = target.clone();
-                                let _ = wk.update(cx, |this, cx| {
-                                    this.restart_kernel(Some(path), window, cx)
-                                });
-                            }));
+                #[cfg(not(feature = "mac-app-store"))]
+                {
+                    if !discovered.is_empty() {
+                        let active_canon = if active_python.as_os_str().is_empty() {
+                            None
+                        } else {
+                            std::fs::canonicalize(&active_python).ok()
+                        };
+                        for item in discovered.iter().take(6) {
+                            let is_active = !is_colab
+                                && !active_python.as_os_str().is_empty()
+                                && (active_python == item.path
+                                    || active_canon.as_ref().is_some_and(|canon| {
+                                        std::fs::canonicalize(&item.path)
+                                            .is_ok_and(|other| &other == canon)
+                                    }));
+                            let prefix = if is_active { "✓ " } else { "" };
+                            let title = format!("{prefix}Python {} · {}", item.version, item.label);
+                            let target = item.path.clone();
+                            let wk = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(title).on_click(
+                                move |_, window, cx| {
+                                    let path = target.clone();
+                                    let _ = wk.update(cx, |this, cx| {
+                                        this.restart_kernel(Some(path), window, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        menu = menu.separator();
                     }
-                    menu = menu.separator();
+                    menu = menu.item(PopupMenuItem::new("Switch Interpreter…").on_click(
+                        move |_, window, cx| {
+                            let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
+                        },
+                    ));
                 }
-                menu.item(PopupMenuItem::new("Switch Interpreter…").on_click(
-                    move |_, window, cx| {
-                        let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
-                    },
-                ))
-                .item(
+                #[cfg(feature = "mac-app-store")]
+                {
+                    let _ = (&discovered, &active_python, is_colab, &w6);
+                }
+                menu.item(
                     PopupMenuItem::new("Session Details…").on_click(move |_, window, cx| {
                         let _ = w7.update(cx, |this, cx| this.session_details(window, cx));
                     }),
@@ -5337,74 +5346,120 @@ impl Render for Notebook {
             .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
                 this.open_palette(PaletteMode::QuickOpen, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &OpenFind, window, cx| this.open_find_bar(false, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &OpenFindReplace, window, cx| {
-                this.open_find_bar(true, window, cx)
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.open_find_bar(false, window, cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(window, cx)))
-            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.find_prev(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleOutline, window, cx| this.show_outline(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &OpenFindReplace, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.open_find_bar(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.find_next(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.find_prev(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOutline, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.show_outline(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SplitCellAtCursor, window, cx| {
-                this.split_active_cell(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.split_active_cell(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| {
-                this.merge_active_cell_below(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.merge_active_cell_below(window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &SaveNotebookClean, window, cx| this.save_clean(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SaveNotebookClean, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.save_clean(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ExportAsIpynb, window, cx| {
-                this.export_as(ExportFormat::Ipynb, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Ipynb, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsPy, window, cx| {
-                this.export_as(ExportFormat::Py, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Py, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsMd, window, cx| {
-                this.export_as(ExportFormat::Md, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Md, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsHtml, window, cx| {
-                this.export_as(ExportFormat::Html, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Html, window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &AskActiveAgent, window, cx| {
-                    this.ask_active_agent(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &AskActiveAgent, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.ask_active_agent(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowSessionDetails, window, cx| {
-                this.session_details(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.session_details(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| {
-                this.run_range(RunScope::All, None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.run_range(RunScope::All, None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| {
-                this.restart_kernel(None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.restart_kernel(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RestartAndRunAll, window, cx| {
-                this.restart_and_run_all(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.restart_and_run_all(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ClearAllOutputs, window, cx| {
-                this.clear_outputs(None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.clear_outputs(None, window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleRightPane, window, cx| this.toggle_pane(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleRightPane, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.toggle_pane(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowProjectAgents, window, cx| {
-                this.show_project_picker(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.show_project_picker(window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &OpenProject, window, cx| this.pick_project(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &SaveNotebook, window, cx| {
-                    this.save(false, false, window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.pick_project(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveNotebook, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.save(false, false, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveNotebookAs, window, cx| {
-                this.save(true, false, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.save(true, false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseNotebook, window, cx| {
                 if this.ask_close(window, cx) {
@@ -5690,7 +5745,7 @@ impl Render for Notebook {
         let lightbox = self
             .plot_lightbox
             .clone()
-            .map(|plot| render_plot_lightbox(plot, colors, cx));
+            .map(|plot| render_plot_lightbox(plot, &self.plot_lightbox_focus, colors, cx));
         let remote_save = self.render_remote_save(colors, cx);
         let drive_modal = self.render_drive_modal(colors, cx);
         let colab_download_modal = self.render_colab_download_modal(colors, cx);
@@ -5726,12 +5781,18 @@ impl Render for Notebook {
     }
 }
 
-fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) -> AnyElement {
+fn render_plot_lightbox(
+    plot: Plot,
+    focus: &gpui_kit::FocusHandle,
+    colors: Colors,
+    cx: &mut Context<Notebook>,
+) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     let copy_bytes = plot.png_bytes.clone();
     let save_bytes = plot.png_bytes.clone();
     div()
         .id("plot-lightbox-backdrop")
+        .track_focus(focus)
         .absolute()
         .inset_0()
         .occlude()
@@ -5742,9 +5803,8 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
         .justify_center()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.plot_lightbox = None;
-                cx.notify();
+            cx.listener(|this, _, window, cx| {
+                this.close_plot_lightbox(window, cx);
             }),
         )
         .child(
@@ -5847,9 +5907,8 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                                         .hover(|s| {
                                             s.bg(colors.ink(0.10)).text_color(colors.foreground)
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.plot_lightbox = None;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_plot_lightbox(window, cx);
                                         }))
                                         .child(Icon::new(IconName::Close).xsmall()),
                                 ),

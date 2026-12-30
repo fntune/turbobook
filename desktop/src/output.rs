@@ -36,7 +36,7 @@ pub(crate) enum PresentedOutput {
         traceback: SharedString,
     },
     Table(Arc<Preview>),
-    Chart(Arc<crate::chart::Chart>, Png),
+    Chart(Arc<crate::chart::Chart>, Option<Png>),
     Plot(Plot),
     Svg {
         source: SharedString,
@@ -226,18 +226,69 @@ impl PresentedOutput {
         {
             return Self::Table(Arc::new(preview));
         }
-        if let Some(png) = output.data.remove(PNG_MIME)
-            && let Some(original) = Png::parse(&png)
-        {
-            if let Some(chart) = output
-                .data
-                .get(crate::chart::MIME)
-                .and_then(|value| crate::chart::Chart::parse(value))
-            {
+        let png_raw = output.data.remove(PNG_MIME);
+        let parsed_png = png_raw.as_deref().map(Png::parse_checked);
+        if let Some(chart_raw) = output.data.remove(crate::chart::MIME) {
+            if let Some(chart) = crate::chart::Chart::parse(&chart_raw) {
+                let original = parsed_png.and_then(Result::ok);
                 return Self::Chart(Arc::new(chart), original);
             }
-            if let Some(plot) = original.decode() {
-                return Self::Plot(plot);
+            if parsed_png.is_none()
+                && !output.data.contains_key(SVG_MIME)
+                && output.text.as_deref().is_none_or(str::is_empty)
+                && output
+                    .data
+                    .get("text/plain")
+                    .is_none_or(|t| t.trim().is_empty())
+            {
+                return Self::Text(
+                    "[Chart omitted: chart data could not be rendered and no fallback image was provided.]"
+                        .into(),
+                );
+            }
+        }
+        if let Some(png_result) = parsed_png {
+            match png_result {
+                Ok(original) => {
+                    if let Some(plot) = original.decode() {
+                        return Self::Plot(plot);
+                    }
+                    if !output.data.contains_key(SVG_MIME) {
+                        return Self::Text(
+                            "[Image omitted: PNG image could not be decoded.]".into(),
+                        );
+                    }
+                }
+                Err(PngReject::TooLargeBytes) => {
+                    if !output.data.contains_key(SVG_MIME) {
+                        return Self::Text(
+                            "[Image omitted: PNG exceeds the 2 MiB display size limit.]".into(),
+                        );
+                    }
+                }
+                Err(PngReject::TooLargePixels { width, height }) => {
+                    if !output.data.contains_key(SVG_MIME) {
+                        return Self::Text(
+                            format!(
+                                "[Image omitted: PNG dimensions ({width}×{height}) exceed the 2560×2560 px display limit.]"
+                            )
+                            .into(),
+                        );
+                    }
+                }
+                Err(PngReject::Invalid) => {
+                    if !output.data.contains_key(SVG_MIME)
+                        && output.text.as_deref().is_none_or(str::is_empty)
+                        && output
+                            .data
+                            .get("text/plain")
+                            .is_none_or(|t| t.trim().is_empty())
+                    {
+                        return Self::Text(
+                            "[Image omitted: PNG data was invalid or unreadable.]".into(),
+                        );
+                    }
+                }
             }
         }
         if let Some(svg) = output.data.remove(SVG_MIME)
@@ -306,6 +357,46 @@ impl PresentedOutput {
         match channel {
             Some(channel) => Self::Stream(channel, text.into()),
             None => Self::Text(text.into()),
+        }
+    }
+
+    pub(crate) fn widget_id(&self) -> Option<&str> {
+        match self {
+            Self::Widget(spec) => spec.widget_id(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        match self {
+            Self::Stream(_, text) | Self::Text(text) | Self::Markdown(text) | Self::Latex(text) => {
+                text.len()
+            }
+            Self::Error { summary, traceback } => summary.len() + traceback.len(),
+            Self::Table(preview) => {
+                preview
+                    .columns
+                    .iter()
+                    .map(|c| c.name.len() + c.dtype.len())
+                    .sum::<usize>()
+                    + preview
+                        .rows
+                        .iter()
+                        .map(|r| r.iter().map(|s| s.len()).sum::<usize>())
+                        .sum::<usize>()
+            }
+            Self::Chart(chart, original) => {
+                chart.estimated_bytes() + original.as_ref().map_or(0, Png::byte_len)
+            }
+            Self::Plot(plot) => {
+                let rgba = (plot.width as usize)
+                    .saturating_mul(plot.height as usize)
+                    .saturating_mul(4);
+                plot.png_bytes.len().saturating_add(rgba)
+            }
+            Self::Svg { source, .. } => source.len().saturating_mul(2),
+            Self::Json(value) => value.to_string().len(),
+            Self::Widget(spec) => spec.plain_summary().len() + 128,
         }
     }
 
@@ -774,23 +865,37 @@ fn push_csv_field(out: &mut impl std::fmt::Write, field: &str) -> std::fmt::Resu
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PngReject {
+    TooLargeBytes,
+    TooLargePixels { width: u32, height: u32 },
+    Invalid,
+}
+
 impl Png {
-    fn parse(encoded: &str) -> Option<Self> {
+    pub(crate) fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn parse_checked(encoded: &str) -> Result<Self, PngReject> {
         const MAX_IMAGE_PIXELS: u64 = 2560 * 2560;
         if encoded.len() > 2_796_204 {
-            return None;
+            return Err(PngReject::TooLargeBytes);
         }
-        let bytes = STANDARD.decode(encoded).ok()?;
-        let header = bytes.get(..24)?;
+        let bytes = STANDARD.decode(encoded).map_err(|_| PngReject::Invalid)?;
+        let header = bytes.get(..24).ok_or(PngReject::Invalid)?;
         if !header.starts_with(b"\x89PNG\r\n\x1a\n") || &header[12..16] != b"IHDR" {
-            return None;
+            return Err(PngReject::Invalid);
         }
-        let width = u32::from_be_bytes(header[16..20].try_into().ok()?);
-        let height = u32::from_be_bytes(header[20..24].try_into().ok()?);
-        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-            return None;
+        let width = u32::from_be_bytes(header[16..20].try_into().map_err(|_| PngReject::Invalid)?);
+        let height = u32::from_be_bytes(header[20..24].try_into().map_err(|_| PngReject::Invalid)?);
+        if width == 0 || height == 0 {
+            return Err(PngReject::Invalid);
         }
-        Some(Self {
+        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return Err(PngReject::TooLargePixels { width, height });
+        }
+        Ok(Self {
             bytes: Arc::new(bytes),
             width,
             height,
@@ -1019,5 +1124,59 @@ mod tests {
             vec![0, 2, 1]
         );
         assert_eq!(preview.filtered_sorted_rows("bo", None), vec![1]);
+    }
+
+    #[test]
+    fn oversized_png_and_chart_only_outputs_render_or_show_explicit_placeholder() {
+        let huge_png = Output {
+            data: [(PNG_MIME.into(), "A".repeat(2_796_205))].into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(huge_png), PresentedOutput::Text(msg) if msg.contains("2 MiB"))
+        );
+
+        // Minimal PNG header claiming 3000x3000 (> 2560x2560 pixel cap).
+        let mut header = Vec::from(*b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        header.extend_from_slice(&3000_u32.to_be_bytes());
+        header.extend_from_slice(&3000_u32.to_be_bytes());
+        let big_dims = Output {
+            data: [(PNG_MIME.into(), STANDARD.encode(&header))].into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(big_dims), PresentedOutput::Text(msg) if msg.contains("3000×3000"))
+        );
+
+        // Valid chart JSON without any PNG still renders as a native chart.
+        let chart_only = Output {
+            data: [(
+                crate::chart::MIME.into(),
+                serde_json::json!({
+                    "version": 1,
+                    "title": "Loss",
+                    "xlabel": "step",
+                    "ylabel": "loss",
+                    "x": [1.0, 2.0, 3.0],
+                    "series": [{"name": "train", "values": [0.9, 0.5, 0.2]}]
+                })
+                .to_string(),
+            )]
+            .into(),
+            ..Output::default()
+        };
+        assert!(matches!(
+            PresentedOutput::prepare(chart_only),
+            PresentedOutput::Chart(_, None)
+        ));
+
+        // Corrupt chart-only output with no PNG/text fallback produces an explicit placeholder.
+        let bad_chart = Output {
+            data: [(crate::chart::MIME.into(), "{not valid json".into())].into(),
+            ..Output::default()
+        };
+        assert!(
+            matches!(PresentedOutput::prepare(bad_chart), PresentedOutput::Text(msg) if msg.contains("Chart omitted"))
+        );
     }
 }

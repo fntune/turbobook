@@ -155,6 +155,13 @@ impl Notebook {
         cx.notify();
     }
 
+    pub(crate) fn can_delete_variable(&self) -> bool {
+        self.connected()
+            && self
+                .positions_index_after_active()
+                .is_none_or(|index| index >= self.inherited_count())
+    }
+
     pub(crate) fn delete_variable(
         &mut self,
         name: &str,
@@ -165,13 +172,24 @@ impl Notebook {
             return;
         };
         if !self.connected() {
+            self.message = Some("Reconnect to Python before deleting a variable.".into());
+            cx.notify();
+            return;
+        }
+        let insert_index = self.positions_index_after_active();
+        if insert_index.is_some_and(|index| index < self.inherited_count()) {
+            self.message = Some(
+                "Select the last inherited cell or a branch cell before inserting a deletion cell."
+                    .into(),
+            );
+            cx.notify();
             return;
         }
         self.command(
             Request::Add {
                 kind: turbobook::protocol::CellKind::Code,
                 source: code,
-                index: self.positions_index_after_active(),
+                index: insert_index,
                 run: None,
             },
             window,
@@ -212,6 +230,12 @@ impl Notebook {
             .and_then(|name| self.variables_panel.vars.iter().find(|v| v.name == name))
             .cloned();
         let mono = cx.theme().mono_font_family.clone();
+        let can_delete = self.can_delete_variable();
+        let delete_disabled_tip = if !self.connected() {
+            "Reconnect to Python to insert a deletion cell"
+        } else {
+            "Select the last inherited cell or a branch cell to insert a deletion cell"
+        };
 
         let toolbar = div()
             .flex()
@@ -382,20 +406,32 @@ impl Notebook {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(colors.muted)
-                                .opacity(0.)
-                                .group_hover(row_group, |el| el.opacity(1.))
-                                .hover(|s| {
-                                    s.bg(colors.danger.opacity(0.16)).text_color(colors.danger)
+                                .when(can_delete, |el| {
+                                    el.cursor_pointer().text_color(colors.muted).hover(|s| {
+                                        s.bg(colors.danger.opacity(0.16)).text_color(colors.danger)
+                                    })
                                 })
-                                .tooltip(|w, cx| Tooltip::new("Insert deletion cell").build(w, cx))
+                                .when(!can_delete, |el| el.text_color(colors.muted.opacity(0.45)))
+                                .text_xs()
+                                .opacity(0.)
+                                .group_hover(row_group, |el| {
+                                    el.opacity(if can_delete { 1. } else { 0.55 })
+                                })
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(if can_delete {
+                                        "Insert deletion cell"
+                                    } else {
+                                        delete_disabled_tip
+                                    })
+                                    .build(w, cx)
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_variable(&del_name, window, cx);
-                                }))
+                                .when(can_delete, |el| {
+                                    el.on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_variable(&del_name, window, cx);
+                                    }))
+                                })
                                 .child("×"),
                         ),
                 );
@@ -457,19 +493,30 @@ impl Notebook {
                                         .id("detail-delete-var")
                                         .px(px(5.))
                                         .py(px(1.))
-                                        .cursor_pointer()
                                         .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .text_size(px(10.))
-                                        .text_color(colors.muted)
-                                        .hover(|s| {
-                                            s.border_color(colors.danger.opacity(0.5))
-                                                .text_color(colors.danger)
+                                        .when(can_delete, |el| {
+                                            el.cursor_pointer()
+                                                .text_color(colors.muted)
+                                                .hover(|s| {
+                                                    s.border_color(colors.danger.opacity(0.5))
+                                                        .text_color(colors.danger)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_variable(&del_name, window, cx);
+                                                    },
+                                                ))
                                         })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_variable(&del_name, window, cx);
-                                        }))
+                                        .when(!can_delete, |el| {
+                                            el.text_color(colors.muted.opacity(0.45)).tooltip(
+                                                move |w, cx| {
+                                                    Tooltip::new(delete_disabled_tip).build(w, cx)
+                                                },
+                                            )
+                                        })
                                         .child("del"),
                                 )
                                 .child(

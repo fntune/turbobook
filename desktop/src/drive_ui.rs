@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, FontWeight, InteractiveElement as _,
-    IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _,
+    IntoElement as _, KeyDownEvent, MouseButton, ParentElement as _, PromptLevel,
     StatefulInteractiveElement as _, Styled as _, Window,
     component::{
         ActiveTheme as _, Sizable as _,
@@ -29,12 +29,14 @@ pub(crate) struct DriveModalState {
     pub opening: Option<String>,
     pub error: Option<String>,
     pub focus: FocusHandle,
+    pub return_focus: Option<FocusHandle>,
 }
 
 pub(crate) struct ColabDownloadModalState {
     pub remote_input: Entity<InputState>,
     pub error: Option<String>,
     pub focus: FocusHandle,
+    pub return_focus: Option<FocusHandle>,
 }
 
 pub(crate) fn drive_badge_label(meta: &DriveSyncMeta) -> (&'static str, &'static str) {
@@ -63,6 +65,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let return_focus = window.focused(cx);
         let url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("https://colab.research.google.com/drive/… or Drive ID")
@@ -106,14 +109,36 @@ impl Notebook {
             opening: None,
             error: None,
             focus,
+            return_focus,
         });
         cx.notify();
         self.refresh_drive_files(window, cx);
     }
 
-    pub(crate) fn close_drive_modal(&mut self, cx: &mut Context<Self>) {
-        self.drive_modal = None;
-        cx.notify();
+    pub(crate) fn close_drive_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(modal) = self.drive_modal.take() {
+            if let Some(prior) = modal.return_focus {
+                prior.focus(window, cx);
+            } else {
+                self.focus_active_cell(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_colab_download_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = self.colab_download_modal.take() {
+            if let Some(prior) = modal.return_focus {
+                prior.focus(window, cx);
+            } else {
+                self.focus_active_cell(window, cx);
+            }
+            cx.notify();
+        }
     }
 
     pub(crate) fn refresh_drive_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -206,12 +231,47 @@ impl Notebook {
     }
 
     pub(crate) fn push_notebook_to_drive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            self.message = Some(
+                "Push as New Drive Copy is only available for local notebooks. Use Sync with Google Drive for remote notebooks."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         let Some(path) = self.path.clone() else {
             self.message =
                 Some("Save this notebook locally before pushing to Google Drive.".into());
             cx.notify();
             return;
         };
+        if self.is_dirty() {
+            if !self.connected() {
+                self.message = Some(
+                    "Reconnect to Python and save your local changes before pushing to Google Drive."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
+            self.save_then(
+                |this, saved_path, window, cx| {
+                    this.run_push_local_notebook(saved_path, window, cx);
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        self.run_push_local_notebook(path, window, cx);
+    }
+
+    fn run_push_local_notebook(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let py = self
             .state
             .as_ref()
@@ -251,8 +311,60 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if !self.connected() {
+            self.message = Some("Reconnect to Python before syncing with Google Drive.".into());
+            cx.notify();
             return;
         }
+        if pull && self.is_dirty() {
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "Pull from Google Drive?",
+                Some(
+                    "This notebook has unsaved local edits. Pulling from Google Drive will discard your unsaved changes and replace them with the remote version.",
+                ),
+                &["Discard Edits and Pull", "Cancel"],
+                cx,
+            );
+            cx.spawn_in(window, async move |weak, cx| {
+                let Ok(choice) = answer.await else { return };
+                if choice != 0 {
+                    return;
+                }
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if !this.connected() {
+                        this.message =
+                            Some("Reconnect to Python before syncing with Google Drive.".into());
+                        cx.notify();
+                        return;
+                    }
+                    this.discard_local_drafts_for_pull(window, cx);
+                    this.execute_drive_sync(force, true, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        if !pull && self.has_draft() {
+            self.publish_and_run(
+                false,
+                Box::new(move |this, window, cx| {
+                    this.execute_drive_sync(force, false, window, cx);
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.execute_drive_sync(force, pull, window, cx);
+    }
+
+    fn execute_drive_sync(
+        &mut self,
+        force: bool,
+        pull: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.message = Some(if pull {
             "Pulling from Google Drive…".into()
         } else {
@@ -297,6 +409,7 @@ impl Notebook {
             cx.notify();
             return;
         }
+        let return_focus = window.focused(cx);
         let remote_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("content/output.csv")
@@ -318,6 +431,7 @@ impl Notebook {
             remote_input,
             error: None,
             focus,
+            return_focus,
         });
         cx.notify();
     }
@@ -337,8 +451,7 @@ impl Notebook {
             }
             return;
         }
-        self.colab_download_modal = None;
-        cx.notify();
+        self.close_colab_download_modal(window, cx);
 
         let suggested = PathBuf::from(&remote_path)
             .file_name()
@@ -398,6 +511,7 @@ impl Notebook {
     ) -> Option<AnyElement> {
         let drive = self.state.as_ref()?.drive.clone()?;
         let connected = self.connected();
+        let is_remote = self.remote.is_some();
         let (label, tip) = drive_badge_label(&drive);
         let dot_color = match drive.state {
             DriveSyncState::Synced => colors.success,
@@ -484,12 +598,14 @@ impl Notebook {
                             },
                         ));
                     }
-                    menu.item(PopupMenuItem::new("Push as New Drive Copy…").on_click(
-                        move |_, window, cx| {
-                            let _ = w_push_new
-                                .update(cx, |this, cx| this.push_notebook_to_drive(window, cx));
-                        },
-                    ))
+                    menu.item(
+                        PopupMenuItem::new("Push as New Drive Copy…")
+                            .disabled(is_remote)
+                            .on_click(move |_, window, cx| {
+                                let _ = w_push_new
+                                    .update(cx, |this, cx| this.push_notebook_to_drive(window, cx));
+                            }),
+                    )
                 })
                 .into_any_element(),
         )
@@ -601,14 +717,16 @@ impl Notebook {
                 .justify_center()
                 .pt(px(64.))
                 .track_focus(&modal.focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.close_drive_modal(cx);
+                        this.close_drive_modal(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
                     }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.close_drive_modal(cx)),
+                    cx.listener(|this, _, window, cx| this.close_drive_modal(window, cx)),
                 )
                 .child(
                     div()
@@ -648,8 +766,8 @@ impl Notebook {
                                         .text_size(px(11.))
                                         .text_color(colors.muted)
                                         .hover(|s| s.bg(colors.ink(0.08)))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_drive_modal(cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_drive_modal(window, cx);
                                         }))
                                         .child("ESC"),
                                 ),
@@ -741,17 +859,17 @@ impl Notebook {
                 .justify_center()
                 .pt(px(96.))
                 .track_focus(&modal.focus)
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.colab_download_modal = None;
-                        cx.notify();
+                        this.close_colab_download_modal(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
                     }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.colab_download_modal = None;
-                        cx.notify();
+                    cx.listener(|this, _, window, cx| {
+                        this.close_colab_download_modal(window, cx);
                     }),
                 )
                 .child(
@@ -789,9 +907,8 @@ impl Notebook {
                                         .small()
                                         .ghost()
                                         .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.colab_download_modal = None;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_colab_download_modal(window, cx);
                                         })),
                                 )
                                 .child(
@@ -833,5 +950,55 @@ mod tests {
         assert_eq!(drive_badge_label(&conflict).0, "Drive !");
         assert_eq!(short_timestamp(Some("2026-12-05T10:00:00Z")), "2026-12-05");
         assert_eq!(short_timestamp(None), "");
+    }
+
+    #[gpui_kit::test]
+    fn drive_guards_report_disconnected_and_remote_errors_and_restore_modal_focus(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(PathBuf::from("/remote/demo.tb")), cx);
+            book.receive(crate::notebook::tests::state(1, "x = 1"), w, cx);
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |book, w, cx| {
+                // Disconnected sync must show an explicit notice instead of silent no-op.
+                book.sync_notebook_with_drive(false, false, w, cx);
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Reconnect"))
+                );
+
+                // Remote SSH notebook must not push from local FS.
+                book.remote = Some(crate::workspace_state::RemoteTab {
+                    connection: turbobook::hosting::SshConnection {
+                        destination: "user@host".into(),
+                        executable: PathBuf::from("/usr/local/bin/turbobook"),
+                    },
+                    session: None,
+                });
+                book.push_notebook_to_drive(w, cx);
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("only available for local notebooks"))
+                );
+
+                // Drive modal saves and restores focus on dismissal.
+                book.focus.focus(w, cx);
+                assert!(book.focus.is_focused(w));
+                book.open_drive_modal(true, w, cx);
+                assert!(book.drive_modal.is_some());
+                assert!(!book.focus.is_focused(w));
+                book.close_drive_modal(w, cx);
+                assert!(book.drive_modal.is_none());
+                assert!(book.focus.is_focused(w));
+            })
+            .unwrap();
     }
 }

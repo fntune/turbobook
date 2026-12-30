@@ -552,14 +552,18 @@ impl RuntimeList {
 }
 
 struct Settings {
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     connections: connections::Connections,
     focus: gpui_kit::FocusHandle,
     page: SettingsPage,
     opacity: Entity<SliderState>,
     saved_opacity: WorkspaceOpacity,
     opacity_pressed: bool,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     executable: Entity<InputState>,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     advanced: bool,
     colab_auth: Option<turbobook::colab::ColabAuthStatus>,
     colab_runtimes: RuntimeList,
@@ -685,6 +689,7 @@ impl Settings {
         cx.notify();
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn choose_executable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
@@ -722,6 +727,7 @@ impl Settings {
         .detach();
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn adapter(&self, cx: &App) -> anyhow::Result<Option<AdapterConfig>> {
         let arguments = self
             .arguments
@@ -731,6 +737,7 @@ impl Settings {
         AdapterConfig::from_fields(self.executable.read(cx).value().as_ref(), arguments)
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn save_adapter(&mut self, cx: &mut Context<Self>) {
         let mut prefs = Preferences::current(cx);
         let result = self.adapter(cx).and_then(|adapter| {
@@ -937,14 +944,29 @@ impl Settings {
     }
 
     fn sign_out_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.colab_busy {
+            return;
+        }
+        self.colab_busy = true;
+        self.notice = Some("Signing out of Google Colab…".into());
+        cx.notify();
         let bg = cx
             .background_executor()
             .spawn(async move { turbobook::colab::auth_logout(None) });
         cx.spawn_in(window, async move |weak, cx| {
-            let _ = bg.await;
+            let result = bg.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.notice = Some("Cleared stored Turbobook OAuth token.".into());
-                this.refresh_colab(window, cx);
+                this.colab_busy = false;
+                match result {
+                    Ok(_) => {
+                        this.notice = Some("Cleared stored Turbobook OAuth token.".into());
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Sign out failed: {err:#}"));
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -956,19 +978,28 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.colab_busy {
+            return;
+        }
+        self.colab_busy = true;
+        self.notice = Some(format!("Terminating {runtime_name}…"));
+        cx.notify();
         let bg = cx
             .background_executor()
             .spawn(async move { turbobook::colab::delete_runtime(None, &runtime_name) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = bg.await;
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(deleted) => {
-                    this.notice = Some(format!("Terminated {deleted}"));
-                    this.refresh_colab(window, cx);
-                }
-                Err(err) => {
-                    this.notice = Some(format!("Terminate failed: {err:#}"));
-                    cx.notify();
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.colab_busy = false;
+                match result {
+                    Ok(deleted) => {
+                        this.notice = Some(format!("Terminated {deleted}"));
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Terminate failed: {err:#}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1096,6 +1127,7 @@ impl Settings {
                                 .rounded(px(10.))
                                 .border_1()
                                 .border_color(colors.stroke())
+                                .disabled(self.colab_busy)
                                 .label("Sign out")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.sign_out_colab_oauth(window, cx);
@@ -1230,6 +1262,7 @@ impl Settings {
                                 .rounded(px(10.))
                                 .border_1()
                                 .border_color(colors.danger.opacity(0.5))
+                                .disabled(self.colab_busy)
                                 .label("Terminate")
                                 .accessibility_label(format!("Terminate {}", rt.short_id()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1264,6 +1297,7 @@ impl Settings {
             }))
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn local_agent(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let mut form = div()
             .flex()
