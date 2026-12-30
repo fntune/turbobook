@@ -11,9 +11,14 @@ use gpui_kit::{AppContext as _, Context, Entity, EventEmitter, Global, WeakEntit
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
+
+static NEXT_LIVE_STREAM: AtomicU64 = AtomicU64::new(1);
 
 use turbobook::hosting::SshConnection;
 
@@ -73,6 +78,11 @@ pub(crate) enum ProjectEvent {
         id: String,
         error: Option<String>,
     },
+    ReplySubmitted {
+        target: ThreadId,
+        prompt: String,
+        error: Option<String>,
+    },
     ReplyAppended(ThreadId),
     Turn {
         target: ThreadId,
@@ -91,6 +101,7 @@ pub(crate) struct Permission {
 
 pub(crate) struct LiveTurn {
     pub id: Option<String>,
+    pub stream: u64,
     pub context: TurnContext,
     // Appends leave this revision intact until another part of the turn changes.
     pub revision: u64,
@@ -102,6 +113,8 @@ pub(crate) struct LiveTurn {
     pub links: Vec<NotebookLink>,
     pub permissions: Vec<Permission>,
     pub status: TurnStatus,
+    pub unsaved: bool,
+    disconnected: bool,
     handle: Option<RunningTurn>,
     pub cancel_requested: bool,
 }
@@ -110,6 +123,7 @@ impl LiveTurn {
     fn new(id: String, prompt: String, context: TurnContext) -> Self {
         Self {
             id: Some(id),
+            stream: NEXT_LIVE_STREAM.fetch_add(1, Ordering::Relaxed),
             context,
             revision: 0,
             prompt,
@@ -120,9 +134,15 @@ impl LiveTurn {
             links: vec![],
             permissions: vec![],
             status: TurnStatus::Running,
+            unsaved: false,
+            disconnected: false,
             handle: None,
             cancel_requested: false,
         }
+    }
+
+    pub(crate) fn live_revision(&self) -> (u64, u64) {
+        (self.stream, self.revision)
     }
 
     #[cfg(test)]
@@ -214,6 +234,51 @@ impl Project {
             .as_ref()
             .filter(|store| store.has_unprotected_replies())
             .cloned()
+    }
+
+    pub fn store_clone(&self) -> Option<ThreadStore> {
+        self.store.clone()
+    }
+
+    pub fn has_unsaved_hosted_replies(&self) -> bool {
+        self.live
+            .values()
+            .any(|turn| turn.unsaved && turn.status != TurnStatus::Running)
+    }
+
+    pub fn unsaved_hosted_replies(&self) -> Vec<String> {
+        self.live
+            .values()
+            .filter(|turn| turn.unsaved && turn.status != TurnStatus::Running)
+            .map(|turn| turn.text.clone())
+            .collect()
+    }
+
+    pub fn reconcile_saved_threads(&mut self, threads: Vec<AgentThread>, cx: &mut Context<Self>) {
+        self.threads = threads;
+        self.index_threads();
+        let threads = &self.threads;
+        let indices = &self.thread_indices;
+        self.live.retain(|target, live| {
+            if live.status == TurnStatus::Running {
+                return true;
+            }
+            let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
+                return live.unsaved;
+            };
+            let matching_saved = live
+                .id
+                .as_deref()
+                .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
+            if live.unsaved {
+                !matching_saved.is_some_and(|saved| saved.status == live.status)
+            } else {
+                !matching_saved.is_some_and(|saved| saved.status != TurnStatus::Running)
+            }
+        });
+        self.rejoin_host_turns(cx);
+        self.catalog_revision += 1;
+        cx.emit(ProjectEvent::Catalog);
     }
 
     pub fn open(root: PathBuf, cx: &mut gpui_kit::App) -> Entity<Self> {
@@ -357,19 +422,16 @@ impl Project {
                 this.refreshing_remote = false;
                 match result {
                     Ok(threads) => {
-                        this.threads = threads;
-                        this.index_threads();
-                        this.rejoin_host_turns(cx);
-                        this.catalog_revision += 1;
+                        this.reconcile_saved_threads(threads, cx);
                     }
                     Err(error) => {
                         this.error = Some(user_error(
                             &error,
                             "Could not refresh the SSH agent's threads.",
-                        ))
+                        ));
+                        cx.emit(ProjectEvent::Catalog);
                     }
                 }
-                cx.emit(ProjectEvent::Catalog);
             });
         })
         .detach();
@@ -392,7 +454,7 @@ impl Project {
                 (!self
                     .live
                     .get(&target)
-                    .is_some_and(|turn| turn.status == TurnStatus::Running))
+                    .is_some_and(|turn| turn.status == TurnStatus::Running || turn.unsaved))
                 .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
             })
             .collect();
@@ -403,7 +465,16 @@ impl Project {
             );
             let runtime = runtime.clone();
             let job = cx.background_spawn(async move { runtime.rejoin(turn) });
-            self.watch_turn(target, turn, false, job, cx);
+            self.watch_turn(
+                target,
+                turn,
+                false,
+                true,
+                String::new(),
+                Vec::new(),
+                job,
+                cx,
+            );
         }
     }
 
@@ -423,6 +494,11 @@ impl Project {
         let mut project = Self::with_threads(root, store.list().expect("test thread history"));
         project.store = Some(store);
         project
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_store(&mut self, store: ThreadStore) {
+        self.store = Some(store);
     }
 
     fn index_threads(&mut self) {
@@ -613,6 +689,16 @@ impl Project {
         if self.busy(&target) {
             bail!("Wait for the current reply to finish.");
         }
+        let submitted_prompt = prompt.clone();
+        let submitted_attachments: Vec<(String, Option<String>)> = if !inline && !fresh {
+            context
+                .attachments
+                .iter()
+                .map(|attachment| (attachment.uri.clone(), attachment.session.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.live.insert(
             target.clone(),
             LiveTurn::new(turn_id.to_string(), prompt.clone(), context.clone()),
@@ -622,15 +708,28 @@ impl Project {
         });
         self.error = None;
         self.turn_changed(&target, true, cx);
-        self.watch_turn(target, turn_id, inline, job, cx);
+        self.watch_turn(
+            target,
+            turn_id,
+            inline,
+            fresh,
+            submitted_prompt,
+            submitted_attachments,
+            job,
+            cx,
+        );
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn watch_turn(
         &self,
         target: ThreadId,
         turn_id: uuid::Uuid,
         inline: bool,
+        fresh: bool,
+        submitted_prompt: String,
+        submitted_attachments: Vec<(String, Option<String>)>,
         job: gpui_kit::Task<Result<RunningTurn>>,
         cx: &mut Context<Self>,
     ) {
@@ -649,6 +748,14 @@ impl Project {
                                 error: Some(message),
                             });
                             p.turn_changed(&target, true, cx);
+                        } else if !fresh {
+                            p.live.remove(&target);
+                            cx.emit(ProjectEvent::ReplySubmitted {
+                                target: target.clone(),
+                                prompt: submitted_prompt,
+                                error: Some(message),
+                            });
+                            p.turn_changed(&target, true, cx);
                         } else {
                             p.finish(&target, TurnStatus::Failed(message), cx);
                         }
@@ -664,6 +771,32 @@ impl Project {
                     p.index_threads();
                     cx.emit(ProjectEvent::InlineSubmitted { id, error: None });
                     p.turn_changed(&target, true, cx);
+                } else if !inline && !fresh {
+                    if !submitted_attachments.is_empty() {
+                        let mut changed = false;
+                        let mut empty = false;
+                        if let Some(items) = p.attachments.get_mut(&target.0) {
+                            let before = items.len();
+                            items.retain(|item| {
+                                !submitted_attachments.iter().any(|(uri, session)| {
+                                    item.capture.is_capture(uri, session.as_deref())
+                                })
+                            });
+                            changed = items.len() != before;
+                            empty = items.is_empty();
+                        }
+                        if empty {
+                            p.attachments.remove(&target.0);
+                        }
+                        if changed {
+                            p.turn_changed(&target, false, cx);
+                        }
+                    }
+                    cx.emit(ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        prompt: submitted_prompt,
+                        error: None,
+                    });
                 }
                 if let Some(t) = p.live.get_mut(&target) {
                     if t.cancel_requested {
@@ -715,6 +848,12 @@ impl Project {
                                 }
                                 TurnEvent::Link(link) => t.links.push(link),
                                 TurnEvent::HistoryWarning(warning) => {
+                                    if matches!(
+                                        warning,
+                                        crate::agent_runtime::HistoryWarning::SaveReply
+                                    ) {
+                                        t.unsaved = true;
+                                    }
                                     p.error = Some(warning.message().into());
                                 }
                                 TurnEvent::Finished(status) => {
@@ -739,6 +878,9 @@ impl Project {
                 }
             }
             let _ = weak.update(cx, |p, cx| {
+                if let Some(t) = p.live.get_mut(&target) {
+                    t.disconnected = true;
+                }
                 p.finish(
                     &target,
                     TurnStatus::Failed("The agent connection closed.".into()),
@@ -781,15 +923,21 @@ impl Project {
                 let target = ThreadId(thread_id.clone());
                 match result {
                     Ok(row) => {
+                        let mut remove_live = false;
                         if let Some(saved) = row.turns.last().filter(|t| t.id == turn_id)
                             && let Some(live) = p
                                 .live
-                                .get(&target)
+                                .get_mut(&target)
                                 .filter(|t| t.id.as_ref() == Some(&turn_id))
                         {
-                            if saved.status == live.status {
-                                p.live.remove(&target);
-                            } else {
+                            if saved.status == live.status
+                                || (live.disconnected
+                                    && !live.unsaved
+                                    && saved.status != TurnStatus::Running)
+                            {
+                                remove_live = true;
+                            } else if !live.disconnected {
+                                live.unsaved = true;
                                 p.error = Some(
                                     crate::agent_runtime::HistoryWarning::SaveReply
                                         .message()
@@ -797,9 +945,19 @@ impl Project {
                                 );
                             }
                         }
+                        if remove_live {
+                            p.live.remove(&target);
+                        }
                         p.replace_thread(row);
                     }
                     Err(e) => {
+                        if let Some(live) = p.live.get_mut(&target).filter(|t| {
+                            t.id.as_ref() == Some(&turn_id)
+                                && !t.disconnected
+                                && t.status == TurnStatus::Complete
+                        }) {
+                            live.unsaved = true;
+                        }
                         let error = user_error(&e, "Could not reload thread history.");
                         p.error.get_or_insert(error);
                     }
@@ -964,6 +1122,93 @@ mod tests {
             assert!(!project.live.contains_key(&target));
             assert_eq!(project.thread(&first.id).unwrap().turns[0].response, "42");
             assert_eq!(project.thread(&other.id).unwrap().title, "Second");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reconcile_saved_threads_clears_stale_ssh_failed_turn_and_preserves_unsaved_replies(
+        cx: &mut TestAppContext,
+    ) {
+        let make_thread = |id: &str, turn_id: &str, status: &str, response: &str| -> AgentThread {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": id,
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": turn_id,
+                    "actor": "agent",
+                    "prompt": "Prompt",
+                    "response": response,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            }))
+            .unwrap()
+        };
+
+        let stale_target = ThreadId("stale-ssh".into());
+        let deleted_target = ThreadId("deleted-ssh".into());
+        let unsaved_target = ThreadId("unsaved-hosted".into());
+
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(
+                "/remote".into(),
+                vec![
+                    make_thread("stale-ssh", "t-stale", "Running", ""),
+                    make_thread("deleted-ssh", "t-del", "Running", ""),
+                    make_thread("unsaved-hosted", "t-unsaved", "Running", ""),
+                ],
+            );
+            let mut stale = LiveTurn::fixture("t-stale", "Prompt");
+            stale.status = TurnStatus::Failed("The agent connection closed.".into());
+            stale.disconnected = true;
+            p.live.insert(stale_target.clone(), stale);
+
+            let mut deleted = LiveTurn::fixture("t-del", "Prompt");
+            deleted.status = TurnStatus::Failed("The agent connection closed.".into());
+            deleted.disconnected = true;
+            p.live.insert(deleted_target.clone(), deleted);
+
+            let mut unsaved = LiveTurn::fixture("t-unsaved", "Prompt");
+            unsaved.status = TurnStatus::Complete;
+            unsaved.text = "important unsaved reply".into();
+            unsaved.unsaved = true;
+            p.live.insert(unsaved_target.clone(), unsaved);
+            p
+        });
+
+        project.update(cx, |p, cx| {
+            p.reconcile_saved_threads(
+                vec![
+                    make_thread("stale-ssh", "t-stale", "Complete", "done on host"),
+                    make_thread("unsaved-hosted", "t-unsaved", "Running", ""),
+                ],
+                cx,
+            );
+            assert!(!p.live.contains_key(&stale_target));
+            assert!(!p.live.contains_key(&deleted_target));
+            assert!(p.live.contains_key(&unsaved_target));
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(p.unsaved_hosted_replies(), vec!["important unsaved reply"]);
+
+            // Once host confirms the completed turn, unsaved entry clears cleanly.
+            p.reconcile_saved_threads(
+                vec![
+                    make_thread("stale-ssh", "t-stale", "Complete", "done on host"),
+                    make_thread(
+                        "unsaved-hosted",
+                        "t-unsaved",
+                        "Complete",
+                        "important unsaved reply",
+                    ),
+                ],
+                cx,
+            );
+            assert!(!p.live.contains_key(&unsaved_target));
+            assert!(!p.has_unsaved_hosted_replies());
         });
     }
 }

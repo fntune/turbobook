@@ -3,13 +3,31 @@ import { isAbsolute } from "node:path";
 import { inspect } from "node:util";
 import * as vscode from "vscode";
 import { z } from "zod";
-import { cellIdentity, Cli, CliError, notebookMetadata } from "./cli";
-import type { NotebookMetadata, Output, OutputPreview } from "./cli";
+import { cellIdentity, cellKind, Cli, CliError, notebookMetadata } from "./cli";
+import type { NotebookMetadata, Output, OutputPreview, RunStateResult } from "./cli";
 
 const scheme = "turbobook";
 const notebookType = "turbobook-session";
 const suffix = ".turbobook-session";
-const cellMetadata = cellIdentity.extend({ sourceDigest: z.string() });
+const cellMetadata = cellIdentity.extend({ type: cellKind, sourceDigest: z.string() });
+
+export function isSupportedNotebookPath(path: string): boolean {
+  return /\.(tb|ipynb)$/i.test(path);
+}
+
+export function sessionUriForNotebook(file: vscode.Uri, sessionId: string): vscode.Uri {
+  return file.with({
+    scheme,
+    path: file.path + suffix,
+    query: sessionFingerprint(sessionId),
+  });
+}
+
+export function notebookPathFromSessionUri(uri: vscode.Uri): string {
+  const base = uri.path.slice(0, -suffix.length);
+  const restored = isSupportedNotebookPath(base) ? base : `${base}.tb`;
+  return uri.with({ scheme: "file", path: restored, query: "" }).fsPath;
+}
 
 function configuredCli(): Cli {
   return new Cli(vscode.workspace.getConfiguration("turbobook").get("executable", "turbobook"));
@@ -42,11 +60,7 @@ export class SessionFiles implements vscode.FileSystemProvider, vscode.Disposabl
     const request = ++this.nextRequest;
     const data = await this.client().status({ notebook }, { previews: true });
     const file = vscode.Uri.file(data.path);
-    const uri = file.with({
-      scheme,
-      path: file.path.replace(/\.tb$/, "") + suffix,
-      query: sessionFingerprint(data.id),
-    });
+    const uri = sessionUriForNotebook(file, data.id);
     const key = uri.toString();
     const alreadyOpen = vscode.workspace.notebookDocuments.find((document) => document.uri.toString() === key);
     const updated = this.setSnapshot(uri, data, request);
@@ -98,7 +112,7 @@ export class SessionFiles implements vscode.FileSystemProvider, vscode.Disposabl
     if (existing) {
       return existing.content;
     }
-    const notebook = uri.with({ scheme: "file", path: uri.path.slice(0, -suffix.length) + ".tb", query: "" }).fsPath;
+    const notebook = notebookPathFromSessionUri(uri);
     const request = ++this.nextRequest;
     const data = await this.client().status({ notebook }, { previews: true });
     return (this.setSnapshot(uri, data, request) ?? this.liveFile(uri)).content;
@@ -204,15 +218,32 @@ function renderPreview(items: OutputPreview[], count: number): vscode.NotebookCe
   return outputs;
 }
 
+export function deserializeNotebookMetadata(data: NotebookMetadata): vscode.NotebookData {
+  return new vscode.NotebookData(data.cells.map((cell) => {
+    const kind = cell.type === "markdown"
+      ? vscode.NotebookCellKind.Markup
+      : vscode.NotebookCellKind.Code;
+    const language = cell.type === "markdown"
+      ? "markdown"
+      : cell.type === "sql"
+        ? "sql"
+        : "python";
+    const item = new vscode.NotebookCellData(kind, cell.source, language);
+    item.metadata = {
+      id: cell.id,
+      revision: cell.revision,
+      type: cell.type,
+      sourceDigest: sourceDigest(cell.source),
+    };
+    item.outputs = renderPreview(cell.preview ?? [], cell.outputs.count);
+    return item;
+  }));
+}
+
 const serializer: vscode.NotebookSerializer = {
   deserializeNotebook(content) {
     const data = notebookMetadata.parse(JSON.parse(new TextDecoder().decode(content)));
-    return new vscode.NotebookData(data.cells.map((cell) => {
-      const code = new vscode.NotebookCellData(vscode.NotebookCellKind.Code, cell.source, "python");
-      code.metadata = { id: cell.id, revision: cell.revision, sourceDigest: sourceDigest(cell.source) };
-      code.outputs = renderPreview(cell.preview ?? [], cell.outputs.count);
-      return code;
-    }));
+    return deserializeNotebookMetadata(data);
   },
   serializeNotebook() {
     throw vscode.FileSystemError.NoPermissions("Save the notebook in Turbobook.");
@@ -240,14 +271,26 @@ function pauseLabel(reason: string): string {
   }
 }
 
-async function executeCell(
+interface ActiveRun {
+  cancel(): Promise<void>;
+}
+
+type ExecutionCli = Pick<Cli, "submit" | "wait" | "stopRun" | "preview">;
+
+export async function executeCell(
   cell: vscode.NotebookCell,
   controller: vscode.NotebookController,
   files: SessionFiles,
+  activeRuns: Map<string, Set<ActiveRun>>,
+  client: () => ExecutionCli = configuredCli,
+  onStopError?: (error: unknown) => void,
 ): Promise<void> {
   const identity = cellMetadata.safeParse(cell.metadata);
   if (!identity.success) {
     throw new CliError("New cells cannot run from VS Code yet. Add the cell in Turbobook.", "other");
+  }
+  if (cell.kind !== vscode.NotebookCellKind.Code || identity.data.type === "markdown") {
+    throw new CliError("Markdown cells cannot be executed.", "other");
   }
   if (identity.data.sourceDigest !== sourceDigest(cell.document.getText())) {
     throw new CliError("This cell differs from the live notebook. Refresh before running it.", "source_changed");
@@ -256,9 +299,67 @@ async function executeCell(
   const execution = controller.createNotebookCellExecution(cell);
   execution.start(Date.now());
   let succeeded = false;
+  let cancelRequested = execution.token.isCancellationRequested;
+  let activeRun: { id: string; started: boolean } | undefined;
+  let stopPromise: Promise<void> | undefined;
+  const waitAbort = new AbortController();
+  const cli = client();
+
+  const requestStop = (): Promise<void> => {
+    cancelRequested = true;
+    if (!activeRun) {
+      return Promise.resolve();
+    }
+    if (!stopPromise) {
+      const target = activeRun;
+      stopPromise = cli.stopRun(session, target.id, target.started).catch((error) => {
+        waitAbort.abort();
+        onStopError?.(error);
+      });
+    }
+    return stopPromise;
+  };
+
+  const notebookKey = cell.notebook.uri.toString();
+  const entry: ActiveRun = { cancel: requestStop };
+  let notebookRuns = activeRuns.get(notebookKey);
+  if (!notebookRuns) {
+    notebookRuns = new Set();
+    activeRuns.set(notebookKey, notebookRuns);
+  }
+  notebookRuns.add(entry);
+  const cancelSubscription = execution.token.onCancellationRequested(() => {
+    void requestStop();
+  });
+
   try {
-    const cli = configuredCli();
-    const { run, pause } = await cli.run(session, identity.data);
+    if (cancelRequested) {
+      vscode.window.setStatusBarMessage(`Turbobook: ${outcomeLabel.canceled}`, 6500);
+      return;
+    }
+    const submitted = await cli.submit(session, identity.data);
+    activeRun = { id: submitted.run.id, started: submitted.run.started ?? false };
+    let finalState: RunStateResult = submitted;
+    if (submitted.run.outcome === null && !submitted.pause) {
+      if (cancelRequested) {
+        void requestStop();
+      }
+      try {
+        finalState = await cli.wait(session, submitted.run.id, waitAbort.signal);
+      } catch (error) {
+        if (!(error instanceof CliError && error.kind === "aborted")) {
+          throw error;
+        }
+        finalState = {
+          run: { ...submitted.run, outcome: "interrupted" },
+          pause: submitted.pause,
+        };
+      }
+    }
+    if (stopPromise) {
+      await stopPromise;
+    }
+    const { run, pause } = finalState;
     succeeded = run.outcome === "succeeded";
     const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
     vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
@@ -266,12 +367,18 @@ async function executeCell(
     const outputs = renderPreview(preview.outputs, preview.count);
     await execution.replaceOutput(outputs);
   } finally {
+    cancelSubscription.dispose();
+    notebookRuns.delete(entry);
+    if (notebookRuns.size === 0) {
+      activeRuns.delete(notebookKey);
+    }
     execution.end(succeeded, Date.now());
   }
 }
 
 export function activate(context: vscode.ExtensionContext): void {
   const files = new SessionFiles();
+  const activeRuns = new Map<string, Set<ActiveRun>>();
   const diagnostics = vscode.window.createOutputChannel("Turbobook");
   const controller = vscode.notebooks.createNotebookController("live-session", notebookType, "Turbobook Live Notebook");
   const reportError = (error: unknown): string => {
@@ -291,7 +398,11 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showErrorMessage(reportError(error));
     }
   };
-  controller.supportedLanguages = ["python"];
+  controller.supportedLanguages = ["python", "sql"];
+  controller.interruptHandler = async (notebook) => {
+    const running = [...(activeRuns.get(notebook.uri.toString()) ?? [])];
+    await Promise.allSettled(running.map((item) => item.cancel()));
+  };
   controller.executeHandler = async (cells, notebook) => {
     const [cell] = cells;
     if (notebook.uri.scheme !== scheme || !cell || cells.length !== 1) {
@@ -299,7 +410,9 @@ export function activate(context: vscode.ExtensionContext): void {
       return;
     }
     try {
-      await executeCell(cell, controller, files);
+      await executeCell(cell, controller, files, activeRuns, configuredCli, (error) => {
+        void vscode.window.showErrorMessage(reportError(error));
+      });
     } catch (error) {
       const message = reportError(error);
       if (error instanceof CliError && (error.kind === "source_changed" || error.kind === "cell_missing")) {
@@ -330,14 +443,14 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         const notebook = argument ?? (await vscode.window.showOpenDialog({
           title: "Open a Turbobook Live Notebook",
-          filters: { "Turbobook notebook": ["tb"] },
+          filters: { "Turbobook notebook": ["tb", "ipynb"] },
           canSelectMany: false,
         }))?.[0]?.fsPath;
         if (notebook === undefined) {
           return;
         }
-        if (typeof notebook !== "string" || !isAbsolute(notebook) || !notebook.endsWith(".tb")) {
-          throw new CliError("Select an absolute .tb notebook path.", "other");
+        if (typeof notebook !== "string" || !isAbsolute(notebook) || !isSupportedNotebookPath(notebook)) {
+          throw new CliError("Select an absolute .tb or .ipynb notebook path.", "other");
         }
         return await files.open(notebook);
       } catch (error) {

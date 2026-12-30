@@ -1,4 +1,7 @@
-use super::{AdapterConfig, host::AgentCall};
+use super::{
+    AdapterConfig,
+    host::{self, AgentCall},
+};
 use super::{
     AgentThread, TurnRecord, TurnStatus, UserError,
     recovery::{self, ReplyRecovery},
@@ -13,14 +16,19 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+// Keep finished host event logs briefly so active observers and reconnecting clients
+// can read the terminal event before pruning.
+const EVENT_LOG_GRACE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct ThreadStore {
     pub(super) project: PathBuf,
     pub(super) dir: PathBuf,
+    pub(super) events_dir: PathBuf,
     recovery: ReplyRecovery,
     pub(super) transport: Option<Arc<AgentTransport>>,
 }
@@ -53,7 +61,8 @@ pub(super) fn now() -> u128 {
 
 impl ThreadStore {
     pub fn open(project: &Path) -> Result<Self> {
-        Self::at(project, &crate::state_dir()?.join("desktop"))
+        let state = crate::state_dir()?;
+        Self::at_with_events(project, &state.join("desktop"), state.join("agent-events"))
     }
 
     pub fn open_remote(project: &Path, connection: &SshConnection) -> Result<Self> {
@@ -79,6 +88,7 @@ impl ThreadStore {
         Ok(Self {
             project: project.to_owned(),
             dir: PathBuf::new(),
+            events_dir: PathBuf::new(),
             recovery: ReplyRecovery::new(PathBuf::new()),
             transport: Some(Arc::new(transport)),
         })
@@ -89,6 +99,10 @@ impl ThreadStore {
     }
 
     pub fn at(project: &Path, data: &Path) -> Result<Self> {
+        Self::at_with_events(project, data, data.join("agent-events"))
+    }
+
+    fn at_with_events(project: &Path, data: &Path, events_dir: PathBuf) -> Result<Self> {
         let project = project
             .canonicalize()
             .context("resolve the agent project folder")?;
@@ -107,6 +121,7 @@ impl ThreadStore {
         Ok(Self {
             project,
             dir,
+            events_dir,
             recovery: ReplyRecovery::new(data.join("reply-recovery").join(format!("{key:x}"))),
             transport: None,
         })
@@ -198,9 +213,17 @@ impl ThreadStore {
             return transport.call(&self.project, AgentCall::Delete { thread: id.into() });
         }
         let _lease = self.lock(id)?;
-        let row = self.read_locked(id)?;
+        let row = self
+            .read_locked(id)
+            .or_else(|_| self.read_latest(id))
+            .or_else(|_| self.read_saved(id))?;
         // A leftover recovery copy must never recreate an explicitly deleted thread.
         self.recovery.clear(id)?;
+        for turn in &row.turns {
+            if let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) {
+                remove_if_present(&path)?;
+            }
+        }
         // Keep the lock file so each process continues to use the same lock.
         fs::remove_file(self.dir.join(format!("{id}.json")))?;
         File::open(&self.dir)?.sync_all()?;
@@ -253,8 +276,9 @@ impl ThreadStore {
         } else {
             None
         };
-        let row = self.display_thread(id, copy.as_deref())?;
-        if copy.is_some() || row.turns.last().is_some_and(TurnRecord::running) {
+        let mut row = self.display_thread(id, copy.as_deref())?;
+        let recovered_events = self.recover_from_events(&mut row);
+        if copy.is_some() || recovered_events || row.turns.last().is_some_and(TurnRecord::running) {
             let repair = || -> Result<Option<AgentThread>> {
                 let lease = self.lease(id)?;
                 match lease.try_lock() {
@@ -270,11 +294,13 @@ impl ThreadStore {
                 Ok(Some(latest)) => return Ok(latest),
                 Ok(None) => {}
                 // The recovered text stays readable even while ordinary history is read-only.
-                Err(error) if copy.is_some() && !is_missing(&error) => {
+                Err(error) if (copy.is_some() || recovered_events) && !is_missing(&error) => {
                     eprintln!("Turbobook reply recovery: {error:#}")
                 }
                 Err(error) => return Err(error),
             }
+        } else {
+            self.prune_finished_events(&row, EVENT_LOG_GRACE);
         }
         Ok(row)
     }
@@ -344,11 +370,34 @@ impl ThreadStore {
                 eprintln!("Turbobook could not remove an applied recovery copy: {error:#}");
             }
         }
+        if self.recover_from_events(&mut row) {
+            self.save(&row).context(UserError(
+                "Could not update thread history. The previous reply is still available.",
+            ))?;
+            return Ok(row);
+        }
         if let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
             if let Some(scope) = &turn.scope {
                 super::disable_scope(scope)?;
-                turn.collect_receipts(&mut 0, super::ReceiptStage::Final)?;
+                if let Err(error) = turn.collect_receipts(&mut 0, super::ReceiptStage::Final) {
+                    eprintln!("Turbobook agent action history: {error:#}");
+                }
                 turn.scope = None;
+            }
+            if turn.context.policy.is_some()
+                && let Some(session) = turn.context.session.as_deref()
+                && let Ok(client) = crate::client::Client::connect(None, Some(session))
+            {
+                let command = crate::protocol::Request::EndAgentTurn {
+                    turn: turn.id.clone(),
+                    cancel: true,
+                };
+                if let Err(error) = client
+                    .call_as(command, &turn.actor)
+                    .and_then(crate::protocol::Reply::checked)
+                {
+                    eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
+                }
             }
             turn.status = TurnStatus::Failed(
                 "The app closed before the agent finished. The prompt was not resent.".into(),
@@ -356,6 +405,59 @@ impl ThreadStore {
             self.save(&row)?;
         }
         Ok(row)
+    }
+
+    fn recover_from_events(&self, row: &mut AgentThread) -> bool {
+        let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) else {
+            return false;
+        };
+        let recovered = match host::recover_turn_from_log(&self.events_dir, &turn.id) {
+            Ok(Some(recovered)) => recovered,
+            Ok(None) => return false,
+            Err(error) => {
+                eprintln!("Turbobook agent event recovery: {error:#}");
+                return false;
+            }
+        };
+        turn.response = recovered.response;
+        turn.activity = recovered.activity;
+        for link in recovered.links {
+            if !turn.links.contains(&link) {
+                turn.links.push(link);
+            }
+        }
+        if let Some(scope) = turn.scope.take() {
+            let _ = super::disable_scope(&scope);
+        }
+        turn.status = recovered.status;
+        true
+    }
+
+    pub(super) fn prune_finished_events(&self, row: &AgentThread, grace: Duration) {
+        if self.events_dir.as_os_str().is_empty() {
+            return;
+        }
+        let last_index = row.turns.len().saturating_sub(1);
+        for (index, turn) in row.turns.iter().enumerate() {
+            if turn.running() {
+                continue;
+            }
+            let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) else {
+                continue;
+            };
+            let should_remove = if index < last_index {
+                true
+            } else {
+                fs::symlink_metadata(&path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age >= grace)
+            };
+            if should_remove {
+                let _ = remove_if_present(&path);
+            }
+        }
     }
 
     pub(super) fn preserve_reply(
@@ -406,14 +508,18 @@ impl ThreadStore {
         if let Some(transport) = &self.transport {
             return transport.call(&self.project, AgentCall::Read { thread: id.into() });
         }
-        self.display_thread(id, self.available_copy(id)?.as_deref())
+        let mut row = self.display_thread(id, self.available_copy(id)?.as_deref())?;
+        let _ = self.recover_from_events(&mut row);
+        Ok(row)
     }
 
     pub(super) fn save(&self, row: &AgentThread) -> Result<()> {
         crate::write_atomic(
             &self.dir.join(format!("{}.json", row.id)),
             &serde_json::to_vec(row)?,
-        )
+        )?;
+        self.prune_finished_events(row, EVENT_LOG_GRACE);
+        Ok(())
     }
 }
 

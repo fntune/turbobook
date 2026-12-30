@@ -919,3 +919,534 @@ fn conversation_fork_copies_completed_text_through_the_selected_reply_only() -> 
     assert_eq!(json!(fixture.store.read_latest(&source)?), json!(parent));
     Ok(())
 }
+
+struct MockSession {
+    id: String,
+    socket: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    calls: Arc<Mutex<Vec<(String, crate::protocol::Request)>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl MockSession {
+    fn start(
+        handler: impl Fn(&str, &crate::protocol::Request) -> crate::protocol::Reply
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<Self> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let id = Uuid::new_v4().simple().to_string();
+        let root = crate::client::root()?;
+        let socket = crate::client::session_socket(&root, &id);
+        let listener = UnixListener::bind(&socket)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let calls_log = calls.clone();
+        let thread = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let Ok(Some(env)) =
+                    crate::client::receive::<crate::protocol::Envelope>(&mut reader)
+                else {
+                    continue;
+                };
+                calls_log
+                    .lock()
+                    .unwrap()
+                    .push((env.actor.clone(), env.request.clone()));
+                let reply = handler(&env.actor, &env.request);
+                let _ = crate::client::send(&mut stream, &reply);
+            }
+        });
+        Ok(Self {
+            id,
+            socket,
+            stop,
+            calls,
+            thread: Some(thread),
+        })
+    }
+
+    fn recorded(&self) -> Vec<(String, crate::protocol::Request)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockSession {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+fn write_event_log(events_dir: &Path, turn_id: &str, events: &[TurnEvent]) -> Result<PathBuf> {
+    use std::io::Write as _;
+    crate::storage::private_dir(events_dir)?;
+    let path = events_dir.join(format!("{turn_id}.jsonl"));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)?;
+    for event in events {
+        file.write_all(&crate::client::encode(event)?)?;
+    }
+    file.sync_data()?;
+    Ok(path)
+}
+
+#[test]
+fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let mut thread = f.store.create("Hosted recovery", f.adapter.clone())?;
+    let first_turn = Uuid::new_v4().to_string();
+    let second_turn = Uuid::new_v4().to_string();
+    let link = NotebookLink {
+        notebook: Some(f.book.clone()),
+        session: "sess".into(),
+        cell: Some("c1".into()),
+        revision: Some(1),
+        edit: None,
+        run: None,
+        interactive_chart: None,
+    };
+    thread.turns.push(TurnRecord {
+        id: first_turn.clone(),
+        actor: "agent:test".into(),
+        prompt: "earlier".into(),
+        response: "earlier reply".into(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Complete,
+        scope: None,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    thread.turns.push(TurnRecord {
+        id: second_turn.clone(),
+        actor: "agent:test".into(),
+        prompt: "recover me".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    let first_log = write_event_log(
+        &events_dir,
+        &first_turn,
+        &[
+            TurnEvent::Text("earlier reply".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let second_log = write_event_log(
+        &events_dir,
+        &second_turn,
+        &[
+            TurnEvent::Text("recovered ".into()),
+            TurnEvent::Text("from spool".into()),
+            TurnEvent::Activity("inspect_runtime · Completed".into()),
+            TurnEvent::Link(link.clone()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+
+    // Both primary thread history and reply-recovery are unwritable.
+    let recovery_root = state.join("reply-recovery");
+    fs::create_dir_all(&recovery_root)?;
+    fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o500))?;
+
+    let latest = f.store.read_latest(&thread.id)?;
+    assert_eq!(latest.turns[1].status, TurnStatus::Complete);
+    assert_eq!(latest.turns[1].response, "recovered from spool");
+    assert_eq!(latest.turns[1].activity, ["inspect_runtime · Completed"]);
+    assert_eq!(latest.turns[1].links, std::slice::from_ref(&link));
+
+    let listed = f.store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turns[1].status, TurnStatus::Complete);
+    assert_eq!(listed[0].turns[1].response, "recovered from spool");
+    // Event logs are preserved while primary history is still read-only.
+    assert!(second_log.exists());
+
+    // Restore permissions: list() repairs primary history and prunes non-last logs while keeping fresh last-turn log within grace.
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o700))?;
+    let repaired = f.store.list()?;
+    assert_eq!(repaired[0].turns[1].status, TurnStatus::Complete);
+    let saved = f.store.read_saved(&thread.id)?;
+    assert_eq!(saved.turns[1].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[1].response, "recovered from spool");
+    assert!(!first_log.exists());
+    assert!(second_log.exists());
+
+    // Once past grace, prune removes the finished last-turn log.
+    f.store.prune_finished_events(&saved, Duration::ZERO);
+    assert!(!second_log.exists());
+
+    // Re-create a spool log and ensure delete() removes all associated event logs.
+    let recreated = write_event_log(
+        &events_dir,
+        &second_turn,
+        &[TurnEvent::Finished(TurnStatus::Complete)],
+    )?;
+    assert!(recreated.exists());
+    f.store.delete(&thread.id)?;
+    assert!(!recreated.exists());
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn abandoned_managed_turn_cancels_session_turn_but_recovered_spool_does_not() -> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+
+    let make_managed_turn = |turn_id: &str| {
+        let mut context = f.context();
+        context.session = Some(session.id.clone());
+        context.policy = Some(crate::guided::Policy {
+            mode: crate::guided::Mode::Explore,
+            ..Default::default()
+        });
+        TurnRecord {
+            id: turn_id.into(),
+            actor: "agent:crash-test@codex".into(),
+            prompt: "Explore".into(),
+            response: String::new(),
+            inline: false,
+            activity: vec![],
+            links: vec![],
+            context,
+            status: TurnStatus::Running,
+            scope: None,
+            session: None,
+            inherited: false,
+            notebook_branch: None,
+        }
+    };
+
+    // Case 1: Completed turn in agent-events spool must NOT send EndAgentTurn(cancel: true).
+    let mut completed_thread = f.store.create("Completed proposal", f.adapter.clone())?;
+    let completed_turn_id = Uuid::new_v4().to_string();
+    completed_thread
+        .turns
+        .push(make_managed_turn(&completed_turn_id));
+    f.store.save(&completed_thread)?;
+    write_event_log(
+        &events_dir,
+        &completed_turn_id,
+        &[
+            TurnEvent::Text("Proposed cells.".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let recovered = f.store.read(&completed_thread.id)?;
+    assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
+    assert!(session.recorded().is_empty());
+
+    // Case 2: Truly abandoned Running turn (no Finished in spool) sends EndAgentTurn(cancel: true).
+    let mut crashed_thread = f.store.create("Crashed worker", f.adapter.clone())?;
+    let crashed_turn_id = Uuid::new_v4().to_string();
+    crashed_thread
+        .turns
+        .push(make_managed_turn(&crashed_turn_id));
+    f.store.save(&crashed_thread)?;
+    let abandoned = f.store.read(&crashed_thread.id)?;
+    assert!(matches!(abandoned.turns[0].status, TurnStatus::Failed(_)));
+    let calls = session.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "agent:crash-test@codex");
+    assert_eq!(
+        calls[0].1,
+        crate::protocol::Request::EndAgentTurn {
+            turn: crashed_turn_id,
+            cancel: true,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_receipt_jsonl_preserves_valid_links_and_allows_recovery_and_delete() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let mut thread = f.store.create("Damaged receipts", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let scope = f._temp.path().join("scope.json");
+    fs::write(&scope, "{}")?;
+    let receipts = scope.with_added_extension(format!("{turn_id}.jsonl"));
+    let first_link = json!({
+        "notebook": f.book, "session": "s1", "cell": "c1", "revision": 1
+    });
+    let second_link = json!({
+        "notebook": f.book, "session": "s1", "cell": "c2", "revision": 2
+    });
+    fs::write(
+        &receipts,
+        format!("{first_link}\n{{\"session\":\n{second_link}\n"),
+    )?;
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:test".into(),
+        prompt: "Inspect".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    let recovered = f.store.read(&thread.id)?;
+    assert!(matches!(recovered.turns[0].status, TurnStatus::Failed(_)));
+    let cells: Vec<_> = recovered.turns[0]
+        .links
+        .iter()
+        .filter_map(|link| link.cell.as_deref())
+        .collect();
+    assert_eq!(cells, vec!["c1", "c2"]);
+
+    // A damaged receipt file on a Running turn must not prevent deleting the thread.
+    let mut deletable = f.store.create("Deletable damaged", f.adapter.clone())?;
+    let del_turn_id = Uuid::new_v4().to_string();
+    let del_scope = f._temp.path().join("del-scope.json");
+    fs::write(&del_scope, "{}")?;
+    fs::write(
+        del_scope.with_added_extension(format!("{del_turn_id}.jsonl")),
+        "not json at all\n",
+    )?;
+    deletable.turns.push(TurnRecord {
+        id: del_turn_id.clone(),
+        actor: "agent:test".into(),
+        prompt: "Delete me".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: Some(del_scope),
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&deletable)?;
+    let log = write_event_log(
+        &f._temp.path().join("state/agent-events"),
+        &del_turn_id,
+        &[TurnEvent::Text("partial".into())],
+    )?;
+    f.store.delete(&deletable.id)?;
+    assert!(!log.exists());
+    assert!(f.store.read_saved(&deletable.id).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_agent_step_16_proposal_summarizes_and_errors_respect_rejections() -> Result<()> {
+    use crate::guided::{Decision, Mode, Policy, Review};
+    use crate::protocol::{Reply, Request};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mode_flag = Arc::new(Mutex::new("step16".to_owned()));
+    let mode_for_server = mode_flag.clone();
+    let review_counter = Arc::new(AtomicUsize::new(0));
+    let review_counter_server = review_counter.clone();
+    let session = MockSession::start(move |actor, request| match request {
+        Request::Explore { .. } => Reply::Exploration(json!({"variables": []})),
+        Request::Branch { .. } => Reply::Branch(Box::new(crate::branches::BranchState {
+            current: "main".into(),
+            branches: vec![],
+            checkpoints: vec![],
+            marks: Default::default(),
+            opened: None,
+            comparison: None,
+            kept: vec![],
+            running: None,
+            queue: vec![],
+            used_bytes: 0,
+            budget_bytes: 0,
+            notice: None,
+        })),
+        Request::SubmitReview { item } => {
+            let current = mode_for_server.lock().unwrap().clone();
+            if current == "recoverable" {
+                return Reply::Error {
+                    code: "not_found".into(),
+                    message: "variable missing_df not found".into(),
+                    cause: None,
+                };
+            }
+            let id = format!(
+                "rev-{}",
+                review_counter_server.fetch_add(1, Ordering::SeqCst)
+            );
+            let decision = if current == "reject" {
+                Some(Decision::Reject)
+            } else {
+                None
+            };
+            Reply::Review(Review {
+                id,
+                actor: actor.to_owned(),
+                item: item.clone(),
+                decision,
+                runs: vec![],
+                cells: vec![],
+            })
+        }
+        Request::EndAgentTurn { .. } => Reply::Ok,
+        _ => Reply::Ok,
+    })?;
+
+    let f = Fixture::new("live")?;
+    let exe = f._temp.path().join("claude");
+    let count_file = f._temp.path().join("calls.txt");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+counter = Path({:?})
+calls = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(calls + 1))
+
+def reply(text):
+    sys.stdout.write(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":text}}) + "\n")
+
+if prompt.startswith("The notebook has received your proposal."):
+    assert "awaiting_user" in prompt
+    reply("Step 16 proposal summarized cleanly.")
+elif "SCENARIO:STEP16" in prompt:
+    done = prompt.count("Completed operation:")
+    if done < 15:
+        reply(json.dumps({{"kind":"tool","name":"inspect_runtime","arguments":{{}}}}))
+    else:
+        reply(json.dumps({{"kind":"tool","name":"propose_cells","arguments":{{"request_id":"p16","cells":[{{"source":"x = 16"}}]}}}}))
+elif "SCENARIO:RECOVERABLE" in prompt:
+    if "Failed operation:" in prompt and "missing_df" in prompt:
+        reply(json.dumps({{"kind":"answer","text":"Recovered after missing_df error."}}))
+    else:
+        reply(json.dumps({{"kind":"tool","name":"inspect_variable","arguments":{{"name":"missing_df","request_id":"v1"}}}}))
+elif "SCENARIO:REJECT" in prompt:
+    reply(json.dumps({{"kind":"tool","name":"inspect_variable","arguments":{{"name":"secret","request_id":"r1"}}}}))
+"#,
+            count_file.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let adapter = AdapterConfig {
+        cli: Some(CliAgent::Claude),
+        executable: exe,
+        arguments: vec![],
+    };
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.cell = None;
+    context.revision = None;
+    context.policy = Some(Policy {
+        mode: Mode::Explore,
+        ..Default::default()
+    });
+
+    // 1. Proposing cells on step 16 runs a separate Summarizing pass and completes cleanly.
+    let turn = f.runtime().start(
+        Uuid::new_v4(),
+        adapter.clone(),
+        None,
+        "SCENARIO:STEP16".into(),
+        context.clone(),
+        false,
+    )?;
+    let mut saw_summarizing = false;
+    let status = loop {
+        match turn.events.recv_blocking()? {
+            TurnEvent::Provider {
+                phase: ProviderPhase::Summarizing,
+                ..
+            } => saw_summarizing = true,
+            TurnEvent::Finished(status) => break status,
+            _ => {}
+        }
+    };
+    assert_eq!(status, TurnStatus::Complete);
+    assert!(saw_summarizing);
+    assert_eq!(
+        f.store.read(&turn.id)?.turns[0].response,
+        "Step 16 proposal summarized cleanly."
+    );
+
+    // 2. Recoverable tool error feeds back into the loop and allows recovery on the next step.
+    *mode_flag.lock().unwrap() = "recoverable".into();
+    let recovered = f.runtime().start(
+        Uuid::new_v4(),
+        adapter.clone(),
+        None,
+        "SCENARIO:RECOVERABLE".into(),
+        context.clone(),
+        false,
+    )?;
+    assert_eq!(finish(&recovered)?.0, TurnStatus::Complete);
+    let saved = f.store.read(&recovered.id)?;
+    assert!(
+        saved.turns[0]
+            .activity
+            .iter()
+            .any(|item| item == "inspect_variable · Failed")
+    );
+    assert_eq!(saved.turns[0].response, "Recovered after missing_df error.");
+
+    // 3. Explicit user rejection aborts immediately and never retries.
+    *mode_flag.lock().unwrap() = "reject".into();
+    fs::write(&count_file, "0")?;
+    let rejected = f.runtime().start(
+        Uuid::new_v4(),
+        adapter,
+        None,
+        "SCENARIO:REJECT".into(),
+        context,
+        false,
+    )?;
+    let (status, _) = finish(&rejected)?;
+    assert!(matches!(status, TurnStatus::Failed(reason) if reason.contains("declined")));
+    assert_eq!(fs::read_to_string(&count_file)?.trim(), "1");
+    Ok(())
+}

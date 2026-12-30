@@ -901,6 +901,11 @@ impl Notebook {
         let left_width = self.shell.effective_left_width();
         let left_resizing = self.shell.resizing == Some(SidebarResize::Left);
         let nav_tab = self.shell.navigator_tab;
+        let remote_new_thread = (nav_tab == NavigatorTab::Projects
+            && self.agents.project.is_some()
+            && self.agent_config(cx).is_none()
+            && self.has_remote_agent_choices(cx))
+        .then(|| self.agent_picker("new-thread", true, None, cx));
         let navigator = &mut self.agents.navigator;
         let focus = navigator.focus_handle(cx);
         let scope = navigator
@@ -1045,18 +1050,22 @@ impl Notebook {
                     .on_click(cx.listener(|this, _, window, cx| this.pick_project(window, cx))),
             );
             if let Some((_, creating, _)) = project_meta {
-                header = header.child(
-                    Button::new("new-thread")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .accessibility_label("New project thread")
-                        .tooltip("New Thread")
-                        .disabled(creating)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.create_thread(window, cx)),
-                        ),
-                );
+                if let Some(picker) = remote_new_thread {
+                    header = header.child(picker);
+                } else {
+                    header = header.child(
+                        Button::new("new-thread")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .accessibility_label("New project thread")
+                            .tooltip("New Thread")
+                            .disabled(creating)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.create_thread(window, cx)),
+                            ),
+                    );
+                }
             }
         }
         if let Some((_, _, catalog_revision)) = project_meta
@@ -1743,6 +1752,21 @@ impl Notebook {
             })
         };
         let threads_header = project_meta.as_ref().map(|(_, creating, _)| {
+            let new_button = if self.agent_config(cx).is_none() && self.has_remote_agent_choices(cx)
+            {
+                self.agent_picker("threads-section-new", true, None, cx)
+                    .into_any_element()
+            } else {
+                Button::new("threads-section-new")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .accessibility_label("New thread")
+                    .tooltip("New Thread")
+                    .disabled(*creating)
+                    .on_click(cx.listener(|this, _, window, cx| this.create_thread(window, cx)))
+                    .into_any_element()
+            };
             row()
                 .h(px(28.))
                 .px_3()
@@ -1756,18 +1780,7 @@ impl Notebook {
                         .text_color(colors.muted)
                         .child("Threads"),
                 )
-                .child(
-                    Button::new("threads-section-new")
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .accessibility_label("New thread")
-                        .tooltip("New Thread")
-                        .disabled(*creating)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.create_thread(window, cx)),
-                        ),
-                )
+                .child(new_button)
         });
         pane = pane
             .child(header)

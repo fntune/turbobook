@@ -93,6 +93,7 @@ pub(super) struct AgentPanel {
     review_preview: Option<controls::ReviewPreview>,
     review_generation: u64,
     pending_draft: Option<String>,
+    pending_draft_sources: Vec<(String, Option<String>)>,
     draft_sources: Vec<DraftSource>,
     output_preview: Option<sharing::OutputPreview>,
     choice: Option<crate::preferences::AdapterConfig>,
@@ -556,6 +557,7 @@ impl Notebook {
         self.agents.draft_sources.clear();
         self.agents.output_preview = None;
         self.agents.pending_draft = None;
+        self.agents.pending_draft_sources.clear();
         self.agents.conversations.clear();
         self.reset_experiment_history();
         self.agents.composer_thread = None;
@@ -582,10 +584,53 @@ impl Notebook {
             return;
         };
         if project.is_hosted() {
-            leave(self, window, cx);
+            if !project.has_unsaved_hosted_replies() {
+                leave(self, window, cx);
+                return;
+            }
+            let Some(project_entity) = self.agents.project.clone() else {
+                leave(self, window, cx);
+                return;
+            };
+            let Some(store) = project.store_clone() else {
+                self.unsaved_hosted_reply_prompt(false, window, cx, leave);
+                return;
+            };
+            self.closing = true;
+            let job = cx.background_spawn(async move { store.list() });
+            cx.spawn_in(window, async move |weak, cx| {
+                let refreshed = job.await;
+                let _ = weak.update_in(cx, |notebook, window, cx| {
+                    notebook.closing = false;
+                    match refreshed {
+                        Ok(threads) => {
+                            if notebook.agents.project.as_ref() == Some(&project_entity) {
+                                project_entity.update(cx, |project, cx| {
+                                    project.reconcile_saved_threads(threads, cx);
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "Turbobook could not verify the hosted agent reply: {error:#}"
+                            );
+                        }
+                    }
+                    if notebook
+                        .last_agent_project(window, cx)
+                        .is_some_and(Project::has_unsaved_hosted_replies)
+                    {
+                        notebook.unsaved_hosted_reply_prompt(false, window, cx, leave);
+                    } else {
+                        notebook.check_agent_before_leaving(window, cx, leave);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         if project.has_running_turn() {
+            self.cancel_pending_close(window, cx);
             self.message = Some(REPLY_RUNNING.into());
             cx.notify();
             return;
@@ -653,6 +698,7 @@ impl Notebook {
                     Ok(1) => {
                         let replies = store.unprotected_replies();
                         if replies.is_empty() {
+                            notebook.cancel_pending_close(window, cx);
                             notebook.message = Some("The agent reply is saved.".into());
                             cx.notify();
                         } else {
@@ -660,7 +706,58 @@ impl Notebook {
                             notebook.unsaved_reply_prompt(store, true, window, cx, leave);
                         }
                     }
-                    _ => {}
+                    _ => {
+                        notebook.cancel_pending_close(window, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn unsaved_hosted_reply_prompt(
+        &mut self,
+        copied: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        leave: LeaveAction,
+    ) {
+        self.closing = true;
+        let detail = if copied {
+            "Copied the reply text to the clipboard. Try to save again or keep this project open."
+        } else {
+            "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, or keep this project open."
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Could not save the agent reply",
+            Some(detail),
+            &["Retry Save", "Copy Reply", "Keep Open"],
+            cx,
+        );
+        cx.spawn_in(window, async move |weak, cx| {
+            let answer = answer.await;
+            let _ = weak.update_in(cx, |notebook, window, cx| {
+                notebook.closing = false;
+                match answer {
+                    Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
+                    Ok(1) => {
+                        let replies = notebook
+                            .last_agent_project(window, cx)
+                            .map(Project::unsaved_hosted_replies)
+                            .unwrap_or_default();
+                        if replies.is_empty() {
+                            notebook.cancel_pending_close(window, cx);
+                            notebook.message = Some("The agent reply is saved.".into());
+                            cx.notify();
+                        } else {
+                            cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
+                            notebook.unsaved_hosted_reply_prompt(true, window, cx, leave);
+                        }
+                    }
+                    _ => {
+                        notebook.cancel_pending_close(window, cx);
+                    }
                 }
             });
         })
@@ -717,55 +814,100 @@ impl Notebook {
                 if self.agents.pending_draft.as_ref() == Some(id) =>
             {
                 self.agents.pending_draft = None;
+                let submitted_sources = std::mem::take(&mut self.agents.pending_draft_sources);
                 if let Some(error) = error {
                     self.message = Some(error.clone());
-                } else if let Some(input) = &self.agents.draft
-                    && project
-                        .read(cx)
-                        .thread(id)
-                        .and_then(|t| t.turns.first())
-                        .is_some_and(|turn| turn.prompt.as_str() == input.read(cx).value().as_ref())
-                {
-                    let focused = input.read(cx).focus_handle(cx).is_focused(window);
-                    self.agents.draft = None;
-                    if self.agents.selected.is_none() && pane_open {
-                        self.select_agent(ThreadId(id.clone()), window, cx);
-                        if focused {
-                            self.focus_thread_composer(id, window, cx);
+                } else {
+                    self.agents.draft_sources.retain(|source| {
+                        !submitted_sources.iter().any(|(uri, session)| {
+                            source.capture.is_capture(uri, session.as_deref())
+                        })
+                    });
+                    if let Some(input) = self.agents.draft.clone() {
+                        self.clear_output_preview(input.entity_id());
+                        if project
+                            .read(cx)
+                            .thread(id)
+                            .and_then(|t| t.turns.first())
+                            .is_some_and(|turn| {
+                                turn.prompt.as_str() == input.read(cx).value().as_ref()
+                            })
+                        {
+                            let focused = input.read(cx).focus_handle(cx).is_focused(window);
+                            self.agents.draft = None;
+                            if self.agents.selected.is_none() && pane_open {
+                                self.select_agent(ThreadId(id.clone()), window, cx);
+                                if focused {
+                                    self.focus_thread_composer(id, window, cx);
+                                }
+                            }
                         }
                     }
                 }
                 cx.notify();
             }
             ProjectEvent::InlineSubmitted { id, error } => {
-                if let Some(inline) = self
+                let matched_prompt = self
                     .agents
                     .inline
-                    .as_mut()
+                    .as_ref()
                     .filter(|i| i.pending.as_ref() == Some(id))
-                {
+                    .map(|i| i.prompt.entity_id());
+                if let Some(prompt_id) = matched_prompt {
                     if let Some(error) = error {
-                        inline.pending = None;
-                        self.message = Some(error.clone());
-                    } else if project
-                        .read(cx)
-                        .thread(id)
-                        .and_then(|thread| thread.turns.first())
-                        .is_some_and(|turn| {
-                            turn.prompt.as_str() == inline.prompt.read(cx).value().as_ref()
-                        })
-                    {
-                        if self.active == inline.cell && inline.focus.contains_focused(window, cx) {
-                            self.close_inline(window, cx);
-                        } else {
-                            self.agents.inline = None;
+                        if let Some(inline) = self.agents.inline.as_mut() {
+                            inline.pending = None;
                         }
-                        self.select_agent(ThreadId(id.clone()), window, cx);
+                        self.message = Some(error.clone());
                     } else {
-                        inline.pending = None;
+                        self.clear_output_preview(prompt_id);
+                        if let Some(inline) = self.agents.inline.as_mut() {
+                            if project
+                                .read(cx)
+                                .thread(id)
+                                .and_then(|thread| thread.turns.first())
+                                .is_some_and(|turn| {
+                                    turn.prompt.as_str() == inline.prompt.read(cx).value().as_ref()
+                                })
+                            {
+                                if self.active == inline.cell
+                                    && inline.focus.contains_focused(window, cx)
+                                {
+                                    self.close_inline(window, cx);
+                                } else {
+                                    self.agents.inline = None;
+                                }
+                                self.select_agent(ThreadId(id.clone()), window, cx);
+                            } else {
+                                inline.pending = None;
+                            }
+                        }
                     }
                     cx.notify();
                 }
+            }
+            ProjectEvent::ReplySubmitted {
+                target,
+                prompt,
+                error,
+            } => {
+                if let Some(error) = error {
+                    self.message = Some(error.clone());
+                } else {
+                    let input = if self.agents.composer_thread.as_deref() == Some(target.0.as_str())
+                    {
+                        self.agents.thread_prompt.clone()
+                    } else {
+                        self.agents.composers.get(&target.0).cloned()
+                    };
+                    if let Some(input) = input {
+                        self.clear_output_preview(input.entity_id());
+                        if input.read(cx).value().as_ref() == prompt.as_str() {
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                    }
+                }
+                cx.notify();
             }
             ProjectEvent::Deleted { target, origin } => {
                 self.agents.navigator.remove_target(target);
@@ -1195,11 +1337,12 @@ impl Notebook {
             text: cell.source.clone(),
             session: Some(session.clone()),
         }];
+        let inherited = self.inherited_cell(id);
         Some(TurnContext {
             policy: None,
             notebook: Some(path.clone()),
-            cell: Some(id.into()),
-            revision: Some(cell.revision),
+            cell: (!inherited).then(|| id.into()),
+            revision: (!inherited).then_some(cell.revision),
             attachments,
             session: Some(session),
         })
@@ -1217,7 +1360,12 @@ impl Notebook {
             return;
         }
         if self.agent_config(cx).is_none() {
-            crate::appearance::open_agent_settings(cx);
+            if self.has_remote_agent_choices(cx) {
+                self.message = Some("Choose a detected agent from the agent menu first.".into());
+                cx.notify();
+            } else {
+                crate::appearance::open_agent_settings(cx);
+            }
             return;
         }
         if text.trim().is_empty() {
@@ -1289,11 +1437,14 @@ impl Notebook {
         let Some(session) = self.state.as_ref().map(|s| s.id.clone()) else {
             return;
         };
+        let inherited = self.inherited_cell(&i.cell);
         let mut context = self.inline_context(&i.cell).unwrap_or_else(|| TurnContext {
             session: Some(session.clone()),
             notebook: self.path.clone(),
-            cell: i.revision.map(|_| i.cell.clone()),
-            revision: i.revision,
+            cell: (!inherited)
+                .then(|| i.revision.map(|_| i.cell.clone()))
+                .flatten(),
+            revision: (!inherited).then_some(i.revision).flatten(),
             ..Default::default()
         });
         context.policy = Some(self.agent_policy(cx));
@@ -1330,7 +1481,6 @@ impl Notebook {
         };
         match project.update(cx, |p, cx| p.start(None, config, text, context, false, cx)) {
             Ok(id) => {
-                self.clear_output_preview(input.entity_id());
                 self.message = None;
                 self.agents
                     .inline
@@ -2227,6 +2377,200 @@ mod tests {
                 assert_eq!(schema_only.title, "SQL schema");
                 assert!(!schema_only.text.contains("limit_n"));
                 assert!(schema_only.text.contains("@warehouse: events"));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hosted_close_protection_guards_unsaved_replies_and_keep_open_cancels_quit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::agent_ui::LiveTurn;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
+        assert!(store.is_hosted());
+        let target = ThreadId("hosted-thread".into());
+        let saved_complete: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": "hosted-thread",
+                "title": "Hosted",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": "turn-1",
+                    "actor": "agent",
+                    "prompt": "Summarize",
+                    "response": "hosted reply text",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Complete"
+                }]
+            }))
+            .unwrap();
+
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            let mut live = LiveTurn::fixture("turn-1", "Summarize");
+            live.status = TurnStatus::Complete;
+            live.text = "hosted reply text".into();
+            live.unsaved = true;
+            p.live.insert(target.clone(), live);
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Could not save the agent reply"
+        );
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+            Some("hosted reply text".into())
+        );
+        cx.simulate_prompt_answer("Keep Open");
+        cx.run_until_parked();
+        assert!(window.update(cx, |_, _, _| ()).is_ok());
+
+        // Once the host confirms save, closing proceeds without prompting.
+        project.update(cx, |p, cx| {
+            p.reconcile_saved_threads(vec![saved_complete], cx);
+        });
+        window
+            .update(cx, |book, window, cx| book.ask_close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn inherited_branch_cell_inline_context_omits_writable_anchor_but_keeps_attachment(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let path = PathBuf::from("/fixtures/branch.tb");
+        let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            let mut snapshot = crate::notebook::tests::state(1, "base = 1");
+            snapshot.path = Some(path.clone());
+            let mut second = snapshot.cells[0].clone();
+            second.id = "cell-2".into();
+            second.source = "inh = 2".into();
+            let mut third = snapshot.cells[0].clone();
+            third.id = "cell-3".into();
+            third.source = "editable = 3".into();
+            snapshot.cells.push(second);
+            snapshot.cells.push(third);
+            book.branches.attached = Some(turbobook::branches::BranchInfo {
+                id: "child".into(),
+                name: "Trial".into(),
+                parent: Some("root".into()),
+                checkpoint: Some("cp".into()),
+                inherited: 2,
+                path: None,
+                session: Some(snapshot.id.clone()),
+                available: true,
+                last_run: None,
+                compute: "Local".into(),
+            });
+            book.receive(snapshot, window, cx);
+            book
+        });
+        window
+            .update(cx, |book, _, _| {
+                let inherited = book.inline_context("cell").expect("inherited context");
+                assert_eq!(inherited.cell, None);
+                assert_eq!(inherited.revision, None);
+                assert_eq!(inherited.attachments.len(), 1);
+                assert_eq!(inherited.attachments[0].text, "base = 1");
+
+                let editable = book.inline_context("cell-3").expect("editable context");
+                assert_eq!(editable.cell.as_deref(), Some("cell-3"));
+                assert_eq!(editable.revision, Some(1));
+                assert_eq!(editable.attachments.len(), 1);
+                assert_eq!(editable.attachments[0].text, "editable = 3");
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reply_submitted_clears_composer_only_on_ack_and_preserves_subsequent_edits(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let thread: crate::agent_runtime::AgentThread = serde_json::from_value(serde_json::json!({
+            "id": "t1",
+            "title": "Thread",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": []
+        }))
+        .unwrap();
+        let project = cx.new(|_| Project::with_threads("/proj".into(), vec![thread]));
+        let target = ThreadId("t1".into());
+        let window = reply_window(project.clone(), cx);
+        window
+            .update(cx, |book, window, cx| {
+                book.select_agent(target.clone(), window, cx);
+                let input = book.ensure_thread_composer(&target.0, window, cx);
+                input.update(cx, |state, cx| {
+                    state.set_value("Original prompt", window, cx)
+                });
+
+                // Start error preserves composer text and surfaces the message.
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        prompt: "Original prompt".into(),
+                        error: Some("Start failed".into()),
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(book.message.as_deref(), Some("Start failed"));
+                assert_eq!(input.read(cx).value().as_ref(), "Original prompt");
+
+                // Ack after user already typed new text preserves subsequent edits.
+                input.update(cx, |state, cx| {
+                    state.set_value("Edited while starting", window, cx)
+                });
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        prompt: "Original prompt".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(input.read(cx).value().as_ref(), "Edited while starting");
+
+                // Ack matching current text clears the composer cleanly.
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::ReplySubmitted {
+                        target: target.clone(),
+                        prompt: "Edited while starting".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(input.read(cx).value().as_ref(), "");
             })
             .unwrap();
     }

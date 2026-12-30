@@ -334,6 +334,53 @@ fn reviewed_run(client: &Client, id: &str) -> Result<ReviewedRun> {
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct UserRejected;
+
+impl std::fmt::Display for UserRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The user rejected this action. Do not retry it.")
+    }
+}
+
+impl std::error::Error for UserRejected {}
+
+fn writable_anchor(
+    client: &Client,
+    reference: Option<(String, u64)>,
+) -> Result<Option<(String, u64)>> {
+    let Some((cell, revision)) = reference else {
+        return Ok(None);
+    };
+    let Ok(Reply::Branch(state)) = client
+        .call(Request::Branch {
+            action: BranchRequest::ListBranches,
+        })
+        .and_then(Reply::checked)
+    else {
+        return Ok(Some((cell, revision)));
+    };
+    let inherited = state
+        .branches
+        .iter()
+        .find(|branch| branch.id == state.current)
+        .map_or(0, |branch| branch.inherited);
+    if inherited == 0 {
+        return Ok(Some((cell, revision)));
+    }
+    let Reply::NotebookCells { cells, .. } = client
+        .call(Request::NotebookCells { cell: None })?
+        .checked()?
+    else {
+        return Ok(Some((cell, revision)));
+    };
+    let is_inherited = cells
+        .iter()
+        .take(inherited)
+        .any(|candidate| candidate.id == cell);
+    Ok((!is_inherited).then_some((cell, revision)))
+}
+
 pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
     let scope = Scope::read(scope_file)?;
     let policy = scope
@@ -454,11 +501,12 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             request_id,
         ),
     };
+    let anchor = writable_anchor(&client, scope.cell.zip(scope.revision))?;
     let item = Submission {
         turn: turn.clone(),
         request_id,
         policy,
-        anchor: scope.cell.zip(scope.revision),
+        anchor,
         action,
     };
     let Reply::Review(review) = client.call(Request::SubmitReview { item })?.checked()? else {
@@ -470,10 +518,7 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         );
     }
     let status = wait_for_decision(&client, scope_file, review)?;
-    ensure!(
-        status.decision != Some(Decision::Reject),
-        "The user rejected this action. Do not retry it."
-    );
+    ensure!(status.decision != Some(Decision::Reject), UserRejected);
     if matches!(status.item.action, Action::Branch { .. }) {
         return Ok(json!({"decision":status.decision}));
     }
@@ -513,6 +558,126 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branches::{BranchInfo, BranchState};
+    use crate::protocol::{Envelope, OutputOwner, OutputRange};
+    use std::{
+        io::BufReader,
+        os::unix::net::UnixListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+    };
+
+    #[test]
+    fn user_rejected_error_downcasts_cleanly() {
+        let err: anyhow::Error = UserRejected.into();
+        assert!(err.is::<UserRejected>());
+        assert!(err.to_string().contains("rejected"));
+    }
+
+    #[test]
+    fn writable_anchor_strips_inherited_branch_cells_and_keeps_editable_cells() -> Result<()> {
+        let session_id = Uuid::new_v4().simple().to_string();
+        let root = crate::client::root()?;
+        let socket = crate::client::session_socket(&root, &session_id);
+        let listener = UnixListener::bind(&socket)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let session_for_server = session_id.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                    continue;
+                };
+                let reply = match env.request {
+                    Request::Branch {
+                        action: BranchRequest::ListBranches,
+                    } => Reply::Branch(Box::new(BranchState {
+                        current: "child".into(),
+                        branches: vec![BranchInfo {
+                            id: "child".into(),
+                            name: "Child".into(),
+                            parent: Some("root".into()),
+                            checkpoint: Some("cp".into()),
+                            inherited: 2,
+                            path: None,
+                            session: Some(session_for_server.clone()),
+                            available: true,
+                            last_run: None,
+                            compute: "Local".into(),
+                        }],
+                        checkpoints: vec![],
+                        marks: Default::default(),
+                        opened: None,
+                        comparison: None,
+                        kept: vec![],
+                        running: None,
+                        queue: vec![],
+                        used_bytes: 0,
+                        budget_bytes: 0,
+                        notice: None,
+                    })),
+                    Request::NotebookCells { .. } => Reply::NotebookCells {
+                        revision: 5,
+                        cells: ["inh-1", "inh-2", "edit-3"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, id)| crate::protocol::CellState {
+                                id: id.into(),
+                                kind: crate::protocol::CellKind::Code,
+                                source: format!("x = {idx}"),
+                                revision: (idx + 1) as u64,
+                                outputs: OutputRange {
+                                    owner: OutputOwner::Cell {
+                                        id: id.into(),
+                                        generation: 1,
+                                    },
+                                    count: 0,
+                                },
+                                result_revision: None,
+                                result_actor: None,
+                                previous_session: false,
+                                exec_count: None,
+                                exec_ms: None,
+                                collapsed: false,
+                                output_collapsed: false,
+                                sql_connection: None,
+                                sql_into: None,
+                                cell_view: None,
+                            })
+                            .collect(),
+                    },
+                    _ => Reply::Ok,
+                };
+                let _ = crate::client::send(&mut stream, &reply);
+            }
+        });
+
+        let client = Client::connect(None, Some(&session_id))?;
+        assert_eq!(writable_anchor(&client, Some(("inh-1".into(), 1)))?, None);
+        assert_eq!(writable_anchor(&client, Some(("inh-2".into(), 2)))?, None);
+        assert_eq!(
+            writable_anchor(&client, Some(("edit-3".into(), 3)))?,
+            Some(("edit-3".into(), 3))
+        );
+        assert_eq!(writable_anchor(&client, None)?, None);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&socket);
+        Ok(())
+    }
 
     #[test]
     fn managed_previews_retain_text_but_keep_images_and_chart_series_on_host() {

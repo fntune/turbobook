@@ -169,25 +169,32 @@ impl TurnRecord {
 
     fn collect_receipts(&mut self, offset: &mut u64, stage: ReceiptStage) -> Result<()> {
         let scope = self.scope.as_ref().context("missing turn scope")?;
-        for link in read_receipts(scope, &self.id, offset)? {
+        let (links, mut first_error) = read_receipts(scope, &self.id, offset)?;
+        for link in links {
             if !self.links.contains(&link) {
                 self.links.push(link);
             }
         }
-        if stage == ReceiptStage::Active || self.context.policy.is_none() {
-            return Ok(());
-        }
-        // The completed receipt has the chart flag. Only recover runs whose
-        // tool stopped before it could write that receipt.
-        let started = crate::mcp::guided::started_runs(scope);
-        for link in read_receipts(&started, &self.id, &mut 0)? {
-            if !self
-                .links
-                .iter()
-                .any(|existing| existing.session == link.session && existing.run == link.run)
-            {
-                self.links.push(link);
+        if stage != ReceiptStage::Active && self.context.policy.is_some() {
+            // The completed receipt has the chart flag. Only recover runs whose
+            // tool stopped before it could write that receipt.
+            let started = crate::mcp::guided::started_runs(scope);
+            let (started_links, started_error) = read_receipts(&started, &self.id, &mut 0)?;
+            if first_error.is_none() {
+                first_error = started_error;
             }
+            for link in started_links {
+                if !self
+                    .links
+                    .iter()
+                    .any(|existing| existing.session == link.session && existing.run == link.run)
+                {
+                    self.links.push(link);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -810,12 +817,11 @@ impl Work {
 
     fn receipts(&mut self, stage: ReceiptStage) -> Result<()> {
         let before = self.turn.links.len();
-        self.turn
-            .collect_receipts(&mut self.receipt_offset, stage)?;
+        let outcome = self.turn.collect_receipts(&mut self.receipt_offset, stage);
         for link in &self.turn.links[before..] {
             self.send(TurnEvent::Link(link.clone()))?;
         }
-        Ok(())
+        outcome
     }
 
     fn prompt(&self, embedded: bool) -> Vec<acp::PromptContentBlock> {
@@ -938,16 +944,21 @@ enum ReceiptStage {
     Final,
 }
 
-fn read_receipts(scope: &Path, turn: &str, offset: &mut u64) -> Result<Vec<NotebookLink>> {
+fn read_receipts(
+    scope: &Path,
+    turn: &str,
+    offset: &mut u64,
+) -> Result<(Vec<NotebookLink>, Option<anyhow::Error>)> {
     let path = scope.with_added_extension(format!("{turn}.jsonl"));
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(e) => return Err(e.into()),
     };
     file.seek(SeekFrom::Start(*offset))?;
     let mut reader = BufReader::new(file);
     let mut links = Vec::new();
+    let mut first_error = None;
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
@@ -955,8 +966,13 @@ fn read_receipts(scope: &Path, turn: &str, offset: &mut u64) -> Result<Vec<Noteb
         if bytes.last() != Some(&b'\n') {
             break;
         }
-        links.push(serde_json::from_slice(&bytes)?);
         *offset += size as u64;
+        match serde_json::from_slice(&bytes) {
+            Ok(link) => links.push(link),
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+            }
+        }
     }
-    Ok(links)
+    Ok((links, first_error))
 }

@@ -1,20 +1,20 @@
 //! Run ACP turns on the notebook host independently of an editor connection.
 
 use super::{
-    AdapterConfig, AgentRuntime, AgentThread, RunningTurn, ThreadStore, TurnContext, TurnEvent,
-    TurnStatus, transport::Input,
+    AdapterConfig, AgentRuntime, AgentThread, HistoryWarning, NotebookLink, RunningTurn,
+    ThreadStore, TurnContext, TurnEvent, TurnStatus, transport::Input,
 };
 use crate::{
     client,
     hosting::{AgentTransport, checked_reply, relay},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
     os::unix::{
-        fs::OpenOptionsExt,
+        fs::{MetadataExt, OpenOptionsExt},
         net::{UnixListener, UnixStream},
         process::CommandExt,
     },
@@ -82,12 +82,93 @@ fn socket_path(turn: Uuid) -> Result<PathBuf> {
     Ok(client::root()?.join(format!("{}.agent", turn.simple())))
 }
 
-fn events_path(turn: Uuid) -> Result<PathBuf> {
+pub(super) struct RecoveredTurn {
+    pub(super) response: String,
+    pub(super) activity: Vec<String>,
+    pub(super) links: Vec<NotebookLink>,
+    pub(super) status: TurnStatus,
+}
+
+fn events_dir() -> Result<PathBuf> {
     let base = crate::state_dir()?;
     fs::create_dir_all(&base)?;
     let dir = base.join("agent-events");
     crate::storage::private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn events_path(turn: Uuid) -> Result<PathBuf> {
+    Ok(events_dir()?.join(format!("{turn}.jsonl")))
+}
+
+pub(super) fn events_path_in(dir: &Path, turn: &str) -> Result<PathBuf> {
+    let turn = Uuid::parse_str(turn).context("invalid agent turn ID")?;
     Ok(dir.join(format!("{turn}.jsonl")))
+}
+
+pub(super) fn recover_turn_from_log(dir: &Path, turn_id: &str) -> Result<Option<RecoveredTurn>> {
+    let path = events_path_in(dir, turn_id)?;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let dir_meta = fs::symlink_metadata(dir)?;
+    let euid = unsafe { libc::geteuid() };
+    ensure!(
+        dir_meta.is_dir() && dir_meta.mode() & 0o077 == 0 && dir_meta.uid() == euid,
+        "Agent event log needs a private directory."
+    );
+    let file_meta = file.metadata()?;
+    ensure!(
+        file_meta.is_file() && file_meta.mode() & 0o077 == 0 && file_meta.uid() == euid,
+        "Agent event log needs a private file."
+    );
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut response = String::new();
+    let mut activity = Vec::new();
+    let mut links = Vec::new();
+    let mut status = None;
+    loop {
+        line.clear();
+        let count = reader
+            .by_ref()
+            .take(64 * 1024 * 1024)
+            .read_until(b'\n', &mut line)?;
+        if count == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        let Ok(event) = serde_json::from_slice::<TurnEvent>(&line) else {
+            break;
+        };
+        match event {
+            TurnEvent::Text(text) => response.push_str(&text),
+            TurnEvent::Activity(text) => activity.push(text),
+            TurnEvent::Link(link) => {
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+            }
+            TurnEvent::Finished(done) => {
+                status = Some(done);
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(status.map(|status| RecoveredTurn {
+        response,
+        activity,
+        links,
+        status,
+    }))
 }
 
 pub(crate) fn handle(project: PathBuf, request: AgentCall, output: &mut impl Write) -> Result<()> {
@@ -267,13 +348,23 @@ pub(crate) fn run_process() -> Result<()> {
         }
         Ok(())
     });
+    let mut save_warning = false;
     let result = (|| -> Result<()> {
         loop {
             let event = match running.events.recv_blocking() {
                 Ok(event) => event,
                 Err(_) => bail!("the agent closed before finishing"),
             };
+            if matches!(event, TurnEvent::HistoryWarning(HistoryWarning::SaveReply)) {
+                save_warning = true;
+                continue;
+            }
             let finished = matches!(event, TurnEvent::Finished(_));
+            if finished && save_warning {
+                // Once Finished is fsynced to the spool, the reply is durably recoverable
+                // even though both primary history and reply-recovery writes failed.
+                spool.append(TurnEvent::HistoryWarning(HistoryWarning::RecoveredReply))?;
+            }
             spool.append(event)?;
             if finished {
                 break;
@@ -298,6 +389,22 @@ type Prepared = (
     PathBuf,
 );
 
+struct FileCleanup(Option<PathBuf>);
+
+impl FileCleanup {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for FileCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = super::storage::remove_if_present(&path);
+        }
+    }
+}
+
 fn prepare_turn(packet: StartProcess) -> Result<Prepared> {
     let turn = packet.start.turn;
     let store = ThreadStore::open(&packet.project)?;
@@ -311,7 +418,9 @@ fn prepare_turn(packet: StartProcess) -> Result<Prepared> {
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
+    let mut log_cleanup = FileCleanup(Some(path.clone()));
     let handle = runtime.start_local(packet.start)?;
+    log_cleanup.disarm();
     Ok((runtime, handle, listener, guard, log, path))
 }
 
@@ -518,5 +627,25 @@ fn reconnect_retains_provider_step_and_elapsed_origin() -> Result<()> {
     };
     assert_eq!(origin, started);
     assert_eq!(phase, ProviderPhase::Preparing { step: 2 });
+    Ok(())
+}
+
+#[test]
+fn file_cleanup_removes_unarmed_log_and_keeps_disarmed_log() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let orphan = dir.path().join("orphan.jsonl");
+    fs::write(&orphan, b"")?;
+    {
+        let _guard = FileCleanup(Some(orphan.clone()));
+    }
+    assert!(!orphan.exists());
+
+    let kept = dir.path().join("kept.jsonl");
+    fs::write(&kept, b"ok")?;
+    {
+        let mut guard = FileCleanup(Some(kept.clone()));
+        guard.disarm();
+    }
+    assert!(kept.exists());
     Ok(())
 }

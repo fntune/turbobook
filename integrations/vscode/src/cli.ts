@@ -11,6 +11,8 @@ const output = z.object({
   traceback: z.array(z.string()).optional(),
 });
 
+export const cellKind = z.enum(["code", "markdown", "sql"]).default("code");
+
 export const cellIdentity = z.object({
   id: z.string().min(1),
   revision: z.number().int().positive(),
@@ -27,18 +29,32 @@ export const notebookMetadata = z.object({
   id: z.string().regex(/^[a-f0-9]{32}$/),
   path: z.string(),
   cells: z.array(cellIdentity.extend({
+    type: cellKind,
     source: z.string(),
     outputs: outputRange,
     preview: z.array(outputPreview).optional(),
   })),
 });
 
-const run = z.object({
+const runOutcome = z.enum(["succeeded", "failed", "interrupted", "canceled", "unknown"]).nullable();
+const pauseState = z.object({ id: z.string(), reason: z.string() }).nullable();
+
+const runStatus = z.object({
   id: z.string(),
-  cell: z.string(),
-  revision: z.number().int().positive(),
-  outcome: z.enum(["succeeded", "failed", "interrupted", "canceled", "unknown"]).nullable(),
+  cell: z.string().nullable(),
+  revision: z.number().int().positive().nullable(),
+  started: z.boolean().optional(),
+  outcome: runOutcome,
   outputs: outputRange,
+});
+
+const waitedRun = z.object({
+  id: z.string(),
+  cell: z.string().nullable(),
+  revision: z.number().int().positive().nullable(),
+  started: z.boolean().optional(),
+  outcome: runOutcome,
+  outputs: z.array(z.unknown()),
 });
 
 const response = z.discriminatedUnion("type", [
@@ -47,8 +63,16 @@ const response = z.discriminatedUnion("type", [
     version: z.literal(1),
     type: z.literal("run_state"),
     data: z.object({
-      run,
-      pause: z.object({ id: z.string(), reason: z.string() }).nullable(),
+      run: runStatus,
+      pause: pauseState,
+    }),
+  }),
+  z.object({
+    version: z.literal(1),
+    type: z.literal("run"),
+    data: z.object({
+      run: waitedRun,
+      pause: pauseState,
     }),
   }),
   z.object({
@@ -58,21 +82,40 @@ const response = z.discriminatedUnion("type", [
   }),
   z.object({
     version: z.literal(1),
+    type: z.literal("ok"),
+    data: z.null().optional(),
+  }),
+  z.object({
+    version: z.literal(1),
     type: z.literal("error"),
     data: z.object({ code: z.string(), message: z.string(), cause: z.string().optional() }),
   }),
 ]);
 
+export type CellKind = z.infer<typeof cellKind>;
 export type Output = z.infer<typeof output>;
 export type OutputPreview = z.infer<typeof outputPreview>;
 export type NotebookMetadata = z.infer<typeof notebookMetadata>;
+export type RunStateResult = {
+  run: z.infer<typeof runStatus>;
+  pause: z.infer<typeof pauseState>;
+};
 type CellIdentity = z.infer<typeof cellIdentity>;
 type Selection = { notebook: string } | { session: string };
+
+export type CliErrorKind =
+  | "source_changed"
+  | "cell_missing"
+  | "session_unavailable"
+  | "run_not_waiting"
+  | "run_not_active"
+  | "aborted"
+  | "other";
 
 export class CliError extends Error {
   constructor(
     message: string,
-    readonly kind: "source_changed" | "cell_missing" | "session_unavailable" | "other",
+    readonly kind: CliErrorKind,
     cause?: unknown,
   ) {
     super(message, { cause });
@@ -92,7 +135,7 @@ export class Cli {
     return reply.data;
   }
 
-  async run(session: string, { id, revision }: CellIdentity) {
+  async run(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
     const reply = await this.request({ session }, [
       "cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--", id,
     ]);
@@ -100,6 +143,63 @@ export class Cli {
       throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
     }
     return reply.data;
+  }
+
+  async submit(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
+    const reply = await this.request({ session }, [
+      "cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--detach", "--", id,
+    ]);
+    if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
+      throw new CliError("Could not confirm the submitted run for this cell.", "other", reply.type);
+    }
+    return reply.data;
+  }
+
+  async wait(session: string, runId: string, signal?: AbortSignal): Promise<RunStateResult> {
+    const reply = await this.request({ session }, ["run", "wait", runId], { signal });
+    if (reply.type !== "run" || reply.data.run.id !== runId) {
+      throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
+    }
+    return {
+      run: {
+        id: reply.data.run.id,
+        cell: reply.data.run.cell,
+        revision: reply.data.run.revision,
+        started: reply.data.run.started,
+        outcome: reply.data.run.outcome,
+        outputs: { count: reply.data.run.outputs.length },
+      },
+      pause: reply.data.pause,
+    };
+  }
+
+  async stopRun(session: string, runId: string, started = false): Promise<void> {
+    const first: "cancel" | "interrupt" = started ? "interrupt" : "cancel";
+    const second: "cancel" | "interrupt" = started ? "cancel" : "interrupt";
+    const call = async (op: "cancel" | "interrupt") => {
+      const reply = await this.request({ session }, ["run", op, runId]);
+      if (reply.type !== "ok") {
+        throw new CliError("Could not stop the cell run.", "other", reply.type);
+      }
+    };
+    try {
+      await call(first);
+    } catch (error) {
+      if (!(error instanceof CliError) || (error.kind !== "run_not_waiting" && error.kind !== "run_not_active")) {
+        throw error;
+      }
+      try {
+        await call(second);
+      } catch (retryError) {
+        if (
+          retryError instanceof CliError
+          && (retryError.kind === "run_not_waiting" || retryError.kind === "run_not_active")
+        ) {
+          return;
+        }
+        throw retryError;
+      }
+    }
   }
 
   async preview(session: string, run: string) {
@@ -110,15 +210,21 @@ export class Cli {
     return reply.data;
   }
 
-  private async request(selection: Selection, command: string[]) {
+  private async request(selection: Selection, command: string[], options?: { signal?: AbortSignal }) {
     const target = "notebook" in selection
       ? ["--notebook", selection.notebook]
       : ["--session", selection.session];
     const result = await promisify(execFile)(
       this.executable,
       ["--actor", "vscode", ...target, ...command],
-      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+      { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, signal: options?.signal },
     ).catch((error: unknown) => {
+      if (
+        options?.signal?.aborted
+        || (error instanceof Error && (error.name === "AbortError" || ("code" in error && error.code === "ABORT_ERR")))
+      ) {
+        throw new CliError("Request aborted.", "aborted", error);
+      }
       if (error instanceof Error && "code" in error && error.code === "ENOENT") {
         throw new CliError("Turbobook CLI not found. Check the turbobook.executable setting.", "other", error);
       }
@@ -157,6 +263,12 @@ export class Cli {
       if (code === "not_found" && message === "cell not found") {
         return new CliError("This cell was deleted in Turbobook. Refresh to see the current notebook.", "cell_missing", detail);
       }
+    }
+    if (group === "run" && operation === "cancel" && code === "conflict" && message === "run is not waiting") {
+      return new CliError("This run is no longer waiting in the queue.", "run_not_waiting", detail);
+    }
+    if (group === "run" && operation === "interrupt" && code === "conflict" && message === "run is not active") {
+      return new CliError("This run is no longer active.", "run_not_active", detail);
     }
     if (code === "cli_error" && (
       /^no live session(s| for )/.test(message)

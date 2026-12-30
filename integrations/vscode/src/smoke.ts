@@ -8,7 +8,14 @@ import * as vscode from "vscode";
 import { z } from "zod";
 import { cellIdentity, Cli, notebookMetadata } from "./cli";
 import type { NotebookMetadata } from "./cli";
-import { SessionFiles } from "./extension";
+import {
+  deserializeNotebookMetadata,
+  executeCell,
+  isSupportedNotebookPath,
+  notebookPathFromSessionUri,
+  SessionFiles,
+  sessionUriForNotebook,
+} from "./extension";
 
 const runs = z.object({
   version: z.literal(1),
@@ -107,7 +114,7 @@ export async function verifyRefreshOrdering(): Promise<void> {
   const metadata = (revision: number): NotebookMetadata => ({
     id,
     path,
-    cells: [{ id: "cell", revision, source: String(revision), outputs: { count: 0 } }],
+    cells: [{ id: "cell", type: "code", revision, source: String(revision), outputs: { count: 0 } }],
   });
   const revision = async () => notebookMetadata.parse(JSON.parse(
     Buffer.from(await files.readFile(uri)).toString(),
@@ -161,6 +168,131 @@ export async function verifyRefreshOrdering(): Promise<void> {
     assert.equal(await revision(), 7);
     assert.equal(changes.length, 4);
     assert.ok(changes.every((event) => event.type === vscode.FileChangeType.Changed && event.uri === uri));
+
+    // Verify Markdown and SQL cell deserialization + .ipynb URI round-trip.
+    const mixed = deserializeNotebookMetadata(notebookMetadata.parse({
+      id,
+      path: "/analysis.ipynb",
+      cells: [
+        { id: "md", type: "markdown", revision: 1, source: "# Title", outputs: { count: 0 } },
+        { id: "sql", type: "sql", revision: 2, source: "SELECT 1", outputs: { count: 0 } },
+        { id: "py", revision: 3, source: "x = 1", outputs: { count: 0 } },
+      ],
+    }));
+    assert.equal(mixed.cells[0]?.kind, vscode.NotebookCellKind.Markup);
+    assert.equal(mixed.cells[0]?.languageId, "markdown");
+    assert.equal(mixed.cells[0]?.metadata?.type, "markdown");
+    assert.equal(mixed.cells[1]?.kind, vscode.NotebookCellKind.Code);
+    assert.equal(mixed.cells[1]?.languageId, "sql");
+    assert.equal(mixed.cells[1]?.metadata?.type, "sql");
+    assert.equal(mixed.cells[2]?.kind, vscode.NotebookCellKind.Code);
+    assert.equal(mixed.cells[2]?.languageId, "python");
+    assert.equal(mixed.cells[2]?.metadata?.type, "code");
+
+    assert.equal(isSupportedNotebookPath("/tmp/demo.tb"), true);
+    assert.equal(isSupportedNotebookPath("/tmp/demo.ipynb"), true);
+    assert.equal(isSupportedNotebookPath("/tmp/demo.py"), false);
+    const ipynbUri = sessionUriForNotebook(vscode.Uri.file("/tmp/demo.ipynb"), id);
+    assert.equal(notebookPathFromSessionUri(ipynbUri), "/tmp/demo.ipynb");
+    const tbUri = sessionUriForNotebook(vscode.Uri.file("/tmp/demo.tb"), id);
+    assert.equal(notebookPathFromSessionUri(tbUri), "/tmp/demo.tb");
+    assert.equal(notebookPathFromSessionUri(uri), "/refresh-test.tb");
+
+    // Verify markup cells cannot be executed and cancellation invokes stopRun on the server run ID.
+    const activeRuns = new Map<string, Set<{ cancel(): Promise<void> }>>();
+    const mockController = {
+      createNotebookCellExecution: () => {
+        const listeners: Array<() => void> = [];
+        return {
+          token: {
+            isCancellationRequested: false,
+            onCancellationRequested: (listener: () => void) => {
+              listeners.push(listener);
+              return new vscode.Disposable(() => {});
+            },
+          },
+          start: () => {},
+          end: () => {},
+          replaceOutput: async () => {},
+          triggerCancel: () => {
+            for (const listener of listeners) {
+              listener();
+            }
+          },
+        };
+      },
+    };
+    const markupCell = {
+      kind: vscode.NotebookCellKind.Markup,
+      metadata: {
+        id: "md",
+        revision: 1,
+        type: "markdown",
+        sourceDigest: createHash("sha256").update("# Title").digest("hex"),
+      },
+      document: { getText: () => "# Title" },
+      notebook: { uri },
+    } as unknown as vscode.NotebookCell;
+    await assert.rejects(
+      executeCell(
+        markupCell,
+        mockController as unknown as vscode.NotebookController,
+        files,
+        activeRuns,
+      ),
+      /Markdown cells cannot be executed/,
+    );
+
+    let resolveWait: ((value: {
+      run: { id: string; cell: string; revision: number; started: boolean; outcome: "interrupted"; outputs: { count: number } };
+      pause: null;
+    }) => void) | undefined;
+    const stopped: Array<{ session: string; runId: string; started: boolean }> = [];
+    let currentExec: ReturnType<typeof mockController.createNotebookCellExecution> | undefined;
+    const cancelController = {
+      createNotebookCellExecution: () => {
+        currentExec = mockController.createNotebookCellExecution();
+        return currentExec;
+      },
+    };
+    const codeCell = {
+      kind: vscode.NotebookCellKind.Code,
+      metadata: {
+        id: "cell",
+        revision: 7,
+        type: "sql",
+        sourceDigest: createHash("sha256").update("SELECT 1").digest("hex"),
+      },
+      document: { getText: () => "SELECT 1" },
+      notebook: { uri },
+    } as unknown as vscode.NotebookCell;
+    const running = executeCell(
+      codeCell,
+      cancelController as unknown as vscode.NotebookController,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: { id: "run-99", cell: "cell", revision: 7, started: false, outcome: null, outputs: { count: 0 } },
+          pause: null,
+        }),
+        wait: () => new Promise((resolve) => { resolveWait = resolve; }),
+        stopRun: async (session, runId, started = false) => {
+          stopped.push({ session, runId, started });
+          resolveWait?.({
+            run: { id: runId, cell: "cell", revision: 7, started: true, outcome: "interrupted", outputs: { count: 0 } },
+            pause: null,
+          });
+        },
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(currentExec);
+    currentExec.triggerCancel();
+    await running;
+    assert.deepEqual(stopped, [{ session: id, runId: "run-99", started: false }]);
+    assert.equal(activeRuns.size, 0);
   } finally {
     subscription.dispose();
     files.dispose();
