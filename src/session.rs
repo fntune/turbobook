@@ -12737,6 +12737,117 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             "detached probe returning Found must keep unresolved delete blocking pin"
         );
 
+        // Mismatched reply ID in `finish_async_delete` MUST also preserve persisted `unresolved: true`!
+        let mismatch_reply = s2.finish_async_delete(
+            cp_id,
+            serde_json::json!({"checkpoint_id": "wrong-id"}),
+            None,
+        );
+        assert!(matches!(mismatch_reply, Reply::Error { .. }));
+        assert!(
+            s2.request(
+                Request::Branch {
+                    action: BranchRequest::PinCheckpoint {
+                        checkpoint: cp_id.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .is_err(),
+            "mismatched reply ID must preserve persisted unresolved delete blocking pin"
+        );
+        assert!(
+            s2.request(
+                Request::Branch {
+                    action: BranchRequest::CreateBranch {
+                        checkpoint: cp_id.into(),
+                        name: "after-mismatch".into(),
+                    },
+                },
+                "cli",
+            )
+            .is_err(),
+            "mismatched reply ID must preserve persisted unresolved delete blocking branch"
+        );
+
+        // Reconnect succeeding with a dead/closed worker where `start_checkpoint` fails MUST ALSO
+        // preserve persisted `unresolved: true` in family.json and keep `pin`/`branch` blocked!
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let exit_after_ready = r#"
+import json, os, socket, sys, time
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    time.sleep(0.05)
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let dead_worker =
+            Worker::start_with_script(&real_py, dir.path(), exit_after_ready, wtx).unwrap();
+        // Wait briefly for child to close its socket so `start_checkpoint` write fails with EPIPE.
+        let _ = wrx.recv_timeout(Duration::from_secs(2));
+        s2.backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/restart-del-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        s2.finish_checkpoint_worker_reconnect(
+            branches::PendingReconnectCheckpoint::Delete {
+                checkpoint_id: cp_id.into(),
+                runtime_name: "runtimes/restart-del-rt".into(),
+                manifest: "a".repeat(64),
+                py_hint: None,
+            },
+            s2.worker_generation,
+            s2.backend.clone(),
+            branches::ReconnectWorkerOutcome::Ready {
+                worker: Box::new(dead_worker),
+                rx: wrx,
+                restored: true,
+            },
+            None,
+            rtx,
+        );
+        assert!(matches!(rrx.recv().unwrap(), Reply::Error { .. }));
+        let family_after_reconnect_err: Value =
+            storage::read_optional(&s2.branch.dir_for_test().join("family.json"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            family_after_reconnect_err["points"][0]["pending_op"]["unresolved"],
+            Value::Bool(true),
+            "reconnect send failure must preserve persisted unresolved=true in family.json"
+        );
+        assert!(
+            s2.request(
+                Request::Branch {
+                    action: BranchRequest::PinCheckpoint {
+                        checkpoint: cp_id.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .is_err(),
+            "reconnect send failure must keep unresolved delete blocking pin"
+        );
+        assert!(
+            s2.request(
+                Request::Branch {
+                    action: BranchRequest::CreateBranch {
+                        checkpoint: cp_id.into(),
+                        name: "after-reconnect-send-err".into(),
+                    },
+                },
+                "cli",
+            )
+            .is_err(),
+            "reconnect send failure must keep unresolved delete blocking branch"
+        );
+
         // Explicit `--prune` succeeds and removes the unresolved checkpoint!
         let Reply::Branch(state) = s2
             .request(

@@ -1308,7 +1308,7 @@ impl Session {
                                     .map_err(Fault::from)
                             })
                         {
-                            self.clear_pending_op(&checkpoint_id, PendingOpKind::Deleting);
+                            self.clear_or_preserve_unresolved_delete(&checkpoint_id);
                             let _ = respond.send(fault_to_reply(error));
                             return;
                         }
@@ -1430,7 +1430,7 @@ impl Session {
             };
         }
         if result["checkpoint_id"] != checkpoint_id {
-            self.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+            self.clear_or_preserve_unresolved_delete(checkpoint_id);
             return Reply::Error {
                 code: "session_error".into(),
                 cause: None,
@@ -1585,7 +1585,7 @@ impl Session {
                             .map_err(Fault::from)
                     });
                 if let Err(error) = delete {
-                    self.clear_pending_op(id, PendingOpKind::Deleting);
+                    self.clear_or_preserve_unresolved_delete(id);
                     return Err(Fault::from(anyhow::anyhow!(
                         "{} If the remote Colab runtime expired or the checkpoint is inaccessible, run `turbobook checkpoint delete {id} --prune` to permanently delete local checkpoint data, saved notebook copies, and the catalog entry without contacting Colab.",
                         error.message
@@ -1610,7 +1610,7 @@ impl Session {
                             .map_err(Fault::from)
                     });
                 if let Err(error) = delete {
-                    self.clear_pending_op(id, PendingOpKind::Deleting);
+                    self.clear_or_preserve_unresolved_delete(id);
                     return Err(Fault::from(anyhow::anyhow!(
                         "{} If the remote Colab runtime expired or the checkpoint is inaccessible, run `turbobook checkpoint delete {id} --prune` to permanently delete local checkpoint data, saved notebook copies, and the catalog entry without contacting Colab.",
                         error.message
