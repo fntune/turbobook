@@ -1,3 +1,4 @@
+// Modified by Turbobook to simplify dense linear area chart polylines and skip empty clip masks.
 // @reference: https://d3js.org/d3-shape/area
 
 use gpui::{Background, Bounds, Path, PathBuilder, Pixels, Point, Window, px};

@@ -101,8 +101,8 @@ Press `:` in Cell navigation or Vim Normal mode, type the command, and press `En
 | `:schema [table]` | Inspect SQL tables and columns for the active connection |
 | `:overview` / `:repl` | Switch to Full-Overview TUI or inline REPL mode |
 | `:restart [python]` | Restart Python kernel (optionally with another interpreter) |
-| `:colab [T4\|L4\|A100\|H100\|TPU\|CPU\|local\|RUNTIME_ID]` | Switch kernel to Google Colab or back to local Python |
-| `:colab-status` | Show Google Colab authentication, backend, and Drive status |
+| `:colab [T4\|L4\|A100\|H100\|TPU\|CPU\|local\|runtimes/ID]` | Switch kernel to Google Colab (new accelerator or existing `runtimes/ID`) or back to local Python |
+| `:colab-status` | Show Google Colab authentication and active kernel status |
 | `:colab-stop <RUNTIME_ID>` | Terminate a Google Colab runtime |
 | `:drive-sync [pull\|force]` | Sync notebook with its linked Google Drive file |
 | `:clear` | Clear outputs on all cells |

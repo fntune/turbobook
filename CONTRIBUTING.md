@@ -110,7 +110,7 @@ done
 | `src/worker.rs` | Rust transport for the embedded Python worker |
 | `src/storage.rs`, `src/ipynb.rs`, `src/journal.rs`, `src/protocol.rs` | `.tb` file format, `.ipynb` import/export, crash recovery journal, and wire protocol |
 | `desktop/` | Native macOS GPUI app (`turbobook-mac`), `Info.plist`, Mac App Store assets (`store/`), and vendored GPUI patches (`vendor/`) |
-| `runtime/turbobook_runtime/` | Embedded Python execution worker (`worker.py`, stdlib-only core), Colab bridge (`colab_worker.py`), charts (`charts.py`), tables (`tables.py`), isolated explorations (`exploration.py`, `exploration_state.py`), checkpoints (`checkpoints.py`), and `Dockerfile` |
+| `runtime/turbobook_runtime/`, `runtime/Dockerfile` | Embedded Python execution worker (`worker.py`, stdlib-only core), Colab bridge (`colab_worker.py`), charts (`charts.py`), tables (`tables.py`), isolated explorations (`exploration.py`, `exploration_state.py`), checkpoints (`checkpoints.py`), and the Docker runtime recipe (`runtime/Dockerfile`) |
 | `runtime/tests/` | Python worker, Colab, chart, exploration, and checkpoint unit tests |
 | `tests/` | End-to-end integration tests for sessions, branches, Colab/Drive, guided agents, delta streaming, MCP, release scripts, desktop frame recording, SSH, and terminal PTY |
 | `integrations/vscode/`, `integrations/zed/` | Editor adapters that attach to live shared sessions |
@@ -156,7 +156,7 @@ The `.github/workflows/release.yml` workflow builds and publishes:
 Configure the GitHub environment `mac-release` with a required reviewer and deployment access for `main` and `v*` tags. Use repository rules to restrict release tag creation to trusted maintainers and block tag updates and deletions. Store Apple credentials only in this environment.
 
 - Set `APPLE_DEVELOPER_IDENTITY` to the full Developer ID Application certificate name, including the team ID. Set `APPLE_CERT_P12` to the base64-encoded PKCS#12 certificate and private key. Set `APPLE_CERT_P12_PASSWORD` if the file has a password.
-- For Apple notarization, prefer `APPLE_NOTARY_KEY` (base64-encoded team API private key) with `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`, or a stored `notarytool` keychain profile via `APPLE_NOTARY_PROFILE` (with optional `APPLE_NOTARY_KEYCHAIN`). Legacy Apple ID authentication (`APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, `APPLE_NOTARY_TEAM_ID`) is still supported as a fallback, but passes `--password` on the command line and logs a warning.
+- For Apple notarization on GitHub-hosted runners (`release.yml`), prefer `APPLE_NOTARY_KEY` (base64-encoded team API private key) with `APPLE_NOTARY_KEY_ID` and `APPLE_NOTARY_ISSUER_ID`. Legacy Apple ID authentication (`APPLE_NOTARY_APPLE_ID`, `APPLE_NOTARY_PASSWORD`, `APPLE_NOTARY_TEAM_ID`) is still supported as a fallback, but passes `--password` on the command line and logs a warning. When running `scripts/sign-mac-release.sh` directly on a local or pre-provisioned self-hosted macOS machine with an existing `xcrun notarytool store-credentials` keychain profile, you can alternatively authenticate with `APPLE_NOTARY_PROFILE` (and optional `APPLE_NOTARY_KEYCHAIN`); keychain profiles do not persist on ephemeral GitHub-hosted runners and are not wired into `release.yml`.
 
 Set the public repository variables `TURBOBOOK_POSTHOG_KEY` and `TURBOBOOK_POSTHOG_HOST` to include the PostHog project configuration in release builds.
 

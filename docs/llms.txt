@@ -70,7 +70,7 @@ turbobook checkpoint unmark CELL
 turbobook checkpoint pin CHECKPOINT
 turbobook checkpoint unpin CHECKPOINT
 turbobook checkpoint download CHECKPOINT
-turbobook checkpoint delete CHECKPOINT
+turbobook checkpoint delete CHECKPOINT [--prune | --local-only]
 turbobook checkpoint budget BYTES
 turbobook branch list
 turbobook branch create CHECKPOINT NAME
@@ -83,7 +83,7 @@ turbobook branch close BRANCH
 turbobook branch delete BRANCH --confirm
 ```
 
-To use a downloaded checkpoint, close the child. Run `restore-downloaded` from its immediate parent. The most recent checkpoint for the child must have a downloaded copy.
+To use a downloaded checkpoint, close the child. Run `restore-downloaded` from its immediate parent. The most recent checkpoint for the child must have a downloaded copy. Pass `--prune` (alias `--local-only`, available after `v0.3.0-beta.22`) to `checkpoint delete` to permanently delete local checkpoint data and its local catalog entry without contacting Colab.
 
 Use `data.opened.session` from create or open to address the child. The child can read inherited cells. Add new cells for changes. To return selected source, run `preview-keep` in the parent and inspect `data.comparison`. After approval, pass `data.comparison.token` to `keep` in the same parent session with the same actor. The inserted cells are unexecuted. Review the current inputs before you run them.
 
@@ -149,7 +149,7 @@ turbobook run table <ID> [--output N]                # print structured table pr
 
 turbobook queue                                      # inspect {active, pending, pause}
 turbobook queue resume <PAUSE>                       # resume queue paused after run_failed or worker_lost
-turbobook review [ID] [--decision allow|add|run|reject]  # inspect pending agent requests or submit a decision
+turbobook review [ID [--decision allow|add|run|reject]]  # inspect pending agent requests or submit a decision (ID required with --decision)
 ```
 
 ### Runtime Introspection, SQL, Completions, Examples & MCP
@@ -168,7 +168,7 @@ turbobook mcp --project <DIR> --scope-file <FILE> [--managed]  # serve live note
 ```sh
 turbobook watch [--after N]                          # push-stream ordered session events as NDJSON (default after=0)
 turbobook save --revision N [--path FILE] [--overwrite] [--clean]
-turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # lossless nbformat v4 .ipynb -> .tb
+turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # convert nbformat v4 .ipynb -> .tb
 turbobook export <FILE.tb> [--format py|md|html|ipynb] [-o|--output FILE] [--force]
 turbobook verify <FILE.tb>                           # run saved .tb top-to-bottom in a fresh Python interpreter
 turbobook recover <restore|discard>                  # restore or discard local crash-recovery WAL
@@ -338,7 +338,8 @@ The session dequeues runs in order. Live cells use the active kernel. Scratch co
 ### `.ipynb` Import & Export
 
 - `turbobook import notebook.ipynb [-o out.tb] [--force]` converts nbformat v4 notebooks (code, markdown, and raw cells; `execution_count`; `stream`, `execute_result`, `display_data`, `error` outputs; notebook & cell metadata).
-- `turbobook export notebook.tb [-o out.ipynb] [--force]` writes lossless nbformat v4.5 JSON.
+- `turbobook export notebook.tb [-o out.ipynb] [--force]` writes nbformat v4.5 JSON.
+- Markdown cell `attachments` and rich output `metadata` (per-output display metadata on `execute_result` / `display_data`) are not preserved across `.ipynb` -> `.tb` -> `.ipynb` round-trips; export to a separate path rather than overwriting the original notebook when those fields matter.
 - Both refuse to overwrite an existing destination unless `--force` is passed.
 
 ---
@@ -427,10 +428,10 @@ turbobook --notebook analysis.tb run export "$RUN_ID" /tmp/plot.png --output 0
 4. Call `get_run` with `{"notebook": "analysis.tb", "run": "<run_id>"}` until `detail.outcome` is non-null (or `pause` is set) and read `outputs`.
 5. Use `run_all` / `run_above` / `run_below` for multi-cell execution, `move_cell` / `duplicate_cell` / `set_cell_type` for structure, and `restart_kernel` / `clear_outputs` for kernel hygiene.
 
-### Recipe 7: Import `.ipynb`, verify reproducibly, export back
+### Recipe 7: Import `.ipynb`, verify reproducibly, export to a separate `.ipynb`
 
 ```sh
 turbobook import analysis.ipynb -o analysis.tb
 turbobook verify analysis.tb                  # runs saved .tb top-to-bottom in fresh Python; exit 0 on pass
-turbobook export analysis.tb -o analysis.ipynb --force
+turbobook export analysis.tb -o analysis.exported.ipynb
 ```
