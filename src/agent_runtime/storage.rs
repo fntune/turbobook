@@ -229,6 +229,64 @@ impl ThreadStore {
         Ok(rows)
     }
 
+    /// Read all non-deleted threads WITHOUT running crash-recovery cancellation
+    /// or mutating disk state. Used by live SSH refreshes and Retry Save so
+    /// completed unsaved replies (including Explore proposals) are never
+    /// prematurely classified as abandoned and cancelled.
+    pub fn list_readonly(&self) -> Result<Vec<AgentThread>> {
+        if let Some(transport) = &self.transport {
+            return transport.call(&self.project, AgentCall::ListReadOnly);
+        }
+        let recovered: BTreeSet<_> = self
+            .recovery
+            .thread_ids()
+            .unwrap_or_else(|error| {
+                eprintln!("Turbobook cannot list reply recovery: {error:#}");
+                self.recovery.unprotected_ids()
+            })
+            .into_iter()
+            .collect();
+        let mut ids = recovered.clone();
+        let mut tombstoned = BTreeSet::new();
+        match fs::read_dir(&self.dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let path = entry?.path();
+                    match path.extension().and_then(|ext| ext.to_str()) {
+                        Some("json") => {
+                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                                ids.insert(id.to_owned());
+                            }
+                        }
+                        Some("deleted") => {
+                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                                tombstoned.insert(id.to_owned());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(error) if !recovered.is_empty() => {
+                eprintln!("Turbobook cannot list ordinary thread history: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        for id in &tombstoned {
+            ids.remove(id);
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.read_latest_with_recovery(&id, recovered.contains(&id)) {
+                Ok(row) => rows.push(row),
+                Err(error) if is_missing(&error) => {}
+                Err(error) => eprintln!("Turbobook thread history {id}: {error:#}"),
+            }
+        }
+        rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+        Ok(rows)
+    }
+
     pub fn rename(&self, id: &str, title: &str) -> Result<AgentThread> {
         if let Some(transport) = &self.transport {
             return transport.call(
@@ -246,7 +304,7 @@ impl ThreadStore {
             UserError("Enter one line with up to 120 characters.")
         );
         let _lease = self.lock(id)?;
-        let mut row = self.read_locked(id)?;
+        let mut row = self.read_locked_without_cancel(id)?;
         row.title = title.into();
         row.title_custom = true;
         self.save(&row)?;
@@ -586,6 +644,14 @@ impl ThreadStore {
     }
 
     pub(super) fn read_locked(&self, id: &str) -> Result<AgentThread> {
+        self.read_locked_inner(id, true)
+    }
+
+    fn read_locked_without_cancel(&self, id: &str) -> Result<AgentThread> {
+        self.read_locked_inner(id, false)
+    }
+
+    fn read_locked_inner(&self, id: &str, cancel_abandoned: bool) -> Result<AgentThread> {
         let tombstone = self.tombstone_path(id)?;
         if tombstone.try_exists()? {
             if let Err(error) = self.resume_tombstoned_delete_locked(id, &tombstone) {
@@ -641,7 +707,7 @@ impl ThreadStore {
                 )));
             }
         }
-        if let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
+        if cancel_abandoned && let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
             let mut scope_error = None;
             if let Some(scope) = &turn.scope {
                 match super::disable_scope(scope) {
@@ -683,6 +749,14 @@ impl ThreadStore {
     }
 
     fn recover_from_events(&self, row: &mut AgentThread) -> std::io::Result<bool> {
+        self.recover_from_events_inner(row, true)
+    }
+
+    fn recover_from_events_inner(
+        &self,
+        row: &mut AgentThread,
+        close_scope: bool,
+    ) -> std::io::Result<bool> {
         let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) else {
             return Ok(false);
         };
@@ -696,7 +770,7 @@ impl ThreadStore {
                 turn.links.push(link);
             }
         }
-        if let Some(scope) = turn.scope.take() {
+        if close_scope && let Some(scope) = turn.scope.take() {
             let _ = super::disable_scope(&scope);
         }
         turn.status = recovered.status;
@@ -884,11 +958,20 @@ impl ThreadStore {
         if let Some(transport) = &self.transport {
             return transport.call(&self.project, AgentCall::Read { thread: id.into() });
         }
+        self.read_latest_with_recovery(id, true)
+    }
+
+    fn read_latest_with_recovery(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
         }
-        let mut row = self.display_thread(id, self.available_copy(id)?.as_deref())?;
-        if let Err(error) = self.recover_from_events(&mut row) {
+        let copy = if check_recovery {
+            self.available_copy(id)?
+        } else {
+            None
+        };
+        let mut row = self.display_thread(id, copy.as_deref())?;
+        if let Err(error) = self.recover_from_events_inner(&mut row, false) {
             eprintln!("Turbobook agent event recovery: {error}");
         }
         Ok(row)

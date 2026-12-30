@@ -277,6 +277,21 @@ pub enum TurnEvent {
     HistoryWarning(HistoryWarning),
     Disconnected(String),
     Finished(TurnStatus),
+    FinishedUnsaved {
+        status: TurnStatus,
+        #[serde(default = "default_save_reply_warning")]
+        warning: HistoryWarning,
+    },
+}
+
+fn default_save_reply_warning() -> HistoryWarning {
+    HistoryWarning::SaveReply
+}
+
+impl TurnEvent {
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Finished(_) | Self::FinishedUnsaved { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1360,16 +1360,25 @@ impl Notebook {
             )
             .secondary()
         });
+        let footer = if show_footer {
+            Some(
+                row()
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .children(reconnect)
+                    .children(fork),
+            )
+        } else {
+            reconnect.map(|button| {
+                row()
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .child(button)
+            })
+        };
         item.children(evidence)
             .id((ElementId::from("agent-turn"), SharedString::from(id)))
             .role(Role::ListItem)
             .children(retained_activity)
-            .children(show_footer.then(|| {
-                row()
-                    .child(div().text_xs().text_color(status_color).child(status_label))
-                    .children(reconnect)
-                    .children(fork)
-            }))
+            .children(footer)
             .children(receipts)
             .children(controls)
             .into_any_element()
@@ -2182,5 +2191,93 @@ mod tests {
                 assert_eq!(book.agents.draft_sources.len(), 1);
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_action_stays_visible_after_cli_provider_progress(cx: &mut TestAppContext) {
+        use crate::{
+            agent_runtime::{AgentThread, ProviderPhase},
+            agent_ui::{ConnectionState, LiveTurn},
+        };
+        use gpui_kit::base::test_support::snapshots;
+        use std::time::{Duration, SystemTime};
+
+        cx.update(gpui_kit::init);
+        let target = ThreadId("cli-reconnect-thread".into());
+        let project = cx.new(|_| {
+            Project::with_threads(
+                PathBuf::from("/test-project"),
+                vec![AgentThread {
+                    id: target.0.clone(),
+                    title: "CLI reconnect".into(),
+                    title_custom: false,
+                    agent: AdapterConfig {
+                        cli: Some(turbobook::agent_runtime::CliAgent::Codex),
+                        executable: "/usr/bin/false".into(),
+                        arguments: vec![],
+                    },
+                    turns: vec![],
+                    session: None,
+                    updated: 0,
+                }],
+            )
+        });
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.agents.binding_attempted = true;
+            book.set_agent_project(Some(project.clone()), window, cx);
+            book.select_agent(target.clone(), window, cx);
+            book
+        });
+
+        let labels = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, win, _| {
+                    snapshots(win)
+                        .iter()
+                        .filter_map(|e| e.label().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+
+        // 1. CLI provider progress event sets provider_started -> connected turn shows progress
+        // bar and hides Reconnect while connected.
+        project.update(cx, |p, cx| {
+            let mut live = LiveTurn::fixture("turn-cli", "Analyze table");
+            live.provider_started = Some(SystemTime::now() - Duration::from_secs(42));
+            live.provider_phase = Some(ProviderPhase::Preparing { step: 1 });
+            p.live.insert(target.clone(), live);
+            p.turn_changed(&target, true, cx);
+        });
+        let connected = labels(cx);
+        assert!(connected.iter().any(|s| s == "Agent · Preparing step 1"));
+        assert!(
+            !connected.iter().any(|s| s == "Reconnect"),
+            "connected turn must not show Reconnect"
+        );
+
+        // 2. Host dies and manual_reconnect becomes true while provider_started is STILL Some:
+        // the Reconnect action MUST be rendered independently of the progress footer condition!
+        project.update(cx, |p, cx| {
+            let live = p.live.get_mut(&target).unwrap();
+            live.connection_state = ConnectionState::Disconnected(
+                "The host agent is no longer running. Reconnect to check its status.".into(),
+            );
+            live.manual_reconnect = true;
+            p.turn_changed(&target, true, cx);
+        });
+        let disconnected = labels(cx);
+        assert!(
+            disconnected.iter().any(|s| s == "Reconnect"),
+            "Reconnect button MUST stay visible after CLI provider progress event, got labels: {disconnected:?}"
+        );
+        assert!(
+            disconnected
+                .iter()
+                .any(|s| s == "Connection lost — reconnect to check status"),
+            "sticky progress bar should also report reconnect status, got labels: {disconnected:?}"
+        );
     }
 }

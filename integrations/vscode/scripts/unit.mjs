@@ -1131,6 +1131,125 @@ async function testPausedAndUnresolvedRunsEndWithUndefinedSuccess() {
   files.dispose();
 }
 
+async function testConfirmedCancellationPreservedOverDelayedPausedOrErroredObservation() {
+  const sessionId = "7".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/cancel-latch.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/cancel-latch.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller, execs } = makeController();
+
+  // Case 1: Delayed observation resolves with non-terminal `paused` AFTER Stop confirmed `canceled`.
+  let resolveWaitPaused;
+  statusMessages.length = 0;
+  const runPaused = executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-cancel-paused", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: null,
+      }),
+      wait: () => new Promise((resolve) => {
+        resolveWaitPaused = resolve;
+      }),
+      stopRun: async () => ({
+        kind: "canceled",
+        state: {
+          run: { id: "run-cancel-paused", cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
+          pause: null,
+        },
+      }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  execs[0].triggerCancel();
+  // Let Stop finish and latch confirmed cancellation BEFORE the delayed wait resolves.
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(activeRuns.size, 0, "confirmed cancellation must untrack immediately");
+
+  // Delayed observation now resolves with non-terminal `paused` status: MUST NOT overwrite `false`!
+  resolveWaitPaused({
+    run: { id: "run-cancel-paused", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+    pause: { id: "pause-late", reason: "run_failed" },
+  });
+  await runPaused;
+  assert.equal(execs[0].ended, true);
+  assert.equal(
+    execs[0].succeeded,
+    false,
+    "delayed paused observation after Stop confirmed cancellation must preserve succeeded=false",
+  );
+  assert.ok(
+    statusMessages.some((m) => m.includes("Run canceled.")),
+    `expected canceled status message, got ${JSON.stringify(statusMessages)}`,
+  );
+  assert.ok(
+    !statusMessages.some((m) => m.includes("Queue paused")),
+    `delayed paused observation must not overwrite canceled status, got ${JSON.stringify(statusMessages)}`,
+  );
+  assert.equal(activeRuns.size, 0);
+
+  // Case 2: Delayed observation throws a connection error AFTER Stop confirmed `canceled`.
+  let rejectWaitError;
+  statusMessages.length = 0;
+  const runErrored = executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-cancel-err", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: null,
+      }),
+      wait: () => new Promise((_, reject) => {
+        rejectWaitError = reject;
+      }),
+      stopRun: async () => ({
+        kind: "canceled",
+        state: {
+          run: { id: "run-cancel-err", cell: "cell-1", revision: 3, started: false, outcome: "canceled", outputs: { count: 0 } },
+          pause: null,
+        },
+      }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+
+  await new Promise((r) => setTimeout(r, 15));
+  execs[1].triggerCancel();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(activeRuns.size, 0);
+
+  // Delayed observation now rejects with a connection error: MUST preserve confirmed cancellation!
+  rejectWaitError(new CliError("Connection reset by peer", "other"));
+  await runErrored;
+  assert.equal(execs[1].ended, true);
+  assert.equal(
+    execs[1].succeeded,
+    false,
+    "delayed connection error after Stop confirmed cancellation must preserve succeeded=false",
+  );
+  assert.ok(
+    statusMessages.some((m) => m.includes("Run canceled.")),
+    `expected canceled status message, got ${JSON.stringify(statusMessages)}`,
+  );
+  assert.equal(activeRuns.size, 0);
+
+  files.dispose();
+}
+
 await testStopFailureKeepsObservingAndAllowsRetry();
 await testPausedQueueCancelDuringSubmitAndTrackingUntilCancelled();
 await testRevisionMismatchRefusesOutputs();
@@ -1142,4 +1261,5 @@ await testCloseReopenAndStartRunBNeverLosesTrackingWhenRunACompletes();
 await testOverlappingRefreshOrderingHeadless();
 await testExpiredRunNotFoundUntrackedAcrossRefreshWhileTransientRetained();
 await testPausedAndUnresolvedRunsEndWithUndefinedSuccess();
-process.stdout.write("VS Code unit tests passed (all 11 suites).\n");
+await testConfirmedCancellationPreservedOverDelayedPausedOrErroredObservation();
+process.stdout.write("VS Code unit tests passed (all 12 suites).\n");

@@ -31,6 +31,7 @@ const EVENT_LOG_RECORD_LIMIT: usize = 64 * 1024 * 1024;
 #[derive(Deserialize, Serialize)]
 pub(crate) enum AgentCall {
     List,
+    ListReadOnly,
     Fork(super::ConversationFork),
     Create { title: String, agent: AdapterConfig },
     Rename { thread: String, title: String },
@@ -226,7 +227,7 @@ pub(super) fn recover_turn_from_log_with_limit(
                     links.push(link);
                 }
             }
-            TurnEvent::Finished(done) => {
+            TurnEvent::Finished(done) | TurnEvent::FinishedUnsaved { status: done, .. } => {
                 status = Some(done);
                 break;
             }
@@ -299,7 +300,7 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
         let Ok(event) = serde_json::from_slice::<TurnEvent>(&line) else {
             return false;
         };
-        if matches!(event, TurnEvent::Finished(_)) {
+        if event.is_terminal() {
             has_terminal = true;
             break;
         }
@@ -342,6 +343,9 @@ pub(crate) fn handle(project: PathBuf, request: AgentCall, output: &mut impl Wri
             checked_reply(output, store().and_then(|store| store.fork(request)))
         }
         AgentCall::List => checked_reply(output, store().and_then(|store| store.list())),
+        AgentCall::ListReadOnly => {
+            checked_reply(output, store().and_then(|store| store.list_readonly()))
+        }
         AgentCall::Create { title, agent } => checked_reply(
             output,
             store().and_then(|store| store.create(&title, agent)),
@@ -522,7 +526,7 @@ impl Spool {
 
     fn append(&self, event: TurnEvent) -> Result<()> {
         let bytes = client::encode(&event)?;
-        let terminal = matches!(event, TurnEvent::Finished(_));
+        let terminal = event.is_terminal();
         let mut state = self.state.lock().expect("agent event state");
         if state.finished {
             return Ok(());
@@ -622,7 +626,9 @@ impl Spool {
     }
 
     /// Deliver terminal save-failure/unsaved-reply events directly over the active
-    /// observer stream when durable event-log persistence fails.
+    /// observer stream when durable event-log persistence fails. When the reply
+    /// is unsaved, emit a single atomic terminal-unsaved event carrying BOTH the
+    /// warning and the authoritative final status so a drop cannot split them.
     fn fail_terminal_oob(&self, status: TurnStatus, unsaved_reply: bool) {
         let mut state = self.state.lock().expect("agent event state");
         if state.finished {
@@ -630,11 +636,13 @@ impl Spool {
         }
         state.oob_mode = true;
         if unsaved_reply {
-            state
-                .oob
-                .push(TurnEvent::HistoryWarning(HistoryWarning::SaveReply));
+            state.oob.push(TurnEvent::FinishedUnsaved {
+                status,
+                warning: HistoryWarning::SaveReply,
+            });
+        } else {
+            state.oob.push(TurnEvent::Finished(status));
         }
-        state.oob.push(TurnEvent::Finished(status));
         state.finished = true;
         self.change.notify_all();
     }
@@ -958,7 +966,7 @@ fn stream_events(
             }
             offset += count as u64;
             let event: TurnEvent = serde_json::from_slice(&line)?;
-            if matches!(event, TurnEvent::Finished(_)) {
+            if event.is_terminal() {
                 // Finished is fsynced before any trailing RecoveredReply marker on disk.
                 // Deliver RecoveredReply first (keeping cursor at line_start until Finished
                 // is delivered) so observers receive the warning before stopping on Finished.
@@ -1013,7 +1021,7 @@ fn stream_events(
             for event in oob_batch {
                 let seq = oob_index as u64;
                 oob_index += 1;
-                saw_terminal |= matches!(event, TurnEvent::Finished(_));
+                saw_terminal |= event.is_terminal();
                 client::send(
                     output,
                     &Event {
@@ -1101,7 +1109,7 @@ pub(super) fn attach(
                                     continue;
                                 }
                                 next_oob_seq = seq + 1;
-                                let finished = matches!(event.data, TurnEvent::Finished(_));
+                                let finished = event.data.is_terminal();
                                 if events.send_blocking(event.data).is_err() || finished {
                                     return;
                                 }
@@ -1134,7 +1142,7 @@ pub(super) fn attach(
                                 }
                                 continue;
                             }
-                            let finished = matches!(event.data, TurnEvent::Finished(_));
+                            let finished = event.data.is_terminal();
                             offset = event.next_offset;
                             delivered_warning_at_offset = false;
                             saw_same_offset_warning_in_conn = false;
@@ -1325,7 +1333,7 @@ fn terminal_event_log_failure_delivers_unsaved_reply_out_of_band_to_active_obser
     }
     assert_eq!(spool.state.lock().unwrap().active_observers, 1);
 
-    // Event-log writes fail, switching to OOB and delivering Text + SaveReply + Finished.
+    // Event-log writes fail, switching to OOB and delivering Text + atomic FinishedUnsaved.
     assert!(
         spool
             .append(TurnEvent::Text("completed unsaved reply".into()))
@@ -1339,19 +1347,20 @@ fn terminal_event_log_failure_delivers_unsaved_reply_out_of_band_to_active_obser
     let mut reader = BufReader::new(client_stream);
     crate::hosting::receive_reply::<()>(&mut reader)?;
     let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
-    let ev2: Event = client::receive(&mut reader)?.context("missing OOB SaveReply")?;
-    let ev3: Event = client::receive(&mut reader)?.context("missing OOB Finished")?;
+    let ev2: Event = client::receive(&mut reader)?.context("missing OOB FinishedUnsaved")?;
+    assert!(
+        client::receive::<Event>(&mut reader)?.is_none(),
+        "atomic FinishedUnsaved must be the final event with no split warning/finished frame"
+    );
     assert_eq!(ev1.oob_seq, Some(0));
     assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "completed unsaved reply"));
     assert_eq!(ev2.oob_seq, Some(1));
     assert!(matches!(
         ev2.data,
-        TurnEvent::HistoryWarning(HistoryWarning::SaveReply)
-    ));
-    assert_eq!(ev3.oob_seq, Some(2));
-    assert!(matches!(
-        ev3.data,
-        TurnEvent::Finished(TurnStatus::Complete)
+        TurnEvent::FinishedUnsaved {
+            status: TurnStatus::Complete,
+            warning: HistoryWarning::SaveReply,
+        }
     ));
 
     observer
@@ -1624,7 +1633,7 @@ fn fast_host_waits_for_first_observer_and_delivers_unsaved_oob_reply() -> Result
         "fast host must wait for first observer even when active_observers == 0"
     );
 
-    // First observer connects AFTER the host finished and receives Text + SaveReply + Finished.
+    // First observer connects AFTER the host finished and receives Text + atomic FinishedUnsaved.
     let (mut client_stream, server_stream) = UnixStream::pair()?;
     let spool_for_observer = spool.clone();
     let path_for_observer = log_path.clone();
@@ -1643,16 +1652,15 @@ fn fast_host_waits_for_first_observer_and_delivers_unsaved_oob_reply() -> Result
     let mut reader = BufReader::new(client_stream);
     crate::hosting::receive_reply::<()>(&mut reader)?;
     let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
-    let ev2: Event = client::receive(&mut reader)?.context("missing OOB SaveReply")?;
-    let ev3: Event = client::receive(&mut reader)?.context("missing OOB Finished")?;
+    let ev2: Event = client::receive(&mut reader)?.context("missing OOB FinishedUnsaved")?;
+    assert!(client::receive::<Event>(&mut reader)?.is_none());
     assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "fast unsaved reply"));
     assert!(matches!(
         ev2.data,
-        TurnEvent::HistoryWarning(HistoryWarning::SaveReply)
-    ));
-    assert!(matches!(
-        ev3.data,
-        TurnEvent::Finished(TurnStatus::Complete)
+        TurnEvent::FinishedUnsaved {
+            status: TurnStatus::Complete,
+            warning: HistoryWarning::SaveReply,
+        }
     ));
 
     observer
@@ -1710,12 +1718,18 @@ fn multi_observer_oob_delivery_waits_for_slow_second_observer() -> Result<()> {
         spool_host.wait_for_oob_delivery(Duration::from_secs(3));
     });
 
-    // Fast observer reads all 3 OOB events and finishes (oob_drained == 1, active_observers == 1).
+    // Fast observer reads both OOB events (Text + atomic FinishedUnsaved) and finishes.
     let mut reader = BufReader::new(fast_client);
     crate::hosting::receive_reply::<()>(&mut reader)?;
     let _: Event = client::receive(&mut reader)?.context("missing text")?;
-    let _: Event = client::receive(&mut reader)?.context("missing warning")?;
-    let _: Event = client::receive(&mut reader)?.context("missing finished")?;
+    let ev2: Event = client::receive(&mut reader)?.context("missing FinishedUnsaved")?;
+    assert!(matches!(
+        ev2.data,
+        TurnEvent::FinishedUnsaved {
+            status: TurnStatus::Complete,
+            warning: HistoryWarning::SaveReply,
+        }
+    ));
     fast_observer
         .join()
         .map_err(|_| anyhow!("fast observer panicked"))??;
@@ -1798,5 +1812,62 @@ sys.exit(1)
         "expected retry cancel command to succeed, got {second:?}"
     );
     assert_eq!(fs::read_to_string(&attempts_file)?.trim(), "2");
+    Ok(())
+}
+
+#[test]
+fn atomic_finished_unsaved_event_survives_immediate_disconnect_and_defaults_warning() -> Result<()>
+{
+    // Verify serde default for `warning` backwards compatibility.
+    let decoded: TurnEvent = serde_json::from_str(r#"{"FinishedUnsaved":{"status":"Complete"}}"#)?;
+    assert!(matches!(
+        decoded,
+        TurnEvent::FinishedUnsaved {
+            status: TurnStatus::Complete,
+            warning: HistoryWarning::SaveReply,
+        }
+    ));
+
+    let mut ok_header = Vec::new();
+    checked_reply(&mut ok_header, Ok(()))?;
+    let ok_line = String::from_utf8(ok_header)?;
+
+    let dir = tempfile::tempdir()?;
+    let helper = dir.path().join("fake-oob-helper");
+    fs::write(
+        &helper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.readline()
+sys.stdout.write({ok:?})
+sys.stdout.write(json.dumps({{"next_offset": 0, "oob_seq": 0, "data": {{"Text": "unsaved atomic reply"}}}}) + "\n")
+sys.stdout.write(json.dumps({{"next_offset": 0, "oob_seq": 1, "data": {{"FinishedUnsaved": {{"status": "Complete", "warning": "SaveReply"}}}}}}) + "\n")
+sys.stdout.flush()
+sys.exit(0)
+"#,
+            ok = ok_line
+        ),
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+
+    let transport = Arc::new(AgentTransport::Local(helper));
+    let running = attach(transport, dir.path().to_path_buf(), Uuid::new_v4(), None)?;
+    let ev1 = running.events.recv_blocking()?;
+    let ev2 = running.events.recv_blocking()?;
+    assert!(matches!(ev1, TurnEvent::Text(ref t) if t == "unsaved atomic reply"));
+    assert!(matches!(
+        ev2,
+        TurnEvent::FinishedUnsaved {
+            status: TurnStatus::Complete,
+            warning: HistoryWarning::SaveReply,
+        }
+    ));
+    // Verify attach exited cleanly without reconnecting or emitting TurnEvent::Disconnected.
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        running.events.try_recv().is_err(),
+        "attach must terminate cleanly on atomic FinishedUnsaved without emitting Disconnected"
+    );
     Ok(())
 }

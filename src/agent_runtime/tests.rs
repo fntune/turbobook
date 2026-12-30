@@ -87,7 +87,9 @@ fn finish(turn: &RunningTurn) -> Result<(TurnStatus, Vec<NotebookLink>)> {
     let mut links = Vec::new();
     loop {
         match turn.events.recv_blocking()? {
-            TurnEvent::Finished(status) => return Ok((status, links)),
+            TurnEvent::Finished(status) | TurnEvent::FinishedUnsaved { status, .. } => {
+                return Ok((status, links));
+            }
             TurnEvent::Link(link) => links.push(link),
             TurnEvent::Permission {
                 request_id,
@@ -2734,6 +2736,79 @@ fn persist_recovered_reply_saves_completed_explore_turn_before_list_without_canc
             })
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn list_readonly_and_rename_never_cancel_unpersisted_explore_proposal() -> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let scope = f._temp.path().join("explore-readonly.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Explore readonly", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:explore-readonly@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // list_readonly MUST NOT cancel the Explore proposal or flip status to Failed.
+    let readonly = f.store.list_readonly()?;
+    assert_eq!(readonly.len(), 1);
+    assert_eq!(readonly[0].turns[0].status, TurnStatus::Running);
+    assert!(scope.exists(), "list_readonly must not mutate scope file");
+    assert!(
+        session.recorded().is_empty(),
+        "list_readonly must NOT cancel an Explore proposal"
+    );
+
+    // rename MUST ALSO NOT cancel the Explore proposal or flip status to Failed.
+    let renamed = f.store.rename(&thread.id, "Renamed Explore")?;
+    assert_eq!(renamed.title, "Renamed Explore");
+    assert_eq!(renamed.turns[0].status, TurnStatus::Running);
+    assert!(
+        scope.exists(),
+        "rename must not run cancelling crash recovery"
+    );
+    assert!(
+        session.recorded().is_empty(),
+        "rename must NOT cancel an Explore proposal"
+    );
+
+    // Subsequent persist_recovered_reply succeeds cleanly and preserves the Explore proposal.
+    let saved = f.store.persist_recovered_reply(RecoveredReply {
+        thread_id: thread.id.clone(),
+        turn_id,
+        response: "Explore proposal complete.".into(),
+        activity: vec![],
+        links: vec![],
+        status: TurnStatus::Complete,
+    })?;
+    assert_eq!(saved.title, "Renamed Explore");
+    assert_eq!(saved.turns[0].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[0].response, "Explore proposal complete.");
+    assert!(!scope.exists());
+    assert!(session.recorded().is_empty());
     Ok(())
 }
 
