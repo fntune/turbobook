@@ -24,7 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const COLAB_FAST_API_TIMEOUT: Duration = Duration::from_secs(45);
+pub(crate) const COLAB_FAST_API_TIMEOUT: Duration = Duration::from_secs(45);
 const COLAB_DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(120);
 // Covers Python runtime lookup + 120s transfer budget with margin.
 const COLAB_TRANSFER_API_TIMEOUT: Duration = Duration::from_secs(155);
@@ -469,6 +469,9 @@ fn resolve_bridge_python_with_deadline(
         bail!("Colab bridge Python discovery timed out");
     }
     if let Some(installed) = installed_cli_python() {
+        if Instant::now() >= deadline {
+            bail!("Colab bridge Python discovery timed out");
+        }
         return Ok(installed);
     }
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -971,12 +974,19 @@ impl RuntimeAllocation {
         &self.name
     }
 
-    fn delete_target(&mut self, python: Option<&Path>) -> Result<String> {
+    fn delete_target(
+        &mut self,
+        python: Option<&Path>,
+        deadline: Option<Instant>,
+    ) -> Result<String> {
         #[cfg(test)]
         if let Some(hook) = self.release_hook.take() {
             return hook(&self.name);
         }
-        delete_runtime(python, &self.name)
+        match deadline {
+            Some(deadline) => delete_runtime_with_deadline(python, &self.name, deadline),
+            None => delete_runtime(python, &self.name),
+        }
     }
 
     /// Release a newly allocated runtime. Returns `Ok(Some(deleted_runtime_name))` ONLY after
@@ -986,7 +996,7 @@ impl RuntimeAllocation {
         if !self.created {
             return Ok(None);
         }
-        let deleted = self.delete_target(python)?;
+        let deleted = self.delete_target(python, None)?;
         Ok(Some(deleted))
     }
 
@@ -995,15 +1005,43 @@ impl RuntimeAllocation {
         python: Option<&Path>,
         error: anyhow::Error,
     ) -> anyhow::Error {
+        self.startup_failed_inner(python, error, None)
+    }
+
+    pub(crate) fn startup_failed_with_deadline(
+        &mut self,
+        python: Option<&Path>,
+        error: anyhow::Error,
+        deadline: Instant,
+    ) -> anyhow::Error {
+        self.startup_failed_inner(python, error, Some(deadline))
+    }
+
+    fn startup_failed_inner(
+        &mut self,
+        python: Option<&Path>,
+        error: anyhow::Error,
+        deadline: Option<Instant>,
+    ) -> anyhow::Error {
         let name = self.name.clone();
         let stop_command = format!("turbobook colab stop {name}");
         if !self.created {
             return error.context(format!(
-                "Colab returned runtime {name} without confirmation of a new allocation. \
-                 To stop it after you verify ownership, run `{stop_command}`."
+                "Colab returned runtime {name} without confirmation of a new allocation; \
+                 automatic deletion was skipped because ownership was unconfirmed. \
+                 Verify ownership with `turbobook colab runtimes` and, if you own it, \
+                 stop it manually with `{stop_command}`."
             ));
         }
-        match self.delete_target(python) {
+        if let Some(deadline) = deadline
+            && Instant::now() >= deadline
+        {
+            return error.context(format!(
+                "Colab runtime {name} can still be active because the request deadline expired \
+                 before cleanup could run. To stop it manually, run `{stop_command}`."
+            ));
+        }
+        match self.delete_target(python, deadline) {
             Ok(_) => error.context(format!("Stopped newly allocated Colab runtime {name}.")),
             Err(cleanup) => error.context(format!(
                 "Colab runtime {name} can still be active because cleanup failed ({cleanup:#}). \
@@ -1039,6 +1077,18 @@ impl OwnedColabAllocation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_unconfirmed(name: impl Into<String>) -> Self {
+        Self {
+            allocation: Some(RuntimeAllocation {
+                name: normalize_runtime_name(&name.into()),
+                created: false,
+                release_hook: None,
+            }),
+            python: None,
+        }
+    }
+
     pub(crate) fn runtime_name(&self) -> Option<&str> {
         self.allocation
             .as_ref()
@@ -1053,9 +1103,15 @@ impl OwnedColabAllocation {
         self.allocation = None;
     }
 
-    pub(crate) fn startup_failed(mut self, error: anyhow::Error) -> anyhow::Error {
+    pub(crate) fn startup_failed_with_deadline(
+        mut self,
+        error: anyhow::Error,
+        deadline: Instant,
+    ) -> anyhow::Error {
         match self.allocation.take() {
-            Some(mut allocation) => allocation.startup_failed(self.python.as_deref(), error),
+            Some(mut allocation) => {
+                allocation.startup_failed_with_deadline(self.python.as_deref(), error, deadline)
+            }
             None => error,
         }
     }
@@ -1127,7 +1183,7 @@ pub(crate) fn allocate_runtime_with_deadline(
     };
     let runtime = serde_json::from_value(runtime.clone())
         .context("Colab returned invalid runtime details")
-        .map_err(|error| allocation.startup_failed(python, error))?;
+        .map_err(|error| allocation.startup_failed_with_deadline(python, error, deadline))?;
     Ok((runtime, allocation))
 }
 
@@ -1264,13 +1320,28 @@ pub(crate) fn decode_delete_runtime_receipt(
 }
 
 pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<String> {
+    delete_runtime_with_deadline(
+        python,
+        runtime_name,
+        Instant::now() + COLAB_FAST_API_TIMEOUT,
+    )
+}
+
+pub(crate) fn delete_runtime_with_deadline(
+    python: Option<&Path>,
+    runtime_name: &str,
+    deadline: Instant,
+) -> Result<String> {
     let normalized = validate_runtime_name(runtime_name)?;
-    let data = call_colab_api(
+    let clamped_deadline = deadline.min(Instant::now() + COLAB_FAST_API_TIMEOUT);
+    let data = call_colab_api_with_deadline(
         python,
         "delete_runtime",
         json!({
             "runtime_name": normalized,
         }),
+        clamped_deadline,
+        COLAB_FAST_API_TIMEOUT,
     )?;
     decode_delete_runtime_receipt(&normalized, &data)
 }

@@ -1123,6 +1123,10 @@ pub enum Reply {
     Completions(Vec<CompletionItem>),
     ColabTransfer(crate::colab::ColabTransferReport),
     DriveSynced(crate::drive::DriveSyncOutcome),
+    DriveSyncCommittedWithError {
+        outcome: crate::drive::DriveSyncOutcome,
+        message: String,
+    },
     Ok,
     Error {
         code: String,
@@ -1193,6 +1197,12 @@ impl Reply {
                 code,
                 message,
                 cause,
+            }
+            .into()),
+            Self::DriveSyncCommittedWithError { message, .. } => Err(SessionRefusal {
+                code: "drive_sync_incomplete".into(),
+                message,
+                cause: None,
             }
             .into()),
             reply => Ok(reply),
@@ -1317,5 +1327,40 @@ mod tests {
                 refresh: false,
             }
         );
+    }
+
+    #[test]
+    fn drive_sync_committed_with_error_round_trips_and_checked_maps_to_refusal() {
+        let outcome = crate::drive::DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: PathBuf::from("/tmp/demo.ipynb"),
+            drive: crate::drive::DriveSyncMeta {
+                file_id: "file-123".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: crate::drive::DriveSyncState::Dirty,
+                message: Some("manifest failed".into()),
+            },
+            remote: None,
+        };
+        let reply = Reply::DriveSyncCommittedWithError {
+            outcome: outcome.clone(),
+            message: "notebook was replaced, but manifest write failed".into(),
+        };
+        let encoded = serde_json::to_value(&reply).unwrap();
+        let decoded: Reply = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, reply);
+
+        let err = decoded.checked().unwrap_err();
+        let refusal = err
+            .downcast_ref::<SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(refusal.code, "drive_sync_incomplete");
+        assert_eq!(refusal.cause, None);
+        assert!(refusal.message.contains("manifest write failed"));
     }
 }

@@ -435,25 +435,56 @@ impl Session {
         &mut self,
         checkpoint_id: &str,
         backend: &KernelBackend,
-        result: &Value,
-        error: Option<&str>,
+        target_runtime_name: Option<&str>,
+        manifest_sha256: Option<&str>,
     ) {
         let _ = storage::remove(&self.branch.frozen(checkpoint_id));
         let _ = remove_dir_if_exists(&self.branch.data().join(checkpoint_id));
         if backend.is_colab()
-            && error.is_none()
-            && let Some(manifest) = result.get("manifest_sha256").and_then(Value::as_str)
-            && let Some(worker) = self.worker.as_ref()
+            && let Some(manifest) = manifest_sha256
         {
-            let cleanup_req = new_id();
-            let _ = worker.start_checkpoint(
-                &cleanup_req,
-                &self.branch.data(),
-                checkpoint_id,
-                CheckpointCommand::Delete {
-                    manifest_sha256: manifest,
-                },
-            );
+            let recorded_runtime = target_runtime_name
+                .or_else(|| backend.runtime_name())
+                .map(crate::colab::normalize_runtime_name);
+            let active_runtime = self
+                .backend
+                .runtime_name()
+                .map(crate::colab::normalize_runtime_name);
+            if let Some(target_rt) = recorded_runtime {
+                if active_runtime.as_deref() == Some(target_rt.as_str())
+                    && let Some(worker) = self.worker.as_ref()
+                {
+                    let cleanup_req = new_id();
+                    if worker
+                        .start_checkpoint(
+                            &cleanup_req,
+                            &self.branch.data(),
+                            checkpoint_id,
+                            CheckpointCommand::Delete {
+                                manifest_sha256: manifest,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.unresolved_remote_capture_cleanups
+                            .remove(checkpoint_id);
+                        return;
+                    }
+                }
+                // Active worker is missing or bound to a different runtime: NEVER send remote
+                // deletion to the wrong runtime; retain unresolved cleanup for the recorded runtime!
+                self.unresolved_remote_capture_cleanups.insert(
+                    checkpoint_id.to_owned(),
+                    UnresolvedRemoteCaptureCleanup {
+                        checkpoint_id: checkpoint_id.to_owned(),
+                        runtime_name: target_rt.clone(),
+                        manifest_sha256: manifest.to_owned(),
+                    },
+                );
+                self.branch.report(format!(
+                    "Retained unresolved remote cleanup for timed-out checkpoint {checkpoint_id} on Colab runtime {target_rt} because that runtime is no longer the active worker."
+                ));
+            }
         }
     }
 
@@ -520,7 +551,7 @@ impl Session {
                                 actor,
                                 cell: cell.clone(),
                             },
-                            deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+                            deadline: Instant::now() + CHECKPOINT_OP_TIMEOUT,
                         },
                     );
                 }
@@ -714,23 +745,53 @@ impl Session {
         }
     }
 
-    /// Clear a non-unresolved pending delete, OR keep a previously persisted unresolved delete
-    /// blocking `pin` and `branch` when a detached probe or reconnect failed to confirm remote state.
-    fn clear_or_preserve_unresolved_delete(&mut self, id: &str) {
-        let still_unresolved = (|| -> Result<bool> {
+    /// Atomically clear a non-unresolved pending delete under a single catalog lock transaction,
+    /// OR keep a previously persisted `unresolved: true` delete blocking `pin` and `branch`.
+    /// Fails CLOSED if reading or updating the catalog fails so `pin`/`branch` are never unblocked
+    /// on an unreadable catalog.
+    pub(in crate::session) fn clear_or_preserve_unresolved_delete(&mut self, id: &str) {
+        let in_memory_unresolved = self.branch.is_unresolved_delete(id);
+        let result = (|| -> Result<bool> {
             let _lock = self.branch.transaction()?;
-            let family = self.branch.read()?;
-            Ok(family
-                .points
-                .iter()
-                .find(|p| p.info.id == id)
-                .is_some_and(Point::is_unresolved_delete))
-        })()
-        .unwrap_or(false);
-        if still_unresolved {
-            self.branch.mark_unresolved_delete(id);
-        } else {
-            self.clear_pending_op(id, PendingOpKind::Deleting);
+            let mut family = self.branch.read()?;
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == id) {
+                if point.is_unresolved_delete()
+                    || (in_memory_unresolved
+                        && point
+                            .pending_op
+                            .as_ref()
+                            .is_some_and(|op| op.kind == PendingOpKind::Deleting))
+                {
+                    if let Some(op) = point.pending_op.as_mut()
+                        && !op.unresolved
+                    {
+                        op.unresolved = true;
+                        self.branch.persist(&family)?;
+                    }
+                    return Ok(true);
+                }
+                if point.pending_op.as_ref().is_some_and(|op| {
+                    op.kind == PendingOpKind::Deleting && op.session == self.config.id
+                }) {
+                    point.pending_op = None;
+                    self.branch.persist(&family)?;
+                }
+            }
+            Ok(false)
+        })();
+        match result {
+            Ok(true) => {
+                self.branch.mark_unresolved_delete(id);
+            }
+            Ok(false) => {
+                self.branch.clear_active_point_op(id);
+            }
+            Err(error) => {
+                self.branch.mark_unresolved_delete(id);
+                self.branch.report(format!(
+                    "Could not verify or clear pending checkpoint delete state for {id}; preserving unresolved delete lock: {error:#}"
+                ));
+            }
         }
     }
 
@@ -1180,11 +1241,13 @@ impl Session {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::session) fn finish_checkpoint_worker_reconnect(
         &mut self,
         action: PendingReconnectCheckpoint,
         expected_generation: u64,
         expected_backend: KernelBackend,
+        deadline: Instant,
         outcome: ReconnectWorkerOutcome,
         colab_probe: Option<crate::colab::RuntimeProbe>,
         respond: SyncSender<Reply>,
@@ -1250,6 +1313,15 @@ impl Session {
                 self.pending_colab_restart = false;
                 self.install_worker(worker);
                 self.spawn_worker_forwarder(self.worker_generation, rx);
+                if Instant::now() >= deadline {
+                    abort_action(self, &action);
+                    let _ = respond.send(Reply::Error {
+                        cause: Some(ErrorCause::Disconnected),
+                        code: "unavailable".into(),
+                        message: "checkpoint operation timed out before dispatching to reconnected worker".into(),
+                    });
+                    return;
+                }
                 let req_id = new_id();
                 match action {
                     PendingReconnectCheckpoint::Download {
@@ -1282,7 +1354,7 @@ impl Session {
                             PendingWorkerRpc {
                                 kind: WorkerRpcKind::CheckpointDownload { checkpoint_id },
                                 recipient: WorkerRpcRecipient::Client(respond),
-                                deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+                                deadline,
                             },
                         );
                     }
@@ -1317,7 +1389,7 @@ impl Session {
                             PendingWorkerRpc {
                                 kind: WorkerRpcKind::CheckpointDelete { checkpoint_id },
                                 recipient: WorkerRpcRecipient::Client(respond),
-                                deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+                                deadline,
                             },
                         );
                     }
@@ -1420,7 +1492,7 @@ impl Session {
         error: Option<String>,
     ) -> Reply {
         if let Some(message) = error {
-            self.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+            self.clear_or_preserve_unresolved_delete(checkpoint_id);
             return Reply::Error {
                 code: "session_error".into(),
                 cause: None,
@@ -1490,7 +1562,7 @@ impl Session {
         error: Option<String>,
     ) {
         if let Some(message) = error {
-            self.clear_pending_op(checkpoint_id, PendingOpKind::Deleting);
+            self.clear_or_preserve_unresolved_delete(checkpoint_id);
             self.branch.report(format!(
                 "Delayed remote deletion of checkpoint {checkpoint_id} failed: {message}"
             ));

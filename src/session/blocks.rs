@@ -115,6 +115,9 @@ impl Session {
             .history(self)
             .pop_back()
             .expect("validated structure history");
+        // Preserve the untouched original history entry BEFORE mutating revisions so a failed
+        // journal checkpoint restores the exact pre-bump snapshot (keeping prior undo guards valid).
+        let original_target = target.clone();
         let mut current = self.capture_structure();
         if target.worker_generation != self.worker_generation {
             target.results.clear();
@@ -156,8 +159,15 @@ impl Session {
                     target.results.insert(cell.id.clone(), result);
                 }
                 let live_rev = self.revisions[&cell.id];
+                let old_source_rev = cell.source_revision();
                 target.revisions.insert(cell.id.clone(), live_rev);
-                if cell.source_revision() != live_rev {
+                if old_source_rev != live_rev {
+                    if cell.result_revision() == Some(old_source_rev) {
+                        cell.set_result_revision(live_rev);
+                    }
+                    if target.results.get(&cell.id).copied() == Some(old_source_rev) {
+                        target.results.insert(cell.id.clone(), live_rev);
+                    }
                     cell.set_source_revision(live_rev);
                 }
             } else {
@@ -169,6 +179,20 @@ impl Session {
                     preserved_output_generations.insert(cell.id.clone(), prev_gen);
                 }
                 if let Some(next_rev) = resolved_revs[idx] {
+                    let restored_source_rev = target
+                        .revisions
+                        .get(&cell.id)
+                        .copied()
+                        .unwrap_or_else(|| cell.source_revision());
+                    // Translate fresh result_revision (`result_revision == restored_source_rev`)
+                    // to the monotonically bumped revision in BOTH stored cell metadata and the
+                    // live `results` map; leave genuinely stale results untouched!
+                    if cell.result_revision() == Some(restored_source_rev) {
+                        cell.set_result_revision(next_rev);
+                    }
+                    if target.results.get(&cell.id).copied() == Some(restored_source_rev) {
+                        target.results.insert(cell.id.clone(), next_rev);
+                    }
                     if cell.source_revision() != next_rev {
                         cell.set_source_revision(next_rev);
                     }
@@ -185,14 +209,12 @@ impl Session {
         self.kept = target.kept;
         self.revision += 1;
         if let Err(error) = self.checkpoint() {
-            let mut reverted = self.capture_structure();
-            reverted.undo = target.undo;
             self.notebook.cells = current.cells;
             self.revisions = current.revisions;
             self.results = current.results;
             self.kept = current.kept;
             self.revision -= 1;
-            action.history(self).push_back(reverted);
+            action.history(self).push_back(original_target);
             return Err(error.into());
         }
         self.record_all_current_revisions();

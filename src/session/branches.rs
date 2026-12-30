@@ -392,7 +392,7 @@ impl Branch {
     fn project(&self) -> &Path {
         self.dir.parent().expect("branch project")
     }
-    fn data(&self) -> PathBuf {
+    pub(super) fn data(&self) -> PathBuf {
         self.dir.join("data")
     }
     fn frozen(&self, id: &str) -> PathBuf {
@@ -665,11 +665,12 @@ impl Session {
     }
 
     fn available(&self, point: &Point) -> bool {
-        if point.active_pending_op(
-            &self.config.root,
-            Some(&self.config.id),
-            &self.branch.active_point_ops,
-        ) == Some(PendingOpKind::Deleting)
+        if self.branch.is_unresolved_delete(&point.info.id)
+            || point.active_pending_op(
+                &self.config.root,
+                Some(&self.config.id),
+                &self.branch.active_point_ops,
+            ) == Some(PendingOpKind::Deleting)
         {
             return false;
         }
@@ -762,11 +763,12 @@ impl Session {
                     .ok_or_else(|| {
                         Fault::missing("Open the notebook that owns this checkpoint.")
                     })?;
-                if point.active_pending_op(
-                    &self.config.root,
-                    Some(&self.config.id),
-                    &self.branch.active_point_ops,
-                ) == Some(PendingOpKind::Deleting)
+                if self.branch.is_unresolved_delete(&checkpoint)
+                    || point.active_pending_op(
+                        &self.config.root,
+                        Some(&self.config.id),
+                        &self.branch.active_point_ops,
+                    ) == Some(PendingOpKind::Deleting)
                 {
                     return Err(Fault::conflict("This checkpoint is being deleted."));
                 }

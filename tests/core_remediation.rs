@@ -10,6 +10,26 @@ fn turbobook_bin() -> &'static str {
     env!("CARGO_BIN_EXE_turbobook")
 }
 
+fn cli_command(
+    cwd: &Path,
+    runtime_dir: &Path,
+    state_dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Command {
+    let mut cmd = Command::new(turbobook_bin());
+    cmd.current_dir(cwd)
+        .env("TURBOBOOK_RUNTIME_DIR", runtime_dir)
+        .env("TURBOBOOK_STATE_DIR", state_dir)
+        .env("XDG_STATE_HOME", state_dir)
+        .env("TURBOBOOK_ANALYTICS", "0")
+        .args(args);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
 fn run_cli(
     cwd: &Path,
     runtime_dir: &Path,
@@ -17,16 +37,32 @@ fn run_cli(
     args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Output {
-    let mut cmd = Command::new(turbobook_bin());
-    cmd.current_dir(cwd)
-        .env("TURBOBOOK_RUNTIME_DIR", runtime_dir)
-        .env("XDG_STATE_HOME", state_dir)
-        .env("TURBOBOOK_ANALYTICS", "0")
-        .args(args);
-    for (key, value) in extra_env {
-        cmd.env(key, value);
-    }
-    cmd.output().expect("execute turbobook CLI")
+    cli_command(cwd, runtime_dir, state_dir, args, extra_env)
+        .output()
+        .expect("execute turbobook CLI")
+}
+
+fn run_cli_with_stdin(
+    cwd: &Path,
+    runtime_dir: &Path,
+    state_dir: &Path,
+    args: &[&str],
+    input: &str,
+) -> Output {
+    use std::io::Write;
+
+    let mut cmd = cli_command(cwd, runtime_dir, state_dir, args, &[]);
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn turbobook CLI");
+    child
+        .stdin
+        .as_mut()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())
+        .expect("write CLI stdin");
+    child.wait_with_output().expect("wait for turbobook CLI")
 }
 
 fn combined_output(output: &Output) -> String {
@@ -326,27 +362,13 @@ fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() 
         .to_owned();
 
     // Add a cell that sleeps briefly and emits output.
-    let mut add_cmd = Command::new(turbobook_bin());
-    add_cmd
-        .current_dir(&work_dir)
-        .env("TURBOBOOK_RUNTIME_DIR", &runtime_dir)
-        .env("XDG_STATE_HOME", &state_dir)
-        .env("TURBOBOOK_ANALYTICS", "0")
-        .args(["--session", &session_id, "cell", "add", "--stdin"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut add_child = add_cmd.spawn().unwrap();
-    {
-        use std::io::Write;
-        add_child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"import time; time.sleep(0.15); print('meta-ok')\n")
-            .unwrap();
-    }
-    let add_out = add_child.wait_with_output().unwrap();
+    let add_out = run_cli_with_stdin(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "cell", "add", "--stdin"],
+        "import time; time.sleep(0.15); print('meta-ok')\n",
+    );
     assert!(add_out.status.success(), "{}", combined_output(&add_out));
     let cell = serde_json::from_slice::<Value>(&add_out.stdout).unwrap();
     let cell_id = cell["data"]["id"].as_str().unwrap().to_owned();
@@ -470,8 +492,6 @@ fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() 
 
 #[test]
 fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
-    use std::io::Write;
-
     let temp = tempfile::Builder::new()
         .prefix("tb-del-undo-")
         .tempdir_in("/tmp")
@@ -502,23 +522,7 @@ fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
         .to_owned();
 
     let run_stdin = |args: &[&str], input: &str| {
-        let mut cmd = Command::new(turbobook_bin());
-        cmd.current_dir(&work_dir)
-            .env("TURBOBOOK_RUNTIME_DIR", &runtime_dir)
-            .env("XDG_STATE_HOME", &state_dir)
-            .env("TURBOBOOK_ANALYTICS", "0")
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        run_cli_with_stdin(&work_dir, &runtime_dir, &state_dir, args, input)
     };
 
     // Add cell (rev 1) -> Edit cell (rev 2) -> Delete cell -> Undo -> must come back at rev 3!

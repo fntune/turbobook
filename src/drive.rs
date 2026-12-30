@@ -1093,19 +1093,22 @@ fn apply_staged_pull_with_revisions(
         storage::notebook_bytes_for_path(abs_path, parsed_notebook)?
     };
     let expected_sha = storage::digest(&bytes);
-    match storage::write_atomic(abs_path, &bytes) {
+    match storage::write_atomic_checked(abs_path, &bytes) {
         Ok(()) => Ok((expected_sha, None)),
         Err(write_err) => {
-            // Distinguish pre-replacement write failure from post-replacement parent-dir fsync
-            // failure by verifying whether the replacement bytes committed on disk.
-            let committed_on_disk = fs::read(abs_path)
-                .ok()
-                .is_some_and(|disk_bytes| storage::digest(&disk_bytes) == expected_sha);
-            if committed_on_disk {
-                Ok((expected_sha, Some(write_err)))
-            } else {
-                Err(write_err)
+            // Only classify as a post-replacement durability error when `write_atomic_checked`
+            // explicitly reports `replaced == true` (after `persist(path)` succeeded) AND disk
+            // bytes match `expected_sha`; NEVER misclassify a pre-replace failure on identical
+            // existing bytes as a completed replacement.
+            if write_err.replaced {
+                let committed_on_disk = fs::read(abs_path)
+                    .ok()
+                    .is_some_and(|disk_bytes| storage::digest(&disk_bytes) == expected_sha);
+                if committed_on_disk {
+                    return Ok((expected_sha, Some(write_err.source)));
+                }
             }
+            Err(write_err.source)
         }
     }
 }

@@ -359,36 +359,108 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &json_bytes(value)?)
 }
 
+#[derive(Debug)]
+pub struct AtomicWriteError {
+    pub replaced: bool,
+    pub source: anyhow::Error,
+}
+
+impl std::fmt::Display for AtomicWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for AtomicWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("path needs a parent")?;
+    write_atomic_checked(path, bytes).map_err(|err| err.source)
+}
+
+pub fn write_atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+) -> std::result::Result<(), AtomicWriteError> {
+    let pre_err = |source: anyhow::Error| AtomicWriteError {
+        replaced: false,
+        source,
+    };
+    let post_err = |source: anyhow::Error| AtomicWriteError {
+        replaced: true,
+        source,
+    };
+    #[cfg(test)]
+    if let Some(err) = take_pre_persist_write_fault(path) {
+        return Err(pre_err(err));
+    }
+    let parent = path
+        .parent()
+        .context("path needs a parent")
+        .map_err(pre_err)?;
     let mut file = match NamedTempFile::new_in(parent) {
         Ok(file) => file,
         // An Open panel can grant access to the file alone. Foundation can stage
         // the atomic replacement without creating a sibling in that directory.
         #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            return replace_selected_file(path, bytes);
+            return replace_selected_file(path, bytes).map_err(pre_err);
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(pre_err(error.into())),
     };
     if let Ok(metadata) = fs::metadata(path) {
-        file.as_file().set_permissions(metadata.permissions())?;
+        file.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|err| pre_err(err.into()))?;
     }
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
+    file.write_all(bytes).map_err(|err| pre_err(err.into()))?;
+    file.as_file()
+        .sync_all()
+        .map_err(|err| pre_err(err.into()))?;
     file.persist(path)
-        .with_context(|| format!("replace {}", path.display()))?;
+        .with_context(|| format!("replace {}", path.display()))
+        .map_err(pre_err)?;
+    // Only reached AFTER `persist(path)` has atomically replaced the target path.
     #[cfg(test)]
     if let Some(err) = take_post_persist_sync_fault(path) {
-        return Err(err);
+        return Err(post_err(err));
     }
-    File::open(parent)?.sync_all()?;
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|err| post_err(err.into()))?;
     Ok(())
 }
 
 #[cfg(test)]
 std::thread_local! {
+    static PRE_PERSIST_WRITE_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static POST_PERSIST_SYNC_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_pre_persist_write_fault(path: PathBuf) {
+    PRE_PERSIST_WRITE_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(path);
+    });
+}
+
+#[cfg(test)]
+fn take_pre_persist_write_fault(path: &Path) -> Option<anyhow::Error> {
+    PRE_PERSIST_WRITE_FAULT.with(|slot| {
+        let matches = slot.borrow().as_deref() == Some(path);
+        if matches {
+            slot.borrow_mut().take();
+            Some(anyhow::anyhow!(
+                "simulated pre-persist atomic write failure for {}",
+                path.display()
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(test)]
@@ -613,6 +685,29 @@ mod tests {
             .map(|entry| entry.path)
             .collect();
         assert_eq!(reordered, vec![first, second]);
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_checked_distinguishes_pre_replace_and_post_replace_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("target.tb");
+        fs::write(&file, b"original")?;
+
+        // Pre-replace failure reports `replaced == false` and leaves original bytes untouched.
+        inject_pre_persist_write_fault(file.clone());
+        let pre = write_atomic_checked(&file, b"replacement").unwrap_err();
+        assert!(!pre.replaced, "pre-persist failure must set replaced=false");
+        assert_eq!(fs::read(&file)?, b"original");
+
+        // Post-replace dir-fsync failure reports `replaced == true` and replacement is on disk.
+        inject_post_persist_sync_fault(file.clone());
+        let post = write_atomic_checked(&file, b"replacement").unwrap_err();
+        assert!(
+            post.replaced,
+            "post-persist dir-fsync failure must set replaced=true"
+        );
+        assert_eq!(fs::read(&file)?, b"replacement");
         Ok(())
     }
 

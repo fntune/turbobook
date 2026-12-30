@@ -1002,46 +1002,72 @@ impl Session {
         };
         // Pre-validate every edit target and checked_add(1) revision increment BEFORE mutating
         // any cell so an overflow or conflict on item N never leaves items 0..N mutated!
-        let mut planned_edits: Vec<Option<(usize, Option<u64>)>> = Vec::with_capacity(cells.len());
+        // Store stable cell IDs (NEVER raw `Vec` indices) so insertions earlier in the batch
+        // cannot shift indices and overwrite a different cell.
+        enum CandidatePlan {
+            Insert,
+            Edit { id: String, next_rev: Option<u64> },
+        }
+        let mut planned: Vec<CandidatePlan> = Vec::with_capacity(cells.len());
         let mut seen_edits = HashSet::new();
         for proposal in cells {
-            if let (Some(id), Some(rev)) = (&proposal.cell, proposal.revision) {
-                if !seen_edits.insert(id.as_str()) {
-                    return Err(Fault::conflict(
-                        "A proposed batch contains duplicate edits to the same cell.",
-                    ));
+            match (&proposal.cell, proposal.revision) {
+                (Some(id), Some(rev)) => {
+                    if !seen_edits.insert(id.as_str()) {
+                        return Err(Fault::conflict(
+                            "A proposed batch contains duplicate edits to the same cell.",
+                        ));
+                    }
+                    let i = self.require_cell(id, rev)?;
+                    let cell = &self.notebook.cells[i];
+                    if cell.kind != proposal.kind {
+                        return Err(Fault::conflict(
+                            "A proposed edit has a draft, duplicate target or different type.",
+                        ));
+                    }
+                    let next_rev = if cell.source != proposal.source {
+                        Some(self.bump_revision_value(id, rev)?)
+                    } else {
+                        None
+                    };
+                    planned.push(CandidatePlan::Edit {
+                        id: id.clone(),
+                        next_rev,
+                    });
                 }
-                let i = self.require_cell(id, rev)?;
-                let cell = &self.notebook.cells[i];
-                let next_rev = if cell.source != proposal.source {
-                    Some(self.bump_revision_value(id, rev)?)
-                } else {
-                    None
-                };
-                planned_edits.push(Some((i, next_rev)));
-            } else {
-                planned_edits.push(None);
+                (None, None) => planned.push(CandidatePlan::Insert),
+                _ => {
+                    return Err(Fault::invalid("An edit needs both a cell ID and revision."));
+                }
             }
         }
         let before = self.capture_structure();
         let mut applied = Vec::with_capacity(cells.len());
         let mut changed = false;
-        for (proposal, plan) in cells.iter().zip(planned_edits) {
-            if let Some((i, next_rev)) = plan {
-                let id = proposal.cell.as_ref().expect("validated edit target");
-                if let Some(next_rev) = next_rev {
-                    let cell = &mut self.notebook.cells[i];
-                    cell.source.clone_from(&proposal.source);
-                    cell.set_source_revision(next_rev);
-                    self.revisions.insert(id.clone(), next_rev);
+        for (proposal, plan) in cells.iter().zip(planned) {
+            match plan {
+                CandidatePlan::Edit { id, next_rev } => {
+                    if let Some(next_rev) = next_rev {
+                        let cell = self
+                            .notebook
+                            .cells
+                            .iter_mut()
+                            .find(|cell| cell.id == id)
+                            .expect("validated edit target");
+                        cell.source.clone_from(&proposal.source);
+                        cell.set_source_revision(next_rev);
+                        self.revisions.insert(id.clone(), next_rev);
+                        changed = true;
+                    }
+                    let rev = self.revisions[&id];
+                    applied.push((id, rev));
+                }
+                CandidatePlan::Insert => {
+                    let cell = self.insert_kind(proposal.kind, proposal.source.clone(), next);
+                    next += 1;
+                    applied.push((cell.id, cell.revision));
                     changed = true;
                 }
-                applied.push((id.clone(), self.revisions[id]));
-            } else {
-                let cell = self.insert_kind(proposal.kind, proposal.source.clone(), next);
-                next += 1;
-                applied.push((cell.id, cell.revision));
-                changed = true;
             }
         }
         if !changed {

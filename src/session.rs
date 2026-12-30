@@ -38,6 +38,8 @@ const MAX_REQUEST_KEYS: usize = 2048;
 const MAX_STRUCTURE_UNDO: usize = 50;
 // Loading the child and saving a marked run both wait for checkpoint I/O.
 const CHECKPOINT_TIMEOUT: Duration = Duration::from_secs(360);
+const CHECKPOINT_REPLY_MARGIN: Duration = Duration::from_secs(5);
+const CHECKPOINT_OP_TIMEOUT: Duration = CHECKPOINT_TIMEOUT.saturating_sub(CHECKPOINT_REPLY_MARGIN);
 // Covers Python's 6s variable inspection timeout with margin.
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const SCHEMA_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,7 +47,14 @@ const SCHEMA_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_SWITCH_COLAB_NEW_TIMEOUT: Duration = Duration::from_secs(185);
 const BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT: Duration = Duration::from_secs(110);
 const BACKEND_SWITCH_SANDBOX_TIMEOUT: Duration = Duration::from_secs(25);
+const COLAB_CLEANUP_REPLY_MARGIN: Duration = Duration::from_secs(5);
+const COLAB_SYNC_CLEANUP_MIN_BUDGET: Duration =
+    crate::colab::COLAB_FAST_API_TIMEOUT.saturating_add(COLAB_CLEANUP_REPLY_MARGIN);
 const MAX_EXPIRED_CHECKPOINTS: usize = 256;
+
+fn should_defer_colab_cleanup(deadline: Instant, now: Instant) -> bool {
+    deadline.saturating_duration_since(now) < COLAB_SYNC_CLEANUP_MIN_BUDGET
+}
 
 #[derive(Clone)]
 struct StructureSnapshot {
@@ -83,11 +92,20 @@ enum WorkerRpcKind {
     CheckpointDelete { checkpoint_id: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnresolvedRemoteCaptureCleanup {
+    checkpoint_id: String,
+    runtime_name: String,
+    manifest_sha256: String,
+}
+
 enum ExpiredCheckpointOp {
     Capture {
         checkpoint_id: String,
         backend: crate::colab::KernelBackend,
+        runtime_name: Option<String>,
         worker_generation: u64,
+        late_manifest_sha256: Option<String>,
     },
     Download {
         checkpoint_id: String,
@@ -164,6 +182,7 @@ enum AsyncResult {
         action: branches::PendingReconnectCheckpoint,
         expected_generation: u64,
         expected_backend: crate::colab::KernelBackend,
+        deadline: Instant,
         outcome: branches::ReconnectWorkerOutcome,
         colab_probe: Option<crate::colab::RuntimeProbe>,
         respond: SyncSender<Reply>,
@@ -391,6 +410,7 @@ struct Session {
     drive: Option<crate::drive::DriveSyncMeta>,
     pending_worker_rpcs: HashMap<String, PendingWorkerRpc>,
     expired_checkpoints: HashMap<String, ExpiredCheckpointOp>,
+    unresolved_remote_capture_cleanups: HashMap<String, UnresolvedRemoteCaptureCleanup>,
     retiring_worker_generations: HashSet<u64>,
     checkpoint_probe_in_flight: bool,
     checkpoint_reconnect_in_flight: bool,
@@ -398,6 +418,7 @@ struct Session {
     switch_backend_cancel: Option<Arc<AtomicBool>>,
     switch_backend_task: Option<JoinHandle<()>>,
     switch_backend_deadline: Option<Instant>,
+    pending_release_runtimes: HashSet<String>,
     background_release_tasks: Vec<JoinHandle<()>>,
     last_colab_cleanup: Option<String>,
     drive_sync_in_flight: bool,
@@ -456,14 +477,20 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
     Ok(())
 }
 
-fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<()> {
-    handle_connection_with_switch_timeout(stream, incoming, None)
+#[derive(Clone, Copy, Default)]
+struct ConnectionTimeoutOverrides {
+    colab_switch: Option<Duration>,
+    checkpoint: Option<Duration>,
 }
 
-fn handle_connection_with_switch_timeout(
+fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<()> {
+    handle_connection_with_timeouts(stream, incoming, ConnectionTimeoutOverrides::default())
+}
+
+fn handle_connection_with_timeouts(
     stream: UnixStream,
     incoming: &Sender<Message>,
-    colab_switch_timeout_override: Option<Duration>,
+    overrides: ConnectionTimeoutOverrides,
 ) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -487,20 +514,24 @@ fn handle_connection_with_switch_timeout(
         Request::SwitchBackend {
             target: crate::colab::KernelTarget::ColabNew { .. },
         } => {
-            let op_timeout =
-                colab_switch_timeout_override.unwrap_or(BACKEND_SWITCH_COLAB_NEW_TIMEOUT);
-            let recv_margin = colab_switch_timeout_override
-                .map(|d| d.min(Duration::from_millis(250)))
+            let op_timeout = overrides
+                .colab_switch
+                .unwrap_or(BACKEND_SWITCH_COLAB_NEW_TIMEOUT);
+            let recv_margin = overrides
+                .colab_switch
+                .map(|_| Duration::from_secs(2))
                 .unwrap_or(Duration::from_secs(5));
             (op_timeout + recv_margin, Some(Instant::now() + op_timeout))
         }
         Request::SwitchBackend {
             target: crate::colab::KernelTarget::ColabExisting { .. },
         } => {
-            let op_timeout =
-                colab_switch_timeout_override.unwrap_or(BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT);
-            let recv_margin = colab_switch_timeout_override
-                .map(|d| d.min(Duration::from_millis(250)))
+            let op_timeout = overrides
+                .colab_switch
+                .unwrap_or(BACKEND_SWITCH_COLAB_EXISTING_TIMEOUT);
+            let recv_margin = overrides
+                .colab_switch
+                .map(|_| Duration::from_secs(2))
                 .unwrap_or(Duration::from_secs(5));
             (op_timeout + recv_margin, Some(Instant::now() + op_timeout))
         }
@@ -516,10 +547,17 @@ fn handle_connection_with_switch_timeout(
             Some(Instant::now() + Duration::from_secs(155)),
         ),
         Request::DriveSync { .. } => (Duration::from_secs(130), None),
-        Request::Ping
-        | Request::Branch { .. }
-        | Request::Variables
-        | Request::ResolveReview { .. } => (CHECKPOINT_TIMEOUT, None),
+        Request::Branch { .. } | Request::ResolveReview { .. } => match overrides.checkpoint {
+            Some(op_timeout) => (
+                op_timeout + Duration::from_secs(2),
+                Some(Instant::now() + op_timeout),
+            ),
+            None => (
+                CHECKPOINT_TIMEOUT,
+                Some(Instant::now() + CHECKPOINT_OP_TIMEOUT),
+            ),
+        },
+        Request::Ping | Request::Variables => (CHECKPOINT_TIMEOUT, None),
         Request::Explore { .. } => (reviews::EXPLORE_REQUEST_TIMEOUT, None),
         // Colab may still be returning the kernel ID needed for worker shutdown.
         Request::Stop { .. }
@@ -678,6 +716,7 @@ impl Session {
             drive,
             pending_worker_rpcs: HashMap::new(),
             expired_checkpoints: HashMap::new(),
+            unresolved_remote_capture_cleanups: HashMap::new(),
             retiring_worker_generations: HashSet::new(),
             checkpoint_probe_in_flight: false,
             checkpoint_reconnect_in_flight: false,
@@ -685,6 +724,7 @@ impl Session {
             switch_backend_cancel: None,
             switch_backend_task: None,
             switch_backend_deadline: None,
+            pending_release_runtimes: HashSet::new(),
             background_release_tasks: Vec::new(),
             last_colab_cleanup: None,
             drive_sync_in_flight: false,
@@ -1499,11 +1539,24 @@ impl Session {
                     );
                     return None;
                 }
-                if let crate::colab::KernelTarget::ColabExisting { runtime_name } = target
-                    && let Err(error) = crate::colab::validate_runtime_name(runtime_name)
-                {
-                    send_fault(response, Fault::invalid(format!("{error:#}")));
-                    return None;
+                if let crate::colab::KernelTarget::ColabExisting { runtime_name } = target {
+                    match crate::colab::validate_runtime_name(runtime_name) {
+                        Err(error) => {
+                            send_fault(response, Fault::invalid(format!("{error:#}")));
+                            return None;
+                        }
+                        Ok(normalized) => {
+                            if self.pending_release_runtimes.contains(&normalized) {
+                                send_fault(
+                                    response,
+                                    Fault::conflict(format!(
+                                        "Colab runtime {normalized} is currently being released in the background; wait for cleanup to finish before reattaching."
+                                    )),
+                                );
+                                return None;
+                            }
+                        }
+                    }
                 }
                 let switch_timeout = match target {
                     crate::colab::KernelTarget::ColabNew { .. } => BACKEND_SWITCH_COLAB_NEW_TIMEOUT,
@@ -1626,16 +1679,23 @@ impl Session {
                             Ok(worker) => worker,
                             Err(error) => {
                                 if let Some(owned) = allocation.take() {
-                                    // Defer cleanup to a tracked background thread when near/at
-                                    // the switch deadline so the client gets its reply in time.
-                                    if Instant::now() >= deadline
-                                        || deadline.saturating_duration_since(Instant::now())
-                                            < Duration::from_secs(35)
+                                    // Defer cleanup whenever ownership is unconfirmed (to emit the
+                                    // skipped-deletion outcome cleanly) OR whenever remaining budget
+                                    // is below deletion_timeout (45s) + reply_margin (5s) so the
+                                    // failure receipt is ALWAYS sent within the request deadline!
+                                    if !owned.is_created()
+                                        || should_defer_colab_cleanup(deadline, Instant::now())
                                     {
                                         deferred_cleanup = Some((None, Some(owned)));
                                         return Err(error);
                                     }
-                                    return Err(owned.startup_failed(error));
+                                    let sync_delete_deadline = deadline
+                                        .checked_sub(COLAB_CLEANUP_REPLY_MARGIN)
+                                        .unwrap_or(deadline);
+                                    return Err(owned.startup_failed_with_deadline(
+                                        error,
+                                        sync_delete_deadline,
+                                    ));
                                 }
                                 return Err(error);
                             }
@@ -1673,140 +1733,169 @@ impl Session {
                 self.switch_backend_task = Some(handle);
                 None
             }
-            Request::Branch { action } => match self.start_deferred_branch_op(action, actor) {
-                Ok(None) => Some(response),
-                Ok(Some(branches::DeferredBranchOp::Immediate(reply))) => {
-                    let _ = response.send(*reply);
-                    None
-                }
-                Ok(Some(branches::DeferredBranchOp::WorkerRpc {
-                    request_id,
-                    kind,
-                    timeout,
-                })) => {
-                    self.pending_worker_rpcs.insert(
+            Request::Branch { action } => {
+                let op_deadline =
+                    request_deadline.unwrap_or_else(|| Instant::now() + CHECKPOINT_OP_TIMEOUT);
+                match self.start_deferred_branch_op(action, actor) {
+                    Ok(None) => Some(response),
+                    Ok(Some(branches::DeferredBranchOp::Immediate(reply))) => {
+                        let _ = response.send(*reply);
+                        None
+                    }
+                    Ok(Some(branches::DeferredBranchOp::WorkerRpc {
                         request_id,
-                        PendingWorkerRpc {
-                            kind,
-                            recipient: WorkerRpcRecipient::Client(response),
-                            deadline: Instant::now() + timeout,
-                        },
-                    );
-                    None
-                }
-                Ok(Some(branches::DeferredBranchOp::SpawnColabDeleteProbe {
-                    checkpoint_id,
-                    runtime_name,
-                    py_hint,
-                })) => {
-                    self.checkpoint_probe_in_flight = true;
-                    let commands = self.commands.clone();
-                    thread::spawn(move || {
-                        let result = crate::colab::probe_runtime(py_hint.as_deref(), &runtime_name);
-                        let _ = commands.send(Message::Async(Box::new(
-                            AsyncResult::ColabCheckpointDeleteProbe {
-                                checkpoint_id,
-                                runtime_name,
-                                result,
-                                respond: response,
+                        kind,
+                        timeout,
+                    })) => {
+                        self.pending_worker_rpcs.insert(
+                            request_id,
+                            PendingWorkerRpc {
+                                kind,
+                                recipient: WorkerRpcRecipient::Client(response),
+                                deadline: op_deadline.min(Instant::now() + timeout),
                             },
-                        )));
-                    });
-                    None
-                }
-                Ok(Some(branches::DeferredBranchOp::ReconnectWorker(reconnect))) => {
-                    let branches::checkpoints::ReconnectWorkerOp {
-                        action,
-                        backend,
-                        python,
-                        cwd,
-                        child,
-                        restart,
-                        expected_generation,
-                        restore_inputs,
-                    } = *reconnect;
-                    self.checkpoint_reconnect_in_flight = true;
-                    let commands = self.commands.clone();
-                    thread::spawn(move || {
-                        let (tx, rx) = mpsc::channel();
-                        let expected_backend = backend.clone();
-                        let (outcome, colab_probe) = match Worker::launch(
-                            &python, &cwd, &backend, restart, child, tx,
-                        ) {
-                            Ok(worker) => {
-                                if let Some((data_dir, point_id, manifest)) = restore_inputs {
-                                    match worker.checkpoint(
-                                        &data_dir,
-                                        &point_id,
-                                        crate::worker::CheckpointCommand::Restore {
-                                            manifest_sha256: &manifest,
-                                        },
-                                    ) {
-                                        Ok(_) => (
+                        );
+                        None
+                    }
+                    Ok(Some(branches::DeferredBranchOp::SpawnColabDeleteProbe {
+                        checkpoint_id,
+                        runtime_name,
+                        py_hint,
+                    })) => {
+                        self.checkpoint_probe_in_flight = true;
+                        let commands = self.commands.clone();
+                        thread::spawn(move || {
+                            let probe_deadline = op_deadline
+                                .min(Instant::now() + crate::colab::COLAB_FAST_API_TIMEOUT);
+                            let result = crate::colab::probe_runtime_with_deadline(
+                                py_hint.as_deref(),
+                                &runtime_name,
+                                probe_deadline,
+                                crate::colab::COLAB_FAST_API_TIMEOUT,
+                            );
+                            let _ = commands.send(Message::Async(Box::new(
+                                AsyncResult::ColabCheckpointDeleteProbe {
+                                    checkpoint_id,
+                                    runtime_name,
+                                    result,
+                                    respond: response,
+                                },
+                            )));
+                        });
+                        None
+                    }
+                    Ok(Some(branches::DeferredBranchOp::ReconnectWorker(reconnect))) => {
+                        let branches::checkpoints::ReconnectWorkerOp {
+                            action,
+                            backend,
+                            python,
+                            cwd,
+                            child,
+                            restart,
+                            expected_generation,
+                            restore_inputs,
+                        } = *reconnect;
+                        self.checkpoint_reconnect_in_flight = true;
+                        let commands = self.commands.clone();
+                        thread::spawn(move || {
+                            let (tx, rx) = mpsc::channel();
+                            let expected_backend = backend.clone();
+                            let (outcome, colab_probe) = match Worker::launch_with_deadline(
+                                &python,
+                                &cwd,
+                                &backend,
+                                restart,
+                                child,
+                                op_deadline,
+                                tx,
+                            ) {
+                                Ok(worker) => {
+                                    if let Some((data_dir, point_id, manifest)) = restore_inputs {
+                                        match worker.checkpoint_with_deadline(
+                                            &data_dir,
+                                            &point_id,
+                                            crate::worker::CheckpointCommand::Restore {
+                                                manifest_sha256: &manifest,
+                                            },
+                                            op_deadline,
+                                        ) {
+                                            Ok(_) => (
+                                                branches::ReconnectWorkerOutcome::Ready {
+                                                    worker: Box::new(worker),
+                                                    rx,
+                                                    restored: true,
+                                                },
+                                                None,
+                                            ),
+                                            Err(error) => {
+                                                drop(worker);
+                                                (
+                                                    branches::ReconnectWorkerOutcome::RestoreFailed(
+                                                        error.context(
+                                                            "Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.",
+                                                        ),
+                                                    ),
+                                                    None,
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        (
                                             branches::ReconnectWorkerOutcome::Ready {
                                                 worker: Box::new(worker),
                                                 rx,
-                                                restored: true,
+                                                restored: false,
                                             },
                                             None,
-                                        ),
-                                        Err(error) => {
-                                            drop(worker);
-                                            (
-                                                branches::ReconnectWorkerOutcome::RestoreFailed(
-                                                    error.context(
-                                                        "Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.",
-                                                    ),
-                                                ),
-                                                None,
-                                            )
-                                        }
+                                        )
                                     }
-                                } else {
-                                    (
-                                        branches::ReconnectWorkerOutcome::Ready {
-                                            worker: Box::new(worker),
-                                            rx,
-                                            restored: false,
-                                        },
-                                        None,
-                                    )
                                 }
-                            }
-                            Err(error) => {
-                                let probe = match &action {
-                                    branches::PendingReconnectCheckpoint::Delete {
-                                        runtime_name,
-                                        py_hint,
-                                        ..
-                                    } => Some(crate::colab::probe_runtime(
-                                        py_hint.as_deref(),
-                                        runtime_name,
-                                    )),
-                                    _ => None,
-                                };
-                                (branches::ReconnectWorkerOutcome::LaunchFailed(error), probe)
-                            }
-                        };
-                        let _ = commands.send(Message::Async(Box::new(
-                            AsyncResult::CheckpointWorkerReconnected {
-                                action,
-                                expected_generation,
-                                expected_backend,
-                                outcome,
-                                colab_probe,
-                                respond: response,
-                            },
-                        )));
-                    });
-                    None
+                                Err(error) => {
+                                    let probe = match &action {
+                                        branches::PendingReconnectCheckpoint::Delete {
+                                            runtime_name,
+                                            py_hint,
+                                            ..
+                                        } => {
+                                            let probe_deadline = op_deadline.min(
+                                                Instant::now()
+                                                    + crate::colab::COLAB_FAST_API_TIMEOUT,
+                                            );
+                                            Some(crate::colab::probe_runtime_with_deadline(
+                                                py_hint.as_deref(),
+                                                runtime_name,
+                                                probe_deadline,
+                                                crate::colab::COLAB_FAST_API_TIMEOUT,
+                                            ))
+                                        }
+                                        _ => None,
+                                    };
+                                    (branches::ReconnectWorkerOutcome::LaunchFailed(error), probe)
+                                }
+                            };
+                            let _ = commands.send(Message::Async(Box::new(
+                                AsyncResult::CheckpointWorkerReconnected {
+                                    action,
+                                    expected_generation,
+                                    expected_backend,
+                                    deadline: op_deadline,
+                                    outcome,
+                                    colab_probe,
+                                    respond: response,
+                                },
+                            )));
+                        });
+                        None
+                    }
+                    Err(fault) => {
+                        send_fault(response, fault);
+                        None
+                    }
                 }
-                Err(fault) => {
-                    send_fault(response, fault);
-                    None
-                }
-            },
+            }
             Request::ResolveReview { id, decision } => {
+                let op_deadline =
+                    request_deadline.unwrap_or_else(|| Instant::now() + CHECKPOINT_OP_TIMEOUT);
                 match self.try_defer_resolve_review(id, *decision, actor) {
                     Ok(None) => Some(response),
                     Ok(Some(branches::DeferredBranchOp::WorkerRpc {
@@ -1819,7 +1908,7 @@ impl Session {
                             PendingWorkerRpc {
                                 kind,
                                 recipient: WorkerRpcRecipient::Client(response),
-                                deadline: Instant::now() + timeout,
+                                deadline: op_deadline.min(Instant::now() + timeout),
                             },
                         );
                         None
@@ -1898,9 +1987,6 @@ impl Session {
                         post_commit_error.as_ref().map(|err| format!("{err:#}")),
                         &actor,
                     )?;
-                    if let Some(err) = post_commit_error {
-                        return Err(Fault::from(err));
-                    }
                     Ok(reloaded)
                 })()
                 .unwrap_or_else(|fault| Reply::Error {
@@ -1964,7 +2050,7 @@ impl Session {
                                     ),
                                     Ok(None) => match name {
                                         Some(name) => format!(
-                                            "session is closing. Colab returned runtime {name} without confirmation of a new allocation. To stop it after you verify ownership, run `turbobook colab stop {name}`."
+                                            "session is closing. Colab returned runtime {name} without confirmation of a new allocation; automatic deletion was skipped because ownership was unconfirmed. Verify ownership with `turbobook colab runtimes` and stop it manually if needed with `turbobook colab stop {name}`."
                                         ),
                                         None => "session is closing".into(),
                                     },
@@ -1994,6 +2080,28 @@ impl Session {
                                 alloc,
                                 respond,
                             );
+                        } else if let Some(rt_name) = prepared
+                            .backend
+                            .runtime_name()
+                            .map(crate::colab::normalize_runtime_name)
+                            .filter(|name| self.pending_release_runtimes.contains(name))
+                        {
+                            // Refuse installing a worker bound to a runtime currently undergoing
+                            // background deletion; keep the in-flight release as the sole owner.
+                            if let Some(mut alloc) = prepared.allocation.take() {
+                                alloc.disarm();
+                            }
+                            let worker = prepared.worker;
+                            self.spawn_tracked_background_task(move || {
+                                drop(worker);
+                            });
+                            let _ = respond.send(Reply::Error {
+                                cause: None,
+                                code: "conflict".into(),
+                                message: format!(
+                                    "Colab runtime {rt_name} is currently being released in the background; wait for cleanup to finish before reattaching."
+                                ),
+                            });
                         } else {
                             if let Some((version, resolved)) = prepared.discovered_python.take() {
                                 self.config.python = resolved;
@@ -2036,41 +2144,67 @@ impl Session {
                 actor,
                 runtime_name,
                 result,
-            } => match result {
-                Ok(Some(deleted)) => {
-                    let detail = format!(
-                        "Background cleanup confirmed deletion of timed-out Colab runtime {deleted}."
-                    );
-                    self.last_colab_cleanup = Some(detail.clone());
-                    self.emit(
-                        "colab_cleanup_completed",
-                        None,
-                        Some(&actor),
-                        Some(Output {
-                            kind: "stream".into(),
-                            name: Some("stdout".into()),
-                            text: Some(detail),
-                            ..Default::default()
-                        }),
-                    );
+            } => {
+                if let Some(ref name) = runtime_name {
+                    self.pending_release_runtimes
+                        .remove(&crate::colab::normalize_runtime_name(name));
                 }
-                Ok(None) => {}
-                Err(cleanup) => {
-                    let detail = match runtime_name {
-                        Some(name) => format!(
-                            "Background cleanup of Colab runtime {name} failed ({cleanup:#}). Runtime {name} may still be active; to stop it manually, run `turbobook colab stop {name}`."
-                        ),
-                        None => format!("Background Colab runtime cleanup failed ({cleanup:#})."),
-                    };
-                    self.last_colab_cleanup = Some(detail.clone());
-                    self.emit(
-                        "colab_cleanup_failed",
-                        None,
-                        Some(&actor),
-                        Some(error_output(&detail)),
-                    );
+                match result {
+                    Ok(Some(deleted)) => {
+                        let detail = format!(
+                            "Background cleanup confirmed deletion of timed-out Colab runtime {deleted}."
+                        );
+                        self.last_colab_cleanup = Some(detail.clone());
+                        self.emit(
+                            "colab_cleanup_completed",
+                            None,
+                            Some(&actor),
+                            Some(Output {
+                                kind: "stream".into(),
+                                name: Some("stdout".into()),
+                                text: Some(detail),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                    Ok(None) => {
+                        if let Some(name) = runtime_name {
+                            let detail = format!(
+                                "Automatic deletion of Colab runtime {name} was skipped because ownership was unconfirmed. Verify ownership with `turbobook colab runtimes` and, if you own it, stop it manually with `turbobook colab stop {name}`."
+                            );
+                            self.last_colab_cleanup = Some(detail.clone());
+                            self.emit(
+                                "colab_cleanup_skipped",
+                                None,
+                                Some(&actor),
+                                Some(Output {
+                                    kind: "stream".into(),
+                                    name: Some("stderr".into()),
+                                    text: Some(detail),
+                                    ..Default::default()
+                                }),
+                            );
+                        }
+                    }
+                    Err(cleanup) => {
+                        let detail = match runtime_name {
+                            Some(name) => format!(
+                                "Background cleanup of Colab runtime {name} failed ({cleanup:#}). Runtime {name} may still be active; to stop it manually, run `turbobook colab stop {name}`."
+                            ),
+                            None => {
+                                format!("Background Colab runtime cleanup failed ({cleanup:#}).")
+                            }
+                        };
+                        self.last_colab_cleanup = Some(detail.clone());
+                        self.emit(
+                            "colab_cleanup_failed",
+                            None,
+                            Some(&actor),
+                            Some(error_output(&detail)),
+                        );
+                    }
                 }
-            },
+            }
             AsyncResult::ColabCheckpointDeleteProbe {
                 checkpoint_id,
                 runtime_name,
@@ -2085,6 +2219,7 @@ impl Session {
                 action,
                 expected_generation,
                 expected_backend,
+                deadline,
                 outcome,
                 colab_probe,
                 respond,
@@ -2094,6 +2229,7 @@ impl Session {
                     action,
                     expected_generation,
                     expected_backend,
+                    deadline,
                     outcome,
                     colab_probe,
                     respond,
@@ -2111,47 +2247,97 @@ impl Session {
         actor: &str,
         reason: &str,
         worker: Option<Worker>,
-        alloc: Option<crate::colab::OwnedColabAllocation>,
+        mut alloc: Option<crate::colab::OwnedColabAllocation>,
         respond: SyncSender<Reply>,
     ) {
         let runtime_name = alloc
             .as_ref()
-            .and_then(|a| a.runtime_name().map(str::to_owned));
+            .and_then(|a| a.runtime_name().map(crate::colab::normalize_runtime_name));
         let is_created = alloc
             .as_ref()
             .is_some_and(crate::colab::OwnedColabAllocation::is_created);
-        let message = match runtime_name.as_deref() {
-            Some(name) if is_created => format!(
-                "{reason}; cleanup pending for newly allocated Colab runtime {name}. If cleanup fails or you need to stop it manually, run `turbobook colab stop {name}`."
-            ),
-            Some(name) => format!(
-                "{reason}. Colab returned runtime {name} without confirmation of a new allocation (cleanup pending). To stop it after you verify ownership, run `turbobook colab stop {name}`."
-            ),
-            None => format!("{reason}."),
-        };
-        // Reply IMMEDIATELY within the original client request deadline, before dropping the
-        // worker or running remote deletion in the tracked background release task!
-        let _ = respond.send(Reply::Error {
-            cause: None,
-            code: "session_error".into(),
-            message,
-        });
-        let commands = self.commands.clone();
-        let actor_owned = actor.to_owned();
-        self.spawn_tracked_background_task(move || {
-            drop(worker);
-            let result = match alloc {
-                Some(alloc) => alloc.release(),
-                None => Ok(None),
-            };
-            let _ = commands.send(Message::Async(Box::new(
-                AsyncResult::ColabReleaseFinished {
-                    actor: actor_owned,
-                    runtime_name,
-                    result,
-                },
-            )));
-        });
+        match runtime_name.as_deref() {
+            Some(name) if is_created => {
+                let message = format!(
+                    "{reason}; cleanup pending for newly allocated Colab runtime {name}. If cleanup fails or you need to stop it manually, run `turbobook colab stop {name}`."
+                );
+                // Track runtime name as undergoing background release BEFORE replying so a
+                // concurrent `SwitchBackend(ColabExisting)` cannot reattach while deletion runs!
+                self.pending_release_runtimes.insert(name.to_owned());
+                // Reply IMMEDIATELY within the original client request deadline, before dropping
+                // the worker or running remote deletion in the tracked background release task!
+                let _ = respond.send(Reply::Error {
+                    cause: None,
+                    code: "session_error".into(),
+                    message,
+                });
+                let commands = self.commands.clone();
+                let actor_owned = actor.to_owned();
+                let runtime_owned = runtime_name;
+                self.spawn_tracked_background_task(move || {
+                    drop(worker);
+                    let result = match alloc {
+                        Some(alloc) => alloc.release(),
+                        None => Ok(None),
+                    };
+                    let _ = commands.send(Message::Async(Box::new(
+                        AsyncResult::ColabReleaseFinished {
+                            actor: actor_owned,
+                            runtime_name: runtime_owned,
+                            result,
+                        },
+                    )));
+                });
+            }
+            Some(name) => {
+                // Unconfirmed allocation (`created: false`): NEVER report `cleanup pending`
+                // indefinitely! Immediately report skipped deletion, emit final outcome event,
+                // and include manual verification & stop instructions.
+                let message = format!(
+                    "{reason}. Colab returned runtime {name} without confirmation of a new allocation; automatic deletion was skipped because ownership was unconfirmed. Verify ownership with `turbobook colab runtimes` and, if you own it, stop it manually with `turbobook colab stop {name}`."
+                );
+                if let Some(ref mut owned) = alloc {
+                    owned.disarm();
+                }
+                let _ = respond.send(Reply::Error {
+                    cause: None,
+                    code: "session_error".into(),
+                    message,
+                });
+                let detail = format!(
+                    "Automatic deletion of Colab runtime {name} was skipped because ownership was unconfirmed. Verify ownership with `turbobook colab runtimes` and, if you own it, stop it manually with `turbobook colab stop {name}`."
+                );
+                self.last_colab_cleanup = Some(detail.clone());
+                self.emit(
+                    "colab_cleanup_skipped",
+                    None,
+                    Some(actor),
+                    Some(Output {
+                        kind: "stream".into(),
+                        name: Some("stderr".into()),
+                        text: Some(detail),
+                        ..Default::default()
+                    }),
+                );
+                if let Some(worker) = worker {
+                    self.spawn_tracked_background_task(move || {
+                        drop(worker);
+                    });
+                }
+            }
+            None => {
+                let _ = respond.send(Reply::Error {
+                    cause: None,
+                    code: "session_error".into(),
+                    message: format!("{reason}."),
+                });
+                if let Some(worker) = worker {
+                    self.spawn_tracked_background_task(move || {
+                        drop(worker);
+                    });
+                }
+            }
+        }
     }
 
     fn send_empty_worker_rpc(
@@ -2190,13 +2376,19 @@ impl Session {
             },
             WorkerRpcKind::CheckpointCapture(pending_capture) => {
                 let worker_generation = self.worker_generation;
+                let runtime_name = pending_capture
+                    .backend
+                    .runtime_name()
+                    .map(crate::colab::normalize_runtime_name);
                 if let Some(req_id) = request_id {
                     self.expired_checkpoints.insert(
                         req_id.to_owned(),
                         ExpiredCheckpointOp::Capture {
                             checkpoint_id: pending_capture.checkpoint_id.clone(),
                             backend: pending_capture.backend.clone(),
+                            runtime_name,
                             worker_generation,
+                            late_manifest_sha256: None,
                         },
                     );
                 }
@@ -2291,13 +2483,15 @@ impl Session {
                     ExpiredCheckpointOp::Capture {
                         checkpoint_id,
                         backend,
+                        runtime_name,
+                        late_manifest_sha256,
                         ..
                     } => {
                         self.cleanup_expired_capture(
                             &checkpoint_id,
                             &backend,
-                            &Value::Null,
-                            Some("worker exited"),
+                            runtime_name.as_deref(),
+                            late_manifest_sha256.as_deref(),
                         );
                     }
                     ExpiredCheckpointOp::Download { checkpoint_id, .. } => {
@@ -3461,6 +3655,11 @@ impl Session {
             crate::colab::KernelTarget::ColabExisting { runtime_name } => {
                 let runtime_name = crate::colab::validate_runtime_name(&runtime_name)
                     .map_err(|error| Fault::invalid(format!("{error:#}")))?;
+                if self.pending_release_runtimes.contains(&runtime_name) {
+                    return Err(Fault::conflict(format!(
+                        "Colab runtime {runtime_name} is currently being released in the background; wait for cleanup to finish before reattaching."
+                    )));
+                }
                 let rt = crate::colab::get_runtime(py_hint, &runtime_name)?;
                 rt.to_backend()
             }
@@ -3701,9 +3900,13 @@ impl Session {
                 Some(actor),
                 Some(error_output(&failure)),
             );
-        } else {
-            self.emit("drive_synced", None, Some(actor), None);
+            self.replay.invalidate();
+            return Ok(Reply::DriveSyncCommittedWithError {
+                outcome,
+                message: failure,
+            });
         }
+        self.emit("drive_synced", None, Some(actor), None);
         self.replay.invalidate();
         Ok(Reply::DriveSynced(outcome))
     }
@@ -3750,9 +3953,6 @@ impl Session {
                 post_commit_error.as_ref().map(|err| format!("{err:#}")),
                 actor,
             )?;
-            if let Some(err) = post_commit_error {
-                return Err(Fault::from(err));
-            }
             return Ok(reloaded);
         }
         if self.revision != self.saved {
@@ -4924,6 +5124,39 @@ impl Session {
             *kernel_id = Some(remote_kernel_id.clone());
         }
         self.worker = Some(worker);
+        // Dispatch any deferred remote capture cleanups that belong to THIS exact Colab runtime.
+        if let Some(active_rt) = self
+            .backend
+            .runtime_name()
+            .map(crate::colab::normalize_runtime_name)
+        {
+            let matching: Vec<String> = self
+                .unresolved_remote_capture_cleanups
+                .iter()
+                .filter(|(_, entry)| entry.runtime_name == active_rt)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for cp_id in matching {
+                if let Some(entry) = self.unresolved_remote_capture_cleanups.get(&cp_id)
+                    && let Some(worker) = self.worker.as_ref()
+                {
+                    let cleanup_req = new_id();
+                    if worker
+                        .start_checkpoint(
+                            &cleanup_req,
+                            &self.branch.data(),
+                            &entry.checkpoint_id,
+                            crate::worker::CheckpointCommand::Delete {
+                                manifest_sha256: &entry.manifest_sha256,
+                            },
+                        )
+                        .is_ok()
+                    {
+                        self.unresolved_remote_capture_cleanups.remove(&cp_id);
+                    }
+                }
+            }
+        }
     }
 
     fn start_run(&mut self, id: &str) -> Result<()> {
@@ -4977,7 +5210,43 @@ impl Session {
                     result,
                     error,
                 } => {
-                    if let Some(expired) = self.expired_checkpoints.remove(&request_id) {
+                    if self.retiring_worker_generations.contains(&generation) {
+                        // Keep late capture/download receipts attached to the retiring worker
+                        // generation until confirmed process exit (`OldWorkerExited`) so local
+                        // files are never cleaned up while the retiring process is still alive
+                        // and remote deletes NEVER hit the newly active worker!
+                        if let Some(ExpiredCheckpointOp::Capture {
+                            checkpoint_id,
+                            worker_generation,
+                            late_manifest_sha256,
+                            ..
+                        }) = self.expired_checkpoints.get_mut(&request_id)
+                            && *worker_generation == generation
+                            && error.is_none()
+                            && result
+                                .get("checkpoint_id")
+                                .and_then(Value::as_str)
+                                .is_none_or(|cid| cid == checkpoint_id)
+                            && let Some(manifest) =
+                                result.get("manifest_sha256").and_then(Value::as_str)
+                        {
+                            *late_manifest_sha256 = Some(manifest.to_owned());
+                        } else if matches!(
+                            self.expired_checkpoints.get(&request_id),
+                            Some(ExpiredCheckpointOp::Delete {
+                                worker_generation,
+                                ..
+                            }) if *worker_generation == generation
+                        ) && let Some(expired) = self.expired_checkpoints.remove(&request_id)
+                        {
+                            self.handle_expired_checkpoint_event(expired, result, error);
+                        }
+                    } else if self
+                        .expired_checkpoints
+                        .get(&request_id)
+                        .is_some_and(|op| op.worker_generation() == generation)
+                        && let Some(expired) = self.expired_checkpoints.remove(&request_id)
+                    {
                         self.handle_expired_checkpoint_event(expired, result, error);
                     }
                 }
@@ -5211,9 +5480,29 @@ impl Session {
             ExpiredCheckpointOp::Capture {
                 checkpoint_id,
                 backend,
+                runtime_name,
+                late_manifest_sha256,
                 ..
             } => {
-                self.cleanup_expired_capture(&checkpoint_id, &backend, &result, error.as_deref());
+                let manifest = if error.is_none()
+                    && result
+                        .get("checkpoint_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|cid| cid == checkpoint_id)
+                {
+                    result
+                        .get("manifest_sha256")
+                        .and_then(Value::as_str)
+                        .or(late_manifest_sha256.as_deref())
+                } else {
+                    None
+                };
+                self.cleanup_expired_capture(
+                    &checkpoint_id,
+                    &backend,
+                    runtime_name.as_deref(),
+                    manifest,
+                );
             }
             ExpiredCheckpointOp::Download { checkpoint_id, .. } => {
                 self.cleanup_expired_download(&checkpoint_id);
@@ -8825,10 +9114,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             result: Ok(staged),
             respond: resp_tx,
         });
-        let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
-            panic!("expected manifest error");
+        let reply = resp_rx.recv().unwrap();
+        let Reply::DriveSyncCommittedWithError {
+            ref outcome,
+            ref message,
+        } = reply
+        else {
+            panic!("expected DriveSyncCommittedWithError on manifest failure, got {reply:?}");
         };
+        assert_eq!(outcome.local_path, storage::absolute(&nb_path).unwrap());
+        assert_ne!(outcome.drive.state, crate::drive::DriveSyncState::Synced);
         assert!(message.contains("sync manifest failed"), "{message}");
+        let checked_err = reply.checked().unwrap_err();
+        let refusal = checked_err
+            .downcast_ref::<SessionRefusal>()
+            .expect("checked() must map DriveSyncCommittedWithError to SessionRefusal");
+        assert_eq!(refusal.code, "drive_sync_incomplete");
+        assert!(refusal.message.contains("sync manifest failed"));
 
         // Session MUST have reloaded the replaced notebook and updated file_hash to match disk!
         assert_eq!(session.notebook.cells[0].source, "x = 'after_pull'");
@@ -9918,6 +10220,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             expected_gen,
             expected_backend.clone(),
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::LaunchFailed(anyhow::anyhow!(
                 "Jupyter proxy HTTP 404 Not Found: kernel missing"
             )),
@@ -9956,6 +10259,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             expected_gen,
             expected_backend,
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::LaunchFailed(anyhow::anyhow!("worker failed")),
             Some(crate::colab::RuntimeProbe::ConfirmedNotFound),
             resp_tx2,
@@ -10561,6 +10865,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             4, // stale expected_generation!
             colab_backend.clone(),
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::Ready {
                 worker: Box::new(worker),
                 rx: wrx,
@@ -10657,6 +10962,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             child_gen,
             colab_backend.clone(),
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::RestoreFailed(anyhow::anyhow!(
                 "restore failed on remote runtime"
             )),
@@ -10702,6 +11008,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             child_gen,
             colab_backend,
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::Ready {
                 worker: Box::new(mock_worker),
                 rx: wrx2,
@@ -11634,7 +11941,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             ExpiredCheckpointOp::Capture {
                 checkpoint_id: cp_id.into(),
                 backend: crate::colab::KernelBackend::Local,
+                runtime_name: None,
                 worker_generation: 1,
+                late_manifest_sha256: None,
             },
         );
         session.on_worker(
@@ -12253,17 +12562,45 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let real_py = client::resolve_python(None, dir.path()).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut session = dummy_session_with(dir.path(), None, tx.clone());
+
+        // Spawn the lightweight mock worker BEFORE starting the timed request so slow machines
+        // never spend connection timeout budget on Python process startup.
+        let ready_only_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        ch.readline()
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let worker =
+            Worker::start_with_script(&real_py, dir.path(), ready_only_script, wtx).unwrap();
+
+        // Coordinate delayed background release with deterministic channels (NO wall-clock sleeps!).
+        let (release_started_tx, release_started_rx) = mpsc::channel::<()>();
+        let (release_gate_tx, release_gate_rx) = mpsc::channel::<()>();
+        let alloc = crate::colab::OwnedColabAllocation::new_with_hook(
+            "runtimes/slow-conn-77",
+            move |_name| {
+                let _ = release_started_tx.send(());
+                let _ = release_gate_rx.recv();
+                anyhow::bail!("Colab API 503 slow delete failure");
+            },
+        );
+
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
-        // Client read timeout is 300ms while background release sleeps 600ms!
         client_sock
-            .set_read_timeout(Some(Duration::from_millis(300)))
+            .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         let conn_tx = tx.clone();
         let conn_thread = thread::spawn(move || {
-            handle_connection_with_switch_timeout(
+            handle_connection_with_timeouts(
                 server_sock,
                 &conn_tx,
-                Some(Duration::from_millis(150)),
+                ConnectionTimeoutOverrides {
+                    colab_switch: Some(Duration::from_millis(50)),
+                    checkpoint: None,
+                },
             )
         });
 
@@ -12290,21 +12627,11 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             panic!("expected SwitchBackend request");
         };
         let deadline = operation_deadline.expect("operation deadline set by handle_connection");
-        // Wait until the switch deadline expires, then deliver BackendSwitched with a slow 600ms
-        // background release hook (which fails with 503).
-        while Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
+        // Wait for the short operation deadline to elapse, then deliver BackendSwitched while
+        // the release hook is gated on `release_gate_rx` (so it CANNOT finish until we unblock it).
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(wait + Duration::from_millis(5));
         }
-        let (wtx, wrx) = mpsc::channel();
-        let worker = Worker::start(&real_py, dir.path(), wtx).unwrap();
-        let alloc = crate::colab::OwnedColabAllocation::new_with_hook(
-            "runtimes/slow-conn-77",
-            move |_name| {
-                thread::sleep(Duration::from_millis(600));
-                anyhow::bail!("Colab API 503 slow delete failure");
-            },
-        );
-        let started = Instant::now();
         session.on_async(AsyncResult::BackendSwitched {
             actor: "cli".into(),
             deadline,
@@ -12326,13 +12653,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             respond,
         });
 
+        // Reply MUST arrive through the connection EVEN WHILE background release is still blocked!
         let mut reader = BufReader::new(client_sock);
         let reply: Reply = client::receive(&mut reader).unwrap().expect("reply");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "slow release must not block immediate timeout reply, took {elapsed:?}"
-        );
         let Reply::Error { message, .. } = reply else {
             panic!("expected error reply");
         };
@@ -12344,7 +12667,13 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         );
         conn_thread.join().unwrap().unwrap();
 
-        // Background release completes later -> session records & publishes final cleanup error.
+        // Confirm background release entered the hook and unblock it deterministically.
+        release_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background release task should have started");
+        release_gate_tx.send(()).unwrap();
+
+        // Background release completes -> session records & publishes final cleanup error.
         let Message::Async(res) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
             panic!("expected ColabReleaseFinished");
         };
@@ -12544,7 +12873,9 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             ExpiredCheckpointOp::Capture {
                 checkpoint_id: cp_id.into(),
                 backend: crate::colab::KernelBackend::Local,
+                runtime_name: None,
                 worker_generation: 1,
+                late_manifest_sha256: None,
             },
         );
 
@@ -12803,6 +13134,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             },
             s2.worker_generation,
             s2.backend.clone(),
+            Instant::now() + CHECKPOINT_OP_TIMEOUT,
             branches::ReconnectWorkerOutcome::Ready {
                 worker: Box::new(dead_worker),
                 rx: wrx,
@@ -12971,7 +13303,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         };
         let staged = crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-2").unwrap();
         let abs_nb = storage::absolute(&nb_path).unwrap();
-        storage::inject_post_persist_sync_fault(abs_nb);
+        storage::inject_post_persist_sync_fault(abs_nb.clone());
 
         let (resp_tx, resp_rx) = mpsc::sync_channel(1);
         session.drive_sync_in_flight = true;
@@ -12985,10 +13317,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             result: Ok(staged),
             respond: resp_tx,
         });
-        let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
-            panic!("expected durability error");
+        let reply = resp_rx.recv().unwrap();
+        let Reply::DriveSyncCommittedWithError {
+            ref outcome,
+            ref message,
+        } = reply
+        else {
+            panic!("expected DriveSyncCommittedWithError on durability failure, got {reply:?}");
         };
+        assert_eq!(outcome.local_path, abs_nb);
+        assert_ne!(outcome.drive.state, crate::drive::DriveSyncState::Synced);
         assert!(message.contains("durability sync failed"), "{message}");
+        let checked_err = reply.checked().unwrap_err();
+        let refusal = checked_err
+            .downcast_ref::<SessionRefusal>()
+            .expect("checked() must map DriveSyncCommittedWithError to SessionRefusal");
+        assert_eq!(refusal.code, "drive_sync_incomplete");
+        assert!(refusal.message.contains("durability sync failed"));
 
         // Session reloaded committed bytes from disk and updated file_hash!
         assert_eq!(session.notebook.cells[0].source, "x = 'after_fsync_fail'");
@@ -13223,5 +13568,1162 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             elapsed < Duration::from_secs(2),
             "slow python discovery exceeded deadline: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn mixed_review_batch_insert_then_edit_updates_target_by_id_and_preserves_order() {
+        use crate::guided::{Action, Candidate, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let Reply::Cell(cell_a) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "a = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(cell_b) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "b = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(cell_c) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "c = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+
+        // Proposal anchored after A: Insert X first, then Edit C!
+        let Reply::Review(review) = session
+            .submit_review(
+                Submission {
+                    turn: "turn-mix".into(),
+                    request_id: "req-mix".into(),
+                    policy: Policy {
+                        mode: Mode::Live,
+                        explore_turbo: false,
+                        live_turbo: false,
+                    },
+                    anchor: Some((cell_a.id.clone(), 1)),
+                    action: Action::Cells {
+                        cells: vec![
+                            Candidate {
+                                cell: None,
+                                revision: None,
+                                kind: CellKind::Code,
+                                source: "x = 1".into(),
+                            },
+                            Candidate {
+                                cell: Some(cell_c.id.clone()),
+                                revision: Some(1),
+                                kind: CellKind::Code,
+                                source: "c = 2".into(),
+                            },
+                        ],
+                        run: true,
+                    },
+                },
+                "agent:mix",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+
+        let Reply::Review(resolved) = session
+            .resolve_review(&review.id, Decision::Run, "user")
+            .unwrap()
+        else {
+            panic!();
+        };
+
+        assert_eq!(session.notebook.cells.len(), 4);
+        assert_eq!(session.notebook.cells[0].id, cell_a.id);
+        assert_eq!(session.notebook.cells[0].source, "a = 1");
+        assert_eq!(session.revisions[&cell_a.id], 1);
+        assert_eq!(session.notebook.cells[0].source_revision(), 1);
+
+        let cell_x_id = session.notebook.cells[1].id.clone();
+        assert_ne!(cell_x_id, cell_a.id);
+        assert_ne!(cell_x_id, cell_b.id);
+        assert_ne!(cell_x_id, cell_c.id);
+        assert_eq!(session.notebook.cells[1].source, "x = 1");
+        assert_eq!(session.revisions[&cell_x_id], 1);
+        assert_eq!(session.notebook.cells[1].source_revision(), 1);
+
+        // Cell B MUST be completely untouched (source AND revision)!
+        assert_eq!(session.notebook.cells[2].id, cell_b.id);
+        assert_eq!(session.notebook.cells[2].source, "b = 1");
+        assert_eq!(session.revisions[&cell_b.id], 1);
+        assert_eq!(session.notebook.cells[2].source_revision(), 1);
+
+        // Cell C MUST receive the edit at its shifted index (3) with rev 2!
+        assert_eq!(session.notebook.cells[3].id, cell_c.id);
+        assert_eq!(session.notebook.cells[3].source, "c = 2");
+        assert_eq!(session.revisions[&cell_c.id], 2);
+        assert_eq!(session.notebook.cells[3].source_revision(), 2);
+
+        // Returned cells MUST preserve original proposal order: [X, C].
+        assert_eq!(
+            resolved.cells,
+            vec![(cell_x_id.clone(), 1), (cell_c.id.clone(), 2)]
+        );
+        // Queued runs MUST match exact order and edited source.
+        assert_eq!(resolved.runs.len(), 2);
+        let run0 = &session.runs[&resolved.runs[0]];
+        let run1 = &session.runs[&resolved.runs[1]];
+        assert_eq!(run0.cell.as_deref(), Some(cell_x_id.as_str()));
+        assert_eq!(run0.revision, Some(1));
+        assert_eq!(run0.source, "x = 1");
+        assert_eq!(run1.cell.as_deref(), Some(cell_c.id.as_str()));
+        assert_eq!(run1.revision, Some(2));
+        assert_eq!(run1.source, "c = 2");
+    }
+
+    #[test]
+    fn colab_startup_failure_with_37s_remaining_defers_cleanup_and_replies_within_connection_deadline()
+     {
+        let now = Instant::now();
+        // Deletion timeout (45s) + reply margin (5s) = 50s threshold: 36-37s remaining MUST defer!
+        assert!(should_defer_colab_cleanup(
+            now + Duration::from_secs(36),
+            now
+        ));
+        assert!(should_defer_colab_cleanup(
+            now + Duration::from_secs(37),
+            now
+        ));
+        assert!(should_defer_colab_cleanup(
+            now + Duration::from_secs(49),
+            now
+        ));
+        assert!(!should_defer_colab_cleanup(
+            now + Duration::from_secs(50),
+            now
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx.clone());
+        let (release_started_tx, release_started_rx) = mpsc::channel::<()>();
+        let (release_gate_tx, release_gate_rx) = mpsc::channel::<()>();
+        let alloc =
+            crate::colab::OwnedColabAllocation::new_with_hook("runtimes/defer-37s", move |name| {
+                let _ = release_started_tx.send(());
+                let _ = release_gate_rx.recv();
+                Ok(name.to_owned())
+            });
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let conn_tx = tx.clone();
+        let conn_thread = thread::spawn(move || {
+            handle_connection_with_timeouts(
+                server_sock,
+                &conn_tx,
+                ConnectionTimeoutOverrides {
+                    colab_switch: Some(Duration::from_secs(37)),
+                    checkpoint: None,
+                },
+            )
+        });
+        let mut client_writer = client_sock.try_clone().unwrap();
+        client::send(
+            &mut client_writer,
+            &Envelope {
+                version: STREAM_PROTOCOL_VERSION,
+                actor: "cli".into(),
+                request: Request::SwitchBackend {
+                    target: crate::colab::KernelTarget::ColabNew {
+                        variant: "VARIANT_GPU".into(),
+                        accelerator: "T4".into(),
+                        shape: "SHAPE_STANDARD".into(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        let Message::Request(_env, respond, _sent, operation_deadline) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected SwitchBackend request");
+        };
+        let deadline = operation_deadline.expect("operation deadline");
+        assert!(
+            should_defer_colab_cleanup(deadline, Instant::now()),
+            "37s remaining budget must defer Colab cleanup to tracked background release task"
+        );
+
+        // Deliver startup failure with deferred cleanup while release hook is still blocked.
+        session.on_async(AsyncResult::BackendSwitched {
+            actor: "cli".into(),
+            deadline,
+            result: Err(anyhow::anyhow!("remote Jupyter kernel handshake failed")),
+            deferred_cleanup: Some((None, Some(alloc))),
+            respond,
+        });
+
+        let mut reader = BufReader::new(client_sock);
+        let reply: Reply = client::receive(&mut reader).unwrap().expect("reply");
+        let Reply::Error { message, .. } = reply else {
+            panic!("expected immediate error reply");
+        };
+        assert!(
+            message.contains("runtimes/defer-37s")
+                && message.contains("cleanup pending")
+                && message.contains("turbobook colab stop runtimes/defer-37s"),
+            "{message}"
+        );
+        conn_thread.join().unwrap().unwrap();
+
+        // Background task starts and completes after gate opens.
+        release_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        release_gate_tx.send(()).unwrap();
+        let Message::Async(res) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected ColabReleaseFinished");
+        };
+        session.on_async(*res);
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "colab_cleanup_completed")
+        );
+        session.join_background_tasks();
+    }
+
+    #[test]
+    fn unconfirmed_colab_allocation_reports_skipped_deletion_and_emits_final_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+
+        // Case 1: Deferred cleanup with unconfirmed allocation (`created: false`).
+        let unconfirmed =
+            crate::colab::OwnedColabAllocation::new_unconfirmed("runtimes/unconfirmed-55");
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.on_async(AsyncResult::BackendSwitched {
+            actor: "cli".into(),
+            deadline: Instant::now() - Duration::from_secs(1),
+            result: Err(anyhow::anyhow!("Colab worker startup timed out")),
+            deferred_cleanup: Some((None, Some(unconfirmed))),
+            respond: resp_tx,
+        });
+        let Reply::Error { message, .. } = resp_rx.recv().unwrap() else {
+            panic!("expected error reply");
+        };
+        assert!(
+            !message.contains("cleanup pending"),
+            "unconfirmed allocation must NEVER report cleanup pending: {message}"
+        );
+        assert!(
+            message.contains("automatic deletion was skipped because ownership was unconfirmed")
+                && message.contains("turbobook colab runtimes")
+                && message.contains("turbobook colab stop runtimes/unconfirmed-55"),
+            "{message}"
+        );
+        assert!(
+            session
+                .last_colab_cleanup
+                .as_deref()
+                .is_some_and(|s| s.contains("skipped")
+                    && s.contains("turbobook colab stop runtimes/unconfirmed-55")),
+            "{:?}",
+            session.last_colab_cleanup
+        );
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "colab_cleanup_skipped"),
+            "expected colab_cleanup_skipped final outcome event"
+        );
+        assert!(
+            !session
+                .pending_release_runtimes
+                .contains("runtimes/unconfirmed-55"),
+            "unconfirmed skipped allocation must not block future attachment"
+        );
+
+        // Case 2: `AsyncResult::ColabReleaseFinished { result: Ok(None) }` is NOT silently dropped.
+        session.last_colab_cleanup = None;
+        session.events.clear();
+        session.on_async(AsyncResult::ColabReleaseFinished {
+            actor: "cli".into(),
+            runtime_name: Some("runtimes/unconfirmed-56".into()),
+            result: Ok(None),
+        });
+        assert!(
+            session
+                .last_colab_cleanup
+                .as_deref()
+                .is_some_and(|s| s.contains("skipped")
+                    && s.contains("turbobook colab stop runtimes/unconfirmed-56")),
+            "{:?}",
+            session.last_colab_cleanup
+        );
+        assert!(
+            session
+                .events
+                .iter()
+                .any(|e| e.event.kind == "colab_cleanup_skipped")
+        );
+    }
+
+    #[test]
+    fn worker_error_and_catalog_read_error_preserve_unresolved_remote_delete() {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("unresolved_err.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+
+        let cp_id = "77777777777777777777777777777777";
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/unresolved-err-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        session.backend = colab_backend.clone();
+        let frozen_path = session.branch.dir_for_test().join(format!("{cp_id}.tb"));
+        let mut frozen = session.notebook.clone();
+        let ctx_hash = storage::write_notebook(&frozen_path, &mut frozen).unwrap();
+        let family_path = session.branch.dir_for_test().join("family.json");
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        raw_family["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "info": {
+                    "id": cp_id,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 64,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "e".repeat(64),
+                "context_hash": ctx_hash,
+                "parent_hash": "d".repeat(64),
+                "backend": colab_backend,
+                "python": "/usr/bin/python3"
+            }));
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        // Mark unresolved remote delete (simulating timed-out DeleteCheckpoint).
+        let _ = session.fail_async_delete_unresolved(cp_id, "delete timed out".into());
+
+        let assert_still_blocked = |s: &mut Session, phase: &str| {
+            let fam: Value = storage::read_optional(&family_path).unwrap().unwrap();
+            assert_eq!(
+                fam["points"][0]["pending_op"]["unresolved"],
+                Value::Bool(true),
+                "{phase}: family.json must preserve unresolved=true"
+            );
+            assert!(
+                s.request(
+                    Request::Branch {
+                        action: BranchRequest::PinCheckpoint {
+                            checkpoint: cp_id.into(),
+                            pinned: true,
+                        },
+                    },
+                    "cli",
+                )
+                .is_err(),
+                "{phase}: pin must stay blocked"
+            );
+            assert!(
+                s.request(
+                    Request::Branch {
+                        action: BranchRequest::CreateBranch {
+                            checkpoint: cp_id.into(),
+                            name: format!("branch-{phase}"),
+                        },
+                    },
+                    "cli",
+                )
+                .is_err(),
+                "{phase}: branch creation must stay blocked"
+            );
+        };
+
+        // 1. Delayed worker error in `finish_expired_delete` MUST preserve unresolved=true!
+        session.finish_expired_delete(cp_id, Value::Null, Some("transient 503 error".into()));
+        assert_still_blocked(&mut session, "after_finish_expired_delete_error");
+
+        // 2. Retry worker error (with NO checkpoint_id in result) in `finish_async_delete` MUST preserve unresolved=true!
+        let reply = session.finish_async_delete(
+            cp_id,
+            Value::Null,
+            Some("worker error without checkpoint_id".into()),
+        );
+        assert!(matches!(reply, Reply::Error { .. }));
+        assert_still_blocked(&mut session, "after_finish_async_delete_error");
+
+        // 3. Catalog read failure during `clear_or_preserve_unresolved_delete` MUST fail closed!
+        let saved_family = fs::read(&family_path).unwrap();
+        fs::write(&family_path, b"{not valid json").unwrap();
+        session.clear_or_preserve_unresolved_delete(cp_id);
+        fs::write(&family_path, &saved_family).unwrap();
+        assert_still_blocked(&mut session, "after_catalog_read_error");
+
+        // 4. Explicit `--prune` cleanly removes the unresolved checkpoint.
+        session
+            .request(
+                Request::Branch {
+                    action: BranchRequest::PruneCheckpoint {
+                        checkpoint: cp_id.into(),
+                    },
+                },
+                "cli",
+            )
+            .unwrap();
+        let fam_after: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(fam_after["points"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn late_colab_capture_reply_from_retiring_worker_waits_for_exit_and_never_deletes_on_wrong_runtime()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+        session.init_family().unwrap();
+
+        let cp_id = "88888888888888888888888888888888";
+        let manifest_sha = "a".repeat(64);
+        let orphan_dir = session.branch.dir_for_test().join("data").join(cp_id);
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("tmp.bin"), b"data").unwrap();
+
+        let colab_a = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/colab-a".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        let colab_b = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/colab-b".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "L4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · L4".into(),
+            kernel_id: None,
+        };
+
+        let make_logging_worker = |log_path: &Path| {
+            let script = format!(
+                r#"
+import json, os, socket, sys
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    send(sock, {{"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}})
+    with sock.makefile("rb") as ch:
+        while line := ch.readline():
+            msg = json.loads(line)
+            with open(r"{}", "a") as fh:
+                fh.write(json.dumps(msg) + "\n")
+            if msg.get("command") == "inspect_vars":
+                send(sock, {{"event": "variables", "request_id": msg["request_id"], "variables": []}})
+"#,
+                log_path.display()
+            );
+            let (wtx, wrx) = mpsc::channel();
+            let w = Worker::start_with_script(&real_py, dir.path(), &script, wtx).unwrap();
+            (w, wrx)
+        };
+
+        // Start on Colab A (gen 1) with an expired capture op.
+        session.backend = colab_a.clone();
+        session.worker_generation = 1;
+        session.expired_checkpoints.insert(
+            "late-cap-a".into(),
+            ExpiredCheckpointOp::Capture {
+                checkpoint_id: cp_id.into(),
+                backend: colab_a.clone(),
+                runtime_name: Some("runtimes/colab-a".into()),
+                worker_generation: 1,
+                late_manifest_sha256: None,
+            },
+        );
+        // Simulate switching to Colab B (gen 2) while worker A (gen 1) is still retiring!
+        session.retiring_worker_generations.insert(1);
+        session.worker_generation = 2;
+        session.backend = colab_b;
+        let log_b = dir.path().join("worker_b.log");
+        let (worker_b, wrx_b) = make_logging_worker(&log_b);
+        session.install_worker(worker_b);
+
+        // Late successful capture reply arrives from retiring worker A (gen 1) BEFORE worker A exits.
+        session.on_worker(
+            1,
+            WorkerEvent::Checkpoint {
+                request_id: "late-cap-a".into(),
+                result: serde_json::json!({
+                    "checkpoint_id": cp_id,
+                    "manifest_sha256": manifest_sha,
+                    "size_bytes": 128,
+                }),
+                error: None,
+            },
+        );
+
+        // Cleanup record MUST stay attached until retiring worker A exits; local dir untouched!
+        assert!(
+            session.expired_checkpoints.contains_key("late-cap-a"),
+            "late capture reply from retiring worker must stay attached until OldWorkerExited"
+        );
+        assert!(
+            orphan_dir.exists(),
+            "local orphan dir must not be removed before retiring worker process exits"
+        );
+
+        // Now retiring worker A confirms process exit!
+        session.on_async(AsyncResult::OldWorkerExited { generation: 1 });
+        assert!(session.expired_checkpoints.is_empty());
+        assert!(
+            !orphan_dir.exists(),
+            "local orphan dir must be cleaned up after retiring worker exits"
+        );
+        // Unresolved remote cleanup MUST be retained for Colab A (NOT sent to Colab B!).
+        let retained = session
+            .unresolved_remote_capture_cleanups
+            .get(cp_id)
+            .expect("unresolved remote cleanup must be retained for runtimes/colab-a");
+        assert_eq!(retained.runtime_name, "runtimes/colab-a");
+        assert_eq!(retained.manifest_sha256, manifest_sha);
+
+        // Round-trip an inspect_vars on worker B to flush all prior messages and confirm ZERO
+        // checkpoint_delete commands were sent to Colab B!
+        session
+            .worker
+            .as_ref()
+            .unwrap()
+            .inspect_vars("flush-b")
+            .unwrap();
+        let ev_b = wrx_b.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(ev_b, WorkerEvent::Variables { .. }));
+        let b_commands = fs::read_to_string(&log_b).unwrap_or_default();
+        assert!(
+            !b_commands.contains("checkpoint_delete"),
+            "Colab B MUST NEVER receive checkpoint_delete belonging to Colab A: {b_commands}"
+        );
+
+        // Reattaching to Colab A DOES dispatch the deferred remote delete to Colab A's worker!
+        let log_a2 = dir.path().join("worker_a2.log");
+        let (worker_a2, wrx_a2) = make_logging_worker(&log_a2);
+        session.backend = colab_a;
+        session.worker_generation = 3;
+        session.install_worker(worker_a2);
+        assert!(
+            session.unresolved_remote_capture_cleanups.is_empty(),
+            "deferred cleanup for runtimes/colab-a should dispatch upon reattaching to runtimes/colab-a"
+        );
+        session
+            .worker
+            .as_ref()
+            .unwrap()
+            .inspect_vars("flush-a2")
+            .unwrap();
+        let ev_a2 = wrx_a2.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(ev_a2, WorkerEvent::Variables { .. }));
+        let a2_commands = fs::read_to_string(&log_a2).unwrap_or_default();
+        assert!(
+            a2_commands.contains("checkpoint_delete") && a2_commands.contains(cp_id),
+            "Colab A worker should receive deferred checkpoint_delete: {a2_commands}"
+        );
+    }
+
+    #[test]
+    fn failed_undo_restores_untouched_history_entry_so_retry_and_subsequent_undo_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+
+        // Add A -> Add B -> Delete B
+        let Reply::Cell(cell_a) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "a = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        let Reply::Cell(cell_b) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "b = 2".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session
+            .request(
+                Request::Delete {
+                    cell: cell_b.id.clone(),
+                    revision: 1,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert_eq!(session.notebook.cells.len(), 1);
+
+        // Force recovery journal persistence failure by pointing recovery_path at a directory!
+        let bad_recovery_dir = dir.path().join("recovery_is_a_dir");
+        fs::create_dir_all(&bad_recovery_dir).unwrap();
+        let good_recovery = session.recovery_path.clone();
+        session.recovery_path = bad_recovery_dir;
+
+        // First Undo MUST fail AND restore the exact untouched pre-bump history entry!
+        assert!(
+            session.request(Request::UndoStructure, "cli").is_err(),
+            "undo should fail when journal persistence fails"
+        );
+        assert_eq!(session.notebook.cells.len(), 1);
+        let restored_entry = session.undo_stack.back().expect("undo entry restored");
+        assert_eq!(
+            restored_entry.revisions.get(&cell_b.id).copied(),
+            Some(1),
+            "failed undo must NOT save bumped revision 2 into restored history entry"
+        );
+
+        // Restore working recovery path -> retry Undo (restores B at rev 2) -> Undo Add B (succeeds!)
+        session.recovery_path = good_recovery;
+        let Reply::Snapshot(after_retry) = session.request(Request::UndoStructure, "cli").unwrap()
+        else {
+            panic!();
+        };
+        assert_eq!(after_retry.cells.len(), 2);
+        assert_eq!(after_retry.cells[1].id, cell_b.id);
+        assert_eq!(after_retry.cells[1].revision, 2);
+
+        let Reply::Snapshot(after_second_undo) =
+            session.request(Request::UndoStructure, "cli").unwrap()
+        else {
+            panic!("subsequent undo of Add B MUST succeed after retrying failed undo");
+        };
+        assert_eq!(after_second_undo.cells.len(), 1);
+        assert_eq!(after_second_undo.cells[0].id, cell_a.id);
+    }
+
+    #[test]
+    fn checkpoint_timeout_shares_single_deadline_across_reconnect_and_replies_before_connection_closes()
+     {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("cp_deadline.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx.clone());
+        session.init_family().unwrap();
+
+        let cp_id = "99999999999999999999999999999999";
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/cp-deadline-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        session.backend = colab_backend.clone();
+        let frozen_path = session.branch.dir_for_test().join(format!("{cp_id}.tb"));
+        let mut frozen = session.notebook.clone();
+        let ctx_hash = storage::write_notebook(&frozen_path, &mut frozen).unwrap();
+        let family_path = session.branch.dir_for_test().join("family.json");
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        raw_family["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "info": {
+                    "id": cp_id,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 64,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "c".repeat(64),
+                "context_hash": ctx_hash,
+                "parent_hash": "b".repeat(64),
+                "backend": colab_backend,
+                "python": "/usr/bin/python3"
+            }));
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        // Pre-spawn a silent mock worker (accepts checkpoint_delete without replying).
+        let silent_worker_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        while ch.readline():
+            pass
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let silent_worker =
+            Worker::start_with_script(&real_py, dir.path(), silent_worker_script, wtx).unwrap();
+
+        // Open real connection with a short checkpoint operation timeout (120ms) + 2s reply margin.
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let conn_tx = tx.clone();
+        let conn_thread = thread::spawn(move || {
+            handle_connection_with_timeouts(
+                server_sock,
+                &conn_tx,
+                ConnectionTimeoutOverrides {
+                    colab_switch: None,
+                    checkpoint: Some(Duration::from_millis(120)),
+                },
+            )
+        });
+        let mut client_writer = client_sock.try_clone().unwrap();
+        client::send(
+            &mut client_writer,
+            &Envelope {
+                version: STREAM_PROTOCOL_VERSION,
+                actor: "cli".into(),
+                request: Request::Branch {
+                    action: BranchRequest::DeleteCheckpoint {
+                        checkpoint: cp_id.into(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+
+        let Message::Request(_env, respond, _sent, operation_deadline) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected Branch request");
+        };
+        let op_deadline =
+            operation_deadline.expect("checkpoint request must carry absolute deadline");
+
+        // Simulate reconnection completing 40ms into the shared budget -> RPC MUST inherit the
+        // EXACT SAME `op_deadline` (NOT `Instant::now() + CHECKPOINT_TIMEOUT`)!
+        thread::sleep(Duration::from_millis(40));
+        session.finish_checkpoint_worker_reconnect(
+            branches::PendingReconnectCheckpoint::Delete {
+                checkpoint_id: cp_id.into(),
+                runtime_name: "runtimes/cp-deadline-rt".into(),
+                manifest: "c".repeat(64),
+                py_hint: None,
+            },
+            session.worker_generation,
+            session.backend.clone(),
+            op_deadline,
+            branches::ReconnectWorkerOutcome::Ready {
+                worker: Box::new(silent_worker),
+                rx: wrx,
+                restored: true,
+            },
+            None,
+            respond,
+        );
+        let rpc = session
+            .pending_worker_rpcs
+            .values()
+            .next()
+            .expect("delete RPC dispatched");
+        assert_eq!(
+            rpc.deadline, op_deadline,
+            "reconnected checkpoint RPC MUST reuse the single shared operation deadline"
+        );
+
+        // Once the shared deadline elapses, expire_worker_rpcs delivers the unresolved warning
+        // BEFORE the CLI connection closes!
+        if let Some(wait) = op_deadline.checked_duration_since(Instant::now()) {
+            thread::sleep(wait + Duration::from_millis(10));
+        }
+        assert!(session.expire_worker_rpcs());
+
+        let mut reader = BufReader::new(client_sock);
+        let reply: Reply = client::receive(&mut reader)
+            .unwrap()
+            .expect("CLI connection must receive timeout warning before closing");
+        let Reply::Error { message, .. } = reply else {
+            panic!("expected timeout error warning");
+        };
+        assert!(
+            message.contains("unresolved deleting state") && message.contains("--prune"),
+            "{message}"
+        );
+        conn_thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn background_colab_release_blocks_reattach_at_admission_and_installation_until_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+
+        let (release_started_tx, release_started_rx) = mpsc::channel::<()>();
+        let (release_gate_tx, release_gate_rx) = mpsc::channel::<()>();
+        let alloc = crate::colab::OwnedColabAllocation::new_with_hook(
+            "runtimes/reattach-block-1",
+            move |name| {
+                let _ = release_started_tx.send(());
+                let _ = release_gate_rx.recv();
+                Ok(name.to_owned())
+            },
+        );
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.send_immediate_colab_timeout_and_spawn_release(
+            "cli",
+            "startup timed out",
+            None,
+            Some(alloc),
+            resp_tx,
+        );
+        assert!(matches!(resp_rx.recv().unwrap(), Reply::Error { .. }));
+        assert!(
+            session
+                .pending_release_runtimes
+                .contains("runtimes/reattach-block-1")
+        );
+
+        // 1. Admission rejection (async path) even with un-normalized runtime name!
+        let (adm_tx, adm_rx) = mpsc::sync_channel(1);
+        let deferred = session.try_defer_async_request(
+            &Request::SwitchBackend {
+                target: crate::colab::KernelTarget::ColabExisting {
+                    runtime_name: "reattach-block-1".into(),
+                },
+            },
+            "cli",
+            adm_tx,
+            None,
+        );
+        assert!(deferred.is_none());
+        let Reply::Error { code, message, .. } = adm_rx.recv().unwrap() else {
+            panic!("expected conflict rejecting reattach during background release");
+        };
+        assert_eq!(code, "conflict");
+        assert!(
+            message.contains("runtimes/reattach-block-1") && message.contains("being released"),
+            "{message}"
+        );
+
+        // 2. Admission rejection (sync path).
+        let sync_err = session
+            .switch_backend(
+                crate::colab::KernelTarget::ColabExisting {
+                    runtime_name: "reattach-block-1".into(),
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert_eq!(sync_err.code, "conflict");
+
+        // 3. Installation rejection in `AsyncResult::BackendSwitched`!
+        let ready_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        ch.readline()
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let worker = Worker::start_with_script(&real_py, dir.path(), ready_script, wtx).unwrap();
+        let (inst_tx, inst_rx) = mpsc::sync_channel(1);
+        session.on_async(AsyncResult::BackendSwitched {
+            actor: "cli".into(),
+            deadline: Instant::now() + Duration::from_secs(60),
+            result: Ok(PreparedBackendSwitch {
+                backend: crate::colab::KernelBackend::Colab {
+                    runtime_name: "runtimes/reattach-block-1".into(),
+                    variant: "VARIANT_GPU".into(),
+                    accelerator: "T4".into(),
+                    shape: "SHAPE_STANDARD".into(),
+                    label: "Colab · T4".into(),
+                    kernel_id: None,
+                },
+                worker,
+                rx: wrx,
+                allocation: None,
+                discovered_python: None,
+            }),
+            deferred_cleanup: None,
+            respond: inst_tx,
+        });
+        let Reply::Error { code, message, .. } = inst_rx.recv().unwrap() else {
+            panic!("expected installation conflict while runtime is undergoing release");
+        };
+        assert_eq!(code, "conflict");
+        assert!(message.contains("being released"), "{message}");
+        assert_eq!(session.backend, crate::colab::KernelBackend::Local);
+        assert!(session.worker.is_none());
+
+        // 4. Finish background release -> entry is removed ONLY once `ColabReleaseFinished` arrives!
+        release_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        release_gate_tx.send(()).unwrap();
+        let Message::Async(res) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected ColabReleaseFinished");
+        };
+        session.on_async(*res);
+        assert!(
+            !session
+                .pending_release_runtimes
+                .contains("runtimes/reattach-block-1"),
+            "pending_release_runtimes entry must clear when background release completes"
+        );
+        session.join_background_tasks();
+    }
+
+    #[test]
+    fn drive_pull_pre_replace_failure_on_identical_ipynb_preserves_unsaved_cells_and_undo_history()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("identical_pre_err.ipynb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+
+        // Make unsaved in-memory edit (adds a second cell and pushes an undo entry!).
+        session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "y = 'unsaved'".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert_eq!(session.notebook.cells.len(), 2);
+        assert!(!session.undo_stack.is_empty());
+
+        // Stage a Drive pull whose remote `.ipynb` has IDENTICAL bytes to the saved disk file!
+        let remote_identical = Notebook {
+            cells: vec![initial.cells[0].clone()],
+            ..Notebook::default()
+        };
+        let staged =
+            crate::drive::test_stage_drive_pull(&nb_path, &remote_identical, "rev-same").unwrap();
+        let abs_nb = storage::absolute(&nb_path).unwrap();
+        // Inject a PRE-persist atomic write failure (temp file never replaced target!).
+        storage::inject_pre_persist_write_fault(abs_nb);
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.drive_sync_in_flight = true;
+        session.on_async(AsyncResult::DrivePull {
+            actor: "cli".into(),
+            path: nb_path,
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged),
+            respond: resp_tx,
+        });
+
+        let reply = resp_rx.recv().unwrap();
+        assert!(
+            matches!(reply, Reply::Error { .. }),
+            "pre-replace failure must return plain Reply::Error, NEVER DriveSyncCommittedWithError: {reply:?}"
+        );
+        // Unsaved cells and undo history MUST remain completely intact!
+        assert_eq!(session.notebook.cells.len(), 2);
+        assert_eq!(session.notebook.cells[1].source, "y = 'unsaved'");
+        assert!(
+            !session.undo_stack.is_empty(),
+            "pre-replace failure must NOT wipe undo history"
+        );
+    }
+
+    #[test]
+    fn structural_undo_translates_matching_fresh_result_revision_and_preserves_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+
+        // Cell A: fresh result (`result_revision == source_revision == 1`).
+        let Reply::Cell(cell_a) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "a = 10".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.notebook.cells[0].set_result_revision(1);
+        session.results.insert(cell_a.id.clone(), 1);
+
+        // Cell B: genuinely stale result (`result_revision == 1 < source_revision == 2`).
+        let Reply::Cell(cell_b) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "b = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!();
+        };
+        session.notebook.cells[1].set_result_revision(1);
+        session.results.insert(cell_b.id.clone(), 1);
+        session
+            .request(
+                Request::Edit {
+                    cell: cell_b.id.clone(),
+                    revision: 1,
+                    source: "b = 2".into(),
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert_eq!(session.revisions[&cell_b.id], 2);
+        assert_eq!(session.notebook.cells[1].result_revision(), Some(1));
+        assert_eq!(session.results.get(&cell_b.id).copied(), Some(1));
+
+        // Delete both cells as one block, then Undo -> revisions advance monotonically!
+        session
+            .request(
+                Request::CellBlock {
+                    cells: vec![(cell_a.id.clone(), 1), (cell_b.id.clone(), 2)],
+                    operation: BlockAction::Delete,
+                },
+                "cli",
+            )
+            .unwrap();
+        assert!(session.notebook.cells.is_empty());
+
+        session.request(Request::UndoStructure, "cli").unwrap();
+        assert_eq!(session.notebook.cells.len(), 2);
+
+        // Cell A (fresh): rev bumped 1 -> 2, AND both stored metadata AND live results translate to 2!
+        let restored_a = &session.notebook.cells[0];
+        assert_eq!(restored_a.id, cell_a.id);
+        assert_eq!(session.revisions[&cell_a.id], 2);
+        assert_eq!(restored_a.source_revision(), 2);
+        assert_eq!(restored_a.result_revision(), Some(2));
+        assert_eq!(session.results.get(&cell_a.id).copied(), Some(2));
+        let state_a = session.cell_state(restored_a);
+        assert_eq!(state_a.revision, 2);
+        assert_eq!(state_a.result_revision, Some(2));
+
+        // Cell B (genuinely stale): rev bumped 2 -> 3, AND result_revision MUST remain 1!
+        let restored_b = &session.notebook.cells[1];
+        assert_eq!(restored_b.id, cell_b.id);
+        assert_eq!(session.revisions[&cell_b.id], 3);
+        assert_eq!(restored_b.source_revision(), 3);
+        assert_eq!(restored_b.result_revision(), Some(1));
+        assert_eq!(session.results.get(&cell_b.id).copied(), Some(1));
+        let state_b = session.cell_state(restored_b);
+        assert_eq!(state_b.revision, 3);
+        assert_eq!(state_b.result_revision, Some(1));
+
+        // Redo Delete -> Undo again -> Cell A advances to rev 3 with fresh result_revision 3,
+        // while Cell B advances to rev 4 and keeps stale result_revision 1!
+        session.request(Request::RedoStructure, "cli").unwrap();
+        session.request(Request::UndoStructure, "cli").unwrap();
+        assert_eq!(session.revisions[&cell_a.id], 3);
+        assert_eq!(session.notebook.cells[0].result_revision(), Some(3));
+        assert_eq!(session.results.get(&cell_a.id).copied(), Some(3));
+        assert_eq!(session.revisions[&cell_b.id], 4);
+        assert_eq!(session.notebook.cells[1].result_revision(), Some(1));
+        assert_eq!(session.results.get(&cell_b.id).copied(), Some(1));
     }
 }

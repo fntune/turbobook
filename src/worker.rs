@@ -279,17 +279,21 @@ pub(crate) trait NotebookRuntime: Sized {
         branch: bool,
         tx: Sender<WorkerEvent>,
     ) -> Result<Self> {
-        Self::launch_with_timeout(python, cwd, backend, restart, branch, None, tx)
+        let default_limit = match backend {
+            crate::colab::KernelBackend::Local => LOCAL_STARTUP_TIMEOUT,
+            crate::colab::KernelBackend::Sandbox => SANDBOX_STARTUP_TIMEOUT,
+            crate::colab::KernelBackend::Colab { .. } => COLAB_STARTUP_TIMEOUT,
+        };
+        Self::launch_with_deadline(
+            python,
+            cwd,
+            backend,
+            restart,
+            branch,
+            Instant::now() + default_limit,
+            tx,
+        )
     }
-    fn launch_with_timeout(
-        python: &Path,
-        cwd: &Path,
-        backend: &crate::colab::KernelBackend,
-        restart: bool,
-        branch: bool,
-        timeout: Option<Duration>,
-        tx: Sender<WorkerEvent>,
-    ) -> Result<Self>;
     fn launch_with_deadline(
         python: &Path,
         cwd: &Path,
@@ -298,10 +302,7 @@ pub(crate) trait NotebookRuntime: Sized {
         branch: bool,
         deadline: Instant,
         tx: Sender<WorkerEvent>,
-    ) -> Result<Self> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        Self::launch_with_timeout(python, cwd, backend, restart, branch, Some(remaining), tx)
-    }
+    ) -> Result<Self>;
     fn execute(&mut self, run: &str, source: &str) -> Result<()>;
     fn execute_sql(
         &mut self,
@@ -317,25 +318,40 @@ pub(crate) trait NotebookRuntime: Sized {
         root: &Path,
         checkpoint_id: &str,
         command: CheckpointCommand<'_>,
+    ) -> Result<Value> {
+        self.checkpoint_with_deadline(
+            root,
+            checkpoint_id,
+            command,
+            Instant::now() + Duration::from_secs(300),
+        )
+    }
+    fn checkpoint_with_deadline(
+        &self,
+        root: &Path,
+        checkpoint_id: &str,
+        command: CheckpointCommand<'_>,
+        deadline: Instant,
     ) -> Result<Value>;
 }
 
 impl NotebookRuntime for Worker {
-    fn launch_with_timeout(
+    fn launch_with_deadline(
         python: &Path,
         cwd: &Path,
         backend: &crate::colab::KernelBackend,
         restart: bool,
         branch: bool,
-        timeout: Option<Duration>,
+        deadline: Instant,
         tx: Sender<WorkerEvent>,
     ) -> Result<Self> {
         match backend {
-            crate::colab::KernelBackend::Sandbox => match timeout {
-                Some(t) => Worker::start_sandbox_with_timeout(python, cwd, Some(t), tx),
-                None => Worker::start_sandbox(python, cwd, tx),
-            },
-            crate::colab::KernelBackend::Local => Worker::start(python, cwd, tx),
+            crate::colab::KernelBackend::Sandbox => {
+                Worker::start_sandbox_with_deadline(python, cwd, deadline, tx)
+            }
+            crate::colab::KernelBackend::Local => {
+                Worker::start_with_deadline(python, cwd, deadline, tx)
+            }
             crate::colab::KernelBackend::Colab {
                 runtime_name,
                 kernel_id,
@@ -349,10 +365,7 @@ impl NotebookRuntime for Worker {
                     "restart": restart,
                     "branch": branch,
                 });
-                match timeout {
-                    Some(t) => Worker::start_colab_with_timeout(python, cwd, &connect, Some(t), tx),
-                    None => Worker::start_colab(python, cwd, &connect, tx),
-                }
+                Worker::start_colab_with_deadline(python, cwd, &connect, deadline, tx)
             }
         }
     }
@@ -392,12 +405,18 @@ impl NotebookRuntime for Worker {
         self.send(&Outgoing::InspectVars { request_id })
     }
 
-    fn checkpoint(
+    fn checkpoint_with_deadline(
         &self,
         root: &Path,
         checkpoint_id: &str,
         command: CheckpointCommand<'_>,
+        deadline: Instant,
     ) -> Result<Value> {
+        let effective_deadline = deadline.min(Instant::now() + Duration::from_secs(300));
+        anyhow::ensure!(
+            Instant::now() < effective_deadline,
+            "checkpoint interrupted or worker unavailable"
+        );
         let id = uuid::Uuid::new_v4().simple().to_string();
         {
             let mut guard = self
@@ -416,11 +435,10 @@ impl NotebookRuntime for Worker {
             root,
             command,
         })?;
-        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             let (request_id, result, error) = self
                 .checkpoints
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .recv_timeout(effective_deadline.saturating_duration_since(Instant::now()))
                 .context("checkpoint interrupted or worker unavailable")?;
             if request_id != id {
                 continue;
@@ -439,6 +457,20 @@ impl NotebookRuntime for Worker {
 
 impl Worker {
     pub fn start(python: &Path, cwd: &Path, sink: Sender<WorkerEvent>) -> Result<Self> {
+        Self::start_with_deadline(python, cwd, Instant::now() + LOCAL_STARTUP_TIMEOUT, sink)
+    }
+
+    pub(crate) fn start_with_deadline(
+        python: &Path,
+        cwd: &Path,
+        deadline: Instant,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        let effective_deadline = deadline.min(Instant::now() + LOCAL_STARTUP_TIMEOUT);
+        anyhow::ensure!(
+            Instant::now() < effective_deadline,
+            "Python worker startup timed out"
+        );
         Self::start_internal(
             python,
             cwd,
@@ -447,27 +479,24 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE],
                 initial_frame: None,
-                deadline: Instant::now() + LOCAL_STARTUP_TIMEOUT,
+                deadline: effective_deadline,
             },
             sink,
         )
     }
 
     /// Run Python in a disposable Docker container with no host mounts or network.
-    pub fn start_sandbox(python: &Path, cwd: &Path, sink: Sender<WorkerEvent>) -> Result<Self> {
-        Self::start_sandbox_with_timeout(python, cwd, None, sink)
-    }
-
-    fn start_sandbox_with_timeout(
+    pub(crate) fn start_sandbox_with_deadline(
         python: &Path,
         cwd: &Path,
-        timeout: Option<Duration>,
+        deadline: Instant,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
-        let timeout = timeout
-            .map(|t| t.min(SANDBOX_STARTUP_TIMEOUT))
-            .unwrap_or(SANDBOX_STARTUP_TIMEOUT);
-        anyhow::ensure!(!timeout.is_zero(), "sandbox startup timed out");
+        let effective_deadline = deadline.min(Instant::now() + SANDBOX_STARTUP_TIMEOUT);
+        anyhow::ensure!(
+            Instant::now() < effective_deadline,
+            "sandbox startup timed out"
+        );
         Self::start_internal(
             python,
             cwd,
@@ -476,7 +505,7 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE, "--container"],
                 initial_frame: None,
-                deadline: Instant::now() + timeout,
+                deadline: effective_deadline,
             },
             sink,
         )
@@ -484,27 +513,43 @@ impl Worker {
 
     /// Start the remote Google Colab bridge worker, sending the connect command over the private
     /// `socketpair` (never CLI argv) and waiting up to 65s for the remote Jupyter kernel handshake.
-    pub fn start_colab(
+    pub(crate) fn start_colab_with_deadline(
         python: &Path,
         cwd: &Path,
         connect: &Value,
+        deadline: Instant,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
-        Self::start_colab_with_timeout(python, cwd, connect, None, sink)
+        Self::start_colab_with_deadline_and_lookup(
+            python,
+            cwd,
+            connect,
+            deadline,
+            crate::colab::installed_cli_python,
+            sink,
+        )
     }
 
-    pub(crate) fn start_colab_with_timeout(
+    fn start_colab_with_deadline_and_lookup(
         python: &Path,
         cwd: &Path,
         connect: &Value,
-        timeout: Option<Duration>,
+        deadline: Instant,
+        lookup: impl FnOnce() -> Option<std::path::PathBuf>,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
-        let timeout = timeout
-            .map(|t| t.min(COLAB_STARTUP_TIMEOUT))
-            .unwrap_or(COLAB_STARTUP_TIMEOUT);
-        anyhow::ensure!(!timeout.is_zero(), "Colab worker startup timed out");
-        let installed = crate::colab::installed_cli_python();
+        // Clamp to `min(caller_deadline, now + COLAB_STARTUP_TIMEOUT)` BEFORE interpreter lookup
+        // and preserve that single absolute `Instant` (never reconstructing `now + duration`).
+        let effective_deadline = deadline.min(Instant::now() + COLAB_STARTUP_TIMEOUT);
+        anyhow::ensure!(
+            Instant::now() < effective_deadline,
+            "Colab worker startup timed out"
+        );
+        let installed = lookup();
+        anyhow::ensure!(
+            Instant::now() < effective_deadline,
+            "Colab worker startup timed out"
+        );
         Self::start_internal(
             installed.as_deref().unwrap_or(python),
             cwd,
@@ -513,7 +558,7 @@ impl Worker {
                 python_flags: &["-I"],
                 arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS],
                 initial_frame: Some(connect),
-                deadline: Instant::now() + timeout,
+                deadline: effective_deadline,
             },
             sink,
         )
@@ -1224,6 +1269,68 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             rx2.recv_timeout(Duration::from_secs(5))?,
             WorkerEvent::Variables { request_id, .. } if request_id == "v-coalesced"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn colab_worker_launch_preserves_absolute_deadline_across_interpreter_lookup() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let cwd = tempfile::tempdir()?;
+        let marker = cwd.path().join("spawned.marker");
+        let sentinel_python = cwd.path().join("fake-python");
+        std::fs::write(
+            &sentinel_python,
+            format!(
+                "#!/bin/sh\necho spawned > \"{}\"\nexit 0\n",
+                marker.display()
+            ),
+        )?;
+        std::fs::set_permissions(&sentinel_python, std::fs::Permissions::from_mode(0o700))?;
+
+        let connect = serde_json::json!({"command": "connect", "runtime_name": "runtimes/t1"});
+        let (tx, _rx) = mpsc::channel();
+        // Deadline is 80ms from now, while interpreter lookup consumes 130ms.
+        // Because the absolute deadline is clamped BEFORE lookup and re-checked BEFORE spawn,
+        // `start_colab_with_deadline_and_lookup` MUST fail immediately and NEVER spawn the child!
+        let deadline = Instant::now() + Duration::from_millis(80);
+        let err = Worker::start_colab_with_deadline_and_lookup(
+            &sentinel_python,
+            cwd.path(),
+            &connect,
+            deadline,
+            || {
+                thread::sleep(Duration::from_millis(130));
+                None
+            },
+            tx,
+        )
+        .err()
+        .expect("expired deadline after interpreter lookup must fail before spawning");
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !marker.exists(),
+            "worker process must NEVER be spawned after absolute deadline expired during lookup"
+        );
+
+        // Also verify `launch_with_deadline` rejects an already-expired deadline for Local too.
+        let (tx2, _rx2) = mpsc::channel();
+        let err_local = Worker::launch_with_deadline(
+            &sentinel_python,
+            cwd.path(),
+            &crate::colab::KernelBackend::Local,
+            false,
+            false,
+            Instant::now() - Duration::from_millis(1),
+            tx2,
+        )
+        .err()
+        .expect("expired deadline must reject local worker launch before spawn");
+        assert!(format!("{err_local:#}").contains("timed out"));
+        assert!(!marker.exists());
         Ok(())
     }
 }
