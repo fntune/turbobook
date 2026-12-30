@@ -262,7 +262,7 @@ struct WorkerLaunch<'a> {
     python_flags: &'a [&'a str],
     arguments: &'a [&'a str],
     initial_frame: Option<&'a Value>,
-    timeout: Duration,
+    deadline: Instant,
 }
 
 pub(crate) const COLAB_STARTUP_TIMEOUT: Duration = Duration::from_secs(65);
@@ -290,6 +290,18 @@ pub(crate) trait NotebookRuntime: Sized {
         timeout: Option<Duration>,
         tx: Sender<WorkerEvent>,
     ) -> Result<Self>;
+    fn launch_with_deadline(
+        python: &Path,
+        cwd: &Path,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+        branch: bool,
+        deadline: Instant,
+        tx: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        Self::launch_with_timeout(python, cwd, backend, restart, branch, Some(remaining), tx)
+    }
     fn execute(&mut self, run: &str, source: &str) -> Result<()>;
     fn execute_sql(
         &mut self,
@@ -435,7 +447,7 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE],
                 initial_frame: None,
-                timeout: LOCAL_STARTUP_TIMEOUT,
+                deadline: Instant::now() + LOCAL_STARTUP_TIMEOUT,
             },
             sink,
         )
@@ -464,7 +476,7 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE, "--container"],
                 initial_frame: None,
-                timeout,
+                deadline: Instant::now() + timeout,
             },
             sink,
         )
@@ -501,7 +513,7 @@ impl Worker {
                 python_flags: &["-I"],
                 arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS],
                 initial_frame: Some(connect),
-                timeout,
+                deadline: Instant::now() + timeout,
             },
             sink,
         )
@@ -522,7 +534,7 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[],
                 initial_frame: None,
-                timeout: Duration::from_secs(8),
+                deadline: Instant::now() + Duration::from_secs(8),
             },
             sink,
         )
@@ -534,11 +546,17 @@ impl Worker {
         launch: WorkerLaunch<'_>,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            Instant::now() < launch.deadline,
+            "Python worker startup timed out"
+        );
         let (socket, child_socket) = UnixStream::pair().context("create Python worker socket")?;
         let fd = child_socket.as_raw_fd();
+        let deadline_ms = crate::colab::deadline_epoch_ms(launch.deadline);
         let mut command = Command::new(python);
         command
             .current_dir(cwd)
+            .env("TB_DEADLINE_EPOCH_MS", deadline_ms.to_string())
             .args(launch.python_flags)
             .args(["-u", "-c", launch.script, &fd.to_string()])
             .args(launch.arguments)
@@ -588,9 +606,14 @@ impl Worker {
         };
 
         if let Some(frame_value) = launch.initial_frame {
+            let write_remaining = launch.deadline.saturating_duration_since(Instant::now());
+            anyhow::ensure!(
+                !write_remaining.is_zero(),
+                "Colab worker startup timed out before sending connect command"
+            );
             worker
                 .socket
-                .set_write_timeout(Some(Duration::from_secs(5)))?;
+                .set_write_timeout(Some(write_remaining.min(Duration::from_secs(5))))?;
             let mut frame = serde_json::to_vec(frame_value)?;
             frame.push(b'\n');
             (&worker.socket)
@@ -599,7 +622,13 @@ impl Worker {
         }
 
         let mut reader = BufReader::new(worker.socket.try_clone()?);
-        worker.socket.set_read_timeout(Some(launch.timeout))?;
+        let read_remaining = launch.deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(
+            !read_remaining.is_zero(),
+            "wait for Python at {} to start timed out",
+            python.display()
+        );
+        worker.socket.set_read_timeout(Some(read_remaining))?;
         match read_message(&mut reader)
             .with_context(|| format!("wait for Python at {} to start", python.display()))?
         {

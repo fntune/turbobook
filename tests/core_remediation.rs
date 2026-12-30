@@ -293,3 +293,177 @@ fn cli_checkpoint_delete_help_warns_prune_permanently_deletes_local_data() {
         "expected saved notebook copy warning in help text: {stdout}"
     );
 }
+
+#[test]
+fn cli_run_wait_metadata_waits_without_starting_new_run_and_errors_on_missing() {
+    let temp = tempfile::Builder::new()
+        .prefix("tb-wait-meta-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("work");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let started = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["session", "start"],
+        &[],
+    );
+    assert!(
+        started.status.success(),
+        "session start failed: {}",
+        combined_output(&started)
+    );
+    let session_id = serde_json::from_slice::<Value>(&started.stdout).unwrap()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Add a cell that sleeps briefly and emits output.
+    let mut add_cmd = Command::new(turbobook_bin());
+    add_cmd
+        .current_dir(&work_dir)
+        .env("TURBOBOOK_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_STATE_HOME", &state_dir)
+        .env("TURBOBOOK_ANALYTICS", "0")
+        .args(["--session", &session_id, "cell", "add", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut add_child = add_cmd.spawn().unwrap();
+    {
+        use std::io::Write;
+        add_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"import time; time.sleep(0.15); print('meta-ok')\n")
+            .unwrap();
+    }
+    let add_out = add_child.wait_with_output().unwrap();
+    assert!(add_out.status.success(), "{}", combined_output(&add_out));
+    let cell = serde_json::from_slice::<Value>(&add_out.stdout).unwrap();
+    let cell_id = cell["data"]["id"].as_str().unwrap().to_owned();
+    let cell_rev = cell["data"]["revision"].as_u64().unwrap().to_string();
+
+    // Submit detached run.
+    let submitted = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--session",
+            &session_id,
+            "cell",
+            "run",
+            "--revision",
+            &cell_rev,
+            "--request-id",
+            "req-wait-meta-1",
+            "--metadata",
+            "--detach",
+            "--",
+            &cell_id,
+        ],
+        &[],
+    );
+    assert!(
+        submitted.status.success(),
+        "submit failed: {}",
+        combined_output(&submitted)
+    );
+    let submit_json: Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    assert_eq!(submit_json["type"], "run_state");
+    let run_id = submit_json["data"]["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait via `run wait <id> --metadata`: returns metadata-only `run_state` without outputs array.
+    let waited = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--session",
+            &session_id,
+            "run",
+            "wait",
+            &run_id,
+            "--metadata",
+        ],
+        &[],
+    );
+    assert!(
+        waited.status.success(),
+        "run wait --metadata failed: {}",
+        combined_output(&waited)
+    );
+    let wait_json: Value = serde_json::from_slice(&waited.stdout).unwrap();
+    assert_eq!(wait_json["type"], "run_state");
+    assert_eq!(wait_json["data"]["run"]["id"], run_id);
+    assert_eq!(wait_json["data"]["run"]["outcome"], "succeeded");
+    assert!(
+        wait_json["data"]["run"]["outputs"]["count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(
+        !wait_json["data"]["run"]["outputs"].is_array(),
+        "metadata wait must return OutputRange count, not full outputs array"
+    );
+
+    // Waiting on an unknown / evicted run ID MUST return explicit not_found error (exit 2)
+    // and MUST NEVER start a new run!
+    let missing = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--session",
+            &session_id,
+            "run",
+            "wait",
+            "00000000000000000000000000000000",
+            "--metadata",
+        ],
+        &[],
+    );
+    assert_eq!(
+        missing.status.code(),
+        Some(2),
+        "expected exit code 2: {}",
+        combined_output(&missing)
+    );
+    let missing_json: Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(missing_json["type"], "error");
+    assert_eq!(missing_json["data"]["code"], "not_found");
+    assert_eq!(missing_json["data"]["cause"], "not_found");
+
+    // Verify total run count is still exactly 1 (neither wait started a new execution).
+    let runs_out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "run", "list"],
+        &[],
+    );
+    assert!(runs_out.status.success());
+    let runs_json: Value = serde_json::from_slice(&runs_out.stdout).unwrap();
+    assert_eq!(runs_json["data"].as_array().unwrap().len(), 1);
+
+    let _ = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "session", "stop", "--force"],
+        &[],
+    );
+}

@@ -321,6 +321,8 @@ pub struct Snapshot {
     pub backend: crate::colab::KernelBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<crate::drive::DriveSyncMeta>,
+    #[serde(default)]
+    pub draft_generation: u64,
 }
 
 impl Snapshot {
@@ -584,6 +586,7 @@ impl SessionState {
             vars_generation: self.vars_generation,
             backend: self.backend,
             drive: self.drive,
+            draft_generation: 0,
         }
     }
 }
@@ -745,6 +748,9 @@ pub enum Request {
     ReviewStatus {
         id: String,
     },
+    GetReview {
+        id: String,
+    },
     ReviewedData {
         id: String,
     },
@@ -806,6 +812,9 @@ pub enum Request {
     Runs,
     RunIndex,
     GetRun {
+        id: String,
+    },
+    GetRunState {
         id: String,
     },
     ExperimentEvidence {
@@ -888,6 +897,10 @@ pub enum Request {
         pull: bool,
         #[serde(default)]
         discard_local: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_draft_generation: Option<u64>,
     },
     ClearOutputs {
         cell: Option<String>,
@@ -935,6 +948,8 @@ pub enum Request {
         connection: Option<String>,
         #[serde(default)]
         into: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     UndoStructure,
     RedoStructure,

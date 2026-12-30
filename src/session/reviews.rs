@@ -26,11 +26,118 @@ struct Entry {
 
 struct IdempotencyOutcome {
     id: String,
+    actor: String,
+    turn: String,
+    request_id: String,
+    policy: crate::guided::Policy,
+    anchor: Option<(String, u64)>,
+    compact_action: Action,
     input_hash: String,
     decision: Decision,
     runs: Vec<String>,
     cells: Vec<(String, u64)>,
     expires: Instant,
+}
+
+impl IdempotencyOutcome {
+    fn from_review(review: &Review, expires: Instant) -> Self {
+        let compact_action = match &review.item.action {
+            Action::Cells { cells, run } => Action::Cells {
+                cells: cells
+                    .iter()
+                    .map(|c| Candidate {
+                        kind: c.kind,
+                        source: String::new(),
+                        cell: c.cell.clone(),
+                        revision: c.revision,
+                    })
+                    .collect(),
+                run: *run,
+            },
+            Action::Experiment { exploration, .. } => Action::Experiment {
+                exploration: exploration.clone(),
+                source: String::new(),
+            },
+            other => other.clone(),
+        };
+        Self {
+            id: review.id.clone(),
+            actor: review.actor.clone(),
+            turn: review.item.turn.clone(),
+            request_id: review.item.request_id.clone(),
+            policy: review.item.policy,
+            anchor: review.item.anchor.clone(),
+            compact_action,
+            input_hash: submission_hash(&review.item),
+            decision: review.decision.expect("decided review"),
+            runs: review.runs.clone(),
+            cells: review.cells.clone(),
+            expires,
+        }
+    }
+
+    fn to_review(&self) -> Review {
+        Review {
+            id: self.id.clone(),
+            actor: self.actor.clone(),
+            item: Submission {
+                turn: self.turn.clone(),
+                request_id: self.request_id.clone(),
+                policy: self.policy,
+                anchor: self.anchor.clone(),
+                action: self.compact_action.clone(),
+            },
+            decision: Some(self.decision),
+            runs: self.runs.clone(),
+            cells: self.cells.clone(),
+        }
+    }
+}
+
+/// Session-level completed mutation idempotency and review outcome store.
+/// Survives kernel restart, worker disconnect, backend switch, and turn compaction so retried
+/// auto-approved mutations never insert duplicate cells and `GetReview` can inspect outcomes.
+#[derive(Default)]
+pub(super) struct ReviewOutcomeStore {
+    by_request: HashMap<(String, String, String), IdempotencyOutcome>,
+    by_id: HashMap<String, (String, String, String)>,
+}
+
+impl ReviewOutcomeStore {
+    pub(super) fn prune_expired(&mut self, now: Instant) {
+        self.by_request.retain(|_, outcome| outcome.expires > now);
+        self.by_id
+            .retain(|_, key| self.by_request.contains_key(key));
+    }
+
+    pub(super) fn record(&mut self, review: &Review, expires: Instant) {
+        let key = (
+            review.actor.clone(),
+            review.item.turn.clone(),
+            review.item.request_id.clone(),
+        );
+        let outcome = IdempotencyOutcome::from_review(review, expires);
+        self.by_id.insert(outcome.id.clone(), key.clone());
+        self.by_request.insert(key, outcome);
+    }
+
+    fn get_by_request(
+        &self,
+        key: &(String, String, String),
+        now: Instant,
+    ) -> Option<&IdempotencyOutcome> {
+        self.by_request.get(key).filter(|o| o.expires > now)
+    }
+
+    pub(super) fn get_by_id(&self, id: &str, now: Instant) -> Option<Review> {
+        let key = self.by_id.get(id)?;
+        let outcome = self.by_request.get(key).filter(|o| o.expires > now)?;
+        Some(outcome.to_review())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.by_request.len()
+    }
 }
 
 struct DataReceipt {
@@ -47,7 +154,6 @@ fn submission_hash(item: &Submission) -> String {
 #[derive(Default)]
 pub(super) struct AgentState {
     reviews: VecDeque<Entry>,
-    outcomes: HashMap<(String, String, String), IdempotencyOutcome>,
     data_receipts: HashMap<String, DataReceipt>,
     pub(super) owners: HashMap<String, String>,
     pub(super) colab_kernel_requests: HashSet<String>,
@@ -66,7 +172,6 @@ impl AgentState {
     fn prune_expired(&mut self, now: Instant) {
         self.reviews
             .retain(|entry| entry.expires > now || entry.resolving.is_some());
-        self.outcomes.retain(|_, outcome| outcome.expires > now);
         self.data_receipts
             .retain(|_, receipt| receipt.expires > now);
     }
@@ -175,6 +280,11 @@ impl Session {
         if self.recovery.is_some() || self.active.is_some() {
             return Err(Fault::conflict(
                 "Resolve recovery or wait for the current run before inspecting the runtime.",
+            ));
+        }
+        if self.worker_init_in_flight() {
+            return Err(Fault::conflict(
+                "Wait for the runtime reconnection or backend switch to finish.",
             ));
         }
         match action {
@@ -414,9 +524,31 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn get_review(&mut self, id: &str) -> Response {
+        let now = Instant::now();
+        self.guided.prune_expired(now);
+        self.review_outcomes.prune_expired(now);
+        if let Some(entry) = self.guided.reviews.iter().find(|e| e.review.id == id) {
+            if entry.review.decision.is_none() && entry.resolving.is_none() && entry.expires <= now
+            {
+                return Err(Fault::conflict("This request expired. Ask again."));
+            }
+            return Ok(Reply::Review(entry.review.clone()));
+        }
+        if let Some(review) = self.review_outcomes.get_by_id(id, now) {
+            return Ok(Reply::Review(review));
+        }
+        Err(Fault {
+            cause: Some(ErrorCause::NotFound),
+            code: "not_found",
+            message: "review not found".into(),
+        })
+    }
+
     pub(super) fn submit_review(&mut self, item: Submission, actor: &str) -> Response {
         let now = Instant::now();
         self.guided.prune_expired(now);
+        self.review_outcomes.prune_expired(now);
         if let Some(previous) = self.guided.reviews.iter().find(|entry| {
             entry.review.actor == actor
                 && entry.review.item.turn == item.turn
@@ -432,7 +564,7 @@ impl Session {
             ));
         }
         let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
-        if let Some(outcome) = self.guided.outcomes.get(&outcome_key) {
+        if let Some(outcome) = self.review_outcomes.get_by_request(&outcome_key, now) {
             if outcome.input_hash != submission_hash(&item) {
                 return Err(Fault::conflict(
                     "Request ID already used with different input.",
@@ -476,7 +608,7 @@ impl Session {
             .count();
         // Retain all compact idempotency outcomes for the full REVIEW_LIFETIME; reject new
         // submissions once capacity is exhausted instead of evicting and risking duplicate writes.
-        if self.guided.outcomes.len() + undecided_count >= MAX_RETAINED_REVIEWS {
+        if self.review_outcomes.len() + undecided_count >= MAX_RETAINED_REVIEWS {
             return Err(Fault::conflict(
                 "Too many recent review requests in this window. Wait for earlier requests to expire before submitting more.",
             ));
@@ -560,23 +692,8 @@ impl Session {
             }
         }
         for idx in newly_decided {
-            let key = (
-                self.guided.reviews[idx].review.actor.clone(),
-                self.guided.reviews[idx].review.item.turn.clone(),
-                self.guided.reviews[idx].review.item.request_id.clone(),
-            );
-            let outcome = IdempotencyOutcome {
-                id: self.guided.reviews[idx].review.id.clone(),
-                input_hash: submission_hash(&self.guided.reviews[idx].review.item),
-                decision: self.guided.reviews[idx]
-                    .review
-                    .decision
-                    .expect("newly decided"),
-                runs: self.guided.reviews[idx].review.runs.clone(),
-                cells: self.guided.reviews[idx].review.cells.clone(),
-                expires: self.guided.reviews[idx].expires,
-            };
-            self.guided.outcomes.insert(key, outcome);
+            let entry = &self.guided.reviews[idx];
+            self.review_outcomes.record(&entry.review, entry.expires);
         }
         self.compact_closed_reviews();
         self.emit("review_closed", None, Some(actor), None);
@@ -584,7 +701,7 @@ impl Session {
     }
 
     /// Release heavyweight `Submission` payloads for closed-turn decided reviews once their
-    /// compact idempotency outcome is stored in `self.guided.outcomes`. Never touches pending,
+    /// compact idempotency outcome is stored in `self.review_outcomes`. Never touches pending,
     /// in-progress, open-turn reviews, idempotency outcomes, or active `data_receipts`.
     fn compact_closed_reviews(&mut self) {
         self.guided
@@ -616,23 +733,8 @@ impl Session {
             } else {
                 Decision::Reject
             });
-            let outcome = IdempotencyOutcome {
-                id: self.guided.reviews[index].review.id.clone(),
-                input_hash: submission_hash(&self.guided.reviews[index].review.item),
-                decision: self.guided.reviews[index]
-                    .review
-                    .decision
-                    .expect("just decided"),
-                runs: self.guided.reviews[index].review.runs.clone(),
-                cells: self.guided.reviews[index].review.cells.clone(),
-                expires: self.guided.reviews[index].expires,
-            };
-            let key = (
-                self.guided.reviews[index].review.actor.clone(),
-                self.guided.reviews[index].review.item.turn.clone(),
-                self.guided.reviews[index].review.item.request_id.clone(),
-            );
-            self.guided.outcomes.insert(key, outcome);
+            let entry = &self.guided.reviews[index];
+            self.review_outcomes.record(&entry.review, entry.expires);
             self.compact_closed_reviews();
             self.emit("review_closed", None, Some(reviewer), None);
         }
@@ -746,20 +848,8 @@ impl Session {
                         Decision::Reject
                     });
                     let entry_snapshot = &self.guided.reviews[index];
-                    let outcome_key = (
-                        entry_snapshot.review.actor.clone(),
-                        entry_snapshot.review.item.turn.clone(),
-                        entry_snapshot.review.item.request_id.clone(),
-                    );
-                    let outcome = IdempotencyOutcome {
-                        id: entry_snapshot.review.id.clone(),
-                        input_hash: submission_hash(&entry_snapshot.review.item),
-                        decision: entry_snapshot.review.decision.expect("decided"),
-                        runs: entry_snapshot.review.runs.clone(),
-                        cells: entry_snapshot.review.cells.clone(),
-                        expires: entry_snapshot.expires,
-                    };
-                    self.guided.outcomes.insert(outcome_key, outcome);
+                    self.review_outcomes
+                        .record(&entry_snapshot.review, entry_snapshot.expires);
                     self.compact_closed_reviews();
                     self.emit("review_closed", None, Some(reviewer), None);
                     return reply;
@@ -828,20 +918,7 @@ impl Session {
         let turn_closed = self.guided.reviews[index].turn_closed;
         let expires = self.guided.reviews[index].expires;
         let entry_ref = &self.guided.reviews[index];
-        let outcome = IdempotencyOutcome {
-            id: entry_ref.review.id.clone(),
-            input_hash: submission_hash(&entry_ref.review.item),
-            decision,
-            runs: entry_ref.review.runs.clone(),
-            cells: entry_ref.review.cells.clone(),
-            expires,
-        };
-        let outcome_key = (
-            entry_ref.review.actor.clone(),
-            entry_ref.review.item.turn.clone(),
-            entry_ref.review.item.request_id.clone(),
-        );
-        self.guided.outcomes.insert(outcome_key, outcome);
+        self.review_outcomes.record(&entry_ref.review, expires);
         if let Some(action) = data_operation {
             if !turn_closed {
                 self.guided.data_receipts.insert(
@@ -888,11 +965,13 @@ impl Session {
         for proposal in cells {
             if let (Some(id), Some(rev)) = (&proposal.cell, proposal.revision) {
                 let i = self.require_cell(id, rev)?;
-                let cell = &mut self.notebook.cells[i];
+                let cell = &self.notebook.cells[i];
                 if cell.source != proposal.source {
+                    let next_rev = self.bump_revision_value(id, rev)?;
+                    let cell = &mut self.notebook.cells[i];
                     cell.source.clone_from(&proposal.source);
-                    cell.set_source_revision(rev + 1);
-                    self.revisions.insert(id.clone(), rev + 1);
+                    cell.set_source_revision(next_rev);
+                    self.revisions.insert(id.clone(), next_rev);
                     changed = true;
                 }
                 applied.push((id.clone(), self.revisions[id]));
@@ -931,6 +1010,7 @@ impl Session {
             self.checkpoint_required = self.checkpoint().is_err();
             return Err(error);
         }
+        self.record_all_current_revisions();
         self.push_structure_undo(before, actor);
         self.emit("proposal_applied", None, Some(actor), None);
         self.replay.invalidate();

@@ -3,23 +3,25 @@
 //! The embedded Python helper (`colab_worker.py`) handles HTTPS, OAuth, and Jupyter proxy I/O.
 //! It can use the installed Google Colab CLI for personal Colab sessions.
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
     fs,
-    io::{Read, Write},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
+    io::{ErrorKind, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::mpsc,
+    process::{Command, ExitStatus, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const COLAB_FAST_API_TIMEOUT: Duration = Duration::from_secs(45);
@@ -500,6 +502,290 @@ fn default_timeout_for_action(action: &str) -> Duration {
     }
 }
 
+/// Convert an absolute `Instant` deadline into Unix epoch milliseconds for `TB_DEADLINE_EPOCH_MS`.
+pub(crate) fn deadline_epoch_ms(deadline: Instant) -> u64 {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let target = SystemTime::now() + remaining;
+    target
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
+pub(crate) struct ChildOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) stdin_error: Option<std::io::Error>,
+}
+
+pub(crate) enum ChildWaitError {
+    TimedOut,
+    Io(anyhow::Error),
+}
+
+fn set_nonblocking(fd: libc::c_int) -> Result<()> {
+    // SAFETY: `fd` is a valid open pipe file descriptor owned by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error()).context("fcntl(F_GETFL) on child pipe");
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("fcntl(F_SETFL, O_NONBLOCK)");
+    }
+    Ok(())
+}
+
+/// Drive a child's piped stdin/stdout/stderr to completion using non-blocking `poll(2)` under a
+/// single absolute deadline. Never spawns blocking `read_to_end` threads or calls `join()`, so
+/// even a detached `setsid()` descendant holding stdout/stderr open cannot block timeout return.
+pub(crate) fn run_child_with_deadline(
+    child: &mut std::process::Child,
+    pgid: Option<libc::pid_t>,
+    stdin_payload: Option<&[u8]>,
+    deadline: Instant,
+) -> std::result::Result<ChildOutput, ChildWaitError> {
+    let mut stdin_pipe = match stdin_payload {
+        Some(payload) if !payload.is_empty() => child.stdin.take(),
+        _ => {
+            drop(child.stdin.take());
+            None
+        }
+    };
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    if let Some(ref pipe) = stdin_pipe
+        && let Err(err) = set_nonblocking(pipe.as_raw_fd())
+    {
+        terminate_process_group(child, pgid);
+        return Err(ChildWaitError::Io(err));
+    }
+    if let Some(ref pipe) = stdout_pipe
+        && let Err(err) = set_nonblocking(pipe.as_raw_fd())
+    {
+        terminate_process_group(child, pgid);
+        return Err(ChildWaitError::Io(err));
+    }
+    if let Some(ref pipe) = stderr_pipe
+        && let Err(err) = set_nonblocking(pipe.as_raw_fd())
+    {
+        terminate_process_group(child, pgid);
+        return Err(ChildWaitError::Io(err));
+    }
+
+    let payload = stdin_payload.unwrap_or(&[]);
+    let mut stdin_written = 0usize;
+    let mut stdin_error: Option<std::io::Error> = None;
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    let mut child_status: Option<ExitStatus> = None;
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        if child_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => child_status = Some(status),
+                Ok(None) => {}
+                Err(err) => {
+                    drop(stdin_pipe);
+                    drop(stdout_pipe);
+                    drop(stderr_pipe);
+                    terminate_process_group(child, pgid);
+                    return Err(ChildWaitError::Io(err.into()));
+                }
+            }
+        }
+
+        if let Some(status) = child_status
+            && stdout_pipe.is_none()
+            && stderr_pipe.is_none()
+        {
+            drop(stdin_pipe);
+            return Ok(ChildOutput {
+                status,
+                stdout: stdout_buf,
+                stderr: stderr_buf,
+                stdin_error,
+            });
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            drop(stdin_pipe);
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            if child_status.is_none() {
+                terminate_process_group(child, pgid);
+            } else {
+                kill_process_group(pgid);
+            }
+            return Err(ChildWaitError::TimedOut);
+        }
+
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut count = 0usize;
+        let stdin_slot = if let Some(ref pipe) = stdin_pipe {
+            fds[count] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let stdout_slot = if let Some(ref pipe) = stdout_pipe {
+            fds[count] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let stderr_slot = if let Some(ref pipe) = stderr_pipe {
+            fds[count] = libc::pollfd {
+                fd: pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let idx = count;
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        if count == 0 {
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+            continue;
+        }
+
+        let poll_ms = remaining
+            .min(Duration::from_millis(25))
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        // SAFETY: `fds[..count]` holds valid open file descriptors with `count <= 3`.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, poll_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            drop(stdin_pipe);
+            drop(stdout_pipe);
+            drop(stderr_pipe);
+            if child_status.is_none() {
+                terminate_process_group(child, pgid);
+            } else {
+                kill_process_group(pgid);
+            }
+            return Err(ChildWaitError::Io(err.into()));
+        }
+        if ready == 0 {
+            continue;
+        }
+
+        if let Some(idx) = stdin_slot
+            && fds[idx].revents != 0
+            && let Some(pipe) = stdin_pipe.as_mut()
+        {
+            let mut close_stdin = false;
+            loop {
+                if stdin_written >= payload.len() {
+                    close_stdin = true;
+                    break;
+                }
+                match pipe.write(&payload[stdin_written..]) {
+                    Ok(0) => {
+                        stdin_error = Some(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "short write to child stdin",
+                        ));
+                        close_stdin = true;
+                        break;
+                    }
+                    Ok(n) => stdin_written += n,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) => {
+                        stdin_error = Some(err);
+                        close_stdin = true;
+                        break;
+                    }
+                }
+            }
+            if close_stdin
+                || (fds[idx].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                    && stdin_written >= payload.len())
+            {
+                stdin_pipe = None;
+            }
+        }
+
+        if let Some(idx) = stdout_slot
+            && fds[idx].revents != 0
+            && let Some(pipe) = stdout_pipe.as_mut()
+        {
+            let mut close_stdout = false;
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => {
+                        close_stdout = true;
+                        break;
+                    }
+                    Ok(n) => stdout_buf.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        close_stdout = true;
+                        break;
+                    }
+                }
+            }
+            if close_stdout || (fds[idx].revents & libc::POLLNVAL) != 0 {
+                stdout_pipe = None;
+            }
+        }
+
+        if let Some(idx) = stderr_slot
+            && fds[idx].revents != 0
+            && let Some(pipe) = stderr_pipe.as_mut()
+        {
+            let mut close_stderr = false;
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => {
+                        close_stderr = true;
+                        break;
+                    }
+                    Ok(n) => stderr_buf.extend_from_slice(&chunk[..n]),
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        close_stderr = true;
+                        break;
+                    }
+                }
+            }
+            if close_stderr || (fds[idx].revents & libc::POLLNVAL) != 0 {
+                stderr_pipe = None;
+            }
+        }
+    }
+}
+
 /// Invoke `colab_worker.py --api` passing `{"action", "params"}` via stdin (never argv).
 pub fn call_colab_api(python: Option<&Path>, action: &str, params: Value) -> Result<Value> {
     call_colab_api_with_timeout(python, action, params, default_timeout_for_action(action))
@@ -512,7 +798,17 @@ pub fn call_colab_api_with_timeout(
     params: Value,
     timeout: Duration,
 ) -> Result<Value> {
-    let deadline = Instant::now() + timeout;
+    call_colab_api_with_deadline(python, action, params, Instant::now() + timeout, timeout)
+}
+
+/// Invoke `colab_worker.py --api` under a single absolute deadline (propagating `TB_DEADLINE_EPOCH_MS`).
+pub(crate) fn call_colab_api_with_deadline(
+    python: Option<&Path>,
+    action: &str,
+    params: Value,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Value> {
     let py = resolve_bridge_python_with_deadline(python, deadline).with_context(|| {
         if Instant::now() >= deadline {
             format!("Colab API action '{action}' timed out after {timeout:?}")
@@ -563,8 +859,10 @@ fn run_colab_bridge_with_deadline(
     if Instant::now() >= deadline {
         bail!("Colab API action '{action}' timed out after {timeout:?}");
     }
+    let deadline_ms = deadline_epoch_ms(deadline);
     let mut child = Command::new(py)
         .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
+        .env("TB_DEADLINE_EPOCH_MS", deadline_ms.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -573,122 +871,28 @@ fn run_colab_bridge_with_deadline(
         .with_context(|| format!("launch Colab bridge with {}", py.display()))?;
     let pgid = libc::pid_t::try_from(child.id()).ok();
 
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .context("Colab bridge stdout was not piped")?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .context("Colab bridge stderr was not piped")?;
-    let mut stdin_pipe = child.stdin.take();
-
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = stdout_tx.send(res);
-    });
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stderr_pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = stderr_tx.send(res);
-    });
-    let payload_owned = payload.to_vec();
-    let (stdin_tx, stdin_rx) = mpsc::channel();
-    let stdin_handle = thread::spawn(move || {
-        let res = if let Some(mut stdin) = stdin_pipe.take() {
-            stdin.write_all(&payload_owned)
-        } else {
-            Ok(())
-        };
-        let _ = stdin_tx.send(res);
-    });
-
-    let abort_timeout = |child: &mut std::process::Child,
-                         stdin_handle: thread::JoinHandle<()>,
-                         stdout_handle: thread::JoinHandle<()>,
-                         stderr_handle: thread::JoinHandle<()>|
-     -> anyhow::Error {
-        terminate_process_group(child, pgid);
-        let _ = stdin_handle.join();
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
-        anyhow!("Colab API action '{action}' timed out after {timeout:?}")
-    };
-
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    return Err(abort_timeout(
-                        &mut child,
-                        stdin_handle,
-                        stdout_handle,
-                        stderr_handle,
-                    ));
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+    let output = match run_child_with_deadline(&mut child, pgid, Some(payload), deadline) {
+        Ok(output) => output,
+        Err(ChildWaitError::TimedOut) => {
+            bail!("Colab API action '{action}' timed out after {timeout:?}");
         }
+        Err(ChildWaitError::Io(err)) => return Err(err),
     };
 
-    let stdout_bytes =
-        match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(abort_timeout(
-                    &mut child,
-                    stdin_handle,
-                    stdout_handle,
-                    stderr_handle,
-                ));
-            }
-        };
-    let stderr_bytes =
-        match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(res) => res?,
-            Err(_) => {
-                return Err(abort_timeout(
-                    &mut child,
-                    stdin_handle,
-                    stdout_handle,
-                    stderr_handle,
-                ));
-            }
-        };
-    let stdin_result =
-        match stdin_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(res) => res,
-            Err(_) => {
-                return Err(abort_timeout(
-                    &mut child,
-                    stdin_handle,
-                    stdout_handle,
-                    stderr_handle,
-                ));
-            }
-        };
-    let _ = stdin_handle.join();
-    let _ = stdout_handle.join();
-    let _ = stderr_handle.join();
-
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     let line = match stdout.lines().rev().find(|line| !line.trim().is_empty()) {
         Some(line) => line,
         None => {
-            if let Err(error) = stdin_result
-                && error.kind() != std::io::ErrorKind::BrokenPipe
+            if let Some(error) = output.stdin_error
+                && error.kind() != ErrorKind::BrokenPipe
             {
                 return Err(error)
                     .with_context(|| format!("write Colab bridge request for '{action}'"));
             }
             let err = stderr.trim();
             if err.is_empty() {
-                bail!("Colab bridge exited with status {status}");
+                bail!("Colab bridge exited with status {}", output.status);
             }
             bail!("Colab bridge failed: {err}");
         }
@@ -740,34 +944,58 @@ pub fn create_runtime(python: Option<&Path>, spec: &ColabRuntimeSpec) -> Result<
     allocate_runtime(python, spec, None).map(|(runtime, _)| runtime)
 }
 
+#[cfg(test)]
+type ReleaseHook = Box<dyn FnOnce(&str) -> Result<String> + Send>;
+
 pub(crate) struct RuntimeAllocation {
     name: String,
     created: bool,
+    #[cfg(test)]
+    release_hook: Option<ReleaseHook>,
 }
 
 impl RuntimeAllocation {
     #[cfg(test)]
-    pub(crate) fn test_created(name: impl Into<String>) -> Self {
+    pub(crate) fn test_created_with_hook(
+        name: impl Into<String>,
+        hook: impl FnOnce(&str) -> Result<String> + Send + 'static,
+    ) -> Self {
         Self {
             name: normalize_runtime_name(&name.into()),
             created: true,
+            release_hook: Some(Box::new(hook)),
         }
     }
 
-    pub(crate) fn release_if_created(&self, python: Option<&Path>) -> Result<()> {
-        if !self.created {
-            return Ok(());
+    pub(crate) fn runtime_name(&self) -> &str {
+        &self.name
+    }
+
+    fn delete_target(&mut self, python: Option<&Path>) -> Result<String> {
+        #[cfg(test)]
+        if let Some(hook) = self.release_hook.take() {
+            return hook(&self.name);
         }
-        delete_runtime(python, &self.name)?;
-        Ok(())
+        delete_runtime(python, &self.name)
+    }
+
+    /// Release a newly allocated runtime. Returns `Ok(Some(deleted_runtime_name))` ONLY after
+    /// deletion is explicitly confirmed, `Ok(None)` when the allocation was not newly created,
+    /// or `Err` if deletion failed.
+    pub(crate) fn release_if_created(&mut self, python: Option<&Path>) -> Result<Option<String>> {
+        if !self.created {
+            return Ok(None);
+        }
+        let deleted = self.delete_target(python)?;
+        Ok(Some(deleted))
     }
 
     pub(crate) fn startup_failed(
-        &self,
+        &mut self,
         python: Option<&Path>,
         error: anyhow::Error,
     ) -> anyhow::Error {
-        let name = &self.name;
+        let name = self.name.clone();
         let stop_command = format!("turbobook colab stop {name}");
         if !self.created {
             return error.context(format!(
@@ -775,7 +1003,7 @@ impl RuntimeAllocation {
                  To stop it after you verify ownership, run `{stop_command}`."
             ));
         }
-        match delete_runtime(python, name) {
+        match self.delete_target(python) {
             Ok(_) => error.context(format!("Stopped newly allocated Colab runtime {name}.")),
             Err(cleanup) => error.context(format!(
                 "Colab runtime {name} can still be active because cleanup failed ({cleanup:#}). \
@@ -800,28 +1028,47 @@ impl OwnedColabAllocation {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_with_hook(
+        name: impl Into<String>,
+        hook: impl FnOnce(&str) -> Result<String> + Send + 'static,
+    ) -> Self {
+        Self {
+            allocation: Some(RuntimeAllocation::test_created_with_hook(name, hook)),
+            python: None,
+        }
+    }
+
+    pub(crate) fn runtime_name(&self) -> Option<&str> {
+        self.allocation
+            .as_ref()
+            .map(RuntimeAllocation::runtime_name)
+    }
+
     pub(crate) fn disarm(&mut self) {
         self.allocation = None;
     }
 
     pub(crate) fn startup_failed(mut self, error: anyhow::Error) -> anyhow::Error {
         match self.allocation.take() {
-            Some(allocation) => allocation.startup_failed(self.python.as_deref(), error),
+            Some(mut allocation) => allocation.startup_failed(self.python.as_deref(), error),
             None => error,
         }
     }
 
-    pub(crate) fn release(mut self) -> Result<()> {
-        if let Some(allocation) = self.allocation.take() {
-            allocation.release_if_created(self.python.as_deref())?;
+    /// Release the runtime if owned and newly created. Returns `Ok(Some(deleted_runtime_id))`
+    /// ONLY when deletion was confirmed, `Ok(None)` if not newly created or disarmed, or `Err`.
+    pub(crate) fn release(mut self) -> Result<Option<String>> {
+        if let Some(mut allocation) = self.allocation.take() {
+            return allocation.release_if_created(self.python.as_deref());
         }
-        Ok(())
+        Ok(None)
     }
 }
 
 impl Drop for OwnedColabAllocation {
     fn drop(&mut self) {
-        if let Some(allocation) = self.allocation.take() {
+        if let Some(mut allocation) = self.allocation.take() {
             let _ = allocation.release_if_created(self.python.as_deref());
         }
     }
@@ -832,16 +1079,23 @@ pub(crate) fn allocate_runtime(
     spec: &ColabRuntimeSpec,
     current_runtime: Option<&str>,
 ) -> Result<(ColabRuntime, RuntimeAllocation)> {
-    allocate_runtime_with_timeout(python, spec, current_runtime, COLAB_DEFAULT_API_TIMEOUT)
+    allocate_runtime_with_deadline(
+        python,
+        spec,
+        current_runtime,
+        Instant::now() + COLAB_DEFAULT_API_TIMEOUT,
+        COLAB_DEFAULT_API_TIMEOUT,
+    )
 }
 
-pub(crate) fn allocate_runtime_with_timeout(
+pub(crate) fn allocate_runtime_with_deadline(
     python: Option<&Path>,
     spec: &ColabRuntimeSpec,
     current_runtime: Option<&str>,
+    deadline: Instant,
     timeout: Duration,
 ) -> Result<(ColabRuntime, RuntimeAllocation)> {
-    let data = call_colab_api_with_timeout(
+    let data = call_colab_api_with_deadline(
         python,
         "create_runtime",
         json!({
@@ -849,6 +1103,7 @@ pub(crate) fn allocate_runtime_with_timeout(
             "accelerator": spec.accelerator,
             "shape": spec.shape,
         }),
+        deadline,
         timeout,
     )
     .context("Colab allocation failed. To check for an active runtime, run `turbobook colab runtimes`. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
@@ -860,7 +1115,12 @@ pub(crate) fn allocate_runtime_with_timeout(
         .context("Colab returned no usable runtime ID. Run `turbobook colab runtimes` to find it. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
     let created = data.get("created").and_then(Value::as_bool) == Some(true)
         && current_runtime != Some(name.as_str());
-    let allocation = RuntimeAllocation { name, created };
+    let mut allocation = RuntimeAllocation {
+        name,
+        created,
+        #[cfg(test)]
+        release_hook: None,
+    };
     let runtime = serde_json::from_value(runtime.clone())
         .context("Colab returned invalid runtime details")
         .map_err(|error| allocation.startup_failed(python, error))?;
@@ -871,40 +1131,113 @@ fn allocation_name(name: &str) -> Option<String> {
     validate_runtime_name(name).ok()
 }
 
-pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRuntime> {
-    get_runtime_with_timeout(python, runtime_name, COLAB_FAST_API_TIMEOUT)
+/// Typed classification for `colab::probe_runtime`. Local checkpoint deletion is permitted ONLY on
+/// `RuntimeProbe::ConfirmedNotFound` (never on ambiguous HTTP 503, auth, or account errors).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeProbe {
+    Found(ColabRuntime),
+    ConfirmedNotFound,
+    AmbiguousError(String),
 }
 
-pub(crate) fn get_runtime_with_timeout(
+/// Parse a `get_runtime` API result into a strict `RuntimeProbe`.
+///
+/// Contract with `colab_worker.py`: `ConfirmedNotFound` is returned ONLY when the JSON payload
+/// explicitly reports `found == false && runtime_not_found == true && runtime_name == requested`.
+/// Any error envelope (including HTTP 503 `UPSTREAM_NOT_FOUND`, auth failures, or intermediate
+/// account/assignment 404s) returns `AmbiguousError`.
+pub fn parse_runtime_probe(
+    requested_runtime_name: &str,
+    api_result: Result<Value>,
+) -> RuntimeProbe {
+    let normalized_requested = match validate_runtime_name(requested_runtime_name) {
+        Ok(name) => name,
+        Err(err) => return RuntimeProbe::AmbiguousError(format!("{err:#}")),
+    };
+    let data = match api_result {
+        Ok(data) => data,
+        Err(err) => return RuntimeProbe::AmbiguousError(format!("{err:#}")),
+    };
+    if data.get("found").and_then(Value::as_bool) == Some(false) {
+        let confirmed = data.get("runtime_not_found").and_then(Value::as_bool) == Some(true);
+        let reported_name = data
+            .get("runtime_name")
+            .and_then(Value::as_str)
+            .and_then(|name| validate_runtime_name(name).ok());
+        if confirmed && reported_name.as_deref() == Some(normalized_requested.as_str()) {
+            return RuntimeProbe::ConfirmedNotFound;
+        }
+        let message = data
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Colab runtime lookup did not confirm runtime absence")
+            .to_owned();
+        return RuntimeProbe::AmbiguousError(message);
+    }
+    let Some(rt) = data.get("runtime").filter(|v| !v.is_null()).cloned() else {
+        return RuntimeProbe::AmbiguousError("get_runtime response missing runtime".into());
+    };
+    match serde_json::from_value::<ColabRuntime>(rt) {
+        Ok(runtime) => RuntimeProbe::Found(runtime),
+        Err(err) => RuntimeProbe::AmbiguousError(format!("invalid get_runtime payload: {err}")),
+    }
+}
+
+pub fn probe_runtime(python: Option<&Path>, runtime_name: &str) -> RuntimeProbe {
+    probe_runtime_with_deadline(
+        python,
+        runtime_name,
+        Instant::now() + COLAB_FAST_API_TIMEOUT,
+        COLAB_FAST_API_TIMEOUT,
+    )
+}
+
+pub(crate) fn probe_runtime_with_deadline(
     python: Option<&Path>,
     runtime_name: &str,
+    deadline: Instant,
     timeout: Duration,
-) -> Result<ColabRuntime> {
-    let normalized = validate_runtime_name(runtime_name)?;
-    let data = call_colab_api_with_timeout(
+) -> RuntimeProbe {
+    let normalized = match validate_runtime_name(runtime_name) {
+        Ok(name) => name,
+        Err(err) => return RuntimeProbe::AmbiguousError(format!("{err:#}")),
+    };
+    let res = call_colab_api_with_deadline(
         python,
         "get_runtime",
         json!({
             "runtime_name": normalized,
         }),
+        deadline,
         timeout,
-    )?;
-    let rt = data
-        .get("runtime")
-        .cloned()
-        .context("get_runtime response missing runtime")?;
-    Ok(serde_json::from_value(rt)?)
+    );
+    parse_runtime_probe(&normalized, res)
 }
 
-/// Returns true when a `colab::get_runtime` API error explicitly confirms the target runtime no
-/// longer exists. Do NOT pass arbitrary Jupyter kernel startup HTTP 404 errors to this helper.
-pub fn is_runtime_not_found(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_ascii_lowercase();
-    text.contains("no longer in the signed-in colab account")
-        || text.contains("http 404")
-        || text.contains("404 not found")
-        || text.contains("runtime not found")
-        || text.contains("not_found")
+pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRuntime> {
+    get_runtime_with_deadline(
+        python,
+        runtime_name,
+        Instant::now() + COLAB_FAST_API_TIMEOUT,
+        COLAB_FAST_API_TIMEOUT,
+    )
+}
+
+pub(crate) fn get_runtime_with_deadline(
+    python: Option<&Path>,
+    runtime_name: &str,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<ColabRuntime> {
+    let normalized = validate_runtime_name(runtime_name)?;
+    match probe_runtime_with_deadline(python, &normalized, deadline, timeout) {
+        RuntimeProbe::Found(runtime) => Ok(runtime),
+        RuntimeProbe::ConfirmedNotFound => {
+            bail!("Colab runtime {normalized} was not found")
+        }
+        RuntimeProbe::AmbiguousError(message) => bail!("{message}"),
+    }
 }
 
 pub fn delete_runtime(python: Option<&Path>, runtime_name: &str) -> Result<String> {
@@ -929,6 +1262,22 @@ pub fn upload_file(
     local_path: &Path,
     remote_path: &str,
 ) -> Result<ColabTransferReport> {
+    upload_file_with_deadline(
+        python,
+        runtime_name,
+        local_path,
+        remote_path,
+        Instant::now() + COLAB_TRANSFER_API_TIMEOUT,
+    )
+}
+
+pub(crate) fn upload_file_with_deadline(
+    python: Option<&Path>,
+    runtime_name: &str,
+    local_path: &Path,
+    remote_path: &str,
+    deadline: Instant,
+) -> Result<ColabTransferReport> {
     let normalized = validate_runtime_name(runtime_name)?;
     let abs_local = crate::storage::absolute(local_path)?;
     ensure!(
@@ -936,7 +1285,7 @@ pub fn upload_file(
         "local file not found: {}",
         abs_local.display()
     );
-    let data = call_colab_api(
+    let data = call_colab_api_with_deadline(
         python,
         "upload_file",
         json!({
@@ -944,6 +1293,8 @@ pub fn upload_file(
             "local_path": abs_local.to_string_lossy(),
             "remote_path": remote_path,
         }),
+        deadline,
+        COLAB_TRANSFER_API_TIMEOUT,
     )?;
     Ok(ColabTransferReport {
         direction: "upload".into(),
@@ -963,9 +1314,25 @@ pub fn download_file(
     remote_path: &str,
     local_path: &Path,
 ) -> Result<ColabTransferReport> {
+    download_file_with_deadline(
+        python,
+        runtime_name,
+        remote_path,
+        local_path,
+        Instant::now() + COLAB_TRANSFER_API_TIMEOUT,
+    )
+}
+
+pub(crate) fn download_file_with_deadline(
+    python: Option<&Path>,
+    runtime_name: &str,
+    remote_path: &str,
+    local_path: &Path,
+    deadline: Instant,
+) -> Result<ColabTransferReport> {
     let normalized = validate_runtime_name(runtime_name)?;
     let abs_local = crate::storage::absolute(local_path)?;
-    let data = call_colab_api(
+    let data = call_colab_api_with_deadline(
         python,
         "download_file",
         json!({
@@ -973,6 +1340,8 @@ pub fn download_file(
             "remote_path": remote_path,
             "local_path": abs_local.to_string_lossy(),
         }),
+        deadline,
+        COLAB_TRANSFER_API_TIMEOUT,
     )?;
     Ok(ColabTransferReport {
         direction: "download".into(),
@@ -1345,6 +1714,170 @@ mod tests {
         let mode = fs::symlink_metadata(&dest)?.mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert!(fs::read_to_string(&dest)?.contains("top-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_probe_classifier_requires_exact_structured_not_found_confirmation() {
+        // Explicit structured confirmation with matching runtime_name -> ConfirmedNotFound.
+        assert_eq!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Ok(json!({
+                    "found": false,
+                    "runtime_not_found": true,
+                    "runtime_name": "runtimes/rt-1",
+                    "error": "HTTP 404 Not Found"
+                })),
+            ),
+            RuntimeProbe::ConfirmedNotFound
+        );
+
+        // Mismatched runtime_name MUST return AmbiguousError, NOT ConfirmedNotFound.
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Ok(json!({
+                    "found": false,
+                    "runtime_not_found": true,
+                    "runtime_name": "runtimes/rt-other",
+                    "error": "HTTP 404 Not Found"
+                })),
+            ),
+            RuntimeProbe::AmbiguousError(_)
+        ));
+
+        // HTTP 503 with UPSTREAM_NOT_FOUND (structured or error string) MUST be AmbiguousError.
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Ok(json!({
+                    "found": false,
+                    "runtime_not_found": false,
+                    "runtime_name": "runtimes/rt-1",
+                    "error": "HTTP 503 UPSTREAM_NOT_FOUND"
+                })),
+            ),
+            RuntimeProbe::AmbiguousError(_)
+        ));
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Err(anyhow::anyhow!(
+                    "HTTP 503 Service Unavailable: UPSTREAM_NOT_FOUND"
+                )),
+            ),
+            RuntimeProbe::AmbiguousError(_)
+        ));
+
+        // Auth failure or account/assignment 404 errors MUST be AmbiguousError.
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Err(anyhow::anyhow!(
+                    "HTTP 404 Not Found: account assignment missing"
+                )),
+            ),
+            RuntimeProbe::AmbiguousError(_)
+        ));
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Err(anyhow::anyhow!("OAuth token expired (401 Unauthorized)")),
+            ),
+            RuntimeProbe::AmbiguousError(_)
+        ));
+
+        // Valid runtime payload -> Found.
+        assert!(matches!(
+            parse_runtime_probe(
+                "runtimes/rt-1",
+                Ok(json!({
+                    "found": true,
+                    "runtime_name": "runtimes/rt-1",
+                    "runtime": { "name": "runtimes/rt-1" }
+                })),
+            ),
+            RuntimeProbe::Found(rt) if rt.name == "runtimes/rt-1"
+        ));
+    }
+
+    #[test]
+    fn colab_bridge_timeout_returns_promptly_when_setsid_descendant_holds_stdout_open() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("detached.pid");
+        let python = crate::client::resolve_python(None, dir.path())?;
+        let wrapper = dir.path().join("setsid-holder");
+        // Spawn a detached `os.setsid()` descendant that survives process-group SIGKILL
+        // while keeping stdout and stderr pipes open for 30s.
+        let script = format!(
+            "#!/bin/sh\nexec \"{}\" -c \"\nimport os, subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], \
+             start_new_session=True, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr)\n\
+             open(r'{}', 'w').write(str(p.pid))\n\
+             time.sleep(30)\n\"\n",
+            python.display(),
+            pid_file.display()
+        );
+        fs::write(&wrapper, script)?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+
+        let start = Instant::now();
+        let err = run_colab_bridge_with_timeout(
+            &wrapper,
+            "get_runtime",
+            b"{}",
+            Duration::from_millis(180),
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = start.elapsed();
+
+        // Clean up the detached sleep descendant so the test leaves no orphan process behind.
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "detached setsid() descendant holding stdout blocked timeout return for {elapsed:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn colab_bridge_propagates_tb_deadline_epoch_ms_env_var() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("echo-deadline");
+        fs::write(
+            &script,
+            "#!/bin/sh\n\
+             cat >/dev/null\n\
+             printf '{\"ok\":true,\"data\":{\"deadline_ms\":\"%s\"}}\\n' \"$TB_DEADLINE_EPOCH_MS\"\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+
+        let before_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let data =
+            run_colab_bridge_with_timeout(&script, "get_runtime", b"{}", Duration::from_secs(10))?;
+        let propagated: u64 = data["deadline_ms"]
+            .as_str()
+            .expect("TB_DEADLINE_EPOCH_MS must be set")
+            .parse()?;
+        assert!(
+            propagated >= before_ms + 5_000 && propagated <= before_ms + 20_000,
+            "unexpected TB_DEADLINE_EPOCH_MS={propagated} vs before_ms={before_ms}"
+        );
         Ok(())
     }
 }

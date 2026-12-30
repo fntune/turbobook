@@ -826,6 +826,7 @@ impl Tool {
                 id: cell,
                 connection,
                 into,
+                expected_revision: None,
             },
             Self::UndoStructure { .. } => Request::UndoStructure,
             Self::RedoStructure { .. } => Request::RedoStructure,
@@ -909,6 +910,8 @@ impl Tool {
                 force,
                 pull,
                 discard_local: false,
+                expected_revision: None,
+                expected_draft_generation: None,
             },
         })
     }

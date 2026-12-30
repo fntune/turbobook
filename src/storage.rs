@@ -250,23 +250,35 @@ pub fn is_ipynb_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ipynb"))
 }
 
+pub(crate) fn validate_notebook_cell_ids(notebook: &Notebook) -> Result<()> {
+    let mut ids = HashSet::new();
+    for cell in &notebook.cells {
+        ensure!(
+            !cell.id.is_empty() && ids.insert(cell.id.as_str()),
+            "invalid or duplicate cell ID"
+        );
+    }
+    Ok(())
+}
+
+pub fn decode_tb_bytes(data: &[u8]) -> Result<Notebook> {
+    let notebook: Notebook = serde_json::from_slice(data).context("parse .tb notebook")?;
+    validate_notebook_cell_ids(&notebook)?;
+    Ok(notebook)
+}
+
 pub fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
     let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let notebook = if is_ipynb_path(path) {
         let document: Value =
             serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
-        crate::ipynb::parse_ipynb(&document)
-            .with_context(|| format!("convert {}", path.display()))?
+        let notebook = crate::ipynb::parse_ipynb(&document)
+            .with_context(|| format!("convert {}", path.display()))?;
+        validate_notebook_cell_ids(&notebook)?;
+        notebook
     } else {
-        serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?
+        decode_tb_bytes(&data).with_context(|| format!("parse {}", path.display()))?
     };
-    let mut ids = HashSet::new();
-    for cell in &notebook.cells {
-        ensure!(
-            !cell.id.is_empty() && ids.insert(&cell.id),
-            "invalid or duplicate cell ID"
-        );
-    }
     Ok((notebook, digest(&data)))
 }
 
@@ -361,8 +373,40 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)
         .with_context(|| format!("replace {}", path.display()))?;
+    #[cfg(test)]
+    if let Some(err) = take_post_persist_sync_fault(path) {
+        return Err(err);
+    }
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static POST_PERSIST_SYNC_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_post_persist_sync_fault(path: PathBuf) {
+    POST_PERSIST_SYNC_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(path);
+    });
+}
+
+#[cfg(test)]
+fn take_post_persist_sync_fault(path: &Path) -> Option<anyhow::Error> {
+    POST_PERSIST_SYNC_FAULT.with(|slot| {
+        let matches = slot.borrow().as_deref() == Some(path);
+        if matches {
+            slot.borrow_mut().take();
+            Some(anyhow::anyhow!(
+                "simulated parent directory sync_all failure after atomic persist of {}",
+                path.display()
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]

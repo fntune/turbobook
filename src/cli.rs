@@ -556,6 +556,8 @@ enum RunCommand {
     },
     Wait {
         id: String,
+        #[arg(long)]
+        metadata: bool,
     },
     Keep {
         id: String,
@@ -959,6 +961,7 @@ fn execute(
                         id,
                         connection,
                         into,
+                        expected_revision: None,
                     },
                     false,
                 ),
@@ -1073,7 +1076,15 @@ fn execute(
                 }
                 RunCommand::Get { id } => request(&client, Request::GetRun { id }, false),
                 RunCommand::Preview { id } => request(&client, Request::RunPreview { id }, false),
-                RunCommand::Wait { id } => request(&client, Request::GetRun { id }, true),
+                RunCommand::Wait { id, metadata } => request(
+                    &client,
+                    if metadata {
+                        Request::GetRunState { id }
+                    } else {
+                        Request::GetRun { id }
+                    },
+                    true,
+                ),
                 RunCommand::Keep { id } => request(&client, Request::Keep { id }, false),
                 RunCommand::Resolve {
                     pause,
@@ -1332,6 +1343,8 @@ fn execute(
                     force,
                     pull,
                     discard_local: false,
+                    expected_revision: None,
+                    expected_draft_generation: None,
                 },
                 false,
             ),
@@ -1490,6 +1503,18 @@ fn rejection(code: &str, message: &str) -> Result<i32> {
     Ok(2)
 }
 
+fn refusal_error(refusal: &SessionRefusal) -> Result<i32> {
+    let mut data = json!({
+        "code": refusal.code,
+        "message": refusal.message,
+    });
+    if let Some(cause) = refusal.cause {
+        data["cause"] = json!(cause);
+    }
+    print("error", data)?;
+    Ok(2)
+}
+
 fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
     let reply = client.call(command)?;
     if let Reply::Error { .. } = &reply {
@@ -1500,21 +1525,49 @@ fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
     }
     if wait {
         match &reply {
-            Reply::Run(run) => {
-                let (run, pause) = client::wait_for_run(client, &run.id)?;
-                print("run", json!({"run": run, "pause": pause}))?;
-                return Ok(run_exit_code(run.outcome));
-            }
-            Reply::RunState { run, .. } => {
-                let (run, pause) = client::wait_for_run_status(client, &run.id)?;
+            Reply::Run(run) => match client::wait_for_run(client, &run.id) {
+                Ok((run, pause)) => {
+                    print("run", json!({"run": run, "pause": pause}))?;
+                    return Ok(run_exit_code(run.outcome));
+                }
+                Err(error) => {
+                    if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                        return refusal_error(refusal);
+                    }
+                    return Err(error);
+                }
+            },
+            Reply::RunState { run, pause } => {
+                let (run, pause) = if run.outcome.is_some() || pause.is_some() {
+                    (run.clone(), pause.clone())
+                } else {
+                    match client::wait_for_run_status(client, &run.id) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                                return refusal_error(refusal);
+                            }
+                            return Err(error);
+                        }
+                    }
+                };
                 print("run_state", json!({"run": run, "pause": pause}))?;
                 return Ok(run_exit_code(run.outcome));
             }
             Reply::Runs(runs) => {
                 let ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
-                let (runs, pause) = client::wait_for_runs(client, &ids)?;
-                print("runs", json!({"runs": runs, "pause": pause}))?;
-                return Ok(runs_exit_code(&runs));
+                match client::wait_for_runs(client, &ids) {
+                    Ok((runs, pause)) => {
+                        print("runs", json!({"runs": runs, "pause": pause}))?;
+                        return Ok(runs_exit_code(&runs));
+                    }
+                    Err(error) => {
+                        if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                            return refusal_error(refusal);
+                        }
+                        return Err(error);
+                    }
+                }
             }
             _ => {}
         }

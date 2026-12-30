@@ -663,11 +663,32 @@ fn render_html_table(out: &mut String, table: &Value) {
 
     let total_rows = table.get("total_rows").and_then(Value::as_u64);
     let total_cols = table.get("total_columns").and_then(Value::as_u64);
+    let row_count_exact = table.get("row_count_exact").and_then(Value::as_bool);
+    let has_more = table
+        .get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let truncated = row_count_exact == Some(false) || has_more;
     if let (Some(r), Some(c)) = (total_rows, total_cols) {
-        let _ = writeln!(
-            out,
-            "<div class=\"table-caption\">{r} rows &times; {c} columns</div>"
-        );
+        if truncated {
+            let shown = rows.len() as u64;
+            let count = if r > 0 { r } else { shown };
+            let _ = writeln!(
+                out,
+                "<div class=\"table-caption\">{count}+ rows (preview truncated) &times; {c} columns</div>"
+            );
+        } else if (rows.len() as u64) < r {
+            let shown = rows.len();
+            let _ = writeln!(
+                out,
+                "<div class=\"table-caption\">{r} rows (showing {shown}) &times; {c} columns</div>"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "<div class=\"table-caption\">{r} rows &times; {c} columns</div>"
+            );
+        }
     }
 }
 
@@ -969,6 +990,75 @@ mod tests {
         assert!(html.contains("<td>&lt;Bob&gt;</td>"));
         assert!(html.contains("SQL · analytics · -&gt; users_df"));
         assert!(html.contains("14 ms"));
+        Ok(())
+    }
+
+    #[test]
+    fn export_html_distinguishes_exact_100_rows_from_101_truncated_sql_preview() -> Result<()> {
+        let make_sql_notebook = |row_count_exact: Option<bool>, has_more: Option<bool>| {
+            let mut cell = StoredCell::new_with_kind(CellKind::Sql, "SELECT n FROM nums".into());
+            cell.id = "c-sql-count".into();
+            let rows: Vec<Value> = (1..=100).map(|n| json!([n])).collect();
+            let mut table = json!({
+                "total_rows": 100,
+                "total_columns": 1,
+                "columns": [{"name": "n", "dtype": "int64"}],
+                "rows": rows,
+            });
+            if let Some(exact) = row_count_exact {
+                table["row_count_exact"] = Value::Bool(exact);
+            }
+            if let Some(more) = has_more {
+                table["has_more"] = Value::Bool(more);
+            }
+            cell.outputs = vec![Output {
+                kind: "execute_result".into(),
+                data: BTreeMap::from([(
+                    "application/vnd.turbobook.table+json".into(),
+                    table.to_string(),
+                )]),
+                ..Default::default()
+            }];
+            Notebook {
+                cells: vec![cell],
+                ..Notebook::default()
+            }
+        };
+
+        // 100 exact rows: must NOT display truncated indicator.
+        let exact_html = export_notebook(
+            &make_sql_notebook(Some(true), Some(false)),
+            ExportFormat::Html,
+        )?;
+        assert!(
+            exact_html.contains("<div class=\"table-caption\">100 rows &times; 1 columns</div>"),
+            "exact 100 rows should show exact caption: {exact_html}"
+        );
+        assert!(
+            !exact_html.contains("preview truncated") && !exact_html.contains("100+ rows"),
+            "exact 100 rows must not look truncated"
+        );
+
+        // 101 rows truncated to 100 preview rows (row_count_exact=false, has_more=true).
+        let truncated_html = export_notebook(
+            &make_sql_notebook(Some(false), Some(true)),
+            ExportFormat::Html,
+        )?;
+        assert!(
+            truncated_html.contains(
+                "<div class=\"table-caption\">100+ rows (preview truncated) &times; 1 columns</div>"
+            ),
+            "truncated 101-row SQL preview must indicate partial count: {truncated_html}"
+        );
+
+        // Also handle has_more=true without row_count_exact, and row_count_exact=false without has_more.
+        let has_more_only =
+            export_notebook(&make_sql_notebook(None, Some(true)), ExportFormat::Html)?;
+        assert!(has_more_only.contains("100+ rows (preview truncated)"));
+
+        let exact_false_only =
+            export_notebook(&make_sql_notebook(Some(false), None), ExportFormat::Html)?;
+        assert!(exact_false_only.contains("100+ rows (preview truncated)"));
         Ok(())
     }
 

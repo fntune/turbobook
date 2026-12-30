@@ -3,10 +3,12 @@
 use crate::{colab, storage};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -356,6 +358,100 @@ pub fn list_drive_notebooks(
     Ok(parsed.into_iter().map(DriveFileMeta::sanitized).collect())
 }
 
+fn open_destination_file_changed_error(local_path: &Path) -> anyhow::Error {
+    crate::protocol::SessionRefusal {
+        cause: Some(crate::protocol::ErrorCause::FileChanged),
+        code: "file_changed".into(),
+        message: format!(
+            "refusing to overwrite '{}' because it already exists on disk with unsynced local changes or missing/mismatched Google Drive sync metadata; push, save a copy, or choose a different destination directory",
+            local_path.display()
+        ),
+    }
+    .into()
+}
+
+/// Returns `Ok(true)` if `local_path` already exists AND matches a verified Google Drive manifest
+/// for `expected_file_id` with zero local edits, `Ok(false)` if `local_path` does not exist yet,
+/// or `Err(FileChanged)` if overwriting it would destroy unsynced or untracked local edits.
+fn ensure_open_destination_safe(local_path: &Path, expected_file_id: &str) -> Result<bool> {
+    match fs::symlink_metadata(local_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect existing destination {}", local_path.display()));
+        }
+        Ok(_) => {}
+    }
+    let disk_bytes = fs::read(local_path)
+        .with_context(|| format!("read existing local notebook {}", local_path.display()))?;
+    let disk_sha = storage::digest(&disk_bytes);
+    let Some(manifest) = load_manifest(local_path)? else {
+        return Err(open_destination_file_changed_error(local_path));
+    };
+    if manifest.file_id != expected_file_id
+        || manifest.last_synced_sha256.as_deref() != Some(disk_sha.as_str())
+    {
+        return Err(open_destination_file_changed_error(local_path));
+    }
+    Ok(true)
+}
+
+fn finalize_open_drive_download(
+    local_path: &Path,
+    staged_path: &Path,
+    file_id: &str,
+    downloaded_meta: DriveFileMeta,
+) -> Result<DriveOpenReport> {
+    let existed = ensure_open_destination_safe(local_path, file_id)?;
+    let downloaded_bytes = fs::read(staged_path).with_context(|| {
+        format!(
+            "read downloaded Drive notebook from {}",
+            staged_path.display()
+        )
+    })?;
+    let sha = storage::digest(&downloaded_bytes);
+    if existed {
+        storage::write_atomic(local_path, &downloaded_bytes)?;
+    } else {
+        let parent = local_path
+            .parent()
+            .context("Drive destination path needs a parent")?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(&downloaded_bytes)?;
+        tmp.as_file().sync_all()?;
+        match tmp.persist_noclobber(local_path) {
+            Ok(_) => {
+                let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
+            }
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(open_destination_file_changed_error(local_path));
+            }
+            Err(err) => {
+                return Err(err.error).with_context(|| format!("create {}", local_path.display()));
+            }
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let manifest = DriveSyncManifest {
+        file_id: downloaded_meta.id.clone(),
+        name: downloaded_meta.name.clone(),
+        web_view_link: downloaded_meta.web_view_link.clone(),
+        head_revision_id: downloaded_meta.head_revision_id.clone(),
+        remote_modified_time: downloaded_meta.modified_time.clone(),
+        last_synced_at: Some(now),
+        last_synced_sha256: Some(sha),
+        conflict: false,
+        conflict_message: None,
+    };
+    save_manifest(local_path, &manifest)?;
+    let drive = manifest_to_meta(&manifest, local_path, false);
+    Ok(DriveOpenReport {
+        file: downloaded_meta,
+        local_path: local_path.to_path_buf(),
+        drive,
+    })
+}
+
 pub fn open_drive_notebook(
     python: Option<&Path>,
     id_or_url: &str,
@@ -380,14 +476,23 @@ pub fn open_drive_notebook(
     };
     fs::create_dir_all(&base_dir)?;
     let filename = sanitize_notebook_filename(&meta.name, &file_id);
-    let local_path = base_dir.join(filename);
+    let local_path = base_dir.join(&filename);
+    // Refuse early if an existing destination file has unsynced local changes or no matching manifest.
+    ensure_open_destination_safe(&local_path, &file_id)?;
+
+    // Always download into a temporary staging directory first so failed downloads or
+    // concurrent local edits never overwrite `local_path`.
+    let staging_dir = tempfile::Builder::new()
+        .prefix("turbobook-drive-open-")
+        .tempdir_in(&base_dir)?;
+    let staged_path = staging_dir.path().join(&filename);
 
     let dl = colab::call_colab_api(
         python,
         "drive_download",
         json!({
             "file_id": file_id,
-            "local_path": local_path.to_string_lossy(),
+            "local_path": staged_path.to_string_lossy(),
         }),
     )?;
     let downloaded_meta: DriveFileMeta = dl
@@ -396,39 +501,7 @@ pub fn open_drive_notebook(
         .and_then(|v| serde_json::from_value::<DriveFileMeta>(v).ok())
         .map(DriveFileMeta::sanitized)
         .unwrap_or(meta);
-    let sha = dl
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .or_else(|| fs::read(&local_path).ok().map(|b| storage::digest(&b)));
-    let now = chrono::Utc::now().to_rfc3339();
-    let manifest = DriveSyncManifest {
-        file_id: downloaded_meta.id.clone(),
-        name: downloaded_meta.name.clone(),
-        web_view_link: downloaded_meta.web_view_link.clone(),
-        head_revision_id: downloaded_meta.head_revision_id.clone(),
-        remote_modified_time: downloaded_meta.modified_time.clone(),
-        last_synced_at: Some(now),
-        last_synced_sha256: sha,
-        conflict: false,
-        conflict_message: None,
-    };
-    save_manifest(&local_path, &manifest)?;
-    let drive = manifest_to_meta(&manifest, &local_path, false);
-    Ok(DriveOpenReport {
-        file: downloaded_meta,
-        local_path,
-        drive,
-    })
-}
-
-pub(crate) fn update_manifest_synced_sha(local_path: &Path, sha256: &str) -> Result<()> {
-    let abs_path = storage::absolute(local_path)?;
-    let Some(mut manifest) = load_manifest(&abs_path)? else {
-        return Ok(());
-    };
-    manifest.last_synced_sha256 = Some(sha256.to_owned());
-    save_manifest(&abs_path, &manifest)
+    finalize_open_drive_download(&local_path, &staged_path, &file_id, downloaded_meta)
 }
 
 /// Upload a local `.ipynb` or `.tb` notebook as a new file in Google Drive and bind sync metadata.
@@ -599,6 +672,12 @@ pub(crate) struct StagedDrivePull {
     parsed_notebook: storage::Notebook,
 }
 
+impl StagedDrivePull {
+    pub(crate) fn parsed_notebook(&self) -> &storage::Notebook {
+        &self.parsed_notebook
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_stage_drive_pull(
     local_path: &Path,
@@ -704,22 +783,37 @@ pub(crate) fn stage_drive_pull(
 
 pub(crate) struct CommittedDrivePull {
     pub(crate) outcome: DriveSyncOutcome,
+    pub(crate) written_sha256: String,
+    pub(crate) notebook: storage::Notebook,
     pub(crate) manifest_error: Option<anyhow::Error>,
 }
 
 pub(crate) fn commit_drive_pull_checked(
+    staged: StagedDrivePull,
+    discard_local: bool,
+) -> Result<CommittedDrivePull> {
+    commit_drive_pull_checked_with_revisions(staged, discard_local, &HashMap::new())
+}
+
+pub(crate) fn commit_drive_pull_checked_with_revisions(
     mut staged: StagedDrivePull,
     discard_local: bool,
+    bumped_revisions: &HashMap<String, u64>,
 ) -> Result<CommittedDrivePull> {
     if !discard_local {
         ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
     }
-    apply_staged_pull(
+    for cell in &mut staged.parsed_notebook.cells {
+        if let Some(&bumped) = bumped_revisions.get(&cell.id) {
+            cell.set_source_revision(bumped);
+        }
+    }
+    let written_sha256 = apply_staged_pull_with_revisions(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
         &staged.abs_path,
+        bumped_revisions,
     )?;
-    let local_sha = fs::read(&staged.abs_path).ok().map(|b| storage::digest(&b));
     staged.manifest.name = staged.remote.name.clone();
     staged.manifest.web_view_link = staged
         .remote
@@ -729,7 +823,7 @@ pub(crate) fn commit_drive_pull_checked(
     staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
     staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
     staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
-    staged.manifest.last_synced_sha256 = local_sha;
+    staged.manifest.last_synced_sha256 = Some(written_sha256.clone());
     staged.manifest.conflict = false;
     staged.manifest.conflict_message = None;
     let manifest_error = save_manifest(&staged.abs_path, &staged.manifest).err();
@@ -747,6 +841,8 @@ pub(crate) fn commit_drive_pull_checked(
             drive,
             remote: Some(staged.remote),
         },
+        written_sha256,
+        notebook: staged.parsed_notebook,
         manifest_error,
     })
 }
@@ -762,19 +858,65 @@ pub(crate) fn commit_drive_pull(
     Ok(committed.outcome)
 }
 
-fn apply_staged_pull(
+fn patch_ipynb_source_revisions(
+    raw_ipynb: &[u8],
+    bumped_revisions: &HashMap<String, u64>,
+) -> Result<Vec<u8>> {
+    let mut doc: Value = serde_json::from_slice(raw_ipynb)?;
+    if let Some(cells) = doc.get_mut("cells").and_then(Value::as_array_mut) {
+        for cell in cells {
+            let Some(obj) = cell.as_object_mut() else {
+                continue;
+            };
+            let Some(id) = obj.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(&bumped) = bumped_revisions.get(id) else {
+                continue;
+            };
+            let meta = obj
+                .entry("metadata")
+                .or_insert_with(|| Value::Object(Default::default()));
+            if !meta.is_object() {
+                *meta = Value::Object(Default::default());
+            }
+            let tb = meta
+                .as_object_mut()
+                .expect("object")
+                .entry("turbobook")
+                .or_insert_with(|| Value::Object(Default::default()));
+            if !tb.is_object() {
+                *tb = Value::Object(Default::default());
+            }
+            tb.as_object_mut()
+                .expect("object")
+                .insert("source_revision".into(), Value::from(bumped));
+        }
+    }
+    let mut bytes = serde_json::to_vec_pretty(&doc)?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn apply_staged_pull_with_revisions(
     staged_ipynb: &Path,
     parsed_notebook: &mut storage::Notebook,
     abs_path: &Path,
-) -> Result<()> {
-    if storage::is_ipynb_path(abs_path) {
-        let bytes = fs::read(staged_ipynb)
+    bumped_revisions: &HashMap<String, u64>,
+) -> Result<String> {
+    let bytes = if storage::is_ipynb_path(abs_path) {
+        let raw = fs::read(staged_ipynb)
             .with_context(|| format!("read staged notebook {}", staged_ipynb.display()))?;
-        storage::write_atomic(abs_path, &bytes)?;
+        if bumped_revisions.is_empty() {
+            raw
+        } else {
+            patch_ipynb_source_revisions(&raw, bumped_revisions)?
+        }
     } else {
-        storage::write_notebook(abs_path, parsed_notebook)?;
-    }
-    Ok(())
+        storage::notebook_bytes_for_path(abs_path, parsed_notebook)?
+    };
+    storage::write_atomic(abs_path, &bytes)?;
+    Ok(storage::digest(&bytes))
 }
 
 /// Push local changes to Google Drive (with conflict checking) or pull remote changes from Drive.
@@ -809,7 +951,7 @@ fn prepare_ipynb_for_upload(local_path: &Path) -> Result<PreparedUpload> {
     let upload_bytes = if storage::is_ipynb_path(local_path) {
         raw_bytes
     } else {
-        let notebook: storage::Notebook = serde_json::from_slice(&raw_bytes)
+        let notebook = storage::decode_tb_bytes(&raw_bytes)
             .with_context(|| format!("parse {}", local_path.display()))?;
         crate::ipynb::build_ipynb_bytes(&notebook)?
     };
@@ -1297,6 +1439,251 @@ mod tests {
                 .and_then(|r| r.web_view_link.as_deref()),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn open_drive_download_refuses_to_overwrite_unsynced_or_untracked_local_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let staged_dir = tempfile::tempdir()?;
+        let staged = staged_dir.path().join("remote.ipynb");
+        let remote_bytes = b"{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{},\"cells\":[]}\n";
+        fs::write(&staged, remote_bytes)?;
+        let remote_meta = DriveFileMeta {
+            id: "1DriveFileAbcdef".into(),
+            name: "demo.ipynb".into(),
+            head_revision_id: Some("rev-2".into()),
+            ..DriveFileMeta::default()
+        };
+
+        // 1. Existing local file WITHOUT a `.drive.json` manifest must NOT be overwritten.
+        let untracked = dir.path().join("untracked.tb");
+        fs::write(&untracked, b"LOCAL_UNTRACKED_EDITS")?;
+        let err = finalize_open_drive_download(
+            &untracked,
+            &staged,
+            "1DriveFileAbcdef",
+            remote_meta.clone(),
+        )
+        .unwrap_err();
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(fs::read(&untracked)?, b"LOCAL_UNTRACKED_EDITS");
+
+        // 2. Existing local file with unsynced local changes (SHA mismatch) must NOT be overwritten.
+        let dirty = dir.path().join("dirty.tb");
+        fs::write(&dirty, b"UNSYNCED_LOCAL_CHANGES")?;
+        save_manifest(
+            &dirty,
+            &DriveSyncManifest {
+                file_id: "1DriveFileAbcdef".into(),
+                name: "dirty.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"OLDER_SYNCED_VERSION")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let err =
+            finalize_open_drive_download(&dirty, &staged, "1DriveFileAbcdef", remote_meta.clone())
+                .unwrap_err();
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(fs::read(&dirty)?, b"UNSYNCED_LOCAL_CHANGES");
+
+        // 3. Existing local file linked to a DIFFERENT Drive file ID must NOT be overwritten.
+        let wrong_id = dir.path().join("wrong_id.tb");
+        fs::write(&wrong_id, b"OTHER_NOTEBOOK")?;
+        save_manifest(
+            &wrong_id,
+            &DriveSyncManifest {
+                file_id: "1OtherDriveFile99".into(),
+                name: "other.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"OTHER_NOTEBOOK")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let err = finalize_open_drive_download(
+            &wrong_id,
+            &staged,
+            "1DriveFileAbcdef",
+            remote_meta.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::protocol::SessionRefusal>()
+                .and_then(|r| r.cause),
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(fs::read(&wrong_id)?, b"OTHER_NOTEBOOK");
+
+        // 4. Existing file matching manifest file_id AND last_synced_sha256 CAN be updated cleanly.
+        let clean = dir.path().join("clean.ipynb");
+        fs::write(&clean, b"CLEAN_SYNCED_BASE")?;
+        save_manifest(
+            &clean,
+            &DriveSyncManifest {
+                file_id: "1DriveFileAbcdef".into(),
+                name: "clean.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(storage::digest(b"CLEAN_SYNCED_BASE")),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        let report =
+            finalize_open_drive_download(&clean, &staged, "1DriveFileAbcdef", remote_meta.clone())?;
+        assert_eq!(fs::read(&clean)?, remote_bytes);
+        assert_eq!(report.drive.state, DriveSyncState::Synced);
+
+        // 5. Brand-new destination succeeds and writes matching manifest.
+        let fresh = dir.path().join("fresh.ipynb");
+        let report =
+            finalize_open_drive_download(&fresh, &staged, "1DriveFileAbcdef", remote_meta)?;
+        assert_eq!(fs::read(&fresh)?, remote_bytes);
+        assert_eq!(report.drive.state, DriveSyncState::Synced);
+        Ok(())
+    }
+
+    #[test]
+    fn stage_drive_push_rejects_duplicate_and_empty_tb_cell_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = |path: &Path| -> Result<()> {
+            save_manifest(
+                path,
+                &DriveSyncManifest {
+                    file_id: "1PushValidateId1".into(),
+                    name: "val.ipynb".into(),
+                    web_view_link: None,
+                    head_revision_id: Some("rev-1".into()),
+                    remote_modified_time: None,
+                    last_synced_at: None,
+                    last_synced_sha256: None,
+                    conflict: false,
+                    conflict_message: None,
+                },
+            )
+        };
+
+        // Duplicate cell IDs in `.tb` MUST be rejected by shared `storage::decode_tb_bytes`.
+        let dup_path = dir.path().join("dup.tb");
+        fs::write(
+            &dup_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "metadata": {},
+                "cells": [
+                    {"id": "dup-id", "type": "code", "source": "a = 1", "outputs": []},
+                    {"id": "dup-id", "type": "code", "source": "b = 2", "outputs": []}
+                ]
+            }))?,
+        )?;
+        link(&dup_path)?;
+        let dup_err = stage_drive_push(&dup_path)
+            .err()
+            .expect("reject duplicate IDs");
+        assert!(
+            format!("{dup_err:#}").contains("invalid or duplicate cell ID"),
+            "{dup_err:#}"
+        );
+
+        // Empty cell ID in `.tb` MUST also be rejected.
+        let empty_path = dir.path().join("empty.tb");
+        fs::write(
+            &empty_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "metadata": {},
+                "cells": [
+                    {"id": "", "type": "code", "source": "a = 1", "outputs": []}
+                ]
+            }))?,
+        )?;
+        link(&empty_path)?;
+        let empty_err = stage_drive_push(&empty_path)
+            .err()
+            .expect("reject empty ID");
+        assert!(
+            format!("{empty_err:#}").contains("invalid or duplicate cell ID"),
+            "{empty_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_drive_pull_with_revisions_writes_final_bytes_once_with_exact_manifest_sha()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for filename in ["single_write.tb", "single_write.ipynb"] {
+            let path = dir.path().join(filename);
+            let mut local = storage::StoredCell::new("x = 1".into());
+            local.id = "cell-sw-1".into();
+            local.set_source_revision(1);
+            let mut local_nb = storage::Notebook {
+                cells: vec![local],
+                ..storage::Notebook::default()
+            };
+            let sha = storage::write_notebook(&path, &mut local_nb)?;
+            save_manifest(
+                &path,
+                &DriveSyncManifest {
+                    file_id: "1SingleWriteTest".into(),
+                    name: "single_write.ipynb".into(),
+                    web_view_link: None,
+                    head_revision_id: Some("rev-1".into()),
+                    remote_modified_time: None,
+                    last_synced_at: None,
+                    last_synced_sha256: Some(sha),
+                    conflict: false,
+                    conflict_message: None,
+                },
+            )?;
+
+            let mut remote = storage::StoredCell::new("x = 2".into());
+            remote.id = "cell-sw-1".into();
+            remote.set_source_revision(1);
+            let remote_nb = storage::Notebook {
+                cells: vec![remote],
+                ..storage::Notebook::default()
+            };
+            let staged = test_stage_drive_pull(&path, &remote_nb, "rev-2")?;
+            let bumped = HashMap::from([("cell-sw-1".to_owned(), 7u64)]);
+            let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped)?;
+            assert!(committed.manifest_error.is_none());
+
+            let disk_bytes = fs::read(&path)?;
+            let disk_sha = storage::digest(&disk_bytes);
+            assert_eq!(committed.written_sha256, disk_sha);
+            let manifest = load_manifest(&path)?.expect("manifest written");
+            assert_eq!(
+                manifest.last_synced_sha256.as_deref(),
+                Some(disk_sha.as_str())
+            );
+            let (reloaded, _) = storage::read_notebook(&path)?;
+            assert_eq!(reloaded.cells[0].source_revision(), 7);
+            assert_eq!(committed.outcome.drive.state, DriveSyncState::Synced);
+        }
         Ok(())
     }
 }

@@ -61,26 +61,96 @@ impl Session {
         if target.worker_generation != self.worker_generation {
             target.results.clear();
         }
-        let mut selection = Vec::new();
-        // An execution can change results without changing the source revision.
+        let pre_bump_key: Vec<(String, u64)> = target
+            .cells
+            .iter()
+            .map(|c| {
+                let rev = target
+                    .revisions
+                    .get(&c.id)
+                    .copied()
+                    .unwrap_or_else(|| c.source_revision());
+                (c.id.clone(), rev)
+            })
+            .collect();
+        // Pre-validate and compute strictly monotonic revisions for any cell restored or modified
+        // by undo/redo so undo + re-edit NEVER reuses a prior revision number (ABA protection).
         let live: HashMap<_, _> = current
             .cells
             .iter()
             .enumerate()
             .map(|(i, c)| (c.id.as_str(), i))
             .collect();
-        for cell in &mut target.cells {
-            if let Some(&index) = live
-                .get(cell.id.as_str())
-                .filter(|_| self.revisions.get(&cell.id) == target.revisions.get(&cell.id))
-            {
+        let mut resolved_revs: Vec<Option<u64>> = vec![None; target.cells.len()];
+        for (idx, cell) in target.cells.iter().enumerate() {
+            let same_content_in_live = live.get(cell.id.as_str()).and_then(|&live_idx| {
+                let live_cell = &self.notebook.cells[live_idx];
+                (live_cell.kind == cell.kind
+                    && live_cell.source == cell.source
+                    && live_cell.sql_connection() == cell.sql_connection()
+                    && live_cell.sql_into() == cell.sql_into())
+                .then_some(live_idx)
+            });
+            let target_rev = target
+                .revisions
+                .get(&cell.id)
+                .copied()
+                .unwrap_or_else(|| cell.source_revision());
+            let highest = self
+                .highest_cell_revisions
+                .get(&cell.id)
+                .copied()
+                .unwrap_or(0);
+            if let Some(live_idx) = same_content_in_live {
+                // Cell content/kind/SQL metadata is identical to live: preserve live revision
+                // (never regressing it backwards if an earlier undo monotonically bumped it).
+                let live_rev = self.revisions[&self.notebook.cells[live_idx].id];
+                let kept_rev = live_rev.max(target_rev);
+                if kept_rev != target_rev {
+                    resolved_revs[idx] = Some(kept_rev);
+                }
+            } else if target_rev < highest || live.contains_key(cell.id.as_str()) {
+                // Cell content/kind/SQL metadata changed OR cell was previously at a higher
+                // revision: strictly advance past the session high-water mark.
+                let next = match highest.max(target_rev).checked_add(1) {
+                    Some(next) => next,
+                    None => {
+                        let id = cell.id.clone();
+                        action.history(self).push_back(target);
+                        return Err(Fault::conflict(format!(
+                            "cell '{id}' revision reached u64::MAX"
+                        )));
+                    }
+                };
+                resolved_revs[idx] = Some(next);
+            }
+        }
+        let mut selection = Vec::new();
+        // An execution can change results without changing the source revision.
+        for (idx, cell) in target.cells.iter_mut().enumerate() {
+            if let Some(&index) = live.get(cell.id.as_str()).filter(|&&live_idx| {
+                let live_cell = &self.notebook.cells[live_idx];
+                live_cell.kind == cell.kind
+                    && live_cell.source == cell.source
+                    && live_cell.sql_connection() == cell.sql_connection()
+                    && live_cell.sql_into() == cell.sql_into()
+            }) {
                 std::mem::swap(cell, &mut self.notebook.cells[index]);
                 target.results.remove(&cell.id);
                 if let Some(&result) = self.results.get(&cell.id) {
                     target.results.insert(cell.id.clone(), result);
                 }
-            } else if local {
-                selection.push(cell.id.clone());
+                let live_rev = self.revisions[&cell.id];
+                target.revisions.insert(cell.id.clone(), live_rev);
+                cell.set_source_revision(live_rev);
+            } else {
+                if let Some(next_rev) = resolved_revs[idx] {
+                    cell.set_source_revision(next_rev);
+                    target.revisions.insert(cell.id.clone(), next_rev);
+                }
+                if local {
+                    selection.push(cell.id.clone());
+                }
             }
         }
         self.notebook.cells = target.cells;
@@ -98,6 +168,15 @@ impl Session {
             self.revision -= 1;
             action.history(self).push_back(reverted);
             return Err(error.into());
+        }
+        self.record_all_current_revisions();
+        let post_bump_key = self.structure_key();
+        if post_bump_key != pre_bump_key
+            && let Some(next) = action.history(self).back_mut()
+            && let Some(next_guard) = next.undo.as_mut()
+            && next_guard.after == pre_bump_key
+        {
+            next_guard.after = post_bump_key;
         }
         current.undo = Some(self.structure_guard(actor));
         let (inverse, event) = if action == StructureAction::Redo {
@@ -219,6 +298,16 @@ impl Session {
                 if self.notebook.cells[start..end].iter().all(|c| c.kind == to) {
                     return Ok(Reply::Ok);
                 }
+                let mut next_revs = Vec::new();
+                for cell in &self.notebook.cells[start..end] {
+                    if cell.kind == to {
+                        continue;
+                    }
+                    let current_rev = self.revisions[&cell.id];
+                    let next_rev = self.bump_revision_value(&cell.id, current_rev)?;
+                    next_revs.push((cell.id.clone(), next_rev));
+                }
+                let next_map: HashMap<String, u64> = next_revs.into_iter().collect();
                 for cell in &mut self.notebook.cells[start..end] {
                     if cell.kind == to {
                         continue;
@@ -226,12 +315,9 @@ impl Session {
                     cell.kind = to;
                     cell.clear_result();
                     self.results.remove(&cell.id);
-                    let revision = self
-                        .revisions
-                        .get_mut(&cell.id)
-                        .expect("selected cell revision");
-                    *revision += 1;
-                    cell.set_source_revision(*revision);
+                    let next_rev = next_map[&cell.id];
+                    self.revisions.insert(cell.id.clone(), next_rev);
+                    cell.set_source_revision(next_rev);
                 }
             }
             BlockAction::Run { .. } | BlockAction::Undo => unreachable!(),
@@ -245,6 +331,7 @@ impl Session {
             self.revision -= 1;
             return Err(error.into());
         }
+        self.record_all_current_revisions();
         self.push_structure_undo(before, actor);
         self.loaded_output_generation = self.sequence + 1;
         self.cell_output_generations.clear();

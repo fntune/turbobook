@@ -14,7 +14,7 @@ mod compare;
 mod deletion;
 mod queue;
 pub(in crate::session) use checkpoints::{
-    DeferredBranchOp, PendingCapture, PendingReconnectCheckpoint,
+    DeferredBranchOp, PendingCapture, PendingReconnectCheckpoint, ReconnectWorkerOutcome,
 };
 use compare::peer_snapshot;
 pub(super) use deletion::DeletionTarget;
@@ -198,6 +198,7 @@ pub(super) struct Branch {
     preview: Option<Preview>,
     lease: Option<File>,
     active_point_ops: HashMap<String, PendingOpKind>,
+    unresolved_deletes: HashSet<String>,
 }
 
 fn key(path: &Path) -> String {
@@ -309,6 +310,7 @@ impl Branch {
             preview: None,
             lease: None,
             active_point_ops: HashMap::new(),
+            unresolved_deletes: HashSet::new(),
         };
         if !enabled && private.is_none() {
             return Ok(branch);
@@ -372,6 +374,10 @@ impl Branch {
     pub(super) fn child(&self) -> bool {
         self.inherited > 0
     }
+    #[cfg(test)]
+    pub(super) fn dir_for_test(&self) -> &Path {
+        &self.dir
+    }
     fn project(&self) -> &Path {
         self.dir.parent().expect("branch project")
     }
@@ -412,6 +418,27 @@ impl Branch {
     }
     fn clear_active_point_op(&mut self, id: &str) {
         self.active_point_ops.remove(id);
+        self.unresolved_deletes.remove(id);
+    }
+    fn mark_unresolved_delete(&mut self, id: &str) {
+        self.active_point_ops
+            .insert(id.to_owned(), PendingOpKind::Deleting);
+        self.unresolved_deletes.insert(id.to_owned());
+    }
+    fn is_unresolved_delete(&self, id: &str) -> bool {
+        self.unresolved_deletes.contains(id)
+    }
+    pub(super) fn restore_inputs_spec(&self) -> Result<Option<(PathBuf, String, String)>> {
+        if !self.child() {
+            return Ok(None);
+        }
+        let family = self.read()?;
+        let point = family.inputs(&self.id)?;
+        Ok(Some((
+            self.data(),
+            point.info.id.clone(),
+            point.manifest.clone(),
+        )))
     }
     fn usage(
         &self,

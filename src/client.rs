@@ -14,7 +14,7 @@ use std::{
     os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -551,17 +551,43 @@ impl Client {
         connection: Option<String>,
         into: Option<String>,
     ) -> Result<Cell> {
+        self.set_sql_meta_at_revision(id, connection, into, None)
+    }
+
+    pub fn set_sql_meta_at_revision(
+        &self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<Cell> {
         let Reply::Cell(cell) = self
             .call(Request::SetSqlMeta {
                 id,
                 connection,
                 into,
+                expected_revision,
             })?
             .checked()?
         else {
             bail!("invalid set sql meta reply");
         };
         Ok(cell)
+    }
+
+    pub fn get_run_state(&self, id: String) -> Result<(RunStatus, Option<Pause>)> {
+        let Reply::RunState { run, pause } = self.call(Request::GetRunState { id })?.checked()?
+        else {
+            bail!("invalid get run state reply");
+        };
+        Ok((run, pause))
+    }
+
+    pub fn get_review(&self, id: String) -> Result<crate::guided::Review> {
+        let Reply::Review(review) = self.call(Request::GetReview { id })?.checked()? else {
+            bail!("invalid get review reply");
+        };
+        Ok(review)
     }
 
     pub fn undo_structure(&self) -> Result<Snapshot> {
@@ -757,11 +783,24 @@ impl Client {
         pull: bool,
         discard_local: bool,
     ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_expectations(force, pull, discard_local, None, None)
+    }
+
+    pub fn drive_sync_with_expectations(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
         let Reply::DriveSynced(outcome) = self
             .call(Request::DriveSync {
                 force,
                 pull,
                 discard_local,
+                expected_revision,
+                expected_draft_generation,
             })?
             .checked()?
         else {
@@ -1236,60 +1275,19 @@ fn probe_python_with_deadline(
         .spawn()
         .with_context(|| format!("launch Python at {}", candidate.display()))?;
     let pgid = libc::pid_t::try_from(child.id()).ok();
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .context("Python probe stdout was not piped")?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let stdout_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
-        let _ = stdout_tx.send(res);
-    });
-    let kill_pg = |pgid: Option<libc::pid_t>, child: &mut std::process::Child| {
-        if let Some(pgid) = pgid.filter(|&pgid| pgid > 0) {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    kill_pg(pgid, &mut child);
-                    let _ = stdout_handle.join();
-                    bail!("probing Python at {} timed out", candidate.display());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        }
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout_bytes = match stdout_rx.recv_timeout(remaining) {
-        Ok(res) => {
-            let _ = stdout_handle.join();
-            res?
-        }
-        Err(_) => {
-            if let Some(pgid) = pgid.filter(|&pgid| pgid > 0) {
-                unsafe {
-                    libc::kill(-pgid, libc::SIGKILL);
-                }
-            }
-            let _ = stdout_handle.join();
+    let output = match crate::colab::run_child_with_deadline(&mut child, pgid, None, deadline) {
+        Ok(output) => output,
+        Err(crate::colab::ChildWaitError::TimedOut) => {
             bail!("probing Python at {} timed out", candidate.display());
         }
+        Err(crate::colab::ChildWaitError::Io(err)) => return Err(err),
     };
     ensure!(
-        status.success(),
+        output.status.success(),
         "{} must be Python 3.12 or later",
         candidate.display()
     );
-    let stdout = std::str::from_utf8(&stdout_bytes)?;
+    let stdout = std::str::from_utf8(&output.stdout)?;
     let mut lines = stdout.lines();
     let version = lines.next().unwrap_or("").trim().to_owned();
     let path = PathBuf::from(lines.next().unwrap_or("").trim());
@@ -1589,7 +1587,7 @@ fn wait_for_run_state_on(
         .into_iter()
         .find(|run| run.id == id)
         .ok_or_else(|| SessionRefusal {
-            cause: None,
+            cause: Some(ErrorCause::NotFound),
             code: "not_found".into(),
             message: "run not found".into(),
         })?;
@@ -1608,7 +1606,7 @@ fn wait_for_run_state_on(
                     current_run = run;
                 } else {
                     return Err(SessionRefusal {
-                        cause: None,
+                        cause: Some(ErrorCause::NotFound),
                         code: "not_found".into(),
                         message: "run not found".into(),
                     }
@@ -1685,7 +1683,7 @@ fn wait_for_runs_on(
     for id in ids {
         if !tracked.contains_key(id) {
             return Err(SessionRefusal {
-                cause: None,
+                cause: Some(ErrorCause::NotFound),
                 code: "not_found".into(),
                 message: "run not found".into(),
             }
@@ -1728,7 +1726,7 @@ fn wait_for_runs_on(
                             && tracked.get(id).is_some_and(|run| run.outcome.is_none())
                         {
                             return Err(SessionRefusal {
-                                cause: None,
+                                cause: Some(ErrorCause::NotFound),
                                 code: "not_found".into(),
                                 message: "run not found".into(),
                             }
@@ -2036,7 +2034,56 @@ mod tests {
             let err = wait_for_runs_on(&mut sub, &["r1".into()]).unwrap_err();
             let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
             assert_eq!(refusal.code, "not_found");
+            assert_eq!(refusal.cause, Some(ErrorCause::NotFound));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_python_timeout_returns_promptly_when_setsid_descendant_holds_stdout_open() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("probe_detached.pid");
+        let real_py = resolve_python(None, dir.path())?;
+        let wrapper = dir.path().join("setsid-python-probe");
+        let script = format!(
+            "#!/bin/sh\nexec \"{}\" -c \"\nimport subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], \
+             start_new_session=True, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL)\n\
+             open(r'{}', 'w').write(str(p.pid))\n\
+             time.sleep(30)\n\"\n",
+            real_py.display(),
+            pid_file.display()
+        );
+        fs::write(&wrapper, script)?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+
+        let start = Instant::now();
+        let err = probe_python_with_deadline(
+            &wrapper,
+            dir.path(),
+            Instant::now() + Duration::from_millis(180),
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = start.elapsed();
+
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "detached setsid() descendant blocked probe_python_with_deadline for {elapsed:?}"
+        );
         Ok(())
     }
 }

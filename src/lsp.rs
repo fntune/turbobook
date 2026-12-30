@@ -489,6 +489,9 @@ struct SharedState {
     diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     diagnostics_version: u64,
     diagnostics_doc_version: Option<i32>,
+    unverified_diagnostics: Option<HashMap<String, Vec<LspDiagnostic>>>,
+    unverified_diagnostics_version: u64,
+    closed: bool,
 }
 
 type PendingMap = HashMap<i64, mpsc::Sender<Result<Value>>>;
@@ -561,6 +564,9 @@ impl LspClient {
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
             diagnostics_doc_version: None,
+            unverified_diagnostics: None,
+            unverified_diagnostics_version: 0,
+            closed: false,
         }));
         let diag_notify = Arc::new(Condvar::new());
 
@@ -693,6 +699,8 @@ impl LspClient {
             // never cause callers to observe stale diagnostics from a previous version.
             state.diagnostics.clear();
             state.diagnostics_doc_version = None;
+            state.unverified_diagnostics = None;
+            self.diag_notify.notify_all();
         }
 
         if !self.document_opened {
@@ -785,7 +793,8 @@ impl LspClient {
     }
 
     /// Return the latest published diagnostics grouped by `cell_id` for the current
-    /// shadow document version (empty while diagnostics for the current version are pending).
+    /// shadow document version (falling back to unverified unversioned diagnostics only when
+    /// no versioned diagnostics exist for this document, or empty while pending).
     pub fn diagnostics(&self) -> HashMap<String, Vec<LspDiagnostic>> {
         let state = self
             .shared
@@ -793,13 +802,18 @@ impl LspClient {
             .unwrap_or_else(|poison| poison.into_inner());
         if state.diagnostics_doc_version == Some(state.document_version) {
             state.diagnostics.clone()
+        } else if let Some(unverified) = &state.unverified_diagnostics {
+            unverified.clone()
         } else {
             HashMap::new()
         }
     }
 
-    /// Return the latest diagnostics only once a `publishDiagnostics` notification matching the
-    /// current shadow document version has arrived; `None` while still awaiting fresh diagnostics.
+    /// Return the latest diagnostics ONLY once a versioned `publishDiagnostics` notification
+    /// explicitly matching the current shadow document version has arrived.
+    ///
+    /// Distinguishes `None` (still pending or only unversioned/unverified notifications seen)
+    /// from `Some(empty)` (confirmed zero errors for the current document version).
     pub fn diagnostics_for_current_version(&self) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
         let state = self
             .shared
@@ -807,6 +821,58 @@ impl LspClient {
             .unwrap_or_else(|poison| poison.into_inner());
         (state.diagnostics_doc_version == Some(state.document_version))
             .then(|| state.diagnostics.clone())
+    }
+
+    /// Return the latest unversioned `publishDiagnostics` payload tracked separately as
+    /// unverified (never treated as version-confirmed for `diagnostics_for_current_version`).
+    pub fn unverified_diagnostics(&self) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .unverified_diagnostics
+            .clone()
+    }
+
+    /// Wait until version-matched diagnostics arrive for `target_doc_version`, or return `None`
+    /// if `timeout` elapses, the server closes, or the document advances past `target_doc_version`.
+    ///
+    /// Unversioned notifications are tracked separately as unverified and will NEVER satisfy
+    /// this wait, guaranteeing a delayed pre-edit notification cannot satisfy a post-edit wait.
+    pub fn wait_for_current_version_diagnostics(
+        &self,
+        target_doc_version: i32,
+        timeout: Duration,
+    ) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        loop {
+            if guard.document_version == target_doc_version
+                && guard.diagnostics_doc_version == Some(target_doc_version)
+            {
+                return Some(guard.diagnostics.clone());
+            }
+            if guard.document_version > target_doc_version || guard.closed {
+                return None;
+            }
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if remaining.is_zero() {
+                return None;
+            }
+            let (next_guard, wait_res) = self
+                .diag_notify
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out()
+                && !(guard.document_version == target_doc_version
+                    && guard.diagnostics_doc_version == Some(target_doc_version))
+            {
+                return None;
+            }
+        }
     }
 
     /// Current monotonically increasing shadow document version sent to the LSP server.
@@ -1033,6 +1099,11 @@ fn spawn_reader_thread(
             }
 
             // Wake any in-flight callers if the server exited unexpectedly.
+            {
+                let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
+                state.closed = true;
+                diag_notify.notify_all();
+            }
             let mut map = pending.lock().unwrap_or_else(|poison| poison.into_inner());
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(anyhow!("LSP server closed stdout")));
@@ -1077,7 +1148,8 @@ fn handle_publish_diagnostics(
     };
 
     let mut state = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-    if let Some(version) = params.get("version").and_then(Value::as_i64)
+    let notification_version = params.get("version").and_then(Value::as_i64);
+    if let Some(version) = notification_version
         && version != i64::from(state.document_version)
     {
         return;
@@ -1130,8 +1202,17 @@ fn handle_publish_diagnostics(
         });
     }
 
-    state.diagnostics = mapped;
-    state.diagnostics_doc_version = Some(state.document_version);
+    if notification_version.is_some() {
+        state.diagnostics = mapped;
+        state.diagnostics_doc_version = Some(state.document_version);
+        state.unverified_diagnostics = None;
+    } else {
+        // Track unversioned publishDiagnostics separately as unverified; NEVER stamp
+        // `diagnostics_doc_version` so delayed pre-edit notifications cannot masquerade as
+        // confirmed diagnostics for a newer document version.
+        state.unverified_diagnostics = Some(mapped);
+        state.unverified_diagnostics_version += 1;
+    }
     state.diagnostics_version += 1;
     diag_notify.notify_all();
 }
@@ -1995,7 +2076,7 @@ while True:
     }
 
     #[test]
-    fn publish_diagnostics_ignores_mismatched_version_and_accepts_matching_or_unversioned() {
+    fn publish_diagnostics_keeps_unversioned_separate_from_version_matched() {
         let doc_uri = "file:///work/__turbobook_shadow__.py";
         let shared = Arc::new(Mutex::new(SharedState {
             shadow: ShadowDocument::from_cells([("c1", "x = 1"), ("c2", "y = bad")]),
@@ -2003,6 +2084,9 @@ while True:
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
             diagnostics_doc_version: None,
+            unverified_diagnostics: None,
+            unverified_diagnostics_version: 0,
+            closed: false,
         }));
         let notify = Arc::new(Condvar::new());
         let make_params = |version: Option<i64>, msg: &str| {
@@ -2030,6 +2114,7 @@ while True:
             assert_eq!(guard.diagnostics_version, 0);
             assert!(guard.diagnostics.is_empty());
             assert_eq!(guard.diagnostics_doc_version, None);
+            assert!(guard.unverified_diagnostics.is_none());
         }
 
         // Future/mismatched version 3 must also be ignored.
@@ -2039,25 +2124,168 @@ while True:
             assert_eq!(guard.diagnostics_version, 0);
             assert!(guard.diagnostics.is_empty());
             assert_eq!(guard.diagnostics_doc_version, None);
+            assert!(guard.unverified_diagnostics.is_none());
         }
 
-        // Matching version 2 is accepted.
-        handle_publish_diagnostics(&make_params(Some(2), "current"), doc_uri, &shared, &notify);
+        // Unversioned notification on document_version=2 is tracked ONLY as unverified
+        // and MUST NOT stamp `diagnostics_doc_version = Some(2)`.
+        handle_publish_diagnostics(&make_params(None, "delayed-v1"), doc_uri, &shared, &notify);
         {
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 1);
-            assert_eq!(guard.diagnostics_doc_version, Some(2));
-            assert_eq!(guard.diagnostics["c2"][0].message, "current");
+            assert_eq!(guard.diagnostics_doc_version, None);
+            assert!(guard.diagnostics.is_empty());
+            assert_eq!(
+                guard.unverified_diagnostics.as_ref().unwrap()["c2"][0].message,
+                "delayed-v1"
+            );
         }
 
-        // Unversioned notifications remain compatible.
-        handle_publish_diagnostics(&make_params(None, "unversioned"), doc_uri, &shared, &notify);
+        // Matching version 2 is accepted and clears unverified fallback.
+        handle_publish_diagnostics(&make_params(Some(2), "current"), doc_uri, &shared, &notify);
         {
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 2);
             assert_eq!(guard.diagnostics_doc_version, Some(2));
-            assert_eq!(guard.diagnostics["c2"][0].message, "unversioned");
+            assert_eq!(guard.diagnostics["c2"][0].message, "current");
+            assert!(guard.unverified_diagnostics.is_none());
         }
+
+        // A subsequent unversioned notification must NOT overwrite confirmed version-2 diagnostics.
+        handle_publish_diagnostics(
+            &make_params(None, "late-unversioned"),
+            doc_uri,
+            &shared,
+            &notify,
+        );
+        {
+            let guard = shared.lock().unwrap();
+            assert_eq!(guard.diagnostics_doc_version, Some(2));
+            assert_eq!(guard.diagnostics["c2"][0].message, "current");
+            assert_eq!(
+                guard.unverified_diagnostics.as_ref().unwrap()["c2"][0].message,
+                "late-unversioned"
+            );
+        }
+    }
+
+    #[test]
+    fn v1_to_v2_edit_rejects_delayed_unversioned_notification_until_versioned_v2_arrives()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let script_path = tmp.path().join("delayed_unversioned_lsp.py");
+        let mock_server = r#"
+import json
+import sys
+import time
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("ascii", errors="replace").strip()
+        if not stripped:
+            if headers:
+                break
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8")) if len(body) == length else None
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        # Hold v1 diagnostics until didChange arrives to simulate delayed unversioned delivery.
+        pass
+    elif method == "textDocument/didChange":
+        td = params["textDocument"]
+        # 1. Deliver delayed UNVERSIONED v1 error first.
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": td["uri"],
+                "diagnostics": [{
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}},
+                    "severity": 1,
+                    "message": "delayed v1 unversioned error",
+                }],
+            },
+        })
+        # 2. Then after a delay, deliver authoritative VERSIONED v2 empty diagnostics.
+        time.sleep(0.25)
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": td["uri"],
+                "version": td["version"],
+                "diagnostics": [],
+            },
+        })
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        sys.exit(0)
+"#;
+        fs::write(&script_path, mock_server)?;
+        let launch = LspLaunch::new(
+            LspBackend::Ty,
+            "python3",
+            ["-u", script_path.to_str().unwrap()],
+        );
+        let mut client =
+            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+
+        // v1 (broken) -> v2 (fixed)
+        client.sync_cells(vec![("c1".into(), "bad".into())])?;
+        assert_eq!(client.document_version(), 1);
+        client.sync_cells(vec![("c1".into(), "x = 1".into())])?;
+        assert_eq!(client.document_version(), 2);
+
+        // Wait for the delayed unversioned notification to arrive.
+        assert!(client.wait_for_diagnostics(1, Duration::from_secs(2)));
+        assert!(
+            client.unverified_diagnostics().is_some(),
+            "delayed unversioned diagnostics should be tracked separately as unverified"
+        );
+        // MUST NOT be treated as confirmed v2 diagnostics!
+        assert_eq!(client.diagnostics_for_current_version(), None);
+        assert_eq!(
+            client.wait_for_current_version_diagnostics(2, Duration::from_millis(60)),
+            None
+        );
+
+        // Once the versioned v2 notification arrives, wait_for_current_version_diagnostics
+        // returns Some(empty), clearly distinguishing confirmed zero errors from pending None.
+        assert_eq!(
+            client.wait_for_current_version_diagnostics(2, Duration::from_secs(5)),
+            Some(HashMap::new())
+        );
+        assert_eq!(
+            client.diagnostics_for_current_version(),
+            Some(HashMap::new())
+        );
+
+        client.shutdown()?;
+        Ok(())
     }
 
     #[test]
