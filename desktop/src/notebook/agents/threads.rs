@@ -1218,6 +1218,13 @@ impl Notebook {
                 if live.status == TurnStatus::Running
                     && matches!(live.connection_state, crate::agent_ui::ConnectionState::Disconnected(_))
         );
+        let needs_manual_reconnect = matches!(
+            turn,
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && live.manual_reconnect
+                    && !live.unsaved
+        );
         let status_label = match turn {
             Turn::Live(live) if live.cancel_requested && live.status == TurnStatus::Running => {
                 "Cancelling…".into()
@@ -1342,6 +1349,17 @@ impl Notebook {
             )
             .disabled(project.read(cx).creating)
         });
+        let reconnect = needs_manual_reconnect.then(|| {
+            let project = project.clone();
+            let target = target.clone();
+            action(
+                ("agent-reconnect", index),
+                "Reconnect",
+                move |_, _, cx| project.update(cx, |p, cx| p.reconnect(&target, cx)),
+                cx,
+            )
+            .secondary()
+        });
         item.children(evidence)
             .id((ElementId::from("agent-turn"), SharedString::from(id)))
             .role(Role::ListItem)
@@ -1349,6 +1367,7 @@ impl Notebook {
             .children(show_footer.then(|| {
                 row()
                     .child(div().text_xs().text_color(status_color).child(status_label))
+                    .children(reconnect)
                     .children(fork)
             }))
             .children(receipts)

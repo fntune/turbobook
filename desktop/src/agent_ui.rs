@@ -20,6 +20,13 @@ use std::{
 
 static NEXT_LIVE_STREAM: AtomicU64 = AtomicU64::new(1);
 static NEXT_OBSERVER_GENERATION: AtomicU64 = AtomicU64::new(1);
+const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 3;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ListRefreshToken {
+    refresh_generation: u64,
+    observer_generations: HashMap<ThreadId, u64>,
+}
 
 use turbobook::hosting::SshConnection;
 
@@ -125,6 +132,7 @@ pub(crate) struct LiveTurn {
     pub status: TurnStatus,
     pub unsaved: bool,
     pub connection_state: ConnectionState,
+    pub manual_reconnect: bool,
     handle: Option<RunningTurn>,
     pub cancel_requested: bool,
 }
@@ -147,6 +155,7 @@ impl LiveTurn {
             status: TurnStatus::Running,
             unsaved: false,
             connection_state: ConnectionState::Connected,
+            manual_reconnect: false,
             handle: None,
             cancel_requested: false,
         }
@@ -179,7 +188,23 @@ pub(crate) struct DraftSource {
 #[derive(Clone, Debug)]
 struct UnsavedReply {
     text: String,
+    activity: Vec<String>,
+    links: Vec<NotebookLink>,
     status: TurnStatus,
+}
+
+fn saved_confirms_unsaved(
+    saved: &crate::agent_runtime::TurnRecord,
+    expected_text: &str,
+    expected_status: &TurnStatus,
+) -> bool {
+    saved.status != TurnStatus::Running
+        && saved.response == expected_text
+        && if *expected_status == TurnStatus::Running {
+            !expected_text.is_empty() || saved.status == TurnStatus::Complete
+        } else {
+            saved.status == *expected_status
+        }
 }
 
 #[derive(Default)]
@@ -198,6 +223,9 @@ pub(crate) struct Project {
     pub attachments: HashMap<String, Vec<DraftSource>>,
     pub live: HashMap<ThreadId, LiveTurn>,
     unsaved_replies: HashMap<(String, String), UnsavedReply>,
+    reconnect_attempts: HashMap<(String, String), u32>,
+    next_refresh_generation: u64,
+    applied_refresh_generation: u64,
     pub error: Option<String>,
     pub creating: bool,
     pending_reads: HashMap<String, (String, u64)>,
@@ -263,49 +291,172 @@ impl Project {
     }
 
     pub fn has_unsaved_hosted_replies(&self) -> bool {
-        !self.unsaved_replies.is_empty()
-            || self
-                .live
-                .values()
-                .any(|turn| turn.unsaved && turn.status != TurnStatus::Running)
+        !self.unsaved_replies.is_empty() || self.live.values().any(|turn| turn.unsaved)
     }
 
     pub fn unsaved_hosted_replies(&self) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut replies = Vec::new();
-        for ((thread_id, turn_id), reply) in &self.unsaved_replies {
-            if seen.insert((thread_id.clone(), turn_id.clone())) {
-                replies.push(reply.text.clone());
-            }
-        }
         for (target, turn) in &self.live {
-            if turn.unsaved && turn.status != TurnStatus::Running {
+            if turn.unsaved {
                 let key = (target.0.clone(), turn.id.clone().unwrap_or_default());
                 if seen.insert(key) {
                     replies.push(turn.text.clone());
                 }
             }
         }
+        for ((thread_id, turn_id), reply) in &self.unsaved_replies {
+            if seen.insert((thread_id.clone(), turn_id.clone())) {
+                replies.push(reply.text.clone());
+            }
+        }
         replies
+    }
+
+    pub fn unsaved_hosted_reply_records(&self) -> Vec<crate::agent_runtime::RecoveredReply> {
+        let mut by_key: HashMap<(String, String), UnsavedReply> = self.unsaved_replies.clone();
+        for (target, turn) in &self.live {
+            if turn.unsaved
+                && let Some(turn_id) = turn.id.clone()
+            {
+                by_key.insert(
+                    (target.0.clone(), turn_id),
+                    UnsavedReply {
+                        text: turn.text.clone(),
+                        activity: turn.activity.clone(),
+                        links: turn.links.clone(),
+                        status: turn.status.clone(),
+                    },
+                );
+            }
+        }
+        by_key
+            .into_iter()
+            .filter(|(_, reply)| reply.status != TurnStatus::Running)
+            .map(
+                |((thread_id, turn_id), reply)| crate::agent_runtime::RecoveredReply {
+                    thread_id,
+                    turn_id,
+                    response: reply.text,
+                    activity: reply.activity,
+                    links: reply.links,
+                    status: reply.status,
+                },
+            )
+            .collect()
+    }
+
+    pub fn has_non_terminal_unsaved_replies(&self) -> bool {
+        self.unsaved_replies
+            .values()
+            .any(|reply| reply.status == TurnStatus::Running)
+            || self
+                .live
+                .values()
+                .any(|turn| turn.unsaved && turn.status == TurnStatus::Running)
+    }
+
+    pub fn unsaved_hosted_thread_ids(&self) -> Vec<String> {
+        let mut ids: HashSet<String> = self
+            .unsaved_replies
+            .keys()
+            .map(|(thread_id, _)| thread_id.clone())
+            .collect();
+        for (target, turn) in &self.live {
+            if turn.unsaved {
+                ids.insert(target.0.clone());
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    fn clear_save_warning_if_saved(&mut self) {
+        if !self.has_unsaved_hosted_replies()
+            && self.error.as_deref()
+                == Some(crate::agent_runtime::HistoryWarning::SaveReply.message())
+        {
+            self.error = None;
+        }
     }
 
     fn retain_unsaved(&mut self, target: &ThreadId) {
         if let Some(live) = self.live.get(target)
             && live.unsaved
-            && live.status != TurnStatus::Running
             && let Some(turn_id) = live.id.clone()
         {
             self.unsaved_replies.insert(
                 (target.0.clone(), turn_id),
                 UnsavedReply {
                     text: live.text.clone(),
+                    activity: live.activity.clone(),
+                    links: live.links.clone(),
                     status: live.status.clone(),
                 },
             );
         }
     }
 
+    pub fn begin_list_refresh(&mut self) -> ListRefreshToken {
+        self.next_refresh_generation += 1;
+        let observer_generations = self
+            .live
+            .iter()
+            .map(|(target, live)| (target.clone(), live.observer_generation))
+            .collect();
+        ListRefreshToken {
+            refresh_generation: self.next_refresh_generation,
+            observer_generations,
+        }
+    }
+
+    #[cfg(test)]
     pub fn reconcile_saved_threads(&mut self, threads: Vec<AgentThread>, cx: &mut Context<Self>) {
+        self.next_refresh_generation += 1;
+        self.applied_refresh_generation = self.next_refresh_generation;
+        self.reconcile_saved_threads_inner(threads, None, cx);
+    }
+
+    pub fn reconcile_saved_threads_with_token(
+        &mut self,
+        threads: Vec<AgentThread>,
+        token: &ListRefreshToken,
+        cx: &mut Context<Self>,
+    ) {
+        if token.refresh_generation < self.applied_refresh_generation {
+            return;
+        }
+        self.applied_refresh_generation = token.refresh_generation;
+        self.reconcile_saved_threads_inner(threads, Some(token), cx);
+    }
+
+    fn reconcile_saved_threads_inner(
+        &mut self,
+        mut threads: Vec<AgentThread>,
+        token: Option<&ListRefreshToken>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tok) = token {
+            let incoming_ids: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+            let missing_active: Vec<AgentThread> = self
+                .threads
+                .iter()
+                .filter(|existing| {
+                    !incoming_ids.contains(existing.id.as_str())
+                        && self
+                            .live
+                            .get(&ThreadId(existing.id.clone()))
+                            .is_some_and(|live| {
+                                tok.observer_generations.get(&ThreadId(existing.id.clone()))
+                                    != Some(&live.observer_generation)
+                            })
+                })
+                .cloned()
+                .collect();
+            if !missing_active.is_empty() {
+                threads.extend(missing_active);
+                threads.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
+            }
+        }
         self.threads = threads;
         self.index_threads();
         let threads = &self.threads;
@@ -316,10 +467,29 @@ impl Project {
                     return true;
                 };
                 let matching_saved = thread.turns.iter().rev().find(|turn| turn.id == *turn_id);
-                !matching_saved.is_some_and(|saved| saved.status == unsaved.status)
+                !matching_saved.is_some_and(|saved| {
+                    saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
+                })
             });
         self.live.retain(|target, live| {
-            if live.is_disconnected() && !live.unsaved {
+            // Never remove an observer created or replaced after this full-list request started.
+            if token.is_some_and(|tok| {
+                tok.observer_generations.get(target) != Some(&live.observer_generation)
+            }) {
+                return true;
+            }
+            if live.unsaved {
+                let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
+                    return true;
+                };
+                let matching_saved = live
+                    .id
+                    .as_deref()
+                    .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
+                return !matching_saved
+                    .is_some_and(|saved| saved_confirms_unsaved(saved, &live.text, &live.status));
+            }
+            if live.is_disconnected() {
                 let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
                     return false;
                 };
@@ -333,19 +503,73 @@ impl Project {
                 return true;
             }
             let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
-                return live.unsaved;
+                return false;
             };
             let matching_saved = live
                 .id
                 .as_deref()
                 .and_then(|id| thread.turns.iter().rev().find(|turn| turn.id == id));
-            if live.unsaved {
-                !matching_saved.is_some_and(|saved| saved.status == live.status)
-            } else {
-                !matching_saved.is_some_and(|saved| saved.status != TurnStatus::Running)
-            }
+            !matching_saved.is_some_and(|saved| saved.status != TurnStatus::Running)
         });
+        let live_map = &self.live;
+        self.reconnect_attempts.retain(|(thread_id, turn_id), _| {
+            if live_map
+                .get(&ThreadId(thread_id.clone()))
+                .is_some_and(|live| live.id.as_deref() == Some(turn_id.as_str()))
+            {
+                return true;
+            }
+            indices.get(thread_id).is_some_and(|&ix| {
+                threads[ix]
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|turn| turn.id == *turn_id)
+                    .is_some_and(|saved| saved.status == TurnStatus::Running)
+            })
+        });
+        self.clear_save_warning_if_saved();
         self.rejoin_host_turns(cx);
+        self.catalog_revision += 1;
+        cx.emit(ProjectEvent::Catalog);
+    }
+
+    pub fn reconcile_recovered_threads(
+        &mut self,
+        recovered: Vec<AgentThread>,
+        cx: &mut Context<Self>,
+    ) {
+        for row in recovered {
+            let thread_id = row.id.clone();
+            self.unsaved_replies.retain(|(tid, uid), unsaved| {
+                if tid != &thread_id {
+                    return true;
+                }
+                !row.turns
+                    .iter()
+                    .rev()
+                    .find(|turn| turn.id == *uid)
+                    .is_some_and(|saved| {
+                        saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
+                    })
+            });
+            let target = ThreadId(thread_id);
+            let remove_live = self.live.get(&target).is_some_and(|live| {
+                live.unsaved
+                    && live
+                        .id
+                        .as_deref()
+                        .and_then(|id| row.turns.iter().rev().find(|turn| turn.id == id))
+                        .is_some_and(|saved| {
+                            saved_confirms_unsaved(saved, &live.text, &live.status)
+                        })
+            });
+            if remove_live {
+                self.live.remove(&target);
+            }
+            self.replace_thread(row);
+        }
+        self.clear_save_warning_if_saved();
         self.catalog_revision += 1;
         cx.emit(ProjectEvent::Catalog);
     }
@@ -485,6 +709,7 @@ impl Project {
             return;
         };
         self.refreshing_remote = true;
+        let token = self.begin_list_refresh();
         let job = cx.background_spawn(async move { store.list() });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
@@ -492,7 +717,7 @@ impl Project {
                 this.refreshing_remote = false;
                 match result {
                     Ok(threads) => {
-                        this.reconcile_saved_threads(threads, cx);
+                        this.reconcile_saved_threads_with_token(threads, &token, cx);
                     }
                     Err(error) => {
                         this.error = Some(user_error(
@@ -521,22 +746,25 @@ impl Project {
                     .filter(|last| last.status == TurnStatus::Running)?;
                 let turn = uuid::Uuid::parse_str(&last.id).ok()?;
                 let target = ThreadId(thread.id.clone());
-                (!self
-                    .unsaved_replies
-                    .contains_key(&(thread.id.clone(), last.id.clone()))
+                let key = (thread.id.clone(), last.id.clone());
+                let exhausted = self.reconnect_attempts.get(&key).copied().unwrap_or(0)
+                    >= MAX_AUTO_RECONNECT_ATTEMPTS;
+                (!exhausted
+                    && !self.unsaved_replies.contains_key(&key)
                     && !self.live.get(&target).is_some_and(|live| {
                         (live.status == TurnStatus::Running
-                            && matches!(
-                                live.connection_state,
-                                ConnectionState::Connected | ConnectionState::Reconnecting
-                            ))
+                            && (live.manual_reconnect
+                                || matches!(
+                                    live.connection_state,
+                                    ConnectionState::Connected | ConnectionState::Reconnecting
+                                )))
                             || live.unsaved
                     }))
                 .then(|| (target, turn, last.prompt.clone(), last.context.clone()))
             })
             .collect();
         for (target, turn, prompt, context) in running {
-            self.reattach_observer(&target, turn, prompt, context, cx);
+            self.reattach_observer(&target, turn, prompt, context, true, cx);
         }
     }
 
@@ -546,6 +774,7 @@ impl Project {
         turn: uuid::Uuid,
         prompt: String,
         context: TurnContext,
+        automatic: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(runtime) = self.runtime.clone() else {
@@ -553,6 +782,12 @@ impl Project {
         };
         self.retain_unsaved(target);
         let turn_str = turn.to_string();
+        if automatic {
+            *self
+                .reconnect_attempts
+                .entry((target.0.clone(), turn_str.clone()))
+                .or_insert(0) += 1;
+        }
         let prev_cancel = self
             .live
             .get(target)
@@ -560,6 +795,7 @@ impl Project {
             .is_some_and(|live| live.cancel_requested);
         let mut live = LiveTurn::new(turn_str, prompt, context);
         live.connection_state = ConnectionState::Reconnecting;
+        live.manual_reconnect = false;
         live.cancel_requested = prev_cancel;
         let observer_generation = live.observer_generation;
         // Supersede any delayed history reconciliation from an earlier observer instance.
@@ -578,6 +814,29 @@ impl Project {
             job,
             cx,
         );
+    }
+
+    pub fn reconnect(&mut self, target: &ThreadId, cx: &mut Context<Self>) {
+        let Some((turn_uuid, turn_str, prompt, context)) = self.live.get(target).and_then(|live| {
+            if live.status != TurnStatus::Running || !live.is_disconnected() || live.unsaved {
+                return None;
+            }
+            let turn_str = live.id.clone()?;
+            let turn_uuid = uuid::Uuid::parse_str(&turn_str).ok()?;
+            Some((
+                turn_uuid,
+                turn_str,
+                live.prompt.clone(),
+                live.context.clone(),
+            ))
+        }) else {
+            return;
+        };
+        // A manual Reconnect performs one explicit attempt without restarting an automatic retry loop.
+        self.reconnect_attempts
+            .insert((target.0.clone(), turn_str), MAX_AUTO_RECONNECT_ATTEMPTS);
+        self.reattach_observer(target, turn_uuid, prompt, context, false, cx);
+        self.turn_changed(target, true, cx);
     }
 
     #[cfg(test)]
@@ -737,6 +996,9 @@ impl Project {
                         p.live.remove(&target);
                         p.unsaved_replies
                             .retain(|(thread_id, _), _| thread_id != &target.0);
+                        p.reconnect_attempts
+                            .retain(|(thread_id, _), _| thread_id != &target.0);
+                        p.clear_save_warning_if_saved();
                         p.index_threads();
                         p.catalog_revision += 1;
                         cx.emit(ProjectEvent::Deleted {
@@ -862,13 +1124,24 @@ impl Project {
                                 && t.observer_generation == observer_generation
                         });
                         if rejoin {
+                            let exhausted = p
+                                .reconnect_attempts
+                                .get(&(target.0.clone(), submission.clone()))
+                                .copied()
+                                .unwrap_or(0)
+                                >= MAX_AUTO_RECONNECT_ATTEMPTS;
                             if matches_current
                                 && let Some(t) = p.live.get_mut(&target)
                                 && t.status == TurnStatus::Running
                             {
                                 // Keep active remote turn Running and controllable on rejoin error;
-                                // do not mark it Failed or trigger an unbounded reload loop.
+                                // reset queued cancel_requested if we never delivered a Stop command,
+                                // and require manual Reconnect once retries are exhausted.
                                 t.connection_state = ConnectionState::Disconnected(message);
+                                t.cancel_requested = false;
+                                if exhausted {
+                                    t.manual_reconnect = true;
+                                }
                                 p.turn_changed(&target, true, cx);
                             }
                         } else if inline {
@@ -939,18 +1212,40 @@ impl Project {
                         error: None,
                     });
                 }
+                let mut pending_cancel = None;
+                let mut notify_rejoin = false;
                 if let Some(t) = p.live.get_mut(&target).filter(|t| {
                     t.id.as_deref() == Some(submission.as_str())
                         && t.observer_generation == observer_generation
                 }) {
                     t.connection_state = ConnectionState::Connected;
+                    t.manual_reconnect = false;
                     if t.cancel_requested {
-                        let _ = running.cancel();
+                        pending_cancel = Some(running.cancel_with_outcome());
                     }
                     t.handle = Some(running);
-                    if rejoin {
-                        p.turn_changed(&target, true, cx);
+                    notify_rejoin = rejoin;
+                }
+                match pending_cancel {
+                    Some(Ok(rx)) => {
+                        let task = cx.background_spawn(async move {
+                            rx.recv_blocking().unwrap_or_else(|_| {
+                                Err(anyhow::anyhow!("the stop command channel closed"))
+                            })
+                        });
+                        p.watch_cancel_outcome(target.clone(), submission.clone(), task, cx);
                     }
+                    Some(Err(e)) => {
+                        if let Some(t) = p.live.get_mut(&target) {
+                            t.cancel_requested = false;
+                        }
+                        p.error = Some(user_error(&e, "Could not cancel the request."));
+                        p.turn_changed(&target, false, cx);
+                    }
+                    None => {}
+                }
+                if notify_rejoin {
+                    p.turn_changed(&target, true, cx);
                 }
             });
             while let Ok(first) = events.recv().await {
@@ -969,10 +1264,16 @@ impl Project {
                         let pending = t.permissions.len();
                         let previous_len = t.text.len();
                         let mut text_only = true;
+                        let mut sync_unsaved = false;
                         for event in batch {
                             text_only &= matches!(event, TurnEvent::Text(_));
                             match event {
-                                TurnEvent::Text(text) => t.text.push_str(&text),
+                                TurnEvent::Text(text) => {
+                                    t.text.push_str(&text);
+                                    if t.unsaved {
+                                        sync_unsaved = true;
+                                    }
+                                }
                                 TurnEvent::Provider { phase, started } => {
                                     t.provider_started = Some(started);
                                     t.provider_phase = Some(phase);
@@ -980,6 +1281,9 @@ impl Project {
                                 TurnEvent::Activity(text) => {
                                     t.provider_phase = None;
                                     t.activity.push(text);
+                                    if t.unsaved {
+                                        sync_unsaved = true;
+                                    }
                                 }
                                 TurnEvent::Permission {
                                     request_id,
@@ -997,17 +1301,26 @@ impl Project {
                                     t.cancel_requested = false;
                                     p.error = Some(error);
                                 }
-                                TurnEvent::Link(link) => t.links.push(link),
+                                TurnEvent::Link(link) => {
+                                    t.links.push(link);
+                                    if t.unsaved {
+                                        sync_unsaved = true;
+                                    }
+                                }
                                 TurnEvent::HistoryWarning(warning) => {
                                     if matches!(
                                         warning,
                                         crate::agent_runtime::HistoryWarning::SaveReply
                                     ) {
                                         t.unsaved = true;
+                                        sync_unsaved = true;
                                     }
                                     p.error = Some(warning.message().into());
                                 }
                                 TurnEvent::Disconnected(reason) => {
+                                    if sync_unsaved {
+                                        p.retain_unsaved(&target);
+                                    }
                                     p.observer_disconnected(
                                         &target,
                                         &submission,
@@ -1023,12 +1336,17 @@ impl Project {
                                 }
                             }
                         }
+                        let new_len = t.text.len();
+                        let new_pending = t.permissions.len();
+                        if sync_unsaved {
+                            p.retain_unsaved(&target);
+                        }
                         if text_only {
-                            if t.text.len() != previous_len {
+                            if new_len != previous_len {
                                 cx.emit(ProjectEvent::ReplyAppended(target.clone()));
                             }
                         } else {
-                            let summary_changed = pending != t.permissions.len();
+                            let summary_changed = pending != new_pending;
                             p.turn_changed(&target, summary_changed, cx);
                         }
                         false
@@ -1070,6 +1388,7 @@ impl Project {
         // is NEVER falsely turned into Failed and Stop controls remain usable.
         t.connection_state = ConnectionState::Disconnected(reason);
         t.permissions.clear();
+        self.retain_unsaved(target);
         self.reload_thread(
             target.0.clone(),
             turn_id.to_owned(),
@@ -1095,10 +1414,16 @@ impl Project {
         };
         t.status = status;
         t.connection_state = ConnectionState::Connected;
+        t.manual_reconnect = false;
         t.handle = None;
         t.permissions.clear();
+        let turn_id = t.id.clone();
+        if let Some(id) = &turn_id {
+            self.reconnect_attempts
+                .remove(&(target.0.clone(), id.clone()));
+        }
         self.retain_unsaved(target);
-        if let Some(id) = self.live.get(target).and_then(|t| t.id.clone()) {
+        if let Some(id) = turn_id {
             self.reload_thread(target.0.clone(), id, observer_generation, cx);
         }
         self.turn_changed(target, true, cx);
@@ -1117,9 +1442,25 @@ impl Project {
         self.pending_reads
             .insert(thread_id.clone(), (turn_id.clone(), observer_generation));
         let read_id = thread_id.clone();
+        let check_turn_id = turn_id.clone();
         // Reading without crash recovery keeps a failed final save from turning
         // the reply into a false interruption while its result is visible.
-        let job = cx.background_spawn(async move { store.read_latest(&read_id) });
+        // Also verify host liveness/ownership before spawning another observer.
+        let job = cx.background_spawn(async move {
+            let row = store.read_latest(&read_id)?;
+            let still_running = row
+                .turns
+                .last()
+                .is_some_and(|t| t.id == check_turn_id && t.status == TurnStatus::Running);
+            let host_live = if still_running {
+                uuid::Uuid::parse_str(&check_turn_id)
+                    .ok()
+                    .map(|turn_uuid| store.is_turn_live(&read_id, turn_uuid))
+            } else {
+                None
+            };
+            anyhow::Ok((row, host_live))
+        });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
@@ -1137,7 +1478,7 @@ impl Project {
                     return;
                 }
                 match result {
-                    Ok(row) => {
+                    Ok((row, host_live)) => {
                         p.unsaved_replies.retain(|(tid, uid), unsaved| {
                             if tid != &thread_id {
                                 return true;
@@ -1146,21 +1487,53 @@ impl Project {
                                 .iter()
                                 .rev()
                                 .find(|t| t.id == *uid)
-                                .is_some_and(|saved| saved.status == unsaved.status)
+                                .is_some_and(|saved| {
+                                    saved_confirms_unsaved(saved, &unsaved.text, &unsaved.status)
+                                })
                         });
                         let mut remove_live = false;
                         let mut mark_unsaved = false;
+                        let mut clear_retries = false;
                         let mut reattach: Option<(uuid::Uuid, String, TurnContext)> = None;
+                        let key = (thread_id.clone(), turn_id.clone());
+                        let attempts = p.reconnect_attempts.get(&key).copied().unwrap_or(0);
+                        let has_runtime = p.runtime.is_some();
                         if let Some(live) = p.live.get_mut(&target).filter(|t| {
                             t.id.as_ref() == Some(&turn_id)
                                 && t.observer_generation == observer_generation
                         }) {
                             let saved = row.turns.last().filter(|t| t.id == turn_id);
-                            if live.is_disconnected() && !live.unsaved {
+                            if live.unsaved {
+                                if saved.is_some_and(|s| {
+                                    saved_confirms_unsaved(s, &live.text, &live.status)
+                                }) {
+                                    remove_live = true;
+                                    clear_retries = true;
+                                } else {
+                                    mark_unsaved = true;
+                                    p.error = Some(
+                                        crate::agent_runtime::HistoryWarning::SaveReply
+                                            .message()
+                                            .into(),
+                                    );
+                                }
+                            } else if live.is_disconnected() {
                                 if let Some(saved) =
                                     saved.filter(|s| s.status == TurnStatus::Running)
                                 {
-                                    if p.runtime.is_some()
+                                    let confirmed_dead = matches!(host_live, Some(Ok(false)));
+                                    if confirmed_dead || attempts >= MAX_AUTO_RECONNECT_ATTEMPTS {
+                                        live.manual_reconnect = true;
+                                        if confirmed_dead {
+                                            live.connection_state = ConnectionState::Disconnected(
+                                                "The host agent is no longer running. Reconnect to check its status.".into(),
+                                            );
+                                        } else {
+                                            live.connection_state = ConnectionState::Disconnected(
+                                                "Lost connection to the agent. Reconnect to check its status.".into(),
+                                            );
+                                        }
+                                    } else if has_runtime
                                         && let Ok(turn_uuid) = uuid::Uuid::parse_str(&turn_id)
                                     {
                                         reattach = Some((
@@ -1171,10 +1544,12 @@ impl Project {
                                     }
                                 } else {
                                     remove_live = true;
+                                    clear_retries = true;
                                 }
                             } else if let Some(saved) = saved {
                                 if saved.status == live.status {
                                     remove_live = true;
+                                    clear_retries = true;
                                 } else {
                                     live.unsaved = true;
                                     mark_unsaved = true;
@@ -1186,15 +1561,19 @@ impl Project {
                                 }
                             }
                         }
+                        if clear_retries {
+                            p.reconnect_attempts.remove(&key);
+                        }
                         if mark_unsaved {
                             p.retain_unsaved(&target);
                         }
                         if remove_live {
                             p.live.remove(&target);
                         }
+                        p.clear_save_warning_if_saved();
                         p.replace_thread(row);
                         if let Some((turn_uuid, prompt, context)) = reattach {
-                            p.reattach_observer(&target, turn_uuid, prompt, context, cx);
+                            p.reattach_observer(&target, turn_uuid, prompt, context, true, cx);
                         }
                     }
                     Err(e) => {
@@ -1202,8 +1581,8 @@ impl Project {
                         if let Some(live) = p.live.get_mut(&target).filter(|t| {
                             t.id.as_ref() == Some(&turn_id)
                                 && t.observer_generation == observer_generation
-                                && !t.is_disconnected()
-                                && t.status == TurnStatus::Complete
+                                && ((t.unsaved)
+                                    || (!t.is_disconnected() && t.status == TurnStatus::Complete))
                         }) {
                             live.unsaved = true;
                             mark_unsaved = true;
@@ -1221,20 +1600,74 @@ impl Project {
         .detach();
     }
 
+    fn watch_cancel_outcome(
+        &self,
+        target: ThreadId,
+        turn_id: String,
+        outcome: gpui_kit::Task<Result<()>>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |weak, cx| {
+            let result = outcome.await;
+            if let Err(error) = result {
+                let _ = weak.update(cx, |p, cx| {
+                    if let Some(t) = p
+                        .live
+                        .get_mut(&target)
+                        .filter(|t| t.id.as_deref() == Some(turn_id.as_str()))
+                    {
+                        t.cancel_requested = false;
+                        p.error = Some(user_error(
+                            &error,
+                            "The notebook host did not accept the stop request. Try again.",
+                        ));
+                        p.turn_changed(&target, false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn cancel(&mut self, target: &ThreadId, cx: &mut Context<Self>) {
-        if let Some(t) = self.live.get_mut(target)
-            && t.status == TurnStatus::Running
-            && !t.cancel_requested
-        {
+        let Some((turn_id, dispatch)) = self.live.get_mut(target).and_then(|t| {
+            if t.status != TurnStatus::Running || t.cancel_requested {
+                return None;
+            }
             t.cancel_requested = true;
-            if let Some(h) = &t.handle
-                && let Err(e) = h.cancel()
-            {
-                t.cancel_requested = false;
+            let turn_id = t.id.clone().unwrap_or_default();
+            let dispatch = t.handle.as_ref().map(|h| h.cancel_with_outcome());
+            Some((turn_id, dispatch))
+        }) else {
+            return;
+        };
+        match dispatch {
+            Some(Ok(rx)) => {
+                let task = cx.background_spawn(async move {
+                    rx.recv_blocking()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the stop command channel closed")))
+                });
+                self.watch_cancel_outcome(target.clone(), turn_id, task, cx);
+            }
+            Some(Err(e)) => {
+                if let Some(t) = self.live.get_mut(target) {
+                    t.cancel_requested = false;
+                }
                 self.error = Some(user_error(&e, "Could not cancel the request."));
             }
-            self.turn_changed(target, false, cx);
+            None => {
+                let disconnected = self.live.get(target).is_some_and(LiveTurn::is_disconnected);
+                if disconnected
+                    && self.is_hosted()
+                    && let Some(runtime) = self.runtime.clone()
+                    && let Ok(turn_uuid) = uuid::Uuid::parse_str(&turn_id)
+                {
+                    let task = cx.background_spawn(async move { runtime.cancel_turn(turn_uuid) });
+                    self.watch_cancel_outcome(target.clone(), turn_id, task, cx);
+                }
+            }
         }
+        self.turn_changed(target, false, cx);
     }
 
     pub fn answer(
@@ -1503,6 +1936,16 @@ mod tests {
             .unwrap();
         };
         write_turn("Running", "");
+        // Hold the thread lock while simulating a live host process so liveness
+        // checks confirm the remote turn is actively owned.
+        let host_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(thread_dir.join(format!("{}.lock", first.id)))
+            .unwrap();
+        host_lock.try_lock().unwrap();
 
         let target = ThreadId(first.id.clone());
         let project = cx.new(|cx| {
@@ -1582,9 +2025,9 @@ mod tests {
         });
 
         // Also verify automatic reattach directly from reload_thread when history confirms
-        // Running: observer_disconnected kicks off reload_thread, which reads Running from
-        // disk and calls reattach_observer (strictly advancing observer_generation while
-        // keeping TurnStatus::Running, never falsely marking Failed!).
+        // Running AND a live host still holds the thread lock: observer_disconnected kicks
+        // off reload_thread, which verifies liveness and calls reattach_observer (strictly
+        // advancing observer_generation while keeping TurnStatus::Running).
         let gen_before_reload = project.update(cx, |p, cx| {
             let live = LiveTurn::fixture(&turn_id, "Run");
             let observer_gen = live.observer_generation;
@@ -1593,6 +2036,7 @@ mod tests {
             observer_gen
         });
         cx.run_until_parked();
+        drop(host_lock);
         cx.update(|cx| {
             let p = project.read(cx);
             let live = p
@@ -1761,6 +2205,505 @@ mod tests {
             );
             assert!(!p.has_unsaved_hosted_replies());
             assert!(p.unsaved_hosted_replies().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_between_save_reply_warning_and_finished_preserves_reply_across_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let first = store
+            .create(
+                "SaveReply Disconnect",
+                AdapterConfig {
+                    cli: None,
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let write_turn = |status: serde_json::Value, response: &str| {
+            let mut record = serde_json::to_value(&first).unwrap();
+            record["turns"] = serde_json::json!([{
+                "id": turn_id, "actor": "agent", "prompt": "Summarize", "response": response,
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": status
+            }]);
+            fs::write(
+                thread_dir.join(format!("{}.json", first.id)),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        };
+        write_turn(serde_json::json!("Running"), "");
+
+        let target = ThreadId(first.id.clone());
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
+            p.store = Some(store.clone());
+
+            // Simulate receiving Text + HistoryWarning::SaveReply while status is STILL Running,
+            // immediately retaining in unsaved_replies, followed by disconnect BEFORE Finished.
+            let mut live = LiveTurn::fixture(&turn_id, "Summarize");
+            let obs_gen = live.observer_generation;
+            live.text = "unsaved reply before disconnect".into();
+            live.unsaved = true;
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.live.insert(target.clone(), live);
+            p.retain_unsaved(&target);
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["unsaved reply before disconnect"]
+            );
+
+            p.observer_disconnected(&target, &turn_id, obs_gen, "SSH dropped".into(), cx);
+            p
+        });
+
+        // Reload sees Running on disk: MUST preserve live AND unsaved_replies!
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(p.live.contains_key(&target));
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["unsaved reply before disconnect"]
+            );
+        });
+
+        // Crash recovery writing a terminal Failed status with different/empty text MUST NOT
+        // clear the retained reply!
+        write_turn(
+            serde_json::json!({"Failed": "The app closed before the agent finished."}),
+            "",
+        );
+        project.update(cx, |p, cx| {
+            let row = store.read_latest(&first.id).unwrap();
+            p.reconcile_saved_threads(vec![row], cx);
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["unsaved reply before disconnect"]
+            );
+        });
+
+        // Only once persisted history contains the EXACT same reply text AND a terminal status
+        // does the unsaved entry and SaveReply warning clear.
+        write_turn(
+            serde_json::json!("Complete"),
+            "unsaved reply before disconnect",
+        );
+        project.update(cx, |p, cx| {
+            let row = store.read_latest(&first.id).unwrap();
+            p.reconcile_saved_threads(vec![row], cx);
+            assert!(!p.has_unsaved_hosted_replies());
+            assert!(p.unsaved_hosted_replies().is_empty());
+            assert!(p.error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stop_recovers_from_failed_command_after_observer_disconnect(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let cancel_count_file = root.join("cancel_count.txt");
+        let helper = root.join("fake-stop-helper");
+        let turn_uuid = uuid::Uuid::new_v4();
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        let thread_json = serde_json::json!({
+            "id": thread_id,
+            "title": "Stop test",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": [{
+                "id": turn_uuid.to_string(),
+                "actor": "agent",
+                "prompt": "Run",
+                "response": "",
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": "Running"
+            }]
+        });
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+if "Observe" in agent_req:
+    sys.stdout.write(json.dumps({{"error": {{"message": "observer stream gone"}}}}) + "\n")
+elif "Read" in agent_req:
+    sys.stdout.write(json.dumps({{"ok": {{"value": {thread_json}}}}}) + "\n")
+elif "TurnLive" in agent_req:
+    sys.stdout.write(json.dumps({{"ok": {{"value": False}}}}) + "\n")
+elif "Control" in agent_req:
+    counter = Path({counter:?})
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    if n == 0:
+        sys.stdout.write(json.dumps({{"error": {{"message": "temporary cancel failure"}}}}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": []}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                thread_json = thread_json,
+                counter = cancel_count_file.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let runtime = Arc::new(AgentRuntime::new(store.clone(), helper));
+        let thread: AgentThread = serde_json::from_value(thread_json).unwrap();
+        let target = ThreadId(thread.id.clone());
+
+        // Attach a real hosted RunningTurn and wait for its observer stream to emit
+        // Disconnected and exit (so watch_turn is no longer reading events).
+        let running = runtime.rejoin(turn_uuid).unwrap();
+        let ev = running.events.recv_blocking().unwrap();
+        assert!(matches!(ev, TurnEvent::Disconnected(_)));
+        running.events.close();
+
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(root.clone(), vec![thread]);
+            p.set_test_store(store);
+            p.set_test_runtime(runtime);
+            let mut live = LiveTurn::fixture(&turn_uuid.to_string(), "Run");
+            let obs_gen = live.observer_generation;
+            live.handle = Some(running);
+            p.live.insert(target.clone(), live);
+            p.observer_disconnected(
+                &target,
+                &turn_uuid.to_string(),
+                obs_gen,
+                "observer stream gone".into(),
+                cx,
+            );
+            p
+        });
+        cx.run_until_parked();
+
+        // Case 1 (disconnected with handle): first Stop fails on host -> cancel_requested resets!
+        project.update(cx, |p, cx| {
+            assert!(matches!(
+                p.live[&target].connection_state,
+                ConnectionState::Disconnected(_)
+            ));
+            p.cancel(&target, cx);
+            assert!(p.live[&target].cancel_requested);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                !p.live[&target].cancel_requested,
+                "failed Stop after observer disconnect must reset cancel_requested"
+            );
+            assert!(p.error.is_some());
+        });
+        assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "1");
+
+        // Retry Stop now succeeds via the command's own outcome channel!
+        project.update(cx, |p, cx| {
+            p.cancel(&target, cx);
+            assert!(p.live[&target].cancel_requested);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "2");
+        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested));
+
+        // Case 2 (disconnected with handle == None, e.g. after failed rejoin): Stop uses
+        // direct hosted runtime.cancel_turn, resets cancel_requested on failure, and retries!
+        fs::write(&cancel_count_file, "0").unwrap();
+        project.update(cx, |p, cx| {
+            let live = p.live.get_mut(&target).unwrap();
+            live.handle = None;
+            live.cancel_requested = false;
+            p.error = None;
+            p.cancel(&target, cx);
+            assert!(p.live[&target].cancel_requested);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                !p.live[&target].cancel_requested,
+                "failed direct hosted Stop must reset cancel_requested"
+            );
+            assert!(p.error.is_some());
+        });
+        assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "1");
+
+        project.update(cx, |p, cx| {
+            p.cancel(&target, cx);
+            assert!(p.live[&target].cancel_requested);
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&cancel_count_file).unwrap().trim(), "2");
+        assert!(project.read_with(cx, |p, _| p.live[&target].cancel_requested));
+    }
+
+    #[gpui_kit::test]
+    fn dead_host_and_exhausted_retries_switch_to_manual_reconnect_without_looping(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = ThreadStore::at(&root, &root.join("state")).unwrap();
+        let first = store
+            .create(
+                "Dead Host",
+                AdapterConfig {
+                    cli: None,
+                    executable: "/usr/bin/false".into(),
+                    arguments: vec![],
+                },
+            )
+            .unwrap();
+        let thread_dir = fs::read_dir(root.join("state/threads"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let mut record = serde_json::to_value(&first).unwrap();
+        record["turns"] = serde_json::json!([{
+            "id": turn_id, "actor": "agent", "prompt": "Run", "response": "",
+            "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+        }]);
+        fs::write(
+            thread_dir.join(format!("{}.json", first.id)),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let target = ThreadId(first.id.clone());
+        let runtime = Arc::new(AgentRuntime::new(
+            store.clone(),
+            PathBuf::from("/usr/bin/false"),
+        ));
+
+        // Part A: Dead host (no socket, no thread lock held). Reload verifies host liveness
+        // -> switches directly to manual Reconnect WITHOUT spawning another observer!
+        let initial_gen = std::cell::Cell::new(0u64);
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(root.clone(), vec![first.clone()]);
+            p.set_test_store(store.clone());
+            p.set_test_runtime(runtime.clone());
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let obs_gen = live.observer_generation;
+            initial_gen.set(obs_gen);
+            p.live.insert(target.clone(), live);
+            p.observer_disconnected(&target, &turn_id, obs_gen, "host died".into(), cx);
+            p
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p.live.get(&target).expect("dead host turn remains visible");
+            assert_eq!(
+                live.observer_generation,
+                initial_gen.get(),
+                "dead host must NOT spawn a replacement observer"
+            );
+            assert!(
+                live.manual_reconnect,
+                "dead host must switch directly to manual Reconnect"
+            );
+        });
+
+        // Part B: Live host (lock held) whose observers keep disconnecting repeatedly.
+        // Cumulative counter per (thread_id, turn_id) MUST NOT reset across reloads and MUST
+        // stop auto-reattaching after MAX_AUTO_RECONNECT_ATTEMPTS, switching to manual Reconnect.
+        let host_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(thread_dir.join(format!("{}.lock", first.id)))
+            .unwrap();
+        host_lock.try_lock().unwrap();
+
+        let key = (first.id.clone(), turn_id.clone());
+        let mut last_gen = 0u64;
+        for attempt in 1..=MAX_AUTO_RECONNECT_ATTEMPTS {
+            let before_gen = project.update(cx, |p, cx| {
+                let live = LiveTurn::fixture(&turn_id, "Run");
+                let obs_gen = live.observer_generation;
+                p.live.insert(target.clone(), live);
+                p.observer_disconnected(&target, &turn_id, obs_gen, "flaky SSH".into(), cx);
+                obs_gen
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let p = project.read(cx);
+                let live = p.live.get(&target).unwrap();
+                assert!(
+                    live.observer_generation > before_gen,
+                    "attempt {attempt} within budget should auto-reattach"
+                );
+                assert_eq!(p.reconnect_attempts.get(&key).copied(), Some(attempt));
+                last_gen = live.observer_generation;
+            });
+        }
+
+        // Next disconnect after budget exhausted MUST NOT spawn another observer and MUST switch to manual Reconnect.
+        let exhausted_gen = project.update(cx, |p, cx| {
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let obs_gen = live.observer_generation;
+            p.live.insert(target.clone(), live);
+            p.observer_disconnected(&target, &turn_id, obs_gen, "flaky SSH again".into(), cx);
+            obs_gen
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p.live.get(&target).unwrap();
+            assert_eq!(
+                live.observer_generation, exhausted_gen,
+                "exhausted retry budget must NOT spawn another automatic observer"
+            );
+            assert!(live.manual_reconnect);
+        });
+
+        // Full reconcile while budget is exhausted MUST ALSO NOT restart automatic reconnection.
+        project.update(cx, |p, cx| {
+            let row = store.read_latest(&first.id).unwrap();
+            p.reconcile_saved_threads(vec![row], cx);
+            assert_eq!(p.live[&target].observer_generation, exhausted_gen);
+            assert!(p.live[&target].manual_reconnect);
+
+            // Explicit manual Reconnect spawns a fresh observer once.
+            p.reconnect(&target, cx);
+            assert!(p.live[&target].observer_generation > exhausted_gen);
+            assert_eq!(
+                p.live[&target].connection_state,
+                ConnectionState::Reconnecting
+            );
+        });
+        cx.run_until_parked();
+        drop(host_lock);
+    }
+
+    #[gpui_kit::test]
+    fn stale_full_thread_list_response_preserves_replacement_observer(cx: &mut TestAppContext) {
+        let make_thread = |id: &str, turn_id: &str, status: &str, response: &str| -> AgentThread {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": id,
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": turn_id,
+                    "actor": "agent",
+                    "prompt": "Prompt",
+                    "response": response,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            }))
+            .unwrap()
+        };
+
+        let target = ThreadId("t-race".into());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(
+                "/remote".into(),
+                vec![make_thread("t-race", "turn-1", "Running", "")],
+            );
+            let mut obs1 = LiveTurn::fixture("turn-1", "Prompt");
+            obs1.connection_state = ConnectionState::Disconnected("SSH dropped".into());
+            p.live.insert(target.clone(), obs1);
+            p
+        });
+
+        project.update(cx, |p, cx| {
+            // 1. Full remote thread-list starts -> captures observer_generations (obs1) and refresh_gen 1.
+            let stale_token = p.begin_list_refresh();
+
+            // 2. While the full list is in flight, obs1 is replaced by obs2 (in Reconnecting state,
+            // where `is_disconnected()` is true!) AND a brand-new thread/observer starts.
+            let mut obs2 = LiveTurn::fixture("turn-1", "Prompt");
+            obs2.connection_state = ConnectionState::Reconnecting;
+            let obs2_gen = obs2.observer_generation;
+            p.live.insert(target.clone(), obs2);
+
+            let new_target = ThreadId("t-new".into());
+            p.threads
+                .push(make_thread("t-new", "turn-new", "Running", ""));
+            p.index_threads();
+            let mut new_obs = LiveTurn::fixture("turn-new", "Prompt");
+            new_obs.connection_state = ConnectionState::Reconnecting;
+            let new_obs_gen = new_obs.observer_generation;
+            p.live.insert(new_target.clone(), new_obs);
+
+            // 3. Stale full-list response arrives (showing old Complete for t-race and missing t-new):
+            // MUST preserve BOTH replacement obs2 AND new_obs!
+            p.reconcile_saved_threads_with_token(
+                vec![make_thread("t-race", "turn-1", "Complete", "old")],
+                &stale_token,
+                cx,
+            );
+            assert_eq!(
+                p.live.get(&target).map(|l| l.observer_generation),
+                Some(obs2_gen),
+                "stale full list must NOT remove replacement observer obs2"
+            );
+            assert_eq!(
+                p.live.get(&new_target).map(|l| l.observer_generation),
+                Some(new_obs_gen),
+                "stale full list must NOT remove observer created after list started"
+            );
+            assert!(p.thread("t-new").is_some());
+
+            // 4. Out-of-order refresh generations: an older refresh token arriving after a newer
+            // refresh was applied is ignored completely.
+            let older_token = p.begin_list_refresh();
+            let newer_token = p.begin_list_refresh();
+            p.reconcile_saved_threads_with_token(
+                vec![make_thread("t-race", "turn-1", "Complete", "fresh")],
+                &newer_token,
+                cx,
+            );
+            assert_eq!(p.thread("t-race").unwrap().turns[0].response, "fresh");
+            p.reconcile_saved_threads_with_token(
+                vec![make_thread("t-race", "turn-1", "Running", "")],
+                &older_token,
+                cx,
+            );
+            assert_eq!(
+                p.thread("t-race").unwrap().turns[0].response,
+                "fresh",
+                "older full-list response must not overwrite newer applied refresh"
+            );
         });
     }
 }

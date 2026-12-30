@@ -964,6 +964,173 @@ async function testOverlappingRefreshOrderingHeadless() {
   }
 }
 
+async function testExpiredRunNotFoundUntrackedAcrossRefreshWhileTransientRetained() {
+  const sessionId = "5".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/expired.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/expired.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller } = makeController();
+  let waitCalls = 0;
+
+  // Submit onto a paused queue so the run stays tracked in `activeRuns`.
+  await executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-will-expire", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "p-exp", reason: "run_failed" },
+      }),
+      wait: async () => {
+        waitCalls += 1;
+        if (waitCalls === 1) {
+          throw new CliError("Transient transport hiccup", "other");
+        }
+        throw new CliError(
+          "This cell run is no longer available in the session (it may have expired). Refresh the Live Notebook to check its status.",
+          "run_not_found",
+        );
+      },
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+  assert.equal(activeRuns.get(uri.toString())?.size, 1);
+
+  // Refresh #0: transient transport error MUST retain tracking in activeRuns!
+  const [tracked] = [...activeRuns.get(uri.toString())];
+  await assert.rejects(
+    tracked.refresh(),
+    (err) => err instanceof CliError && err.kind === "other",
+  );
+  assert.equal(activeRuns.get(uri.toString())?.size, 1, "transient error must retain tracking");
+
+  // Refresh #1: server explicitly returns `run_not_found` -> reports expiry ONCE and untracks!
+  const refreshAll = async () => {
+    const entries = [...(activeRuns.get(uri.toString()) ?? [])];
+    return await Promise.allSettled(entries.map((entry) => entry.refresh()));
+  };
+  const firstRefresh = await refreshAll();
+  assert.equal(firstRefresh.length, 1);
+  assert.equal(firstRefresh[0].status, "rejected");
+  assert.ok(firstRefresh[0].reason instanceof CliError && firstRefresh[0].reason.kind === "run_not_found");
+  assert.equal(activeRuns.size, 0, "run_not_found must remove tracked run from activeRuns");
+  assert.equal(waitCalls, 2);
+
+  // Refresh #2: 0 retained entries and 0 additional wait calls!
+  const secondRefresh = await refreshAll();
+  assert.equal(secondRefresh.length, 0);
+  assert.equal(activeRuns.size, 0);
+  assert.equal(waitCalls, 2);
+  files.dispose();
+}
+
+async function testPausedAndUnresolvedRunsEndWithUndefinedSuccess() {
+  const sessionId = "6".repeat(32);
+  const uri = sessionUriForNotebook(MockUri.file("/tmp/paused-success.tb"), sessionId);
+  const files = new SessionFiles(() => ({
+    status: async () => ({
+      id: sessionId,
+      path: "/tmp/paused-success.tb",
+      cells: [{ id: "cell-1", type: "code", revision: 3, source: "x = 1", outputs: { count: 0 } }],
+    }),
+  }));
+  await files.readFile(uri);
+  const activeRuns = new Map();
+  const { controller, execs } = makeController();
+
+  // 1. Paused run whose outcome is null ends with `undefined` (NOT `false`!), and later succeeds on refresh.
+  await executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-paused-ok", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "p-1", reason: "run_failed" },
+      }),
+      wait: async () => ({
+        run: { id: "run-paused-ok", cell: "cell-1", revision: 3, started: true, outcome: "succeeded", outputs: { count: 0 } },
+        pause: null,
+      }),
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+  );
+  assert.equal(execs[0].ended, true);
+  assert.equal(
+    execs[0].succeeded,
+    undefined,
+    "paused run with unresolved outcome must call execution.end(undefined), not false",
+  );
+  const [pausedTracked] = [...activeRuns.get(uri.toString())];
+  const laterState = await pausedTracked.refresh();
+  assert.equal(laterState?.run.outcome, "succeeded");
+  assert.equal(activeRuns.size, 0);
+
+  // 2. Detached / transient wait failure (unresolved outcome) also calls execution.end(undefined).
+  await assert.rejects(
+    executeCell(
+      makeCell(uri),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: { id: "run-detached", cell: "cell-1", revision: 3, started: true, outcome: null, outputs: { count: 0 } },
+          pause: null,
+        }),
+        wait: async () => {
+          throw new CliError("Connection dropped", "other");
+        },
+        stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+    ),
+    /Connection dropped/,
+  );
+  assert.equal(execs[1].ended, true);
+  assert.equal(execs[1].succeeded, undefined);
+  activeRuns.clear();
+
+  // 3. Explicit outcome "unknown" ends with undefined; "failed" ends with false; "succeeded" ends with true.
+  for (const [outcome, expected] of [
+    ["unknown", undefined],
+    ["failed", false],
+    ["succeeded", true],
+  ]) {
+    await executeCell(
+      makeCell(uri),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: { id: `run-${outcome}`, cell: "cell-1", revision: 3, started: true, outcome, outputs: { count: 0 } },
+          pause: null,
+        }),
+        wait: async () => {
+          throw new Error("should not wait on terminal submit");
+        },
+        stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+    );
+    assert.equal(execs[execs.length - 1].succeeded, expected);
+  }
+  files.dispose();
+}
+
 await testStopFailureKeepsObservingAndAllowsRetry();
 await testPausedQueueCancelDuringSubmitAndTrackingUntilCancelled();
 await testRevisionMismatchRefusesOutputs();
@@ -973,4 +1140,6 @@ await testBothStopAndWaitFailureRetainTrackingForRecoveryAndRetry();
 await testPausedRunInterruptAckDoesNotDropTrackingAndResumeObserves();
 await testCloseReopenAndStartRunBNeverLosesTrackingWhenRunACompletes();
 await testOverlappingRefreshOrderingHeadless();
-process.stdout.write("VS Code unit tests passed (all 9 suites).\n");
+await testExpiredRunNotFoundUntrackedAcrossRefreshWhileTransientRetained();
+await testPausedAndUnresolvedRunsEndWithUndefinedSuccess();
+process.stdout.write("VS Code unit tests passed (all 11 suites).\n");

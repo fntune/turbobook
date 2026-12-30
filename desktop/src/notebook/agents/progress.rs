@@ -15,7 +15,11 @@ fn caption(turn: &LiveTurn, pending_review: bool) -> String {
     match &turn.connection_state {
         ConnectionState::Reconnecting => return "Reconnecting to agent…".into(),
         ConnectionState::Disconnected(_) => {
-            return "Connection lost — still running on host".into();
+            return if turn.manual_reconnect {
+                "Connection lost — reconnect to check status".into()
+            } else {
+                "Connection lost — still running on host".into()
+            };
         }
         ConnectionState::Connected => {}
     }

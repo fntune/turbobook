@@ -355,10 +355,11 @@ export async function executeCell(
   const session = files.session(cell.notebook.uri);
   const execution = controller.createNotebookCellExecution(cell);
   execution.start(Date.now());
-  let succeeded = false;
+  let succeeded: boolean | undefined;
   let cancelRequested = execution.token.isCancellationRequested;
   let activeRun: { id: string; started: boolean } | undefined;
   let confirmedTerminal = false;
+  let runExpired = false;
   let latestState: RunStateResult | undefined;
   let executionEnded = false;
   let stopInFlight: Promise<StopRunResult | undefined> | undefined;
@@ -418,6 +419,13 @@ export async function executeCell(
           markTerminal(state);
           return state;
         })
+        .catch((error) => {
+          if (error instanceof CliError && error.kind === "run_not_found") {
+            runExpired = true;
+            untrack();
+          }
+          throw error;
+        })
         .finally(() => {
           if (observeInFlight === attempt) {
             observeInFlight = undefined;
@@ -430,7 +438,7 @@ export async function executeCell(
 
   const runStopAttempt = (): Promise<StopRunResult | undefined> => {
     cancelRequested = true;
-    if (!activeRun || confirmedTerminal) {
+    if (!activeRun || confirmedTerminal || runExpired) {
       return Promise.resolve(undefined);
     }
     if (!stopInFlight) {
@@ -461,8 +469,12 @@ export async function executeCell(
           return result;
         })
         .catch((error) => {
-          // Keep observing and keep the run tracked on stop failure so the user
-          // can retry Stop without fabricating interruption.
+          if (error instanceof CliError && error.kind === "run_not_found") {
+            runExpired = true;
+            untrack();
+          }
+          // Keep observing and keep the run tracked on transient stop failure so the
+          // user can retry Stop without fabricating interruption.
           onStopError?.(error);
           return undefined;
         })
@@ -479,7 +491,7 @@ export async function executeCell(
   const requestStop = (): Promise<void> => runStopAttempt().then(() => undefined);
 
   const refreshObservation = async (): Promise<RunStateResult | undefined> => {
-    if (!activeRun || confirmedTerminal) {
+    if (!activeRun || confirmedTerminal || runExpired) {
       return latestState;
     }
     const state = await observeOnce();
@@ -555,7 +567,11 @@ export async function executeCell(
     if (run.outcome !== null) {
       markTerminal(finalState);
     }
-    succeeded = run.outcome === "succeeded";
+    succeeded = run.outcome === "succeeded"
+      ? true
+      : run.outcome === "failed" || run.outcome === "interrupted" || run.outcome === "canceled"
+        ? false
+        : undefined;
     const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
     vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
     if (run.outcome !== null) {
@@ -566,9 +582,10 @@ export async function executeCell(
   } finally {
     executionEnded = true;
     cancelSubscription.dispose();
-    // Retain run tracking from server acceptance until a confirmed terminal result
-    // (or explicit user detach) — even when BOTH Stop and observation wait fail.
-    if (!activeRun || confirmedTerminal) {
+    // Retain run tracking from server acceptance until a confirmed terminal result,
+    // explicit server `run_not_found` expiry, or explicit user detach — even when
+    // BOTH Stop and observation wait fail transiently.
+    if (!activeRun || confirmedTerminal || runExpired) {
       untrack();
     }
     execution.end(succeeded, Date.now());

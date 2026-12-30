@@ -2474,3 +2474,438 @@ fn event_log_grace_window_requires_post_fsync_done_marker_timestamp() -> Result<
     assert!(!done_path.exists());
     Ok(())
 }
+
+#[test]
+fn corrupt_or_oversized_event_log_record_never_cancels_completed_explore_proposal() -> Result<()> {
+    use std::io::Write as _;
+
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    crate::storage::private_dir(&events_dir)?;
+    let scope = f._temp.path().join("explore-corrupt-scope.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Corrupt log explore", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:explore-corrupt@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // 1. Insert corrupt newline-terminated JSON BEFORE a valid Finished(Complete) record.
+    let log_path = host::events_path_in(&events_dir, &turn_id)?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&log_path)?;
+    file.write_all(b"{corrupt json line\n")?;
+    file.write_all(&crate::client::encode(&TurnEvent::Text(
+        "Completed Explore proposal.".into(),
+    ))?)?;
+    file.write_all(&crate::client::encode(&TurnEvent::Finished(
+        TurnStatus::Complete,
+    ))?)?;
+    file.sync_all()?;
+
+    let err = host::recover_turn_from_log(&events_dir, &turn_id).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    // Neither list(), read(), nor delete() may treat the corrupt log as incomplete or cancel!
+    let listed = f.store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turns[0].status, TurnStatus::Running);
+    assert!(session.recorded().is_empty());
+    assert!(scope.exists());
+
+    let opened = f.store.read(&thread.id)?;
+    assert_eq!(opened.turns[0].status, TurnStatus::Running);
+    assert!(session.recorded().is_empty());
+    assert!(scope.exists());
+
+    assert!(f.store.delete(&thread.id).is_err());
+    assert!(session.recorded().is_empty());
+    assert!(scope.exists());
+
+    // 2. Oversized record exceeding the size limit BEFORE a valid completion record
+    // must also return InvalidData (never Ok(None)).
+    let oversized_turn = Uuid::new_v4().to_string();
+    let oversized_path = host::events_path_in(&events_dir, &oversized_turn)?;
+    let mut oversized_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&oversized_path)?;
+    oversized_file.write_all(&crate::client::encode(&TurnEvent::Text("x".repeat(512)))?)?;
+    oversized_file.write_all(&crate::client::encode(&TurnEvent::Finished(
+        TurnStatus::Complete,
+    ))?)?;
+    oversized_file.sync_all()?;
+    let oversized_err =
+        host::recover_turn_from_log_with_limit(&events_dir, &oversized_turn, 128).unwrap_err();
+    assert_eq!(oversized_err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 3. Incomplete trailing partial line without newline (within limit) IS treated as in-progress.
+    let partial_turn = Uuid::new_v4().to_string();
+    let partial_path = host::events_path_in(&events_dir, &partial_turn)?;
+    let mut partial_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&partial_path)?;
+    partial_file.write_all(&crate::client::encode(&TurnEvent::Text("partial".into()))?)?;
+    partial_file.write_all(b"{\"Text\":\"unterminated")?;
+    partial_file.sync_all()?;
+    assert!(host::recover_turn_from_log_with_limit(&events_dir, &partial_turn, 1024)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_parent_dir_sync_after_tombstone_rename_rolls_back_and_keeps_thread_intact() -> Result<()>
+{
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let recovery_dir = state
+        .join("reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = recovery_dir.join(format!("{}.json", turn.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn.id));
+    assert!(recovery_file.exists());
+    assert!(primary_file.exists());
+
+    // Make thread dir writable so rename to `.deleted` succeeds, then inject parent-dir
+    // sync_all failure strictly AFTER the `.deleted` rename has occurred.
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let mut saw_tombstone_before_rollback = false;
+    let err = f
+        .store
+        .delete_with_tombstone_dir_sync(&turn.id, |_dir| {
+            saw_tombstone_before_rollback = tombstone_file.exists();
+            Err(std::io::Error::other(
+                "injected parent dir sync_all failure",
+            ))
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("sync parent directory"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        saw_tombstone_before_rollback,
+        "fault must fire strictly after .deleted rename"
+    );
+    assert!(
+        !tombstone_file.exists(),
+        "un-synced .deleted marker must be rolled back on parent dir sync failure"
+    );
+    assert!(primary_file.exists());
+    assert!(recovery_file.exists());
+
+    // Next list() MUST keep the thread and its recovered reply intact!
+    let listed = f.store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, turn.id);
+    assert_eq!(listed[0].turns[0].status, TurnStatus::Complete);
+    assert_eq!(listed[0].turns[0].response, "unwritable history");
+    Ok(())
+}
+
+#[test]
+fn persist_recovered_reply_saves_completed_explore_turn_before_list_without_cancelling()
+-> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let scope = f._temp.path().join("explore-retry-save.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Explore retry save", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:explore-retry@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // Reject non-terminal status.
+    assert!(
+        f.store
+            .persist_recovered_reply(RecoveredReply {
+                thread_id: thread.id.clone(),
+                turn_id: turn_id.clone(),
+                response: "partial".into(),
+                activity: vec![],
+                links: vec![],
+                status: TurnStatus::Running,
+            })
+            .is_err()
+    );
+
+    // Persist recovered completed Explore reply under lock BEFORE list() runs.
+    let saved = f.store.persist_recovered_reply(RecoveredReply {
+        thread_id: thread.id.clone(),
+        turn_id: turn_id.clone(),
+        response: "Proposed cells ready.".into(),
+        activity: vec!["propose_cells · completed".into()],
+        links: vec![],
+        status: TurnStatus::Complete,
+    })?;
+    assert_eq!(saved.turns[0].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[0].response, "Proposed cells ready.");
+    assert!(!scope.exists());
+    assert!(
+        session.recorded().is_empty(),
+        "persist_recovered_reply must NOT cancel a completed Explore proposal"
+    );
+
+    // Subsequent list() sees Complete and NEVER runs crash recovery or cancels the proposal.
+    let listed = f.store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turns[0].status, TurnStatus::Complete);
+    assert_eq!(listed[0].turns[0].response, "Proposed cells ready.");
+    assert!(session.recorded().is_empty());
+
+    // Idempotent retry with exact same text & status succeeds cleanly.
+    let again = f.store.persist_recovered_reply(RecoveredReply {
+        thread_id: thread.id.clone(),
+        turn_id: turn_id.clone(),
+        response: "Proposed cells ready.".into(),
+        activity: vec![],
+        links: vec![],
+        status: TurnStatus::Complete,
+    })?;
+    assert_eq!(again.turns[0].response, "Proposed cells ready.");
+
+    // Mismatched overwrite of an already-persisted terminal turn is rejected.
+    assert!(
+        f.store
+            .persist_recovered_reply(RecoveredReply {
+                thread_id: thread.id.clone(),
+                turn_id,
+                response: "spoofed reply".into(),
+                activity: vec![],
+                links: vec![],
+                status: TurnStatus::Complete,
+            })
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn is_turn_live_verifies_host_lock_and_socket_ownership() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let mut thread = f.store.create("Liveness", f.adapter.clone())?;
+    let turn_uuid = Uuid::new_v4();
+    let other_uuid = Uuid::new_v4();
+    thread.turns.push(TurnRecord {
+        id: turn_uuid.to_string(),
+        actor: "agent:live@codex".into(),
+        prompt: "Run".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // Neither socket nor lock held -> host is dead.
+    assert!(!f.store.is_turn_live(&thread.id, turn_uuid)?);
+
+    // Holding the thread lock proves ownership ONLY for the matching running turn.
+    let lease = f.store.lock(&thread.id)?;
+    assert!(f.store.is_turn_live(&thread.id, turn_uuid)?);
+    assert!(!f.store.is_turn_live(&thread.id, other_uuid)?);
+    lease.unlock()?;
+    assert!(!f.store.is_turn_live(&thread.id, turn_uuid)?);
+    Ok(())
+}
+
+#[test]
+fn failed_cancel_sidecar_retains_tombstone_and_stopped_session_prunes_cancel_markers() -> Result<()>
+{
+    let fail_cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_flag = fail_cancel.clone();
+    let session = MockSession::start(move |_, _| {
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::protocol::Reply::Error {
+                code: "conflict".into(),
+                message: "live session temporarily refusing cancel".into(),
+                cause: None,
+            }
+        } else {
+            crate::protocol::Reply::Ok
+        }
+    })?;
+    let f = Fixture::new("live")?;
+
+    // Part A: Failed `.cancel` sidecar write during delete propagates error and retains `.deleted`.
+    let mut thread = f.store.create("Delete sidecar fail", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:sidecar@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: context.clone(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", thread.id));
+    let cancel_file = f.store.dir.join(format!("{turn_id}.cancel"));
+    // Block `.cancel` sidecar creation with a directory at the exact target path (EISDIR).
+    fs::create_dir(&cancel_file)?;
+    assert!(
+        f.store.delete(&thread.id).is_err(),
+        "delete must propagate .cancel sidecar write failure"
+    );
+    assert!(
+        tombstone_file.exists(),
+        ".deleted tombstone must be retained until cancellation succeeds or .cancel is written"
+    );
+    assert_eq!(session.recorded().len(), 1);
+
+    // Next list() retries while blocker remains -> tombstone still retained.
+    assert!(f.store.list()?.is_empty());
+    assert!(tombstone_file.exists());
+    assert_eq!(session.recorded().len(), 2);
+
+    // Unblock `.cancel` while live session STILL refuses -> list() writes `.cancel` durably and removes `.deleted`.
+    fs::remove_dir(&cancel_file)?;
+    assert!(f.store.list()?.is_empty());
+    assert!(!tombstone_file.exists());
+    assert!(cancel_file.is_file());
+    assert_eq!(session.recorded().len(), 3);
+
+    // While live session continues returning RPC error, `.cancel` sidecar is kept and retried.
+    assert!(f.store.list()?.is_empty());
+    assert!(cancel_file.is_file());
+    assert_eq!(session.recorded().len(), 4);
+
+    // Part B: Permanently stopped session (socket absent -> NotFound) prunes `.cancel` sidecar
+    // AND clears `TurnRecord.pending_cancel` cleanly!
+    let mut pending_thread = f.store.create("Pending cancel", f.adapter.clone())?;
+    let pending_turn = Uuid::new_v4().to_string();
+    pending_thread.turns.push(TurnRecord {
+        id: pending_turn.clone(),
+        actor: "agent:pending@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: context.clone(),
+        status: TurnStatus::Failed("interrupted".into()),
+        scope: None,
+        pending_cancel: true,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&pending_thread)?;
+
+    // Stop the live session (removes its socket -> ErrorKind::NotFound).
+    drop(session);
+    let rows = f.store.list()?;
+    assert!(
+        !cancel_file.exists(),
+        "permanently absent session must prune .cancel sidecar"
+    );
+    assert_eq!(rows.len(), 1);
+    assert!(
+        !f.store.read_saved(&pending_thread.id)?.turns[0].pending_cancel,
+        "permanently absent session must clear TurnRecord.pending_cancel"
+    );
+
+    // Also test a stale socket file with no listener (ErrorKind::ConnectionRefused).
+    let dead_session_id = Uuid::new_v4().simple().to_string();
+    let dead_socket = crate::client::session_socket(&crate::client::root()?, &dead_session_id);
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(&dead_socket)?;
+        // Dropping listener without removing file leaves a stale socket -> ConnectionRefused.
+    }
+    let stale_turn = Uuid::new_v4().to_string();
+    let stale_cancel = f.store.dir.join(format!("{stale_turn}.cancel"));
+    fs::write(
+        &stale_cancel,
+        serde_json::to_vec(&json!({
+            "turn_id": stale_turn,
+            "actor": "agent:stale@codex",
+            "session": dead_session_id
+        }))?,
+    )?;
+    let _ = f.store.list()?;
+    let _ = fs::remove_file(&dead_socket);
+    assert!(
+        !stale_cancel.exists(),
+        "stale dead session socket (ConnectionRefused) must prune .cancel sidecar"
+    );
+    Ok(())
+}

@@ -146,6 +146,18 @@ pub enum TurnStatus {
     NeedsNewSession(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecoveredReply {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub response: String,
+    #[serde(default)]
+    pub activity: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<NotebookLink>,
+    pub status: TurnStatus,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,26 +321,64 @@ impl Drop for DoneSignal {
     }
 }
 
+enum ControlChannel {
+    Local(mpsc::Sender<Input>),
+    Hosted(mpsc::Sender<(host::Control, Option<async_channel::Sender<Result<()>>>)>),
+}
+
 pub struct RunningTurn {
     pub id: String,
     pub events: async_channel::Receiver<TurnEvent>,
     pub created_thread: Option<AgentThread>,
-    control: mpsc::Sender<Input>,
+    control: ControlChannel,
     cancel_on_drop: bool,
     worker: Option<WorkerHandle>,
 }
 
 impl RunningTurn {
     pub fn cancel(&self) -> Result<()> {
-        Ok(self.control.send(Input::Cancel(self.id.clone()))?)
+        match &self.control {
+            ControlChannel::Local(tx) => Ok(tx.send(Input::Cancel(self.id.clone()))?),
+            ControlChannel::Hosted(tx) => Ok(tx.send((host::Control::Cancel, None))?),
+        }
+    }
+
+    pub fn cancel_with_outcome(&self) -> Result<async_channel::Receiver<Result<()>>> {
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        match &self.control {
+            ControlChannel::Local(tx) => {
+                tx.send(Input::Cancel(self.id.clone()))?;
+                let _ = reply_tx.try_send(Ok(()));
+            }
+            ControlChannel::Hosted(tx) => {
+                tx.send((host::Control::Cancel, Some(reply_tx)))?;
+            }
+        }
+        Ok(reply_rx)
     }
 
     pub fn answer(&self, request_id: &str, option_id: Option<&str>) -> Result<()> {
-        Ok(self.control.send(Input::Answer {
-            turn: self.id.clone(),
-            request: request_id.into(),
-            option: option_id.map(str::to_owned),
-        })?)
+        match &self.control {
+            ControlChannel::Local(tx) => Ok(tx.send(Input::Answer {
+                turn: self.id.clone(),
+                request: request_id.into(),
+                option: option_id.map(str::to_owned),
+            })?),
+            ControlChannel::Hosted(tx) => Ok(tx.send((
+                host::Control::Answer {
+                    request: request_id.into(),
+                    option: option_id.map(str::to_owned),
+                },
+                None,
+            ))?),
+        }
+    }
+
+    fn local_control(&self) -> mpsc::Sender<Input> {
+        match &self.control {
+            ControlChannel::Local(tx) => tx.clone(),
+            ControlChannel::Hosted(_) => panic!("local_control called on hosted RunningTurn"),
+        }
     }
 
     pub(super) fn join_within(&mut self, timeout: Duration) {
@@ -445,6 +495,21 @@ impl AgentRuntime {
             .as_ref()
             .context("only host turns can be rejoined")?;
         host::attach(transport.clone(), self.store.project.clone(), turn, None)
+    }
+
+    pub fn cancel_turn(&self, turn: Uuid) -> Result<()> {
+        let transport = self
+            .store
+            .transport
+            .as_ref()
+            .context("only host turns can be cancelled directly")?;
+        transport.call::<()>(
+            &self.store.project,
+            host::AgentCall::Control {
+                turn,
+                command: host::Control::Cancel,
+            },
+        )
     }
 
     pub fn start(
@@ -679,7 +744,7 @@ impl AgentRuntime {
             id,
             events: receiver,
             created_thread,
-            control,
+            control: ControlChannel::Local(control),
             cancel_on_drop: true,
             worker: Some(WorkerHandle {
                 thread: Some(worker),

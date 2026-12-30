@@ -1,8 +1,8 @@
 //! Run ACP turns on the notebook host independently of an editor connection.
 
 use super::{
-    AdapterConfig, AgentRuntime, AgentThread, HistoryWarning, NotebookLink, RunningTurn,
-    ThreadStore, TurnContext, TurnEvent, TurnStatus, transport::Input,
+    AdapterConfig, AgentRuntime, AgentThread, ControlChannel, HistoryWarning, NotebookLink,
+    RecoveredReply, RunningTurn, ThreadStore, TurnContext, TurnEvent, TurnStatus, transport::Input,
 };
 use crate::{
     client,
@@ -26,6 +26,8 @@ use std::{
 };
 use uuid::Uuid;
 
+const EVENT_LOG_RECORD_LIMIT: usize = 64 * 1024 * 1024;
+
 #[derive(Deserialize, Serialize)]
 pub(crate) enum AgentCall {
     List,
@@ -34,6 +36,8 @@ pub(crate) enum AgentCall {
     Rename { thread: String, title: String },
     Delete { thread: String },
     Read { thread: String },
+    RecoverReply { reply: RecoveredReply },
+    TurnLive { thread: String, turn: Uuid },
     Start(Box<Start>),
     Observe { turn: Uuid, offset: u64 },
     Control { turn: Uuid, command: Control },
@@ -84,6 +88,13 @@ fn socket_path(turn: Uuid) -> Result<PathBuf> {
     Ok(client::root()?.join(format!("{}.agent", turn.simple())))
 }
 
+pub(super) fn turn_socket_alive(turn: Uuid) -> bool {
+    let Ok(path) = socket_path(turn) else {
+        return false;
+    };
+    UnixStream::connect(path).is_ok()
+}
+
 #[derive(Debug)]
 pub(super) struct RecoveredTurn {
     pub(super) response: String,
@@ -130,6 +141,8 @@ fn write_done_marker(done_path: &Path, completed_at_ms: u128) -> Result<()> {
     let parent = done_path
         .parent()
         .context("event log done marker needs a parent directory")?;
+    let parent_dir = File::open(parent)?;
+    let existed = done_path.try_exists()?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -137,13 +150,26 @@ fn write_done_marker(done_path: &Path, completed_at_ms: u128) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(done_path)
         .with_context(|| format!("commit {}", done_path.display()))?;
-    File::open(parent)?.sync_all()?;
+    if let Err(sync_error) = parent_dir.sync_all() {
+        if !existed {
+            let _ = super::storage::remove_if_present(done_path);
+        }
+        return Err(sync_error.into());
+    }
     Ok(())
 }
 
 pub(super) fn recover_turn_from_log(
     dir: &Path,
     turn_id: &str,
+) -> io::Result<Option<RecoveredTurn>> {
+    recover_turn_from_log_with_limit(dir, turn_id, EVENT_LOG_RECORD_LIMIT)
+}
+
+pub(super) fn recover_turn_from_log_with_limit(
+    dir: &Path,
+    turn_id: &str,
+    record_limit: usize,
 ) -> io::Result<Option<RecoveredTurn>> {
     if dir.as_os_str().is_empty() {
         return Ok(None);
@@ -165,18 +191,33 @@ pub(super) fn recover_turn_from_log(
     let mut activity = Vec::new();
     let mut links = Vec::new();
     let mut status = None;
+    let take_limit = (record_limit as u64).saturating_add(1);
     loop {
         line.clear();
         let count = reader
             .by_ref()
-            .take(64 * 1024 * 1024)
+            .take(take_limit)
             .read_until(b'\n', &mut line)?;
-        if count == 0 || line.last() != Some(&b'\n') {
+        if count == 0 {
             break;
         }
-        let Ok(event) = serde_json::from_slice::<TurnEvent>(&line) else {
+        if line.len() > record_limit {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "agent event log record exceeds size limit",
+            ));
+        }
+        if line.last() != Some(&b'\n') {
+            // An incomplete trailing partial line at EOF (within the size limit)
+            // indicates an in-progress or interrupted append.
             break;
-        };
+        }
+        let event = serde_json::from_slice::<TurnEvent>(&line).map_err(|error| {
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("malformed agent event log record: {error}"),
+            )
+        })?;
         match event {
             TurnEvent::Text(text) => response.push_str(&text),
             TurnEvent::Activity(text) => activity.push(text),
@@ -242,20 +283,21 @@ pub(super) fn log_finished_for_at_least(dir: &Path, turn_id: &str, grace: Durati
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut has_terminal = false;
+    let take_limit = (EVENT_LOG_RECORD_LIMIT as u64).saturating_add(1);
     loop {
         line.clear();
         let Ok(count) = reader
             .by_ref()
-            .take(64 * 1024 * 1024)
+            .take(take_limit)
             .read_until(b'\n', &mut line)
         else {
             return false;
         };
-        if count == 0 || line.last() != Some(&b'\n') {
+        if count == 0 || line.len() > EVENT_LOG_RECORD_LIMIT || line.last() != Some(&b'\n') {
             break;
         }
         let Ok(event) = serde_json::from_slice::<TurnEvent>(&line) else {
-            break;
+            return false;
         };
         if matches!(event, TurnEvent::Finished(_)) {
             has_terminal = true;
@@ -314,6 +356,14 @@ pub(crate) fn handle(project: PathBuf, request: AgentCall, output: &mut impl Wri
         AgentCall::Read { thread } => {
             checked_reply(output, store().and_then(|store| store.read_latest(&thread)))
         }
+        AgentCall::RecoverReply { reply } => checked_reply(
+            output,
+            store().and_then(|store| store.persist_recovered_reply(reply)),
+        ),
+        AgentCall::TurnLive { thread, turn } => checked_reply(
+            output,
+            store().and_then(|store| store.is_turn_live(&thread, turn)),
+        ),
         AgentCall::Start(start) => checked_reply(output, start_process(project, *start)),
         AgentCall::Control { turn, command } => bridge(turn, TurnRequest::Control(command), output),
         AgentCall::Observe { turn, offset } => {
@@ -419,6 +469,7 @@ impl<'a> ObserverGuard<'a> {
     fn register(spool: &'a Spool) -> Self {
         let mut state = spool.state.lock().expect("agent event state");
         state.active_observers += 1;
+        spool.change.notify_all();
         Self(spool)
     }
 }
@@ -591,7 +642,10 @@ impl Spool {
     fn wait_for_oob_delivery(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut state = self.state.lock().expect("agent event state");
-        while state.active_observers > 0 && state.oob_drained == 0 {
+        // Stay alive up to the bounded timeout both when no observer has
+        // connected yet (`oob_drained == 0`) AND while any registered observer
+        // is still draining (`active_observers > 0`).
+        while state.active_observers > 0 || state.oob_drained == 0 {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -693,7 +747,7 @@ fn run_prepared(turn: Uuid, prepared: Prepared, ready: &mut impl Write) -> Resul
     let (_runtime, mut running, listener, _guard, log, path) = prepared;
     checked_reply(ready, Ok(running.turn().created_thread.clone()))?;
     let spool = Arc::new(Spool::new(log, Some(path.clone())));
-    let control = running.turn().control.clone();
+    let control = running.turn().local_control();
     let state = spool.clone();
     let control_thread = thread::spawn(move || -> Result<()> {
         for stream in listener.incoming() {
@@ -994,28 +1048,27 @@ pub(super) fn attach(
     created_thread: Option<AgentThread>,
 ) -> Result<RunningTurn> {
     let (events, receiver) = async_channel::bounded(256);
-    let (control, requests) = mpsc::channel();
+    let (control, requests) =
+        mpsc::channel::<(Control, Option<async_channel::Sender<Result<()>>>)>();
     let control_transport = transport.clone();
     let root = project.clone();
     let control_events = events.clone();
     thread::Builder::new()
         .name("host-agent-control".into())
         .spawn(move || {
-            for input in requests {
-                let command = match input {
-                    Input::Cancel(_) => Control::Cancel,
-                    Input::Answer {
-                        request, option, ..
-                    } => Control::Answer { request, option },
-                    _ => continue,
-                };
-                if let Err(error) =
-                    control_transport.call::<()>(&root, AgentCall::Control { turn, command })
-                {
+            for (command, reply) in requests {
+                let outcome =
+                    control_transport.call::<()>(&root, AgentCall::Control { turn, command });
+                if let Err(error) = &outcome {
                     eprintln!("Turbobook host agent control: {error:#}");
-                    let _ = control_events.send_blocking(TurnEvent::ControlFailed(
-                        "The notebook host did not accept the agent decision. Reconnect to check its status.".into(),
-                    ));
+                    if reply.is_none() {
+                        let _ = control_events.send_blocking(TurnEvent::ControlFailed(
+                            "The notebook host did not accept the agent decision. Reconnect to check its status.".into(),
+                        ));
+                    }
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send_blocking(outcome);
                 }
             }
         })?;
@@ -1104,7 +1157,7 @@ pub(super) fn attach(
         id: turn.to_string(),
         events: receiver,
         created_thread,
-        control,
+        control: ControlChannel::Hosted(control),
         cancel_on_drop: false,
         worker: None,
     })
@@ -1527,5 +1580,223 @@ time.sleep(60)
         dead(child_pid),
         "grandchild process leaked after startup ack failure"
     );
+    Ok(())
+}
+
+#[test]
+fn fast_host_waits_for_first_observer_and_delivers_unsaved_oob_reply() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let events_dir = dir.path().join("agent-events");
+    crate::storage::private_dir(&events_dir)?;
+    let turn = Uuid::new_v4();
+    let log_path = events_path_in(&events_dir, &turn.to_string())?;
+    drop(
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&log_path)?,
+    );
+    // Open read-only so all event-log writes fail and switch to OOB delivery.
+    let readonly = File::open(&log_path)?;
+    let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+
+    // Host completes with all saves failing BEFORE ANY observer connects (active_observers == 0).
+    assert_eq!(spool.state.lock().unwrap().active_observers, 0);
+    assert!(
+        spool
+            .append(TurnEvent::Text("fast unsaved reply".into()))
+            .is_err()
+    );
+    assert!(spool.append_terminal(TurnStatus::Complete, true).is_err());
+    spool.fail_terminal_oob(TurnStatus::Complete, true);
+
+    let spool_for_host = spool.clone();
+    let host_waiter = thread::spawn(move || {
+        spool_for_host.wait_for_oob_delivery(Duration::from_secs(3));
+        spool_for_host.finish();
+    });
+
+    // Wait briefly to prove the host did NOT exit immediately while active_observers == 0.
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        !host_waiter.is_finished(),
+        "fast host must wait for first observer even when active_observers == 0"
+    );
+
+    // First observer connects AFTER the host finished and receives Text + SaveReply + Finished.
+    let (mut client_stream, server_stream) = UnixStream::pair()?;
+    let spool_for_observer = spool.clone();
+    let path_for_observer = log_path.clone();
+    let (tx, _rx) = mpsc::channel();
+    let observer = thread::spawn(move || {
+        handle_control(
+            server_stream,
+            turn,
+            tx,
+            &spool_for_observer,
+            &path_for_observer,
+        )
+    });
+    client::send(&mut client_stream, &TurnRequest::Observe { offset: 0 })?;
+
+    let mut reader = BufReader::new(client_stream);
+    crate::hosting::receive_reply::<()>(&mut reader)?;
+    let ev1: Event = client::receive(&mut reader)?.context("missing OOB text")?;
+    let ev2: Event = client::receive(&mut reader)?.context("missing OOB SaveReply")?;
+    let ev3: Event = client::receive(&mut reader)?.context("missing OOB Finished")?;
+    assert!(matches!(ev1.data, TurnEvent::Text(ref t) if t == "fast unsaved reply"));
+    assert!(matches!(
+        ev2.data,
+        TurnEvent::HistoryWarning(HistoryWarning::SaveReply)
+    ));
+    assert!(matches!(
+        ev3.data,
+        TurnEvent::Finished(TurnStatus::Complete)
+    ));
+
+    observer
+        .join()
+        .map_err(|_| anyhow!("observer thread panicked"))??;
+    host_waiter
+        .join()
+        .map_err(|_| anyhow!("host waiter thread panicked"))?;
+    Ok(())
+}
+
+#[test]
+fn multi_observer_oob_delivery_waits_for_slow_second_observer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let events_dir = dir.path().join("agent-events");
+    crate::storage::private_dir(&events_dir)?;
+    let turn = Uuid::new_v4();
+    let log_path = events_path_in(&events_dir, &turn.to_string())?;
+    drop(
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&log_path)?,
+    );
+    let readonly = File::open(&log_path)?;
+    let spool = Arc::new(Spool::new(readonly, Some(log_path.clone())));
+
+    // Observer 1 registers via real stream_events (fast observer).
+    let (mut fast_client, fast_server) = UnixStream::pair()?;
+    let spool_fast = spool.clone();
+    let path_fast = log_path.clone();
+    let (tx_fast, _rx_fast) = mpsc::channel();
+    let fast_observer =
+        thread::spawn(move || handle_control(fast_server, turn, tx_fast, &spool_fast, &path_fast));
+    client::send(&mut fast_client, &TurnRequest::Observe { offset: 0 })?;
+
+    // Observer 2 registers a slow ObserverGuard simulating a slower SSH window still draining.
+    let slow_guard = ObserverGuard::register(&spool);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while spool.state.lock().unwrap().active_observers < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(spool.state.lock().unwrap().active_observers, 2);
+
+    assert!(
+        spool
+            .append(TurnEvent::Text("shared unsaved reply".into()))
+            .is_err()
+    );
+    spool.fail_terminal_oob(TurnStatus::Complete, true);
+
+    let spool_host = spool.clone();
+    let host_waiter = thread::spawn(move || {
+        spool_host.wait_for_oob_delivery(Duration::from_secs(3));
+    });
+
+    // Fast observer reads all 3 OOB events and finishes (oob_drained == 1, active_observers == 1).
+    let mut reader = BufReader::new(fast_client);
+    crate::hosting::receive_reply::<()>(&mut reader)?;
+    let _: Event = client::receive(&mut reader)?.context("missing text")?;
+    let _: Event = client::receive(&mut reader)?.context("missing warning")?;
+    let _: Event = client::receive(&mut reader)?.context("missing finished")?;
+    fast_observer
+        .join()
+        .map_err(|_| anyhow!("fast observer panicked"))??;
+
+    // Even after fast observer drained (oob_drained == 1), host MUST stay alive while
+    // slow observer still holds its ObserverGuard (active_observers == 1).
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(spool.state.lock().unwrap().oob_drained, 1);
+    assert_eq!(spool.state.lock().unwrap().active_observers, 1);
+    assert!(
+        !host_waiter.is_finished(),
+        "wait_for_oob_delivery must not exit while another observer is still attached"
+    );
+
+    // Once the slow observer finishes draining and drops its guard, host exits promptly.
+    spool.mark_oob_drained();
+    drop(slow_guard);
+    host_waiter
+        .join()
+        .map_err(|_| anyhow!("host waiter panicked"))?;
+    Ok(())
+}
+
+#[test]
+fn hosted_cancel_outcome_reports_failure_and_retry_independently_of_observer_stream() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let attempts_file = dir.path().join("cancel_attempts.txt");
+    let helper = dir.path().join("fake-control-helper");
+    fs::write(
+        &helper,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+raw = sys.stdin.readline()
+req = json.loads(raw)
+agent_req = req["call"]["Agent"]["request"]
+if "Observe" in agent_req:
+    sys.stdout.write(json.dumps({{"error": {{"message": "observer disconnected"}}}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+if "Control" in agent_req:
+    counter = Path({:?})
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    if n == 0:
+        sys.stdout.write(json.dumps({{"error": {{"message": "temporary stop failure"}}}}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+    sys.stdout.flush()
+    sys.exit(0)
+sys.exit(1)
+"#,
+            attempts_file.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+
+    let transport = Arc::new(AgentTransport::Local(helper));
+    let running = attach(transport, dir.path().to_path_buf(), Uuid::new_v4(), None)?;
+
+    // Wait for observer stream to disconnect and close (simulating disconnected desktop observer).
+    let ev = running.events.recv_blocking()?;
+    assert!(matches!(ev, TurnEvent::Disconnected(_)));
+    running.events.close();
+
+    // First Stop command fails -> delivered via cancel_with_outcome channel even though observer closed.
+    let first = running.cancel_with_outcome()?.recv_blocking()?;
+    assert!(
+        first.is_err(),
+        "expected first cancel command failure on outcome channel, got {first:?}"
+    );
+
+    // Retry Stop command succeeds -> delivered via cancel_with_outcome channel.
+    let second = running.cancel_with_outcome()?.recv_blocking()?;
+    assert!(
+        second.is_ok(),
+        "expected retry cancel command to succeed, got {second:?}"
+    );
+    assert_eq!(fs::read_to_string(&attempts_file)?.trim(), "2");
     Ok(())
 }

@@ -645,21 +645,75 @@ impl Notebook {
                 self.unsaved_hosted_reply_prompt(false, window, cx, leave);
                 return;
             };
+            let records = project.unsaved_hosted_reply_records();
+            let has_non_terminal = project.has_non_terminal_unsaved_replies();
+            let unsaved_thread_ids = project.unsaved_hosted_thread_ids();
+            let token = project_entity.update(cx, |project, _| project.begin_list_refresh());
             self.closing = true;
-            let job = cx.background_spawn(async move { store.list() });
+            let job = cx.background_spawn(async move {
+                // Submit retained unsaved replies through the dedicated recovery write
+                // operation BEFORE listing threads so crash recovery NEVER classifies a
+                // completed Explore turn as abandoned/cancelled.
+                let mut persisted = Vec::new();
+                let mut all_persisted = true;
+                for record in records {
+                    match store.persist_recovered_reply(record) {
+                        Ok(row) => persisted.push(row),
+                        Err(error) => {
+                            eprintln!(
+                                "Turbobook could not persist the hosted agent reply: {error:#}"
+                            );
+                            all_persisted = false;
+                        }
+                    }
+                }
+                if all_persisted && !has_non_terminal {
+                    match store.list() {
+                        Ok(threads) => return Ok((Some(threads), persisted)),
+                        Err(error) => return Err((error, persisted)),
+                    }
+                }
+                // Do NOT invoke `store.list()` while any unsaved reply remains unpersisted
+                // or non-terminal — read latest without crash recovery instead.
+                for thread_id in unsaved_thread_ids {
+                    if persisted.iter().any(|row| row.id == thread_id) {
+                        continue;
+                    }
+                    if let Ok(row) = store.read_latest(&thread_id) {
+                        persisted.push(row);
+                    }
+                }
+                Ok((None, persisted))
+            });
             cx.spawn_in(window, async move |weak, cx| {
                 let refreshed = job.await;
                 let _ = weak.update_in(cx, |notebook, window, cx| {
                     notebook.closing = false;
                     match refreshed {
-                        Ok(threads) => {
+                        Ok((Some(threads), _)) => {
                             if notebook.agents.project.as_ref() == Some(&project_entity) {
                                 project_entity.update(cx, |project, cx| {
-                                    project.reconcile_saved_threads(threads, cx);
+                                    project.reconcile_saved_threads_with_token(threads, &token, cx);
                                 });
                             }
                         }
-                        Err(error) => {
+                        Ok((None, recovered)) => {
+                            if !recovered.is_empty()
+                                && notebook.agents.project.as_ref() == Some(&project_entity)
+                            {
+                                project_entity.update(cx, |project, cx| {
+                                    project.reconcile_recovered_threads(recovered, cx);
+                                });
+                            }
+                        }
+                        Err((error, recovered)) => {
+                            if !recovered.is_empty()
+                                && notebook.agents.project.as_ref() == Some(&project_entity)
+                            {
+                                project_entity.update(cx, |project, cx| {
+                                    project.reconcile_recovered_threads(recovered, cx);
+                                });
+                            }
                             eprintln!(
                                 "Turbobook could not verify the hosted agent reply: {error:#}"
                             );
@@ -874,18 +928,20 @@ impl Notebook {
                         })
                     });
                     if let Some(input) = self.agents.draft.clone() {
+                        let input_id = input.entity_id();
+                        let version_matches = pending.is_none_or(|p| {
+                            p.input == input_id
+                                && self.prompt_version(p.input) == p.prompt_version
+                                && self.current_preview_version(p.input) == p.preview_version
+                        });
                         if let Some(pending) = pending {
                             self.clear_output_preview_if_version(
                                 pending.input,
                                 pending.preview_version,
                             );
                         } else {
-                            self.clear_output_preview(input.entity_id());
+                            self.clear_output_preview(input_id);
                         }
-                        let version_matches = pending.is_none_or(|p| {
-                            p.input == input.entity_id()
-                                && self.prompt_version(p.input) == p.prompt_version
-                        });
                         if version_matches
                             && project
                                 .read(cx)
@@ -923,6 +979,11 @@ impl Notebook {
                         }
                         self.message = Some(error.clone());
                     } else {
+                        let version_matches = pending.is_none_or(|p| {
+                            p.input == prompt_id
+                                && self.prompt_version(p.input) == p.prompt_version
+                                && self.current_preview_version(p.input) == p.preview_version
+                        });
                         if let Some(pending) = pending {
                             self.clear_output_preview_if_version(
                                 pending.input,
@@ -931,9 +992,6 @@ impl Notebook {
                         } else {
                             self.clear_output_preview(prompt_id);
                         }
-                        let version_matches = pending.is_none_or(|p| {
-                            p.input == prompt_id && self.prompt_version(p.input) == p.prompt_version
-                        });
                         if let Some(inline) = self.agents.inline.as_mut() {
                             if version_matches
                                 && project
@@ -3320,5 +3378,464 @@ mod tests {
         cx.simulate_prompt_answer("Keep Open");
         cx.run_until_parked();
         assert!(window.update(cx, |_, _, _| ()).is_ok());
+    }
+
+    #[gpui_kit::test]
+    fn save_reply_disconnect_before_finished_guards_close_and_copies_reply(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::agent_ui::{ConnectionState, LiveTurn};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = ThreadStore::open_hosted(&root, Path::new("/usr/bin/false")).unwrap();
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let target = ThreadId(thread_id.clone());
+
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            // Turn received Text + HistoryWarning::SaveReply while STILL Running,
+            // then observer disconnected BEFORE Finished arrived!
+            let mut live = LiveTurn::fixture(&turn_id, "Explore");
+            live.status = TurnStatus::Running;
+            live.text = "unsaved reply lost on disconnect".into();
+            live.unsaved = true;
+            live.connection_state = ConnectionState::Disconnected("SSH dropped".into());
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.live.insert(target.clone(), live);
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // Reload with Running on disk must NOT clear the unsaved reply.
+        let running_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": thread_id,
+                "title": "Hosted",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": turn_id,
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": "",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Running"
+                }]
+            }))
+            .unwrap();
+        project.update(cx, |p, cx| {
+            p.reconcile_saved_threads(vec![running_thread], cx);
+        });
+
+        // Close guard triggers even though TurnStatus is still Running, and Copy Reply copies it!
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Could not save the agent reply"
+        );
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text()),
+            Some("unsaved reply lost on disconnect".into())
+        );
+        cx.simulate_prompt_answer("Keep Open");
+        cx.run_until_parked();
+        assert!(window.update(cx, |_, _, _| ()).is_ok());
+
+        // Persisted history with matching reply text AND terminal status clears guard & warning.
+        let saved_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": thread_id,
+                "title": "Hosted",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": [{
+                    "id": turn_id,
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": "unsaved reply lost on disconnect",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Complete"
+                }]
+            }))
+            .unwrap();
+        project.update(cx, |p, cx| {
+            p.reconcile_saved_threads(vec![saved_thread], cx);
+            assert!(!p.has_unsaved_hosted_replies());
+            assert!(p.error.is_none());
+        });
+        window
+            .update(cx, |book, window, cx| book.ask_close(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn retry_save_persists_completed_explore_reply_before_list_and_clears_warning(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::agent_ui::LiveTurn;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let log_file = root.join("calls.jsonl");
+        let mode_file = root.join("mode.txt");
+        std::fs::write(&mode_file, "fail").unwrap();
+
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let saved_json = serde_json::json!({
+            "id": thread_id,
+            "title": "Explore Proposal",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 2,
+            "turns": [{
+                "id": turn_id,
+                "actor": "agent",
+                "prompt": "Explore",
+                "response": "Proposed Explore cells ready.",
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": "Complete"
+            }]
+        });
+        let running_json = serde_json::json!({
+            "id": thread_id,
+            "title": "Explore Proposal",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": [{
+                "id": turn_id,
+                "actor": "agent",
+                "prompt": "Explore",
+                "response": "",
+                "activity": [],
+                "links": [],
+                "context": { "attachments": [] },
+                "status": "Running"
+            }]
+        });
+
+        let helper = root.join("fake-retry-save-helper");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+with Path({log:?}).open("a") as f:
+    f.write(json.dumps({{"op": op, "req": agent_req}}) + "\n")
+
+mode = Path({mode:?}).read_text().strip()
+if op == "RecoverReply":
+    if mode == "fail":
+        sys.stdout.write(json.dumps({{"error": {{"message": "disk still read-only"}}}}) + "\n")
+    else:
+        reply = agent_req["RecoverReply"]["reply"]
+        assert reply["thread_id"] == {thread_id:?}
+        assert reply["turn_id"] == {turn_id:?}
+        assert reply["response"] == "Proposed Explore cells ready."
+        assert reply["status"] == "Complete"
+        sys.stdout.write(json.dumps({{"ok": {{"value": {saved}}}}}) + "\n")
+elif op == "List":
+    sys.stdout.write(json.dumps({{"ok": {{"value": [{saved}]}}}}) + "\n")
+elif op == "Read":
+    sys.stdout.write(json.dumps({{"ok": {{"value": {running}}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                log = log_file.display().to_string(),
+                mode = mode_file.display().to_string(),
+                thread_id = thread_id,
+                turn_id = turn_id,
+                saved = saved_json,
+                running = running_json,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target = ThreadId(thread_id.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            let mut live = LiveTurn::fixture(&turn_id, "Explore");
+            live.status = TurnStatus::Complete;
+            live.text = "Proposed Explore cells ready.".into();
+            live.unsaved = true;
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.live.insert(target.clone(), live);
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // Attempt 1 (host disk still read-only): RecoverReply fails -> List MUST NOT be called!
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert!(cx.has_pending_prompt());
+        let calls_fail: Vec<serde_json::Value> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(
+            calls_fail.iter().any(|c| c["op"] == "RecoverReply"),
+            "close guard must attempt RecoverReply first, got {calls_fail:?}"
+        );
+        assert!(
+            !calls_fail.iter().any(|c| c["op"] == "List"),
+            "List/crash-recovery must NEVER run when RecoverReply failed, got {calls_fail:?}"
+        );
+
+        // Attempt 2: Host disk writable -> click Retry Save -> RecoverReply runs strictly BEFORE List,
+        // warning clears, and window closes cleanly!
+        std::fs::write(&mode_file, "ok").unwrap();
+        std::fs::write(&log_file, "").unwrap();
+        cx.simulate_prompt_answer("Retry Save");
+        cx.run_until_parked();
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+        assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
+        assert!(project.read_with(cx, |p, _| p.error.is_none()));
+
+        let calls_ok: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<serde_json::Value>(l).unwrap()["op"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            calls_ok,
+            vec!["RecoverReply", "List"],
+            "Retry Save must submit RecoverReply strictly BEFORE List"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn delayed_inline_and_draft_ack_preserves_newer_preview_and_prompt(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let path = PathBuf::from("/proj/book.tb");
+        let make_thread = |id: &str, prompt_text: &str| -> crate::agent_runtime::AgentThread {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": "Ask",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": id,
+                    "actor": "agent",
+                    "prompt": prompt_text,
+                    "response": "Reply",
+                    "inline": true,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Complete"
+                }]
+            }))
+            .unwrap()
+        };
+        let project = cx.new(|_| {
+            Project::with_threads(
+                "/proj".into(),
+                vec![
+                    make_thread("inline-1", "Explain"),
+                    make_thread("draft-1", "Draft prompt"),
+                ],
+            )
+        });
+
+        let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            let mut snapshot = crate::notebook::tests::state(1, "print(1)");
+            snapshot.path = Some(path.clone());
+            snapshot.cells[0].result_revision = Some(1);
+            book.receive(snapshot, window, cx);
+            book.select_cell_command_mode("cell", window, cx);
+            book.agents.branch_policy = Some(Default::default());
+            book.agents.binding_attempted = true;
+            book.agents.bound_path = Some(path);
+            book.set_agent_project(Some(project.clone()), window, cx);
+            let owner = OutputOwner::Cell {
+                id: "cell".into(),
+                generation: 1,
+            };
+            book.cell_outputs.insert(
+                "cell".into(),
+                OutputRange {
+                    owner: owner.clone(),
+                    count: 1,
+                },
+            );
+            book.outputs.entry(owner.clone()).or_default().append(
+                vec![PresentedOutput::Text("1".into())],
+                &owner,
+                cx,
+            );
+            book
+        });
+
+        // Case 1: Inline Ask submitted WITHOUT preview -> user attaches newer preview (same prompt text)
+        // before delayed InlineSubmitted ack -> inline composer MUST stay open with newer preview intact!
+        window
+            .update(cx, |book, window, cx| {
+                book.open_inline("cell", window, cx);
+                let inline_prompt = book.agents.inline.as_ref().unwrap().prompt.clone();
+                inline_prompt.update(cx, |state, cx| {
+                    state.set_value("Explain", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, window, cx| {
+                let prompt_id = book.agents.inline.as_ref().unwrap().prompt.entity_id();
+                let pending = PendingSubmission {
+                    input: prompt_id,
+                    prompt_version: book.prompt_version(prompt_id),
+                    preview_version: book.current_preview_version(prompt_id),
+                };
+                assert_eq!(pending.preview_version, None);
+                {
+                    let inline = book.agents.inline.as_mut().unwrap();
+                    inline.pending = Some("inline-1".into());
+                    inline.pending_submission = Some(pending);
+                }
+
+                // User toggles a NEW output preview before the delayed ack arrives (same prompt text!).
+                book.toggle_output_preview(prompt_id, window, cx);
+                let newer_preview = book.current_preview_version(prompt_id);
+                assert!(newer_preview.is_some());
+
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::InlineSubmitted {
+                        id: "inline-1".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                let inline =
+                    book.agents.inline.as_ref().expect(
+                        "inline composer MUST NOT close when holding a newer output preview",
+                    );
+                assert!(inline.pending.is_none());
+                assert!(inline.pending_submission.is_none());
+                assert_eq!(inline.prompt.read(cx).value().as_ref(), "Explain");
+                assert_eq!(book.current_preview_version(prompt_id), newer_preview);
+                book.close_inline(window, cx);
+            })
+            .unwrap();
+
+        // Case 2: New-thread draft submitted WITH preview v1 -> user replaces preview with newer v3
+        // (same prompt text!) before delayed InlineSubmitted ack -> draft entity & preview v3 MUST stay!
+        window
+            .update(cx, |book, window, cx| {
+                book.agents.selected = None;
+                let draft = prompt("Ask…", window, cx);
+                draft.update(cx, |state, cx| {
+                    state.set_value("Draft prompt", window, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                let draft_id = draft.entity_id();
+                book.agents.draft = Some(draft);
+                book.toggle_output_preview(draft_id, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |book, window, cx| {
+                let draft_id = book.agents.draft.as_ref().unwrap().entity_id();
+                let v1 = book.current_preview_version(draft_id);
+                assert!(v1.is_some());
+                book.agents.pending_draft = Some("draft-1".into());
+                book.agents.pending_draft_submission = Some(PendingSubmission {
+                    input: draft_id,
+                    prompt_version: book.prompt_version(draft_id),
+                    preview_version: v1,
+                });
+
+                // User toggles preview off & on again -> newer preview version while prompt text is unchanged!
+                book.toggle_output_preview(draft_id, window, cx);
+                book.toggle_output_preview(draft_id, window, cx);
+                let v_newer = book.current_preview_version(draft_id);
+                assert!(v_newer.is_some() && v_newer != v1);
+
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::InlineSubmitted {
+                        id: "draft-1".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                let kept_draft = book.agents.draft.as_ref().expect(
+                    "new-thread draft entity MUST NOT be removed when holding a newer preview",
+                );
+                assert_eq!(kept_draft.entity_id(), draft_id);
+                assert_eq!(kept_draft.read(cx).value().as_ref(), "Draft prompt");
+                assert_eq!(book.current_preview_version(draft_id), v_newer);
+
+                // Matching BOTH prompt_version and preview_version clears the draft cleanly.
+                book.agents.pending_draft = Some("draft-1".into());
+                book.agents.pending_draft_submission = Some(PendingSubmission {
+                    input: draft_id,
+                    prompt_version: book.prompt_version(draft_id),
+                    preview_version: v_newer,
+                });
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::InlineSubmitted {
+                        id: "draft-1".into(),
+                        error: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(book.agents.draft.is_none());
+                assert_eq!(book.current_preview_version(draft_id), None);
+            })
+            .unwrap();
     }
 }

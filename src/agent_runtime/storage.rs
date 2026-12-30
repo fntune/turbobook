@@ -257,6 +257,23 @@ impl ThreadStore {
         if let Some(transport) = &self.transport {
             return transport.call(&self.project, AgentCall::Delete { thread: id.into() });
         }
+        self.delete_with_tombstone_sync(id, |dir| dir.sync_all())
+    }
+
+    #[cfg(test)]
+    pub(super) fn delete_with_tombstone_dir_sync(
+        &self,
+        id: &str,
+        sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<AgentThread> {
+        self.delete_with_tombstone_sync(id, sync_dir)
+    }
+
+    fn delete_with_tombstone_sync(
+        &self,
+        id: &str,
+        sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<AgentThread> {
         let _lease = self.lock(id)?;
         let tombstone = self.tombstone_path(id)?;
         let row = if tombstone.try_exists()? {
@@ -269,8 +286,9 @@ impl ThreadStore {
             let row = self.read_for_delete(id)?;
             // Commit a durable, fsynced deletion tombstone (+ parent dir sync) BEFORE
             // deleting recovery backups, primary history, or event logs. If writing
-            // the tombstone fails, all original files and recovery copies stay intact.
-            write_private_durable(&tombstone, &serde_json::to_vec(&row)?)?;
+            // or syncing the tombstone fails, roll back `.deleted` so original files
+            // and recovery copies stay intact.
+            write_private_durable_with_sync(&tombstone, &serde_json::to_vec(&row)?, sync_dir)?;
             row
         };
         self.finish_tombstoned_delete_locked(id, &row, &tombstone)?;
@@ -309,6 +327,7 @@ impl ThreadStore {
         remove_if_present(&primary)?;
         // Keep the lock file so each process continues to use the same lock.
         File::open(&self.dir)?.sync_all()?;
+        let mut first_cancel_sidecar_error = None;
         for turn in &row.turns {
             if !turn.running() && !turn.pending_cancel {
                 continue;
@@ -319,10 +338,21 @@ impl ThreadStore {
             {
                 eprintln!("Turbobook agent scope cleanup: {error:#}");
             }
-            if let Err(error) = cancel_abandoned_session_turn(turn) {
-                eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
-                self.record_cancel_sidecar(turn);
+            match cancel_abandoned_session_turn(turn) {
+                CancelOutcome::Done => {}
+                CancelOutcome::Retry(error) => {
+                    eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
+                    if let Err(sidecar_error) = self.record_cancel_sidecar(turn) {
+                        eprintln!("Turbobook pending cancellation marker: {sidecar_error:#}");
+                        first_cancel_sidecar_error.get_or_insert(sidecar_error);
+                    }
+                }
             }
+        }
+        if let Some(error) = first_cancel_sidecar_error {
+            // Retain the `.deleted` tombstone until either the session confirms
+            // cancellation or the `.cancel` sidecar is durably written.
+            return Err(error);
         }
         if !self.events_dir.as_os_str().is_empty() {
             for turn in &row.turns {
@@ -366,27 +396,22 @@ impl ThreadStore {
         self.finish_tombstoned_delete_locked(id, &row, tombstone)
     }
 
-    fn record_cancel_sidecar(&self, turn: &TurnRecord) {
+    fn record_cancel_sidecar(&self, turn: &TurnRecord) -> Result<()> {
         if turn.context.policy.is_none() {
-            return;
+            return Ok(());
         }
         let Some(session) = turn.context.session.as_deref() else {
-            return;
+            return Ok(());
         };
-        let Ok(turn_uuid) = Uuid::parse_str(&turn.id) else {
-            return;
-        };
+        let turn_uuid = Uuid::parse_str(&turn.id).context("invalid agent turn ID")?;
         let record = PendingCancelRecord {
             turn_id: turn.id.clone(),
             actor: turn.actor.clone(),
             session: session.to_owned(),
         };
         let path = self.dir.join(format!("{turn_uuid}.cancel"));
-        if let Ok(bytes) = serde_json::to_vec(&record)
-            && let Err(error) = write_private_durable(&path, &bytes)
-        {
-            eprintln!("Turbobook pending cancellation marker: {error:#}");
-        }
+        let bytes = serde_json::to_vec(&record)?;
+        write_private_durable(&path, &bytes)
     }
 
     fn retry_cancel_sidecar(&self, path: &Path) {
@@ -397,14 +422,14 @@ impl ThreadStore {
             return;
         };
         match cancel_session_turn(&record.session, &record.turn_id, &record.actor) {
-            Ok(()) => {
+            CancelOutcome::Done => {
                 if let Err(error) =
                     remove_if_present(path).and_then(|()| Ok(File::open(&self.dir)?.sync_all()?))
                 {
                     eprintln!("Turbobook clearing pending cancellation marker: {error:#}");
                 }
             }
-            Err(error) => {
+            CancelOutcome::Retry(error) => {
                 eprintln!("Could not retry abandoned notebook agent cancellation: {error:#}");
             }
         }
@@ -583,11 +608,11 @@ impl ThreadStore {
         for turn in &mut row.turns {
             if !turn.running() && turn.pending_cancel {
                 match cancel_abandoned_session_turn(turn) {
-                    Ok(()) => {
+                    CancelOutcome::Done => {
                         turn.pending_cancel = false;
                         pending_cancel_cleared = true;
                     }
-                    Err(error) => {
+                    CancelOutcome::Retry(error) => {
                         eprintln!(
                             "Could not retry abandoned notebook agent cancellation: {error:#}"
                         );
@@ -634,8 +659,8 @@ impl ThreadStore {
                 }
             }
             let cancel_error = match cancel_abandoned_session_turn(turn) {
-                Ok(()) => None,
-                Err(error) => {
+                CancelOutcome::Done => None,
+                CancelOutcome::Retry(error) => {
                     eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
                     Some(error)
                 }
@@ -742,6 +767,119 @@ impl ThreadStore {
         result
     }
 
+    pub fn persist_recovered_reply(&self, reply: super::RecoveredReply) -> Result<AgentThread> {
+        if let Some(transport) = &self.transport {
+            return transport.call(&self.project, AgentCall::RecoverReply { reply });
+        }
+        Uuid::parse_str(&reply.thread_id).context("invalid local thread ID")?;
+        Uuid::parse_str(&reply.turn_id).context("invalid agent turn ID")?;
+        ensure!(
+            reply.status != TurnStatus::Running,
+            UserError("Recovered reply must have a terminal status.")
+        );
+        let _lease = self.lock(&reply.thread_id)?;
+        let tombstone = self.tombstone_path(&reply.thread_id)?;
+        if tombstone.try_exists()? {
+            if let Err(error) = self.resume_tombstoned_delete_locked(&reply.thread_id, &tombstone) {
+                eprintln!(
+                    "Turbobook resuming deleted thread cleanup {}: {error:#}",
+                    reply.thread_id
+                );
+            }
+            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+        }
+        let copy = self.available_copy(&reply.thread_id)?;
+        let mut row = self.with_copy(&reply.thread_id, copy.as_deref())?;
+        if let Ok(true) = self.recover_from_events(&mut row) {
+            self.save_or_recover(&row, copy.is_some())?;
+            return Ok(row);
+        }
+        let turn = row
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|t| t.id == reply.turn_id)
+            .context(UserError(
+                "Could not find the matching turn in thread history.",
+            ))?;
+        if turn.running() {
+            turn.response = reply.response;
+            if !reply.activity.is_empty() {
+                turn.activity = reply.activity;
+            }
+            for link in reply.links {
+                if !turn.links.contains(&link) {
+                    turn.links.push(link);
+                }
+            }
+            if let Some(scope) = turn.scope.take() {
+                let _ = super::disable_scope(&scope);
+            }
+            turn.status = reply.status;
+            row.updated = now();
+            self.save_or_recover(&row, copy.is_some())?;
+            return Ok(row);
+        }
+        ensure!(
+            turn.status == reply.status && turn.response == reply.response,
+            UserError("The turn already finished with a different result.")
+        );
+        if copy.is_some() {
+            self.save_or_recover(&row, true)?;
+        }
+        Ok(row)
+    }
+
+    fn save_or_recover(&self, row: &AgentThread, had_copy: bool) -> Result<()> {
+        match self.save(row) {
+            Ok(()) => {
+                if had_copy && let Err(error) = self.recovery.clear(&row.id) {
+                    eprintln!("Turbobook could not remove an applied recovery copy: {error:#}");
+                }
+                Ok(())
+            }
+            Err(primary_error) => {
+                if let Err(recovery_error) = self.recovery.write(row) {
+                    eprintln!("Turbobook agent reply recovery: {recovery_error:#}");
+                    return Err(primary_error);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn is_turn_live(&self, thread_id: &str, turn: Uuid) -> Result<bool> {
+        if let Some(transport) = &self.transport {
+            return transport.call(
+                &self.project,
+                AgentCall::TurnLive {
+                    thread: thread_id.into(),
+                    turn,
+                },
+            );
+        }
+        Uuid::parse_str(thread_id).context("invalid local thread ID")?;
+        if host::turn_socket_alive(turn) {
+            return Ok(true);
+        }
+        let lease = self.lease(thread_id)?;
+        match lease.try_lock() {
+            Ok(()) => {
+                let _ = lease.unlock();
+                Ok(false)
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let turn_str = turn.to_string();
+                Ok(self
+                    .read_latest(thread_id)
+                    .ok()
+                    .and_then(|row| row.turns.last().cloned())
+                    .is_some_and(|last| last.id == turn_str && last.running()))
+            }
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     pub fn read_latest(&self, id: &str) -> Result<AgentThread> {
         if let Some(transport) = &self.transport {
             return transport.call(&self.project, AgentCall::Read { thread: id.into() });
@@ -781,7 +919,19 @@ pub(super) fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 fn write_private_durable(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_private_durable_with_sync(path, bytes, |dir| dir.sync_all())
+}
+
+fn write_private_durable_with_sync(
+    path: &Path,
+    bytes: &[u8],
+    sync_parent: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().context("path needs a parent")?;
+    // Open the parent directory handle BEFORE publishing the target path so
+    // directory-open errors fail before any marker exists on disk.
+    let parent_dir = File::open(parent)?;
+    let existed = path.try_exists()?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o600))?;
@@ -789,28 +939,79 @@ fn write_private_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(path)
         .with_context(|| format!("commit {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
+    if let Err(sync_error) = sync_parent(&parent_dir) {
+        if !existed {
+            if let Err(rollback_error) = remove_if_present(path) {
+                eprintln!(
+                    "Turbobook could not roll back un-synced {}: {rollback_error:#}",
+                    path.display()
+                );
+            } else {
+                let _ = parent_dir.sync_all();
+            }
+        }
+        return Err(sync_error)
+            .with_context(|| format!("sync parent directory after committing {}", path.display()));
+    }
     Ok(())
 }
 
-fn cancel_abandoned_session_turn(turn: &TurnRecord) -> Result<()> {
+enum CancelOutcome {
+    Done,
+    Retry(anyhow::Error),
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn session_permanently_absent(session: &str) -> bool {
+    if !is_valid_session_id(session) {
+        return true;
+    }
+    let Ok(root) = crate::client::root() else {
+        return false;
+    };
+    let socket = crate::client::session_socket(&root, session);
+    matches!(
+        std::os::unix::net::UnixStream::connect(&socket),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+    )
+}
+
+fn cancel_abandoned_session_turn(turn: &TurnRecord) -> CancelOutcome {
     if turn.context.policy.is_none() {
-        return Ok(());
+        return CancelOutcome::Done;
     }
     let Some(session) = turn.context.session.as_deref() else {
-        return Ok(());
+        return CancelOutcome::Done;
     };
     cancel_session_turn(session, &turn.id, &turn.actor)
 }
 
-fn cancel_session_turn(session: &str, turn_id: &str, actor: &str) -> Result<()> {
-    let client = crate::client::Client::connect(None, Some(session))?;
+fn cancel_session_turn(session: &str, turn_id: &str, actor: &str) -> CancelOutcome {
+    let client = match crate::client::Client::connect(None, Some(session)) {
+        Ok(client) => client,
+        Err(error) => {
+            if session_permanently_absent(session) {
+                return CancelOutcome::Done;
+            }
+            return CancelOutcome::Retry(error);
+        }
+    };
     let command = crate::protocol::Request::EndAgentTurn {
         turn: turn_id.to_owned(),
         cancel: true,
     };
-    client
+    match client
         .call_as(command, actor)
-        .and_then(crate::protocol::Reply::checked)?;
-    Ok(())
+        .and_then(crate::protocol::Reply::checked)
+    {
+        Ok(_) => CancelOutcome::Done,
+        Err(error) => CancelOutcome::Retry(error),
+    }
 }

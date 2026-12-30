@@ -226,7 +226,7 @@ fn wait_for_decision(client: &Client, path: &Path, review: Review) -> Result<Rev
     }
     wait_for_review(client, path, &review, || {
         let Reply::Review(status) = client
-            .call(Request::ReviewStatus {
+            .call(Request::GetReview {
                 id: review.id.clone(),
             })?
             .checked()?
@@ -1164,6 +1164,125 @@ mod tests {
         let _ = std::os::unix::net::UnixStream::connect(&socket_2);
         let _ = server_2.join();
         let _ = std::fs::remove_file(&socket_2);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_for_decision_queries_get_review_rather_than_review_status() -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let session_id = Uuid::new_v4().simple().to_string();
+        let root = crate::client::root()?;
+        let socket = crate::client::session_socket(&root, &session_id);
+        let listener = UnixListener::bind(&socket)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let get_review_calls = Arc::new(AtomicUsize::new(0));
+        let get_review_s = get_review_calls.clone();
+        let review_status_calls = Arc::new(AtomicUsize::new(0));
+        let review_status_s = review_status_calls.clone();
+        let submitted_item = Arc::new(std::sync::Mutex::new(None::<Submission>));
+        let submitted_item_s = submitted_item.clone();
+
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                    continue;
+                };
+                let reply = match env.request {
+                    Request::SubmitReview { item } => {
+                        *submitted_item_s.lock().unwrap() = Some(item.clone());
+                        Reply::Review(Review {
+                            id: "rev-decided-after-evict".into(),
+                            actor: env.actor,
+                            item,
+                            decision: None,
+                            runs: vec![],
+                            cells: vec![],
+                        })
+                    }
+                    Request::ReviewStatus { .. } => {
+                        review_status_s.fetch_add(1, Ordering::SeqCst);
+                        Reply::Error {
+                            code: "not_found".into(),
+                            message: "review cleared from active reviews".into(),
+                            cause: None,
+                        }
+                    }
+                    Request::GetReview { id } => {
+                        get_review_s.fetch_add(1, Ordering::SeqCst);
+                        let item = submitted_item_s.lock().unwrap().clone().unwrap();
+                        Reply::Review(Review {
+                            id,
+                            actor: env.actor,
+                            item,
+                            decision: Some(Decision::Allow),
+                            runs: vec![],
+                            cells: vec![],
+                        })
+                    }
+                    _ => Reply::Ok,
+                };
+                let _ = crate::client::send(&mut stream, &reply);
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let scope_file = dir.path().join("scope");
+        let turn_id = Uuid::new_v4().to_string();
+        let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
+        let _owner = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        _owner.try_lock()?;
+        crate::write_atomic(
+            &scope_file,
+            &serde_json::to_vec(&json!({
+                "actor": "agent:guided-test",
+                "turn_id": turn_id,
+                "notebook": dir.path().join("book.tb"),
+                "policy": {"mode": "live", "explore_turbo": false, "live_turbo": false},
+                "session": session_id
+            }))?,
+        )?;
+
+        let result = call(
+            &json!({
+                "name": "create_checkpoint",
+                "arguments": {
+                    "request_id": "req-cp-get-review",
+                    "names": ["x"]
+                }
+            }),
+            &scope_file,
+        )?;
+        assert_eq!(result["decision"], "allow");
+        assert_eq!(
+            review_status_calls.load(Ordering::SeqCst),
+            0,
+            "wait_for_decision must use Request::GetReview, never Request::ReviewStatus"
+        );
+        assert!(
+            get_review_calls.load(Ordering::SeqCst) >= 1,
+            "wait_for_decision must query Request::GetReview"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&socket);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&socket);
         Ok(())
     }
 }
