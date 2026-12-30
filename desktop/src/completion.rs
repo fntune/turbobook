@@ -210,7 +210,7 @@ fn wait_for_versioned_diagnostics(
         };
         let slice = remaining.min(Duration::from_millis(50));
         // INTEGRATOR_WIRE: Once w5-core's `LspClient::wait_for_current_version_diagnostics_status`
-        // (returning `turbobook::lsp::DiagnosticsWaitResult::{Ready, TimedOut, Superseded, Closed}`)
+        // (returning `turbobook::lsp::DiagnosticsWaitResult::{Ready(diags), Pending, Closed}`)
         // is merged into `src/lsp.rs`, replace the call and early-return check below with:
         // ```
         // match client.wait_for_current_version_diagnostics_status(expected_doc_version, slice) {
@@ -220,10 +220,11 @@ fn wait_for_versioned_diagnostics(
         //     turbobook::lsp::DiagnosticsWaitResult::Closed => {
         //         return DiagnosticsWaitOutcome::Closed;
         //     }
-        //     turbobook::lsp::DiagnosticsWaitResult::Superseded => {
-        //         return DiagnosticsWaitOutcome::Cancelled;
+        //     turbobook::lsp::DiagnosticsWaitResult::Pending => {
+        //         if client.document_version() != expected_doc_version {
+        //             return DiagnosticsWaitOutcome::Cancelled;
+        //         }
         //     }
-        //     turbobook::lsp::DiagnosticsWaitResult::TimedOut => {}
         // }
         // ```
         let before = Instant::now();
@@ -997,8 +998,8 @@ impl Notebook {
 
     /// Reconcile LSP client/version state after a completion, hover, or definition query.
     /// Returns `true` iff `query_edit_gen` still matches the live document (so UI results are
-    /// fresh), resyncs if an obsolete query synced older text, and schedules diagnostic polling
-    /// whenever the query advanced `synced_doc_version`.
+    /// fresh), resyncs if an obsolete query synced older text or skipped startup while stale,
+    /// and schedules diagnostic polling whenever the query advanced `synced_doc_version`.
     #[allow(clippy::too_many_arguments)]
     fn finish_lsp_query_sync(
         &mut self,
@@ -1006,6 +1007,7 @@ impl Notebook {
         query_edit_gen: u64,
         fp: u64,
         will_start_lsp: bool,
+        attempted_start: bool,
         started_client: Option<Arc<Mutex<LspClient>>>,
         synced_doc_version: Option<i32>,
         window: &Window,
@@ -1023,7 +1025,9 @@ impl Notebook {
         }
         if will_start_lsp {
             self.lsp.starting = false;
-            self.lsp.start_attempted = true;
+            if attempted_start {
+                self.lsp.start_attempted = true;
+            }
         }
         let mut version_advanced = false;
         if let Some(client) = started_client {
@@ -1047,8 +1051,12 @@ impl Notebook {
 
         if self.lsp.edit_generation != query_edit_gen {
             // Obsolete query finished after further edits: never apply stale UI results,
-            // and force a resync if this query synced older text onto the server.
-            if version_advanced || std::mem::take(&mut self.lsp.sync_pending) {
+            // and force a resync if this query synced older text onto the server or skipped
+            // LSP startup due to staleness.
+            if version_advanced
+                || std::mem::take(&mut self.lsp.sync_pending)
+                || (will_start_lsp && !attempted_start)
+            {
                 self.schedule_lsp_debounce(Duration::from_millis(50), window, cx);
             }
             return false;
@@ -1180,6 +1188,7 @@ impl Notebook {
 
             let mut started_client = None;
             let mut synced_doc_version = None;
+            let mut attempted_start = false;
             let is_stale = || {
                 cancel.load(Ordering::Acquire)
                     || edit_gen_atomic.load(Ordering::Acquire) != query_edit_gen
@@ -1187,18 +1196,27 @@ impl Notebook {
             let lsp_items = if backend != LspBackend::Off && has_python_cells && !is_stale() {
                 let active_lsp = match lsp_client {
                     Some(c) => Some(c),
-                    None if !start_attempted => discover_lsp(backend, python.as_deref())
-                        .filter(|_| !is_stale())
-                        .and_then(|launch| LspClient::start(&launch, &root_dir).ok())
-                        .and_then(|mut c| {
-                            if cancel.load(Ordering::Acquire) {
-                                let _ = c.shutdown();
-                                return None;
+                    None if !start_attempted => match discover_lsp(backend, python.as_deref()) {
+                        Some(launch) if !is_stale() => {
+                            attempted_start = true;
+                            LspClient::start(&launch, &root_dir).ok().and_then(|mut c| {
+                                if cancel.load(Ordering::Acquire) {
+                                    let _ = c.shutdown();
+                                    return None;
+                                }
+                                let arc = Arc::new(Mutex::new(c));
+                                started_client = Some(Arc::clone(&arc));
+                                Some(arc)
+                            })
+                        }
+                        Some(_) => None,
+                        None => {
+                            if !is_stale() {
+                                attempted_start = true;
                             }
-                            let arc = Arc::new(Mutex::new(c));
-                            started_client = Some(Arc::clone(&arc));
-                            Some(arc)
-                        }),
+                            None
+                        }
+                    },
                     None => None,
                 };
                 if let Some(client) = active_lsp
@@ -1238,17 +1256,20 @@ impl Notebook {
                 started_client,
                 shadow_fp,
                 synced_doc_version,
+                attempted_start,
             )
         });
 
         cx.spawn_in(window, async move |weak, cx| {
-            let (merged, runtime_only, started_client, fp, synced_doc_version) = task.await;
+            let (merged, runtime_only, started_client, fp, synced_doc_version, attempted_start) =
+                task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let query_fresh = this.finish_lsp_query_sync(
                     config_gen,
                     query_edit_gen,
                     fp,
                     will_start_lsp,
+                    attempted_start,
                     started_client,
                     synced_doc_version,
                     window,
@@ -1367,34 +1388,42 @@ impl Notebook {
                     || edit_gen_atomic.load(Ordering::Acquire) != query_edit_gen
             };
             if is_stale() {
-                return None;
+                return (None, None, shadow_fp, None, false);
             }
             let mut started_client = None;
+            let mut attempted_start = false;
             let client = match lsp_client {
                 Some(c) => c,
                 None if allow_start => {
-                    let launch = discover_lsp(backend, python.as_deref())?;
+                    let Some(launch) = discover_lsp(backend, python.as_deref()) else {
+                        return (None, None, shadow_fp, None, !is_stale());
+                    };
                     if is_stale() {
-                        return None;
+                        return (None, None, shadow_fp, None, false);
                     }
-                    let mut started = LspClient::start(&launch, &root_dir).ok()?;
+                    attempted_start = true;
+                    let Ok(mut started) = LspClient::start(&launch, &root_dir) else {
+                        return (None, None, shadow_fp, None, true);
+                    };
                     if cancel.load(Ordering::Acquire) {
                         let _ = started.shutdown();
-                        return None;
+                        return (None, None, shadow_fp, None, true);
                     }
                     let arc = Arc::new(Mutex::new(started));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
-                None => return None,
+                None => return (None, None, shadow_fp, None, false),
             };
             let (hover, synced_doc_version) = {
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, None));
+                    return (None, started_client, shadow_fp, None, attempted_start);
                 }
-                let mut guard = client.lock().ok()?;
+                let Ok(mut guard) = client.lock() else {
+                    return (None, started_client, shadow_fp, None, attempted_start);
+                };
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, None));
+                    return (None, started_client, shadow_fp, None, attempted_start);
                 }
                 let mut synced_doc_version = None;
                 if (needs_sync || started_client.is_some())
@@ -1404,28 +1433,37 @@ impl Notebook {
                     synced_doc_version = Some(guard.document_version());
                 }
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, synced_doc_version));
+                    return (
+                        None,
+                        started_client,
+                        shadow_fp,
+                        synced_doc_version,
+                        attempted_start,
+                    );
                 }
                 (
                     guard.hover(&cell_id_bg, line, col).ok().flatten(),
                     synced_doc_version,
                 )
             };
-            Some((hover, started_client, shadow_fp, synced_doc_version))
+            (
+                hover,
+                started_client,
+                shadow_fp,
+                synced_doc_version,
+                attempted_start,
+            )
         });
 
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let (hover, started_client, fp, synced_doc_version, attempted_start) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                let (hover, started_client, fp, synced_doc_version) = match result {
-                    Some(res) => res,
-                    None => (None, None, shadow_fp, None),
-                };
                 if !this.finish_lsp_query_sync(
                     config_gen,
                     query_edit_gen,
                     fp,
                     allow_start,
+                    attempted_start,
                     started_client,
                     synced_doc_version,
                     window,
@@ -1492,34 +1530,42 @@ impl Notebook {
                     || edit_gen_atomic.load(Ordering::Acquire) != query_edit_gen
             };
             if is_stale() {
-                return None;
+                return (None, None, shadow_fp, None, false);
             }
             let mut started_client = None;
+            let mut attempted_start = false;
             let client = match lsp_client {
                 Some(c) => c,
                 None if allow_start => {
-                    let launch = discover_lsp(backend, python.as_deref())?;
+                    let Some(launch) = discover_lsp(backend, python.as_deref()) else {
+                        return (None, None, shadow_fp, None, !is_stale());
+                    };
                     if is_stale() {
-                        return None;
+                        return (None, None, shadow_fp, None, false);
                     }
-                    let mut started = LspClient::start(&launch, &root_dir).ok()?;
+                    attempted_start = true;
+                    let Ok(mut started) = LspClient::start(&launch, &root_dir) else {
+                        return (None, None, shadow_fp, None, true);
+                    };
                     if cancel.load(Ordering::Acquire) {
                         let _ = started.shutdown();
-                        return None;
+                        return (None, None, shadow_fp, None, true);
                     }
                     let arc = Arc::new(Mutex::new(started));
                     started_client = Some(Arc::clone(&arc));
                     arc
                 }
-                None => return None,
+                None => return (None, None, shadow_fp, None, false),
             };
             let (location, synced_doc_version) = {
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, None));
+                    return (None, started_client, shadow_fp, None, attempted_start);
                 }
-                let mut guard = client.lock().ok()?;
+                let Ok(mut guard) = client.lock() else {
+                    return (None, started_client, shadow_fp, None, attempted_start);
+                };
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, None));
+                    return (None, started_client, shadow_fp, None, attempted_start);
                 }
                 let mut synced_doc_version = None;
                 if (needs_sync || started_client.is_some())
@@ -1529,28 +1575,37 @@ impl Notebook {
                     synced_doc_version = Some(guard.document_version());
                 }
                 if is_stale() {
-                    return Some((None, started_client, shadow_fp, synced_doc_version));
+                    return (
+                        None,
+                        started_client,
+                        shadow_fp,
+                        synced_doc_version,
+                        attempted_start,
+                    );
                 }
                 (
                     guard.definition(&cell_id_bg, line, col).ok().flatten(),
                     synced_doc_version,
                 )
             };
-            Some((location, started_client, shadow_fp, synced_doc_version))
+            (
+                location,
+                started_client,
+                shadow_fp,
+                synced_doc_version,
+                attempted_start,
+            )
         });
 
         cx.spawn_in(window, async move |weak, cx| {
-            let result = task.await;
+            let (location, started_client, fp, synced_doc_version, attempted_start) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                let (location, started_client, fp, synced_doc_version) = match result {
-                    Some(res) => res,
-                    None => (None, None, shadow_fp, None),
-                };
                 if !this.finish_lsp_query_sync(
                     config_gen,
                     query_edit_gen,
                     fp,
                     allow_start,
+                    attempted_start,
                     started_client,
                     synced_doc_version,
                     window,
@@ -2757,6 +2812,7 @@ while True:
                     gen_c,
                     fp_c,
                     false,
+                    false,
                     None,
                     Some(4),
                     w,
@@ -2783,6 +2839,7 @@ while True:
                     gen_c, // obsolete edit_generation!
                     fp_c,
                     false,
+                    false,
                     None,
                     Some(5),
                     w,
@@ -2796,6 +2853,76 @@ while True:
                     book.lsp.debounce_task.is_some(),
                     "obsolete query that synced old text must trigger resync of current text"
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_query_before_lsp_startup_does_not_lock_out_subsequent_startup(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(crate::notebook::tests::state(1, "x = 1"), w, cx);
+            book.enter_now("cell", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.lsp.force_connected_for_test = true;
+                book.sync_lsp_preferences(cx);
+                let config_gen = book.lsp.config_generation;
+                assert!(book.lsp.client.is_none());
+                assert!(!book.lsp.start_attempted);
+
+                // Simulate a completion/hover/definition query that claimed `will_start_lsp = true`
+                // (`self.lsp.starting = true`) before any client started.
+                let snap_before = book.current_lsp_fingerprint(false, cx);
+                book.lsp.starting = true;
+
+                // Before the background task reaches `discover_lsp` / `LspClient::start`, a
+                // keystroke bumps `edit_generation` (so `is_stale()` aborts with `attempted_start = false`).
+                book.fields["cell"]
+                    .input
+                    .update(cx, |i, cx| i.set_value("x = 2", w, cx));
+                book.schedule_lsp_sync(w, cx);
+                book.lsp.debounce_task.take();
+
+                let stale_ok = book.finish_lsp_query_sync(
+                    config_gen,
+                    snap_before.edit_generation,
+                    snap_before.fingerprint,
+                    true,  // will_start_lsp
+                    false, // attempted_start: skipped due to is_stale()!
+                    None,
+                    None,
+                    w,
+                    cx,
+                );
+                assert!(!stale_ok);
+                assert!(
+                    !book.lsp.starting,
+                    "stale query must release self.lsp.starting"
+                );
+                assert!(
+                    !book.lsp.start_attempted,
+                    "stale query that aborted before startup MUST NOT set start_attempted = true and lock out LSP"
+                );
+                assert!(
+                    book.lsp.debounce_task.is_some(),
+                    "stale query that skipped startup must reschedule debounce so LSP can start"
+                );
+
+                // Subsequent debounced sync MUST proceed with startup (`needs_sync == true`).
+                let prepared = book
+                    .prepare_debounced_lsp_sync(config_gen, cx)
+                    .expect("subsequent LSP startup must not be locked out");
+                assert!(prepared.needs_sync);
+                assert!(prepared.existing_client.is_none());
+                assert!(book.lsp.starting);
             })
             .unwrap();
     }
