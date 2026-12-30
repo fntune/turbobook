@@ -24,6 +24,21 @@ use uuid::Uuid;
 // can read the terminal event before pruning.
 const EVENT_LOG_GRACE: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
+struct EventLogReadError(std::io::Error);
+
+impl std::fmt::Display for EventLogReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "read agent event log: {}", self.0)
+    }
+}
+
+impl std::error::Error for EventLogReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[derive(Clone)]
 pub struct ThreadStore {
     pub(super) project: PathBuf,
@@ -213,20 +228,43 @@ impl ThreadStore {
             return transport.call(&self.project, AgentCall::Delete { thread: id.into() });
         }
         let _lease = self.lock(id)?;
-        let row = self
-            .read_locked(id)
-            .or_else(|_| self.read_latest(id))
-            .or_else(|_| self.read_saved(id))?;
+        let row = self.read_latest(id).or_else(|_| self.read_saved(id))?;
+        let primary = self.dir.join(format!("{id}.json"));
+        let staged = self.dir.join(format!("{id}.deleting"));
+        // Stage primary history removal FIRST so a failed delete on a read-only
+        // thread directory never destroys recovery copies or event logs.
+        let had_primary = match fs::rename(&primary, &staged) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         // A leftover recovery copy must never recreate an explicitly deleted thread.
-        self.recovery.clear(id)?;
+        if let Err(error) = self.recovery.clear(id) {
+            if had_primary {
+                let _ = fs::rename(&staged, &primary);
+            }
+            return Err(error);
+        }
+        if had_primary {
+            // Keep the lock file so each process continues to use the same lock.
+            fs::remove_file(&staged)?;
+            File::open(&self.dir)?.sync_all()?;
+        }
+        if let Some(turn) = row.turns.last().filter(|turn| turn.running()) {
+            if let Some(scope) = &turn.scope
+                && let Err(error) = super::disable_scope(scope)
+            {
+                eprintln!("Turbobook agent scope cleanup: {error:#}");
+            }
+            if let Err(error) = cancel_abandoned_session_turn(turn) {
+                eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
+            }
+        }
         for turn in &row.turns {
             if let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) {
                 remove_if_present(&path)?;
             }
         }
-        // Keep the lock file so each process continues to use the same lock.
-        fs::remove_file(self.dir.join(format!("{id}.json")))?;
-        File::open(&self.dir)?.sync_all()?;
         Ok(row)
     }
 
@@ -277,7 +315,15 @@ impl ThreadStore {
             None
         };
         let mut row = self.display_thread(id, copy.as_deref())?;
-        let recovered_events = self.recover_from_events(&mut row);
+        let recovered_events = match self.recover_from_events(&mut row) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                // Transient I/O read errors must retain the Running record so
+                // recovery retries later without cancelling or failing the turn.
+                eprintln!("Turbobook agent event recovery: {error}");
+                return Ok(row);
+            }
+        };
         if copy.is_some() || recovered_events || row.turns.last().is_some_and(TurnRecord::running) {
             let repair = || -> Result<Option<AgentThread>> {
                 let lease = self.lease(id)?;
@@ -293,6 +339,9 @@ impl ThreadStore {
             match repair() {
                 Ok(Some(latest)) => return Ok(latest),
                 Ok(None) => {}
+                Err(error) if error.chain().any(|cause| cause.is::<EventLogReadError>()) => {
+                    eprintln!("Turbobook agent event recovery: {error:#}");
+                }
                 // The recovered text stays readable even while ordinary history is read-only.
                 Err(error) if (copy.is_some() || recovered_events) && !is_missing(&error) => {
                     eprintln!("Turbobook reply recovery: {error:#}")
@@ -370,34 +419,53 @@ impl ThreadStore {
                 eprintln!("Turbobook could not remove an applied recovery copy: {error:#}");
             }
         }
-        if self.recover_from_events(&mut row) {
-            self.save(&row).context(UserError(
-                "Could not update thread history. The previous reply is still available.",
-            ))?;
-            return Ok(row);
+        match self.recover_from_events(&mut row) {
+            Ok(true) => {
+                self.save(&row).context(UserError(
+                    "Could not update thread history. The previous reply is still available.",
+                ))?;
+                return Ok(row);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                // Keep the Running record untouched on transient I/O errors so
+                // recovery can retry once the event log is readable again.
+                return Err(anyhow::Error::new(EventLogReadError(error)).context(UserError(
+                    "Could not read the agent event log. Try again before changing this thread.",
+                )));
+            }
         }
         if let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) {
+            let mut scope_error = None;
             if let Some(scope) = &turn.scope {
-                super::disable_scope(scope)?;
-                if let Err(error) = turn.collect_receipts(&mut 0, super::ReceiptStage::Final) {
-                    eprintln!("Turbobook agent action history: {error:#}");
+                match super::disable_scope(scope) {
+                    Ok(()) => {
+                        if let Err(error) =
+                            turn.collect_receipts(&mut 0, super::ReceiptStage::Final)
+                        {
+                            eprintln!("Turbobook agent action history: {error:#}");
+                        }
+                        turn.scope = None;
+                    }
+                    Err(error) => {
+                        scope_error = Some(error);
+                    }
                 }
-                turn.scope = None;
             }
-            if turn.context.policy.is_some()
-                && let Some(session) = turn.context.session.as_deref()
-                && let Ok(client) = crate::client::Client::connect(None, Some(session))
-            {
-                let command = crate::protocol::Request::EndAgentTurn {
-                    turn: turn.id.clone(),
-                    cancel: true,
-                };
-                if let Err(error) = client
-                    .call_as(command, &turn.actor)
-                    .and_then(crate::protocol::Reply::checked)
-                {
+            let cancel_error = match cancel_abandoned_session_turn(turn) {
+                Ok(()) => None,
+                Err(error) => {
                     eprintln!("Could not finish abandoned notebook agent turn: {error:#}");
+                    Some(error)
                 }
+            };
+            if let Some(scope_err) = scope_error {
+                if let Some(cancel_err) = cancel_error {
+                    anyhow::bail!(
+                        "Could not remove agent scope ({scope_err:#}); also could not cancel abandoned session turn ({cancel_err:#})"
+                    );
+                }
+                return Err(scope_err);
             }
             turn.status = TurnStatus::Failed(
                 "The app closed before the agent finished. The prompt was not resent.".into(),
@@ -407,17 +475,12 @@ impl ThreadStore {
         Ok(row)
     }
 
-    fn recover_from_events(&self, row: &mut AgentThread) -> bool {
+    fn recover_from_events(&self, row: &mut AgentThread) -> std::io::Result<bool> {
         let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) else {
-            return false;
+            return Ok(false);
         };
-        let recovered = match host::recover_turn_from_log(&self.events_dir, &turn.id) {
-            Ok(Some(recovered)) => recovered,
-            Ok(None) => return false,
-            Err(error) => {
-                eprintln!("Turbobook agent event recovery: {error:#}");
-                return false;
-            }
+        let Some(recovered) = host::recover_turn_from_log(&self.events_dir, &turn.id)? else {
+            return Ok(false);
         };
         turn.response = recovered.response;
         turn.activity = recovered.activity;
@@ -430,31 +493,21 @@ impl ThreadStore {
             let _ = super::disable_scope(&scope);
         }
         turn.status = recovered.status;
-        true
+        Ok(true)
     }
 
     pub(super) fn prune_finished_events(&self, row: &AgentThread, grace: Duration) {
         if self.events_dir.as_os_str().is_empty() {
             return;
         }
-        let last_index = row.turns.len().saturating_sub(1);
-        for (index, turn) in row.turns.iter().enumerate() {
+        for turn in &row.turns {
             if turn.running() {
                 continue;
             }
             let Ok(path) = host::events_path_in(&self.events_dir, &turn.id) else {
                 continue;
             };
-            let should_remove = if index < last_index {
-                true
-            } else {
-                fs::symlink_metadata(&path)
-                    .ok()
-                    .and_then(|meta| meta.modified().ok())
-                    .and_then(|modified| modified.elapsed().ok())
-                    .is_some_and(|age| age >= grace)
-            };
-            if should_remove {
+            if host::log_finished_for_at_least(&self.events_dir, &turn.id, grace) {
                 let _ = remove_if_present(&path);
             }
         }
@@ -509,7 +562,9 @@ impl ThreadStore {
             return transport.call(&self.project, AgentCall::Read { thread: id.into() });
         }
         let mut row = self.display_thread(id, self.available_copy(id)?.as_deref())?;
-        let _ = self.recover_from_events(&mut row);
+        if let Err(error) = self.recover_from_events(&mut row) {
+            eprintln!("Turbobook agent event recovery: {error}");
+        }
         Ok(row)
     }
 
@@ -535,4 +590,22 @@ pub(super) fn remove_if_present(path: &Path) -> Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err.into()),
     }
+}
+
+fn cancel_abandoned_session_turn(turn: &TurnRecord) -> Result<()> {
+    if turn.context.policy.is_none() {
+        return Ok(());
+    }
+    let Some(session) = turn.context.session.as_deref() else {
+        return Ok(());
+    };
+    let client = crate::client::Client::connect(None, Some(session))?;
+    let command = crate::protocol::Request::EndAgentTurn {
+        turn: turn.id.clone(),
+        cancel: true,
+    };
+    client
+        .call_as(command, &turn.actor)
+        .and_then(crate::protocol::Reply::checked)?;
+    Ok(())
 }

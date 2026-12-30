@@ -12,6 +12,7 @@ import {
   deserializeNotebookMetadata,
   executeCell,
   isSupportedNotebookPath,
+  notebookPathCandidatesFromSessionUri,
   notebookPathFromSessionUri,
   SessionFiles,
   sessionUriForNotebook,
@@ -194,9 +195,22 @@ export async function verifyRefreshOrdering(): Promise<void> {
     assert.equal(isSupportedNotebookPath("/tmp/demo.py"), false);
     const ipynbUri = sessionUriForNotebook(vscode.Uri.file("/tmp/demo.ipynb"), id);
     assert.equal(notebookPathFromSessionUri(ipynbUri), "/tmp/demo.ipynb");
+    assert.deepEqual(notebookPathCandidatesFromSessionUri(ipynbUri), ["/tmp/demo.ipynb"]);
     const tbUri = sessionUriForNotebook(vscode.Uri.file("/tmp/demo.tb"), id);
     assert.equal(notebookPathFromSessionUri(tbUri), "/tmp/demo.tb");
+    const ipynbTbUri = sessionUriForNotebook(vscode.Uri.file("/tmp/demo.ipynb.tb"), id);
+    assert.equal(notebookPathFromSessionUri(ipynbTbUri), "/tmp/demo.ipynb.tb");
+    assert.deepEqual(notebookPathCandidatesFromSessionUri(ipynbTbUri), ["/tmp/demo.ipynb.tb"]);
     assert.equal(notebookPathFromSessionUri(uri), "/refresh-test.tb");
+    const legacyIpynbTbUri = vscode.Uri.file("/tmp/demo.ipynb").with({
+      scheme: "turbobook",
+      path: "/tmp/demo.ipynb.turbobook-session",
+      query: createHash("sha256").update(id).digest("hex"),
+    });
+    assert.deepEqual(
+      notebookPathCandidatesFromSessionUri(legacyIpynbTbUri),
+      ["/tmp/demo.ipynb", "/tmp/demo.ipynb.tb"],
+    );
 
     // Verify markup cells cannot be executed and cancellation invokes stopRun on the server run ID.
     const activeRuns = new Map<string, Set<{ cancel(): Promise<void> }>>();

@@ -319,7 +319,12 @@ impl Notebook {
         }
     }
 
-    fn toggle_output_preview(&mut self, input: EntityId, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_output_preview(
+        &mut self,
+        input: EntityId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         // A queued metadata fetch may dispatch its prompt once it returns.
         if self.agent_policy(cx).mode != AgentMode::Ask
             || self.agents.runtime_context.pending_thread_send == Some(self.generation)

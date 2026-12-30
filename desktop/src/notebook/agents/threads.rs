@@ -432,10 +432,12 @@ impl Notebook {
         } else {
             None
         };
+        let origin_composer_id = (!fresh)
+            .then(|| self.current_composer().map(|input| input.entity_id()))
+            .flatten();
         if let Some(cell) = thread
             .and_then(|t| t.origin())
             .and_then(|origin| origin.cell.as_deref())
-            .filter(|id| !self.inherited_cell(id))
             .and_then(|id| self.cell(id))
         {
             context.cell = Some(cell.id.clone());
@@ -457,8 +459,11 @@ impl Notebook {
                 self.agents.pending_draft = Some(id);
                 self.agents.pending_draft_sources = submitted_draft_sources;
             }
-            Ok(_) => {
+            Ok(submission) => {
                 self.message = None;
+                if let Some(input_id) = origin_composer_id {
+                    self.agents.pending_replies.insert(submission, input_id);
+                }
             }
             Err(e) => self.message = Some(e.to_string()),
         }
@@ -1459,6 +1464,13 @@ impl Notebook {
                 Some(controls::ReviewDock::Card(card)) => {
                     return pane.child(div().flex_1()).child(card).into_any_element();
                 }
+                Some(controls::ReviewDock::CardWithBanner { card, banner }) => {
+                    return pane
+                        .child(div().flex_1())
+                        .child(banner)
+                        .child(card)
+                        .into_any_element();
+                }
                 Some(controls::ReviewDock::Banner(banner)) => Some(banner),
                 None => None,
             };
@@ -1575,6 +1587,9 @@ impl Notebook {
         let (review_card, review_banner) = match self.review_dock(window, cx) {
             Some(controls::ReviewDock::Card(card)) => (Some(card), None),
             Some(controls::ReviewDock::Banner(banner)) => (None, Some(banner)),
+            Some(controls::ReviewDock::CardWithBanner { card, banner }) => {
+                (Some(card), Some(banner))
+            }
             None => (None, None),
         };
         let short = short_agent_pane(window);

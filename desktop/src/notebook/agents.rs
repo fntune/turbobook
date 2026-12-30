@@ -94,6 +94,7 @@ pub(super) struct AgentPanel {
     review_generation: u64,
     pending_draft: Option<String>,
     pending_draft_sources: Vec<(String, Option<String>)>,
+    pending_replies: HashMap<String, gpui_kit::EntityId>,
     draft_sources: Vec<DraftSource>,
     output_preview: Option<sharing::OutputPreview>,
     choice: Option<crate::preferences::AdapterConfig>,
@@ -542,6 +543,7 @@ impl Notebook {
             cx,
             Box::new(move |notebook, window, cx| {
                 notebook.replace_agent_project(project, window, cx);
+                notebook.finish_agent_navigation(window, cx);
                 cx.notify();
             }),
         );
@@ -554,6 +556,21 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let id = window.window_handle().window_id();
+        let previous_root = self
+            .agents
+            .project
+            .as_ref()
+            .map(|p| p.read(cx).root.clone());
+        let next_root = project.as_ref().map(|p| p.read(cx).root.clone());
+        let preserves_review = match (&previous_root, &next_root) {
+            (None, Some(root)) => self
+                .agents
+                .explicit_root
+                .as_ref()
+                .is_none_or(|expected| expected == root),
+            (Some(prev), Some(next)) => prev == next,
+            _ => false,
+        };
         if let Some(old) = &self.agents.project {
             old.update(cx, |old, _| old.detach_window(id));
         }
@@ -573,12 +590,15 @@ impl Notebook {
         self.agents.output_preview = None;
         self.agents.pending_draft = None;
         self.agents.pending_draft_sources.clear();
+        self.agents.pending_replies.clear();
         self.agents.conversations.clear();
         self.reset_experiment_history();
         self.agents.composer_thread = None;
         self.agents.thread_prompt = None;
         self.agents.rename_thread = None;
-        self.agents.review = None;
+        if !preserves_review {
+            self.agents.review = None;
+        }
     }
 
     pub(super) fn detach_agent_window(&self, window: &Window, cx: &mut App) {
@@ -903,23 +923,27 @@ impl Notebook {
             }
             ProjectEvent::ReplySubmitted {
                 target,
+                submission,
                 prompt,
                 error,
             } => {
+                let Some(origin_input_id) = self.agents.pending_replies.remove(submission) else {
+                    return;
+                };
                 if let Some(error) = error {
                     self.message = Some(error.clone());
                 } else {
+                    self.clear_output_preview(origin_input_id);
                     let input = if self.agents.composer_thread.as_deref() == Some(target.0.as_str())
                     {
                         self.agents.thread_prompt.clone()
                     } else {
                         self.agents.composers.get(&target.0).cloned()
                     };
-                    if let Some(input) = input {
-                        self.clear_output_preview(input.entity_id());
-                        if input.read(cx).value().as_ref() == prompt.as_str() {
-                            input.update(cx, |state, cx| state.set_value("", window, cx));
-                        }
+                    if let Some(input) = input.filter(|i| i.entity_id() == origin_input_id)
+                        && input.read(cx).value().as_ref() == prompt.as_str()
+                    {
+                        input.update(cx, |state, cx| state.set_value("", window, cx));
                     }
                 }
                 cx.notify();
@@ -1352,12 +1376,11 @@ impl Notebook {
             text: cell.source.clone(),
             session: Some(session.clone()),
         }];
-        let inherited = self.inherited_cell(id);
         Some(TurnContext {
             policy: None,
             notebook: Some(path.clone()),
-            cell: (!inherited).then(|| id.into()),
-            revision: (!inherited).then_some(cell.revision),
+            cell: Some(id.into()),
+            revision: Some(cell.revision),
             attachments,
             session: Some(session),
         })
@@ -1452,14 +1475,11 @@ impl Notebook {
         let Some(session) = self.state.as_ref().map(|s| s.id.clone()) else {
             return;
         };
-        let inherited = self.inherited_cell(&i.cell);
         let mut context = self.inline_context(&i.cell).unwrap_or_else(|| TurnContext {
             session: Some(session.clone()),
             notebook: self.path.clone(),
-            cell: (!inherited)
-                .then(|| i.revision.map(|_| i.cell.clone()))
-                .flatten(),
-            revision: (!inherited).then_some(i.revision).flatten(),
+            cell: i.revision.map(|_| i.cell.clone()),
+            revision: i.revision,
             ..Default::default()
         });
         context.policy = Some(self.agent_policy(cx));
@@ -1686,8 +1706,20 @@ impl Notebook {
     }
 
     pub(super) fn finish_agent_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_none() {
+        if self.state.is_none() || self.agents.navigation.is_none() {
             return;
+        }
+        if let Some(expected_root) = self.agents.explicit_root.clone()
+            && self.agents.project.as_ref().map(|p| &p.read(cx).root) != Some(&expected_root)
+        {
+            self.bind_project(window, cx);
+            if self.remote_connection().is_some()
+                && self.agents.project.as_ref().map(|p| &p.read(cx).root) != Some(&expected_root)
+            {
+                // Wait until the requested remote project is bound before
+                // consuming pending navigation so a delayed SSH bind cannot clear it.
+                return;
+            }
         }
         let Some((link, origin)) = self.agents.navigation.take() else {
             return;
@@ -2487,7 +2519,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn inherited_branch_cell_inline_context_omits_writable_anchor_but_keeps_attachment(
+    fn inherited_branch_cell_inline_context_preserves_anchor_and_attachment(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         cx.update(gpui_kit::init);
@@ -2522,8 +2554,8 @@ mod tests {
         window
             .update(cx, |book, _, _| {
                 let inherited = book.inline_context("cell").expect("inherited context");
-                assert_eq!(inherited.cell, None);
-                assert_eq!(inherited.revision, None);
+                assert_eq!(inherited.cell.as_deref(), Some("cell"));
+                assert_eq!(inherited.revision, Some(1));
                 assert_eq!(inherited.attachments.len(), 1);
                 assert_eq!(inherited.attachments[0].text, "base = 1");
 
@@ -2561,10 +2593,14 @@ mod tests {
                 });
 
                 // Start error preserves composer text and surfaces the message.
+                book.agents
+                    .pending_replies
+                    .insert("sub-1".into(), input.entity_id());
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
                         target: target.clone(),
+                        submission: "sub-1".into(),
                         prompt: "Original prompt".into(),
                         error: Some("Start failed".into()),
                     },
@@ -2578,10 +2614,14 @@ mod tests {
                 input.update(cx, |state, cx| {
                     state.set_value("Edited while starting", window, cx)
                 });
+                book.agents
+                    .pending_replies
+                    .insert("sub-2".into(), input.entity_id());
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
                         target: target.clone(),
+                        submission: "sub-2".into(),
                         prompt: "Original prompt".into(),
                         error: None,
                     },
@@ -2591,10 +2631,14 @@ mod tests {
                 assert_eq!(input.read(cx).value().as_ref(), "Edited while starting");
 
                 // Ack matching current text clears the composer cleanly.
+                book.agents
+                    .pending_replies
+                    .insert("sub-3".into(), input.entity_id());
                 book.on_project_event(
                     &project,
                     &ProjectEvent::ReplySubmitted {
                         target: target.clone(),
+                        submission: "sub-3".into(),
                         prompt: "Edited while starting".into(),
                         error: None,
                     },
@@ -2602,6 +2646,93 @@ mod tests {
                     cx,
                 );
                 assert_eq!(input.read(cx).value().as_ref(), "");
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reply_submitted_ack_does_not_clear_matching_draft_or_output_preview_in_other_tab(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let thread: crate::agent_runtime::AgentThread = serde_json::from_value(serde_json::json!({
+            "id": "t1",
+            "title": "Thread",
+            "agent": { "executable": "codex", "arguments": [] },
+            "updated": 1,
+            "turns": []
+        }))
+        .unwrap();
+        let project = cx.new(|_| Project::with_threads("/proj".into(), vec![thread]));
+        let target = ThreadId("t1".into());
+        let tab_a = reply_window(project.clone(), cx);
+        let tab_b = reply_window(project.clone(), cx);
+
+        tab_a
+            .update(cx, |book, window, cx| {
+                book.select_agent(target.clone(), window, cx);
+                let input = book.ensure_thread_composer(&target.0, window, cx);
+                input.update(cx, |state, cx| state.set_value("Same prompt", window, cx));
+                book.agents
+                    .pending_replies
+                    .insert("sub-from-a".into(), input.entity_id());
+            })
+            .unwrap();
+
+        tab_b
+            .update(cx, |book, window, cx| {
+                let mut snapshot = crate::notebook::tests::state(1, "print(1)");
+                snapshot.cells[0].result_revision = Some(1);
+                book.receive(snapshot, window, cx);
+                book.select_cell_command_mode("cell", window, cx);
+                book.agents.branch_policy = Some(Default::default());
+                let owner = OutputOwner::Cell {
+                    id: "cell".into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    "cell".into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                book.outputs.entry(owner.clone()).or_default().append(
+                    vec![PresentedOutput::Text("1".into())],
+                    &owner,
+                    cx,
+                );
+                book.select_agent(target.clone(), window, cx);
+                let input_b = book.ensure_thread_composer(&target.0, window, cx);
+                input_b.update(cx, |state, cx| state.set_value("Same prompt", window, cx));
+                book.toggle_output_preview(input_b.entity_id(), window, cx);
+                assert!(book.agents.output_preview.is_some());
+            })
+            .unwrap();
+
+        // Broadcast Tab A's submission ack through the shared Project entity.
+        project.update(cx, |_, cx| {
+            cx.emit(ProjectEvent::ReplySubmitted {
+                target: target.clone(),
+                submission: "sub-from-a".into(),
+                prompt: "Same prompt".into(),
+                error: None,
+            });
+        });
+        cx.run_until_parked();
+
+        // Tab A cleared its submitted draft; Tab B kept BOTH its matching draft AND output preview.
+        tab_a
+            .update(cx, |book, _, cx| {
+                let input_a = book.agents.thread_prompt.as_ref().unwrap();
+                assert_eq!(input_a.read(cx).value().as_ref(), "");
+            })
+            .unwrap();
+        tab_b
+            .update(cx, |book, _, cx| {
+                let input_b = book.agents.thread_prompt.as_ref().unwrap();
+                assert_eq!(input_b.read(cx).value().as_ref(), "Same prompt");
+                assert!(book.agents.output_preview.is_some());
             })
             .unwrap();
     }
@@ -2697,9 +2828,11 @@ mod tests {
                 target_book.read(cx).bound_project_root(cx),
                 Some(remote_root.clone())
             );
+            assert!(target_book.read(cx).agents.project.is_none());
             assert!(target_book.read(cx).agents.navigation.is_some());
 
-            // Delivering the remote snapshot completes navigation and opens the run review pane.
+            // Delivering the remote snapshot BEFORE the requested remote project is bound
+            // keeps navigation pending so delayed SSH project bind cannot clear the review.
             target_book.update(cx, |book, cx| {
                 let mut snap = crate::notebook::tests::state(1, "target = 2");
                 snap.id = "target-session".into();
@@ -2707,12 +2840,26 @@ mod tests {
                 snap.cells[0].id = "target-cell".into();
                 book.receive(snap, w, cx);
                 book.finish_agent_navigation(w, cx);
+                assert!(book.agents.navigation.is_some());
+                assert!(book.agents.review.is_none());
+
+                // Delayed SSH project bind completes navigation and opens the run review pane.
+                book.set_agent_project(Some(project.clone()), w, cx);
                 assert!(book.agents.navigation.is_none());
                 let review = book.agents.review.as_ref().expect("review opened");
                 assert_eq!(review.link.run.as_deref(), Some("run-42"));
                 assert_eq!(review.origin.target, ThreadId("t-remote".into()));
                 assert!(book.shell.pane_open);
                 assert_eq!(book.shell.tab, PaneTab::Threads);
+
+                // Subsequent render + bind_project pass keeps the review open cleanly.
+                let _ = book.render_agent_detail(w, cx);
+                book.bind_project(w, cx);
+                assert!(book.agents.review.is_some());
+                assert_eq!(
+                    book.agents.review.as_ref().unwrap().link.run.as_deref(),
+                    Some("run-42")
+                );
             });
         })
         .unwrap();

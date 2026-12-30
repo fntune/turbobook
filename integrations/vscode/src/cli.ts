@@ -57,8 +57,39 @@ const waitedRun = z.object({
   outputs: z.array(z.unknown()),
 });
 
-const response = z.discriminatedUnion("type", [
+const serverRun = z.object({
+  id: z.string(),
+  cell: z.string().nullable(),
+  revision: z.number().int().positive().nullable(),
+  started: z.boolean().optional(),
+  outcome: runOutcome,
+  outputs: z.union([z.array(z.unknown()), outputRange]),
+});
+
+const errorReply = z.object({
+  version: z.literal(1),
+  type: z.literal("error"),
+  data: z.object({ code: z.string(), message: z.string(), cause: z.string().optional() }),
+});
+
+const statusResponse = z.discriminatedUnion("type", [
   z.object({ version: z.literal(1), type: z.literal("notebook_metadata"), data: notebookMetadata }),
+  errorReply,
+]);
+
+const runStateResponse = z.discriminatedUnion("type", [
+  z.object({
+    version: z.literal(1),
+    type: z.literal("run_state"),
+    data: z.object({
+      run: runStatus,
+      pause: pauseState,
+    }),
+  }),
+  errorReply,
+]);
+
+const waitResponse = z.discriminatedUnion("type", [
   z.object({
     version: z.literal(1),
     type: z.literal("run_state"),
@@ -75,21 +106,34 @@ const response = z.discriminatedUnion("type", [
       pause: pauseState,
     }),
   }),
+  errorReply,
+]);
+
+const cancelResponse = z.discriminatedUnion("type", [
   z.object({
     version: z.literal(1),
-    type: z.literal("run_preview"),
-    data: z.object({ count: z.number().int().nonnegative(), outputs: z.array(outputPreview) }),
+    type: z.literal("run"),
+    data: serverRun,
   }),
+  errorReply,
+]);
+
+const interruptResponse = z.discriminatedUnion("type", [
   z.object({
     version: z.literal(1),
     type: z.literal("ok"),
     data: z.null().optional(),
   }),
+  errorReply,
+]);
+
+const previewResponse = z.discriminatedUnion("type", [
   z.object({
     version: z.literal(1),
-    type: z.literal("error"),
-    data: z.object({ code: z.string(), message: z.string(), cause: z.string().optional() }),
+    type: z.literal("run_preview"),
+    data: z.object({ count: z.number().int().nonnegative(), outputs: z.array(outputPreview) }),
   }),
+  errorReply,
 ]);
 
 export type CellKind = z.infer<typeof cellKind>;
@@ -99,6 +143,14 @@ export type NotebookMetadata = z.infer<typeof notebookMetadata>;
 export type RunStateResult = {
   run: z.infer<typeof runStatus>;
   pause: z.infer<typeof pauseState>;
+};
+export type SubmittedRunResult = RunStateResult & {
+  requestId?: string;
+};
+export type WaitOptions = {
+  signal?: AbortSignal;
+  expected?: CellIdentity;
+  requestId?: string;
 };
 type CellIdentity = z.infer<typeof cellIdentity>;
 type Selection = { notebook: string } | { session: string };
@@ -126,9 +178,11 @@ export class Cli {
   constructor(private readonly executable: string) {}
 
   async status(selection: Selection, { previews = false } = {}): Promise<NotebookMetadata> {
-    const reply = await this.request(selection, [
-      "session", "status", "--metadata", ...(previews ? ["--previews"] : []),
-    ]);
+    const reply = await this.request(
+      selection,
+      ["session", "status", "--metadata", ...(previews ? ["--previews"] : [])],
+      statusResponse,
+    );
     if (reply.type !== "notebook_metadata") {
       throw new CliError("Could not read the live notebook.", "other", reply.type);
     }
@@ -136,60 +190,122 @@ export class Cli {
   }
 
   async run(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
-    const reply = await this.request({ session }, [
-      "cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--", id,
-    ]);
+    const reply = await this.request(
+      { session },
+      ["cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--", id],
+      runStateResponse,
+    );
     if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
       throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
     }
     return reply.data;
   }
 
-  async submit(session: string, { id, revision }: CellIdentity): Promise<RunStateResult> {
-    const reply = await this.request({ session }, [
-      "cell", "run", "--revision", String(revision), "--request-id", randomUUID(), "--metadata", "--detach", "--", id,
-    ]);
+  async submit(session: string, { id, revision }: CellIdentity): Promise<SubmittedRunResult> {
+    const requestId = randomUUID();
+    const reply = await this.request(
+      { session },
+      ["cell", "run", "--revision", String(revision), "--request-id", requestId, "--metadata", "--detach", "--", id],
+      runStateResponse,
+    );
     if (reply.type !== "run_state" || reply.data.run.cell !== id || reply.data.run.revision !== revision) {
       throw new CliError("Could not confirm the submitted run for this cell.", "other", reply.type);
     }
-    return reply.data;
+    return { ...reply.data, requestId };
   }
 
-  async wait(session: string, runId: string, signal?: AbortSignal): Promise<RunStateResult> {
-    const reply = await this.request({ session }, ["run", "wait", runId], { signal });
-    if (reply.type !== "run" || reply.data.run.id !== runId) {
-      throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
+  async wait(
+    session: string,
+    runId: string,
+    optionsOrSignal?: AbortSignal | WaitOptions,
+  ): Promise<RunStateResult> {
+    const options: WaitOptions = optionsOrSignal && "aborted" in optionsOrSignal
+      ? { signal: optionsOrSignal }
+      : (optionsOrSignal ?? {});
+    // When requestId + cell identity are known from submit(), re-invoking
+    // `cell run --metadata` with the same idempotent request_id waits using the
+    // metadata-only RunState stream without transferring full outputs (>64 MiB cap).
+    const command = options.requestId && options.expected
+      ? [
+        "cell", "run",
+        "--revision", String(options.expected.revision),
+        "--request-id", options.requestId,
+        "--metadata", "--", options.expected.id,
+      ]
+      : ["run", "wait", runId];
+    const reply = await this.request({ session }, command, waitResponse, { signal: options.signal });
+    const result: RunStateResult = reply.type === "run_state"
+      ? reply.data
+      : reply.type === "run"
+        ? {
+          run: {
+            id: reply.data.run.id,
+            cell: reply.data.run.cell,
+            revision: reply.data.run.revision,
+            started: reply.data.run.started,
+            outcome: reply.data.run.outcome,
+            outputs: { count: reply.data.run.outputs.length },
+          },
+          pause: reply.data.pause,
+        }
+        : (() => {
+          throw new CliError("Could not confirm the result for this cell.", "other", reply.type);
+        })();
+    if (result.run.id !== runId) {
+      throw new CliError("Could not confirm the result for this cell.", "other", result.run);
     }
-    return {
-      run: {
-        id: reply.data.run.id,
-        cell: reply.data.run.cell,
-        revision: reply.data.run.revision,
-        started: reply.data.run.started,
-        outcome: reply.data.run.outcome,
-        outputs: { count: reply.data.run.outputs.length },
-      },
-      pause: reply.data.pause,
-    };
+    if (options.expected) {
+      if (result.run.cell !== options.expected.id) {
+        throw new CliError("Could not confirm the result for this cell.", "other", result.run);
+      }
+      if (result.run.revision !== options.expected.revision) {
+        throw new CliError(
+          "This cell changed in Turbobook. Refresh before running it.",
+          "source_changed",
+          result.run,
+        );
+      }
+    }
+    return result;
   }
 
-  async stopRun(session: string, runId: string, started = false): Promise<void> {
+  async stopRun(session: string, runId: string, started = false): Promise<RunStateResult | void> {
     const first: "cancel" | "interrupt" = started ? "interrupt" : "cancel";
     const second: "cancel" | "interrupt" = started ? "cancel" : "interrupt";
-    const call = async (op: "cancel" | "interrupt") => {
-      const reply = await this.request({ session }, ["run", op, runId]);
+    const call = async (op: "cancel" | "interrupt"): Promise<RunStateResult | void> => {
+      if (op === "cancel") {
+        const reply = await this.request({ session }, ["run", "cancel", runId], cancelResponse);
+        if (reply.type !== "run" || reply.data.id !== runId || reply.data.outcome !== "canceled") {
+          throw new CliError("Could not cancel the cell run.", "other", reply);
+        }
+        const count = Array.isArray(reply.data.outputs)
+          ? reply.data.outputs.length
+          : reply.data.outputs.count;
+        return {
+          run: {
+            id: reply.data.id,
+            cell: reply.data.cell,
+            revision: reply.data.revision,
+            started: reply.data.started,
+            outcome: reply.data.outcome,
+            outputs: { count },
+          },
+          pause: null,
+        };
+      }
+      const reply = await this.request({ session }, ["run", "interrupt", runId], interruptResponse);
       if (reply.type !== "ok") {
-        throw new CliError("Could not stop the cell run.", "other", reply.type);
+        throw new CliError("Could not interrupt the cell run.", "other", reply);
       }
     };
     try {
-      await call(first);
+      return await call(first);
     } catch (error) {
       if (!(error instanceof CliError) || (error.kind !== "run_not_waiting" && error.kind !== "run_not_active")) {
         throw error;
       }
       try {
-        await call(second);
+        return await call(second);
       } catch (retryError) {
         if (
           retryError instanceof CliError
@@ -203,14 +319,19 @@ export class Cli {
   }
 
   async preview(session: string, run: string) {
-    const reply = await this.request({ session }, ["run", "preview", run]);
+    const reply = await this.request({ session }, ["run", "preview", run], previewResponse);
     if (reply.type !== "run_preview") {
       throw new CliError("Could not read the result preview.", "other", reply.type);
     }
     return reply.data;
   }
 
-  private async request(selection: Selection, command: string[], options?: { signal?: AbortSignal }) {
+  private async request<T extends z.ZodTypeAny>(
+    selection: Selection,
+    command: string[],
+    schema: T,
+    options?: { signal?: AbortSignal },
+  ): Promise<z.infer<T>> {
     const target = "notebook" in selection
       ? ["--notebook", selection.notebook]
       : ["--session", selection.session];
@@ -240,15 +361,15 @@ export class Cli {
     } catch (error) {
       throw new CliError("Could not read the reply from Turbobook. Check the CLI version.", "other", error);
     }
-    const parsed = response.safeParse(value);
+    const parsed = schema.safeParse(value);
     if (!parsed.success) {
       throw new CliError("Could not read the reply from Turbobook. Check the CLI version.", "other", parsed.error);
     }
-    const reply = parsed.data;
-    if (reply.type === "error") {
+    const reply = parsed.data as { type: string; data?: { code: string; message: string; cause?: string } };
+    if (reply.type === "error" && reply.data) {
       throw this.refusal(reply.data, command);
     }
-    return reply;
+    return parsed.data;
   }
 
   private refusal(

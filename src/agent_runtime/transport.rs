@@ -11,6 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicI32, Ordering},
         mpsc::{self, Receiver, Sender, SyncSender},
     },
     thread,
@@ -34,6 +35,7 @@ struct Process {
     outbox: SyncSender<Vec<u8>>,
     stderr: Arc<Mutex<VecDeque<u8>>>,
     stderr_done: Option<Receiver<()>>,
+    child_pgid: Arc<AtomicI32>,
 }
 
 const STDERR_LIMIT: usize = 8 * 1024;
@@ -70,11 +72,15 @@ fn read_stderr(mut reader: impl Read, tail: &Mutex<VecDeque<u8>>) {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        let pgid = self.child.id() as i32;
         // The adapter and its tool servers are launched in a dedicated process group.
         unsafe {
-            libc::killpg(self.child.id() as i32, libc::SIGKILL);
+            libc::killpg(pgid, libc::SIGKILL);
         }
         let _ = self.child.wait();
+        let _ = self
+            .child_pgid
+            .compare_exchange(pgid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -157,7 +163,12 @@ impl Transport {
         self.process.is_some() && self.session.is_some()
     }
 
-    fn launch(&mut self, agent: &AdapterConfig, project: &Path) -> Result<()> {
+    fn launch(
+        &mut self,
+        agent: &AdapterConfig,
+        project: &Path,
+        child_pgid: &Arc<AtomicI32>,
+    ) -> Result<()> {
         let mut command = Command::new(&agent.executable);
         if crate::guided::fx::managed(agent) {
             command.env("FX_HOME", crate::guided::fx::prepare()?);
@@ -174,6 +185,7 @@ impl Transport {
             .context(UserError(
                 "The agent did not start. Check the agent in Settings.",
             ))?;
+        child_pgid.store(child.id() as i32, Ordering::SeqCst);
         let mut input = child.stdin.take().expect("piped adapter input");
         let output = child.stdout.take().expect("piped adapter output");
         let (outbox, outgoing) = mpsc::sync_channel::<Vec<u8>>(32);
@@ -185,6 +197,7 @@ impl Transport {
             outbox,
             stderr: tail.clone(),
             stderr_done: Some(stderr_done),
+            child_pgid: child_pgid.clone(),
         });
         thread::Builder::new()
             .name("agent-error-reader".into())
@@ -300,7 +313,7 @@ impl Transport {
             } else {
                 work.store.project.clone()
             };
-            self.launch(agent, &cwd)?;
+            self.launch(agent, &cwd, &work.child_pgid)?;
             let init_raw = self.call("initialize",json!({
                 "protocolVersion":1,"clientCapabilities":{"session":{"notices":{}}},
                 "clientInfo":{"name":"turbobook","title":"Turbobook","version":env!("CARGO_PKG_VERSION")}

@@ -6,9 +6,12 @@ import { z } from "zod";
 import { cellIdentity, cellKind, Cli, CliError, notebookMetadata } from "./cli";
 import type { NotebookMetadata, Output, OutputPreview, RunStateResult } from "./cli";
 
+export { Cli, CliError };
+
 const scheme = "turbobook";
 const notebookType = "turbobook-session";
 const suffix = ".turbobook-session";
+const uriVersion = "v2";
 const cellMetadata = cellIdentity.extend({ type: cellKind, sourceDigest: z.string() });
 
 export function isSupportedNotebookPath(path: string): boolean {
@@ -20,13 +23,28 @@ export function sessionUriForNotebook(file: vscode.Uri, sessionId: string): vsco
     scheme,
     path: file.path + suffix,
     query: sessionFingerprint(sessionId),
+    fragment: uriVersion,
   });
 }
 
-export function notebookPathFromSessionUri(uri: vscode.Uri): string {
+export function notebookPathCandidatesFromSessionUri(uri: vscode.Uri): string[] {
   const base = uri.path.slice(0, -suffix.length);
-  const restored = isSupportedNotebookPath(base) ? base : `${base}.tb`;
-  return uri.with({ scheme: "file", path: restored, query: "" }).fsPath;
+  const toFsPath = (path: string) =>
+    uri.with({ scheme: "file", path, query: "", fragment: "" }).fsPath;
+  if (uri.fragment === uriVersion) {
+    return [toFsPath(base)];
+  }
+  if (isSupportedNotebookPath(base)) {
+    // Legacy unversioned URIs stripped `.tb` before appending `.turbobook-session`,
+    // so `/dir/book.ipynb.tb` encoded as `/dir/book.ipynb.turbobook-session` and
+    // `/dir/book.tb.tb` encoded as `/dir/book.tb.turbobook-session`.
+    return [toFsPath(base), toFsPath(`${base}.tb`)];
+  }
+  return [toFsPath(`${base}.tb`)];
+}
+
+export function notebookPathFromSessionUri(uri: vscode.Uri): string {
+  return notebookPathCandidatesFromSessionUri(uri)[0]!;
 }
 
 function configuredCli(): Cli {
@@ -112,10 +130,25 @@ export class SessionFiles implements vscode.FileSystemProvider, vscode.Disposabl
     if (existing) {
       return existing.content;
     }
-    const notebook = notebookPathFromSessionUri(uri);
+    const candidates = notebookPathCandidatesFromSessionUri(uri);
     const request = ++this.nextRequest;
-    const data = await this.client().status({ notebook }, { previews: true });
-    return (this.setSnapshot(uri, data, request) ?? this.liveFile(uri)).content;
+    let lastError: unknown;
+    for (const notebook of candidates) {
+      try {
+        const data = await this.client().status({ notebook }, { previews: true });
+        if (sessionFingerprint(data.id) !== uri.query) {
+          lastError = new CliError(
+            "The Python session ended. Open the Live Notebook again.",
+            "session_unavailable",
+          );
+          continue;
+        }
+        return (this.setSnapshot(uri, data, request) ?? this.liveFile(uri)).content;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError;
   }
 
   session(uri: vscode.Uri): string {
@@ -143,7 +176,12 @@ export class SessionFiles implements vscode.FileSystemProvider, vscode.Disposabl
   }
 
   private validateUri(uri: vscode.Uri): void {
-    if (uri.scheme !== scheme || !uri.path.endsWith(suffix) || !/^[a-f0-9]{64}$/.test(uri.query)) {
+    if (
+      uri.scheme !== scheme
+      || !uri.path.endsWith(suffix)
+      || !/^[a-f0-9]{64}$/.test(uri.query)
+      || (uri.fragment !== "" && uri.fragment !== uriVersion)
+    ) {
       throw vscode.FileSystemError.FileNotFound(uri);
     }
   }
@@ -301,32 +339,62 @@ export async function executeCell(
   let succeeded = false;
   let cancelRequested = execution.token.isCancellationRequested;
   let activeRun: { id: string; started: boolean } | undefined;
-  let stopPromise: Promise<void> | undefined;
-  const waitAbort = new AbortController();
+  let stopInFlight: Promise<RunStateResult | void> | undefined;
+  let stopSucceeded = false;
+  let confirmedStopState: RunStateResult | undefined;
+  let keepTracked = false;
   const cli = client();
+
+  const notebookKey = cell.notebook.uri.toString();
+  let notebookRuns = activeRuns.get(notebookKey);
+  if (!notebookRuns) {
+    notebookRuns = new Set();
+    activeRuns.set(notebookKey, notebookRuns);
+  }
+
+  const untrack = () => {
+    notebookRuns?.delete(entry);
+    if (notebookRuns && notebookRuns.size === 0) {
+      activeRuns.delete(notebookKey);
+    }
+  };
 
   const requestStop = (): Promise<void> => {
     cancelRequested = true;
     if (!activeRun) {
       return Promise.resolve();
     }
-    if (!stopPromise) {
+    if (!stopInFlight) {
       const target = activeRun;
-      stopPromise = cli.stopRun(session, target.id, target.started).catch((error) => {
-        waitAbort.abort();
-        onStopError?.(error);
-      });
+      const attempt = Promise.resolve(cli.stopRun(session, target.id, target.started))
+        .then((result) => {
+          stopSucceeded = true;
+          if (result) {
+            confirmedStopState = result;
+          }
+          if (keepTracked) {
+            untrack();
+            keepTracked = false;
+          }
+          return result;
+        })
+        .catch((error) => {
+          // Keep observing the live run on stop failure and clear stopInFlight
+          // in finally so the user can retry Stop without fabricating interruption.
+          onStopError?.(error);
+          return undefined;
+        })
+        .finally(() => {
+          if (stopInFlight === attempt) {
+            stopInFlight = undefined;
+          }
+        });
+      stopInFlight = attempt;
     }
-    return stopPromise;
+    return stopInFlight.then(() => undefined);
   };
 
-  const notebookKey = cell.notebook.uri.toString();
   const entry: ActiveRun = { cancel: requestStop };
-  let notebookRuns = activeRuns.get(notebookKey);
-  if (!notebookRuns) {
-    notebookRuns = new Set();
-    activeRuns.set(notebookKey, notebookRuns);
-  }
   notebookRuns.add(entry);
   const cancelSubscription = execution.token.onCancellationRequested(() => {
     void requestStop();
@@ -340,37 +408,59 @@ export async function executeCell(
     const submitted = await cli.submit(session, identity.data);
     activeRun = { id: submitted.run.id, started: submitted.run.started ?? false };
     let finalState: RunStateResult = submitted;
-    if (submitted.run.outcome === null && !submitted.pause) {
+    if (submitted.run.outcome === null) {
+      // Process pending cancellation immediately after receiving ANY non-terminal
+      // run ID, including runs submitted onto a paused queue.
       if (cancelRequested) {
         void requestStop();
       }
-      try {
-        finalState = await cli.wait(session, submitted.run.id, waitAbort.signal);
-      } catch (error) {
-        if (!(error instanceof CliError && error.kind === "aborted")) {
-          throw error;
-        }
-        finalState = {
-          run: { ...submitted.run, outcome: "interrupted" },
-          pause: submitted.pause,
-        };
+      if (!submitted.pause) {
+        finalState = await cli.wait(session, submitted.run.id, {
+          expected: identity.data,
+          requestId: submitted.requestId,
+        });
       }
     }
-    if (stopPromise) {
-      await stopPromise;
+    if (finalState.run.outcome === null && cancelRequested) {
+      await requestStop();
+      if (confirmedStopState) {
+        finalState = confirmedStopState;
+      } else if (stopSucceeded) {
+        finalState = await cli.wait(session, submitted.run.id, {
+          expected: identity.data,
+          requestId: submitted.requestId,
+        });
+      }
+    } else if (stopInFlight) {
+      await stopInFlight;
     }
     const { run, pause } = finalState;
+    if (run.outcome === null) {
+      // Keep tracking paused or uncancelled non-terminal runs until cancellation succeeds.
+      keepTracked = true;
+    }
+    if (run.cell !== identity.data.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", run);
+    }
+    if (run.revision !== identity.data.revision) {
+      throw new CliError(
+        "This cell changed in Turbobook. Refresh before running it.",
+        "source_changed",
+        run,
+      );
+    }
     succeeded = run.outcome === "succeeded";
     const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
     vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
-    const preview = run.outputs.count > 0 ? await cli.preview(session, run.id) : { count: 0, outputs: [] };
-    const outputs = renderPreview(preview.outputs, preview.count);
-    await execution.replaceOutput(outputs);
+    if (run.outcome !== null) {
+      const preview = run.outputs.count > 0 ? await cli.preview(session, run.id) : { count: 0, outputs: [] };
+      const outputs = renderPreview(preview.outputs, preview.count);
+      await execution.replaceOutput(outputs);
+    }
   } finally {
     cancelSubscription.dispose();
-    notebookRuns.delete(entry);
-    if (notebookRuns.size === 0) {
-      activeRuns.delete(notebookKey);
+    if (!keepTracked) {
+      untrack();
     }
     execution.end(succeeded, Date.now());
   }
@@ -436,6 +526,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.registerNotebookSerializer(notebookType, serializer, { transientOutputs: true }),
     vscode.workspace.onDidCloseNotebookDocument((document) => {
       if (document.uri.scheme === scheme) {
+        activeRuns.delete(document.uri.toString());
         files.close(document.uri);
       }
     }),

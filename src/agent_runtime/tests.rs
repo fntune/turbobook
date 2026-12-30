@@ -1098,7 +1098,8 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
     // Event logs are preserved while primary history is still read-only.
     assert!(second_log.exists());
 
-    // Restore permissions: list() repairs primary history and prunes non-last logs while keeping fresh last-turn log within grace.
+    // Restore permissions: list() repairs primary history while preserving ALL
+    // completed turn logs within the 60s grace window.
     fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
     fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o700))?;
     let repaired = f.store.list()?;
@@ -1106,12 +1107,39 @@ fn hosted_event_spool_recovers_completed_turn_and_cleans_up_logs() -> Result<()>
     let saved = f.store.read_saved(&thread.id)?;
     assert_eq!(saved.turns[1].status, TurnStatus::Complete);
     assert_eq!(saved.turns[1].response, "recovered from spool");
-    assert!(!first_log.exists());
+    assert!(first_log.exists());
     assert!(second_log.exists());
 
-    // Once past grace, prune removes the finished last-turn log.
-    f.store.prune_finished_events(&saved, Duration::ZERO);
+    // An event log without a durable terminal Finished event must NOT be pruned
+    // even when grace == Duration::ZERO.
+    let unfinished_turn = Uuid::new_v4().to_string();
+    let unfinished_log = write_event_log(
+        &events_dir,
+        &unfinished_turn,
+        &[TurnEvent::Text("still writing".into())],
+    )?;
+    let mut with_unfinished = saved.clone();
+    with_unfinished.turns.push(TurnRecord {
+        id: unfinished_turn,
+        actor: "agent:test".into(),
+        prompt: "unfinished".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Complete,
+        scope: None,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store
+        .prune_finished_events(&with_unfinished, Duration::ZERO);
+    assert!(!first_log.exists());
     assert!(!second_log.exists());
+    assert!(unfinished_log.exists());
+    let _ = fs::remove_file(&unfinished_log);
 
     // Re-create a spool log and ensure delete() removes all associated event logs.
     let recreated = write_event_log(
@@ -1448,5 +1476,561 @@ elif "SCENARIO:REJECT" in prompt:
     let (status, _) = finish(&rejected)?;
     assert!(matches!(status, TurnStatus::Failed(reason) if reason.contains("declined")));
     assert_eq!(fs::read_to_string(&count_file)?.trim(), "1");
+    Ok(())
+}
+
+#[test]
+fn transient_event_log_read_error_retains_running_turn_and_retries_recovery() -> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let scope = f._temp.path().join("scope.json");
+    fs::write(&scope, "{}")?;
+
+    let mut thread = f.store.create("Transient IO", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:io-test@codex".into(),
+        prompt: "Compute".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(scope.clone()),
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+    let log_path = write_event_log(
+        &events_dir,
+        &turn_id,
+        &[
+            TurnEvent::Text("completed reply".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+
+    // Simulate a temporary I/O read failure on the event log.
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+    assert!(host::recover_turn_from_log(&events_dir, &turn_id).is_err());
+    assert!(f.store.read_locked(&thread.id).is_err());
+    let listed = f.store.list()?;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].turns[0].status, TurnStatus::Running);
+    assert_eq!(
+        f.store.read_saved(&thread.id)?.turns[0].status,
+        TurnStatus::Running
+    );
+    assert!(scope.exists());
+    assert!(log_path.exists());
+    assert!(session.recorded().is_empty());
+
+    // Once the event log becomes readable again, recovery succeeds cleanly.
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))?;
+    let recovered = f.store.read(&thread.id)?;
+    assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
+    assert_eq!(recovered.turns[0].response, "completed reply");
+    assert_eq!(
+        f.store.read_saved(&thread.id)?.turns[0].status,
+        TurnStatus::Complete
+    );
+    assert!(session.recorded().is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_delete_on_readonly_history_dir_preserves_recovery_copy_and_event_logs() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let recovery = state
+        .join("reply-recovery")
+        .join(f.store.dir.file_name().unwrap())
+        .join(format!("{}.json", turn.id));
+    assert!(recovery.exists());
+    let log = write_event_log(
+        &events_dir,
+        &turn.id,
+        &[
+            TurnEvent::Text("unwritable history".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    // f.store.dir is still read-only (0o500) from the "unwritable history" fixture,
+    // while reply-recovery and agent-events are writable. Delete MUST fail without
+    // destroying the recovery copy or event logs.
+    assert!(f.store.delete(&turn.id).is_err());
+    assert!(recovery.exists());
+    assert!(log.exists());
+    assert_eq!(
+        f.store.read_latest(&turn.id)?.turns[0].response,
+        "unwritable history"
+    );
+
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    f.store.delete(&turn.id)?;
+    assert!(!recovery.exists());
+    assert!(!log.exists());
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn failed_scope_removal_still_cancels_abandoned_session_turn_and_preserves_both_errors()
+-> Result<()> {
+    let fail_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_flag = fail_cancel.clone();
+    let session = MockSession::start(move |_, _| {
+        if fail_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            crate::protocol::Reply::Error {
+                code: "conflict".into(),
+                message: "session busy".into(),
+                cause: None,
+            }
+        } else {
+            crate::protocol::Reply::Ok
+        }
+    })?;
+    let f = Fixture::new("live")?;
+    // A non-empty directory at the scope path causes fs::remove_file to fail cleanly.
+    let bad_scope = f._temp.path().join("bad-scope-dir");
+    fs::create_dir(&bad_scope)?;
+    fs::write(bad_scope.join("occupied"), b"1")?;
+
+    let mut thread = f.store.create("Scope fail", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:scope-fail@codex".into(),
+        prompt: "Explore".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context,
+        status: TurnStatus::Running,
+        scope: Some(bad_scope),
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+
+    // Case 1: Scope removal fails, EndAgentTurn still runs and succeeds.
+    assert!(f.store.read_locked(&thread.id).is_err());
+    let calls = session.recorded();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        crate::protocol::Request::EndAgentTurn {
+            turn: turn_id.clone(),
+            cancel: true,
+        }
+    );
+
+    // Case 2: Both scope removal and EndAgentTurn fail; error preserves both causes.
+    fail_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = f.store.read_locked(&thread.id).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("agent scope") && msg.contains("session busy"),
+        "expected both errors preserved, got: {msg}"
+    );
+    assert_eq!(session.recorded().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn shutdown_and_join_kills_detached_cli_process_group_and_joins_worker() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let exe = f._temp.path().join("claude");
+    let pid_file = f._temp.path().join("pids.json");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+sub = subprocess.Popen(["sleep", "60"])
+target = Path({:?})
+tmp = target.with_suffix(".tmp")
+tmp.write_text(json.dumps({{"parent": os.getpid(), "child": sub.pid}}))
+os.replace(tmp, target)
+time.sleep(60)
+"#,
+            pid_file.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let adapter = AdapterConfig {
+        cli: Some(CliAgent::Claude),
+        executable: exe,
+        arguments: vec![],
+    };
+    let mut context = f.context();
+    context.policy = Some(crate::guided::Policy::default());
+    let mut turn = f.runtime().start(
+        Uuid::new_v4(),
+        adapter,
+        None,
+        "hang forever".into(),
+        context,
+        false,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pid_file.try_exists()? {
+        ensure!(Instant::now() < deadline, "CLI worker did not start");
+        thread::sleep(Duration::from_millis(15));
+    }
+    let pids: Value = serde_json::from_str(&fs::read_to_string(&pid_file)?)?;
+    let parent_pid = pids["parent"].as_i64().unwrap() as i32;
+    let child_pid = pids["child"].as_i64().unwrap() as i32;
+
+    turn.shutdown_and_join(Duration::from_secs(3));
+    let dead = |pid: i32| unsafe { libc::kill(pid, 0) == -1 };
+    let wait_dead = Instant::now() + Duration::from_secs(2);
+    while (!dead(parent_pid) || !dead(child_pid)) && Instant::now() < wait_dead {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(dead(parent_pid), "parent CLI process still alive");
+    assert!(dead(child_pid), "detached grandchild process still alive");
+    Ok(())
+}
+
+#[test]
+fn live_turbo_uncertain_result_retrieval_rechecks_same_request_id_without_duplicating() -> Result<()>
+{
+    use crate::guided::{Decision, Mode, Policy, Review};
+    use crate::protocol::{
+        Actor, ActorKind, Outcome, OutputOwner, OutputRange, Reply, Request, RunState,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mode = Arc::new(Mutex::new("recover".to_owned()));
+    let details_calls = Arc::new(AtomicUsize::new(0));
+    let submitted_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let session_id = Uuid::new_v4().simple().to_string();
+    let root = crate::client::root()?;
+    let socket = crate::client::session_socket(&root, &session_id);
+    let listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let mode_s = mode.clone();
+    let details_s = details_calls.clone();
+    let ids_s = submitted_ids.clone();
+    let sid_s = session_id.clone();
+    let server = thread::spawn(move || {
+        use crate::protocol::{Cursor, Lifetime, Projection, SessionState, StreamFrame};
+        for stream in listener.incoming() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { break };
+            let mut reader = BufReader::new(match stream.try_clone() {
+                Ok(clone) => clone,
+                Err(_) => continue,
+            });
+            let Ok(Some(env)) = crate::client::receive::<crate::protocol::Envelope>(&mut reader)
+            else {
+                continue;
+            };
+            match env.request {
+                Request::Subscribe { .. } => {
+                    let frame = StreamFrame::Projection(Box::new(Projection {
+                        cursor: Cursor {
+                            session: sid_s.clone(),
+                            sequence: 1,
+                        },
+                        state: SessionState {
+                            path: None,
+                            lifetime: Lifetime::Headless,
+                            python: PathBuf::from("/usr/bin/python3"),
+                            revision: 1,
+                            saved_revision: 1,
+                            active: None,
+                            pending: vec![],
+                            pause: None,
+                            drafts: vec![],
+                            editor_count: 0,
+                            recovery_available: false,
+                            recovered_drafts: vec![],
+                            unknown_runs: vec![],
+                            stdin_prompt: None,
+                            kernel_pid: None,
+                            kernel_rss_bytes: None,
+                            python_version: None,
+                            vars_generation: 0,
+                            backend: crate::colab::KernelBackend::Local,
+                            drive: None,
+                        },
+                        cells: vec![],
+                        runs: vec![RunState {
+                            id: "run-1".into(),
+                            cell: Some("c-new".into()),
+                            revision: Some(1),
+                            source: "x = 1".into(),
+                            actor: Actor {
+                                id: env.actor.clone(),
+                                kind: ActorKind::Cli,
+                            },
+                            started: true,
+                            outcome: Some(Outcome::Succeeded),
+                            outputs: OutputRange {
+                                owner: OutputOwner::Run { id: "run-1".into() },
+                                count: 0,
+                            },
+                            duration_ms: Some(1),
+                        }],
+                    }));
+                    let _ = crate::client::send(&mut stream, &frame);
+                }
+                Request::SubmitReview { item } => {
+                    ids_s.lock().unwrap().push(item.request_id.clone());
+                    let reply = Reply::Review(Review {
+                        id: "rev-live-1".into(),
+                        actor: env.actor,
+                        item,
+                        decision: Some(Decision::Run),
+                        runs: vec!["run-1".into()],
+                        cells: vec![("c-new".into(), 1)],
+                    });
+                    let _ = crate::client::send(&mut stream, &reply);
+                }
+                Request::RunDetails { id } => {
+                    let count = details_s.fetch_add(1, Ordering::SeqCst);
+                    let current = mode_s.lock().unwrap().clone();
+                    let reply = if current == "fail" || count == 0 {
+                        Reply::Error {
+                            code: "internal".into(),
+                            message: "transient result retrieval error".into(),
+                            cause: None,
+                        }
+                    } else {
+                        Reply::RunDetails {
+                            run: RunState {
+                                id: id.clone(),
+                                cell: Some("c-new".into()),
+                                revision: Some(1),
+                                source: "x = 1".into(),
+                                actor: Actor {
+                                    id: env.actor,
+                                    kind: ActorKind::Cli,
+                                },
+                                started: true,
+                                outcome: Some(Outcome::Succeeded),
+                                outputs: OutputRange {
+                                    owner: OutputOwner::Run { id: id.clone() },
+                                    count: 0,
+                                },
+                                duration_ms: Some(1),
+                            },
+                            pause: None,
+                            outputs: vec![],
+                            interactive_chart: None,
+                        }
+                    };
+                    let _ = crate::client::send(&mut stream, &reply);
+                }
+                _ => {
+                    let _ = crate::client::send(&mut stream, &Reply::Ok);
+                }
+            }
+        }
+    });
+
+    let f = Fixture::new("live")?;
+    let exe = f._temp.path().join("claude");
+    let cli_calls = f._temp.path().join("cli_calls.txt");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+counter = Path({:?})
+calls = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(calls + 1))
+
+def reply(text):
+    sys.stdout.write(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":text}}) + "\n")
+
+if prompt.startswith("The notebook has received your proposal."):
+    reply("Applied cleanly.")
+else:
+    req_id = f"req-{{calls + 1}}"
+    reply(json.dumps({{"kind":"tool","name":"propose_cells","arguments":{{"request_id":req_id,"run":True,"cells":[{{"source":"x = 1"}}]}}}}))
+"#,
+            cli_calls.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let adapter = AdapterConfig {
+        cli: Some(CliAgent::Claude),
+        executable: exe,
+        arguments: vec![],
+    };
+    let mut context = f.context();
+    context.session = Some(session_id);
+    context.cell = None;
+    context.revision = None;
+    context.policy = Some(Policy {
+        mode: Mode::Live,
+        live_turbo: true,
+        explore_turbo: false,
+    });
+
+    // Case 1: First RunDetails fails transiently; guided::call re-checks with the
+    // EXACT SAME request_id ("req-1") and completes without duplicate proposals.
+    let ok_turn = f.runtime().start(
+        Uuid::new_v4(),
+        adapter.clone(),
+        None,
+        "add cell".into(),
+        context.clone(),
+        false,
+    )?;
+    assert_eq!(finish(&ok_turn)?.0, TurnStatus::Complete);
+    assert_eq!(
+        *submitted_ids.lock().unwrap(),
+        vec!["req-1".to_owned(), "req-1".to_owned()]
+    );
+
+    // Case 2: Persistent RunDetails failure aborts cleanly as UncertainOutcome
+    // instead of looping back to the model to submit a duplicate req-2.
+    submitted_ids.lock().unwrap().clear();
+    fs::write(&cli_calls, "0")?;
+    *mode.lock().unwrap() = "fail".into();
+    let failed_turn = f.runtime().start(
+        Uuid::new_v4(),
+        adapter,
+        None,
+        "add cell fail".into(),
+        context,
+        false,
+    )?;
+    let (status, _) = finish(&failed_turn)?;
+    assert!(matches!(status, TurnStatus::Failed(reason) if reason.contains("Could not confirm")));
+    assert_eq!(fs::read_to_string(&cli_calls)?.trim(), "1");
+    assert_eq!(
+        *submitted_ids.lock().unwrap(),
+        vec!["req-1".to_owned(), "req-1".to_owned()]
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&socket);
+    let _ = server.join();
+    let _ = fs::remove_file(&socket);
+    Ok(())
+}
+
+#[test]
+fn step_16_proposal_exceeding_512kib_history_still_summarizes_with_bounded_prompt() -> Result<()> {
+    use crate::guided::{Mode, Policy, Review};
+    use crate::protocol::{Reply, Request};
+
+    let big_payload = "a".repeat(33 * 1024);
+    let big_for_server = big_payload.clone();
+    let session = MockSession::start(move |actor, request| match request {
+        Request::Explore { .. } => Reply::Exploration(json!({"blob": big_for_server})),
+        Request::SubmitReview { item } => Reply::Review(Review {
+            id: "rev-big-16".into(),
+            actor: actor.to_owned(),
+            item: item.clone(),
+            decision: None,
+            runs: vec![],
+            cells: vec![],
+        }),
+        _ => Reply::Ok,
+    })?;
+
+    let f = Fixture::new("live")?;
+    let exe = f._temp.path().join("claude");
+    let summary_len_file = f._temp.path().join("summary_len.txt");
+    fs::write(
+        &exe,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+
+def reply(text):
+    sys.stdout.write(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":text}}) + "\n")
+
+if prompt.startswith("The notebook has received your proposal."):
+    assert "awaiting_user" in prompt
+    Path({:?}).write_text(str(len(prompt)))
+    reply("Bounded summary succeeded.")
+else:
+    done = prompt.count("Completed operation:")
+    if done < 15:
+        reply(json.dumps({{"kind":"tool","name":"inspect_runtime","arguments":{{}}}}))
+    else:
+        reply(json.dumps({{"kind":"tool","name":"propose_cells","arguments":{{"request_id":"p16-big","cells":[{{"source":"x = '" + "b" * 30000 + "'"}}]}}}}))
+"#,
+            summary_len_file.display().to_string()
+        ),
+    )?;
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+    let adapter = AdapterConfig {
+        cli: Some(CliAgent::Claude),
+        executable: exe,
+        arguments: vec![],
+    };
+    let mut context = f.context();
+    context.session = Some(session.id.clone());
+    context.cell = None;
+    context.revision = None;
+    context.policy = Some(Policy {
+        mode: Mode::Explore,
+        ..Default::default()
+    });
+
+    let turn = f.runtime().start(
+        Uuid::new_v4(),
+        adapter,
+        None,
+        "Run big explore then propose".into(),
+        context,
+        false,
+    )?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    assert_eq!(
+        f.store.read(&turn.id)?.turns[0].response,
+        "Bounded summary succeeded."
+    );
+    let summary_len: usize = fs::read_to_string(&summary_len_file)?.trim().parse()?;
+    assert!(
+        summary_len < 128 * 1024,
+        "summary prompt should stay bounded, got {summary_len} bytes"
+    );
+    assert!(
+        session
+            .recorded()
+            .iter()
+            .any(|(_, req)| matches!(req, Request::EndAgentTurn { cancel: false, .. }))
+    );
     Ok(())
 }

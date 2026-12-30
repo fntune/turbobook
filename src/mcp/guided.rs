@@ -208,7 +208,13 @@ fn branch_metadata(state: &crate::branches::BranchState, checkpoints: bool) -> V
 }
 
 fn inspect(client: &Client, action: ExploreOp) -> Result<Value> {
-    let Reply::Exploration(result) = client.call(Request::Explore { action })?.checked()? else {
+    let reply = client.call(Request::Explore { action })?;
+    let checked = match reply.checked() {
+        Ok(checked) => checked,
+        Err(error) if error.is::<SessionRefusal>() => return Err(RecoverableError(error).into()),
+        Err(error) => return Err(error),
+    };
+    let Reply::Exploration(result) = checked else {
         bail!("Unexpected experiment response")
     };
     Ok(result)
@@ -345,40 +351,81 @@ impl std::fmt::Display for UserRejected {
 
 impl std::error::Error for UserRejected {}
 
-fn writable_anchor(
-    client: &Client,
-    reference: Option<(String, u64)>,
-) -> Result<Option<(String, u64)>> {
-    let Some((cell, revision)) = reference else {
-        return Ok(None);
-    };
-    let Ok(Reply::Branch(state)) = client
-        .call(Request::Branch {
-            action: BranchRequest::ListBranches,
-        })
-        .and_then(Reply::checked)
-    else {
-        return Ok(Some((cell, revision)));
-    };
-    let inherited = state
-        .branches
-        .iter()
-        .find(|branch| branch.id == state.current)
-        .map_or(0, |branch| branch.inherited);
-    if inherited == 0 {
-        return Ok(Some((cell, revision)));
+/// Error proven to have occurred before any notebook mutation or execution was applied.
+#[derive(Debug)]
+pub(crate) struct RecoverableError(anyhow::Error);
+
+impl std::fmt::Display for RecoverableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
     }
-    let Reply::NotebookCells { cells, .. } = client
-        .call(Request::NotebookCells { cell: None })?
-        .checked()?
-    else {
-        return Ok(Some((cell, revision)));
-    };
-    let is_inherited = cells
-        .iter()
-        .take(inherited)
-        .any(|candidate| candidate.id == cell);
-    Ok((!is_inherited).then_some((cell, revision)))
+}
+
+impl std::error::Error for RecoverableError {}
+
+/// Error after submitting a mutating/reviewed request where the server may have
+/// already applied the action or started execution.
+#[derive(Debug)]
+pub(crate) struct UncertainOutcome(anyhow::Error);
+
+impl std::fmt::Display for UncertainOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for UncertainOutcome {}
+
+fn complete_review(
+    client: &Client,
+    scope_file: &Path,
+    scope: &Scope,
+    turn: &str,
+    session: &str,
+    policy: crate::guided::Policy,
+    review: Review,
+) -> Result<Value> {
+    if policy.mode == Mode::Explore && matches!(review.item.action, Action::Cells { .. }) {
+        return Ok(
+            json!({"proposal":review.id,"status":"awaiting_user","message":"The cells have been offered for review. Finish your answer now."}),
+        );
+    }
+    let status = wait_for_decision(client, scope_file, review)?;
+    ensure!(status.decision != Some(Decision::Reject), UserRejected);
+    if matches!(status.item.action, Action::Branch { .. }) {
+        return Ok(json!({"decision":status.decision}));
+    }
+    if matches!(
+        status.item.action,
+        Action::Preview { .. } | Action::Import { .. }
+    ) {
+        return wait_for_data(client, scope_file, &status);
+    }
+    let mut link = json!({"notebook":scope.notebook,"session":session});
+    let started = started_runs(scope_file);
+    // A single approval can enqueue multiple cells. Stop may interrupt the first.
+    for run in &status.runs {
+        link["run"] = json!(run);
+        append_link(&started, turn, &link)?;
+    }
+    let mut results = vec![];
+    for run in &status.runs {
+        let result = reviewed_run(client, run)?;
+        let interactive_chart = result.interactive_chart;
+        link["run"] = json!(run);
+        link["interactive_chart"] = json!(interactive_chart);
+        append_link(scope_file, turn, &link)?;
+        let run = result.run;
+        results.push(json!({
+            "run":run.id, "cell":run.cell, "revision":run.revision,
+            "detail":{"outcome":run.outcome}, "outputs":result.outputs,
+            "interactive_chart":interactive_chart
+        }));
+        if !result.proceed {
+            break;
+        }
+    }
+    Ok(json!({"decision":status.decision,"cells":status.cells,"results":results}))
 }
 
 pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
@@ -388,13 +435,14 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         .context("No managed notebook turn is active.")?;
     ensure!(
         policy.mode != Mode::Ask,
-        "Ask can only use the supplied context."
+        RecoverableError(anyhow::anyhow!("Ask can only use the supplied context."))
     );
-    let turn = scope.turn_id.context("No active turn")?;
-    let session = scope.session.context("No session selected")?;
-    let client = Client::connect(None, Some(&session))?.named(scope.actor);
+    let turn = scope.turn_id.clone().context("No active turn")?;
+    let session = scope.session.clone().context("No session selected")?;
+    let client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
     let tool: ManagedTool =
-        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))?;
+        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))
+            .map_err(|error| RecoverableError(error.into()))?;
     let (action, request_id) = match tool {
         ManagedTool::ListBranches {} | ManagedTool::ListCheckpoints {} => {
             let checkpoints = matches!(tool, ManagedTool::ListCheckpoints {});
@@ -403,7 +451,15 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             } else {
                 BranchRequest::ListBranches
             };
-            let Reply::Branch(state) = client.call(Request::Branch { action })?.checked()? else {
+            let reply = client.call(Request::Branch { action })?;
+            let checked = match reply.checked() {
+                Ok(checked) => checked,
+                Err(error) if error.is::<SessionRefusal>() => {
+                    return Err(RecoverableError(error).into());
+                }
+                Err(error) => return Err(error),
+            };
+            let Reply::Branch(state) = checked else {
                 bail!("Expected notebook branch metadata")
             };
             return Ok(branch_metadata(&state, checkpoints));
@@ -454,14 +510,18 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         ),
         ManagedTool::InspectRuntime {} => return inspect(&client, ExploreOp::InspectRuntime),
         ManagedTool::Schema { connection } => {
-            return result_for(
-                client
-                    .call(Request::IntrospectSchema {
-                        connection,
-                        refresh: false,
-                    })?
-                    .checked()?,
-            );
+            let reply = client.call(Request::IntrospectSchema {
+                connection,
+                refresh: false,
+            })?;
+            let checked = match reply.checked() {
+                Ok(checked) => checked,
+                Err(error) if error.is::<SessionRefusal>() => {
+                    return Err(RecoverableError(error).into());
+                }
+                Err(error) => return Err(error),
+            };
+            return result_for(checked);
         }
         ManagedTool::ProposeCells {
             cells,
@@ -469,7 +529,10 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             request_id,
         } => (Action::Cells { cells, run }, request_id),
         _ if policy.mode != Mode::Explore => {
-            bail!("Only Explore can inspect values or run experiments.")
+            return Err(RecoverableError(anyhow::anyhow!(
+                "Only Explore can inspect values or run experiments."
+            ))
+            .into());
         }
         ManagedTool::InspectVariable { name, request_id } => (Action::Preview { name }, request_id),
         ManagedTool::CreateExploration {} => {
@@ -501,7 +564,9 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             request_id,
         ),
     };
-    let anchor = writable_anchor(&client, scope.cell.zip(scope.revision))?;
+    // Preserve inherited cell references as read-only positioning anchors;
+    // the session clamps insertions past inherited cells while rejecting edits.
+    let anchor = scope.cell.clone().zip(scope.revision);
     let item = Submission {
         turn: turn.clone(),
         request_id,
@@ -509,57 +574,59 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         anchor,
         action,
     };
-    let Reply::Review(review) = client.call(Request::SubmitReview { item })?.checked()? else {
-        bail!("Expected notebook review")
+    let initial = match client.call(Request::SubmitReview { item: item.clone() }) {
+        Ok(reply) => match reply.checked() {
+            Ok(Reply::Review(review)) => {
+                complete_review(&client, scope_file, &scope, &turn, &session, policy, review)
+            }
+            Ok(_) => Err(anyhow::anyhow!("Expected notebook review")),
+            // Explicit server refusal on initial SubmitReview proves nothing was applied.
+            Err(error) if error.is::<SessionRefusal>() => {
+                return Err(RecoverableError(error).into());
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
     };
-    if policy.mode == Mode::Explore && matches!(review.item.action, Action::Cells { .. }) {
-        return Ok(
-            json!({"proposal":review.id,"status":"awaiting_user","message":"The cells have been offered for review. Finish your answer now."}),
-        );
+    let first_error = match initial {
+        Ok(value) => return Ok(value),
+        Err(error) if error.is::<UserRejected>() => return Err(error),
+        Err(error) => error,
+    };
+    // Re-check with the exact same idempotency request_id instead of letting the
+    // caller treat an uncertain post-submit/result-retrieval failure as recoverable.
+    if Scope::read(scope_file).is_err() {
+        return Err(UncertainOutcome(first_error).into());
     }
-    let status = wait_for_decision(&client, scope_file, review)?;
-    ensure!(status.decision != Some(Decision::Reject), UserRejected);
-    if matches!(status.item.action, Action::Branch { .. }) {
-        return Ok(json!({"decision":status.decision}));
+    let recheck = (|| -> Result<Value> {
+        let retry_client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
+        let Reply::Review(review) = retry_client
+            .call(Request::SubmitReview { item })?
+            .checked()?
+        else {
+            bail!("Expected notebook review")
+        };
+        complete_review(
+            &retry_client,
+            scope_file,
+            &scope,
+            &turn,
+            &session,
+            policy,
+            review,
+        )
+    })();
+    match recheck {
+        Ok(value) => Ok(value),
+        Err(error) if error.is::<UserRejected>() => Err(error),
+        Err(_) => Err(UncertainOutcome(first_error).into()),
     }
-    if matches!(
-        status.item.action,
-        Action::Preview { .. } | Action::Import { .. }
-    ) {
-        return wait_for_data(&client, scope_file, &status);
-    }
-    let mut link = json!({"notebook":scope.notebook,"session":session});
-    let started = started_runs(scope_file);
-    // A single approval can enqueue multiple cells. Stop may interrupt the first.
-    for run in &status.runs {
-        link["run"] = json!(run);
-        append_link(&started, &turn, &link)?;
-    }
-    let mut results = vec![];
-    for run in &status.runs {
-        let result = reviewed_run(&client, run)?;
-        let interactive_chart = result.interactive_chart;
-        link["run"] = json!(run);
-        link["interactive_chart"] = json!(interactive_chart);
-        append_link(scope_file, &turn, &link)?;
-        let run = result.run;
-        results.push(json!({
-            "run":run.id, "cell":run.cell, "revision":run.revision,
-            "detail":{"outcome":run.outcome}, "outputs":result.outputs,
-            "interactive_chart":interactive_chart
-        }));
-        if !result.proceed {
-            break;
-        }
-    }
-    Ok(json!({"decision":status.decision,"cells":status.cells,"results":results}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::branches::{BranchInfo, BranchState};
-    use crate::protocol::{Envelope, OutputOwner, OutputRange};
+    use crate::protocol::Envelope;
     use std::{
         io::BufReader,
         os::unix::net::UnixListener,
@@ -578,14 +645,15 @@ mod tests {
     }
 
     #[test]
-    fn writable_anchor_strips_inherited_branch_cells_and_keeps_editable_cells() -> Result<()> {
+    fn guided_call_preserves_inherited_branch_anchor_for_review_submission() -> Result<()> {
         let session_id = Uuid::new_v4().simple().to_string();
         let root = crate::client::root()?;
         let socket = crate::client::session_socket(&root, &session_id);
         let listener = UnixListener::bind(&socket)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
-        let session_for_server = session_id.clone();
+        let seen_anchor = Arc::new(std::sync::Mutex::new(None::<Option<(String, u64)>>));
+        let seen_for_server = seen_anchor.clone();
         let server = thread::spawn(move || {
             for stream in listener.incoming() {
                 if stop_flag.load(Ordering::SeqCst) {
@@ -600,77 +668,63 @@ mod tests {
                     continue;
                 };
                 let reply = match env.request {
-                    Request::Branch {
-                        action: BranchRequest::ListBranches,
-                    } => Reply::Branch(Box::new(BranchState {
-                        current: "child".into(),
-                        branches: vec![BranchInfo {
-                            id: "child".into(),
-                            name: "Child".into(),
-                            parent: Some("root".into()),
-                            checkpoint: Some("cp".into()),
-                            inherited: 2,
-                            path: None,
-                            session: Some(session_for_server.clone()),
-                            available: true,
-                            last_run: None,
-                            compute: "Local".into(),
-                        }],
-                        checkpoints: vec![],
-                        marks: Default::default(),
-                        opened: None,
-                        comparison: None,
-                        kept: vec![],
-                        running: None,
-                        queue: vec![],
-                        used_bytes: 0,
-                        budget_bytes: 0,
-                        notice: None,
-                    })),
-                    Request::NotebookCells { .. } => Reply::NotebookCells {
-                        revision: 5,
-                        cells: ["inh-1", "inh-2", "edit-3"]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, id)| crate::protocol::CellState {
-                                id: id.into(),
-                                kind: crate::protocol::CellKind::Code,
-                                source: format!("x = {idx}"),
-                                revision: (idx + 1) as u64,
-                                outputs: OutputRange {
-                                    owner: OutputOwner::Cell {
-                                        id: id.into(),
-                                        generation: 1,
-                                    },
-                                    count: 0,
-                                },
-                                result_revision: None,
-                                result_actor: None,
-                                previous_session: false,
-                                exec_count: None,
-                                exec_ms: None,
-                                collapsed: false,
-                                output_collapsed: false,
-                                sql_connection: None,
-                                sql_into: None,
-                                cell_view: None,
-                            })
-                            .collect(),
-                    },
+                    Request::SubmitReview { item } => {
+                        *seen_for_server.lock().unwrap() = Some(item.anchor.clone());
+                        Reply::Review(Review {
+                            id: "rev-1".into(),
+                            actor: env.actor,
+                            item,
+                            decision: None,
+                            runs: vec![],
+                            cells: vec![],
+                        })
+                    }
                     _ => Reply::Ok,
                 };
                 let _ = crate::client::send(&mut stream, &reply);
             }
         });
 
-        let client = Client::connect(None, Some(&session_id))?;
-        assert_eq!(writable_anchor(&client, Some(("inh-1".into(), 1)))?, None);
-        assert_eq!(writable_anchor(&client, Some(("inh-2".into(), 2)))?, None);
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let scope_file = dir.path().join("scope");
+        let turn_id = Uuid::new_v4().to_string();
+        let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
+        let _owner = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)?;
+        _owner.try_lock()?;
+        crate::write_atomic(
+            &scope_file,
+            &serde_json::to_vec(&json!({
+                "actor": "agent:test",
+                "turn_id": turn_id,
+                "notebook": dir.path().join("branch.tb"),
+                "policy": {"mode": "explore", "explore_turbo": false, "live_turbo": false},
+                "session": session_id,
+                "cell": "inh-1",
+                "revision": 1
+            }))?,
+        )?;
+
+        let result = call(
+            &json!({
+                "name": "propose_cells",
+                "arguments": {
+                    "request_id": "req-inh",
+                    "cells": [{"source": "y = 1"}]
+                }
+            }),
+            &scope_file,
+        )?;
+        assert_eq!(result["status"], "awaiting_user");
         assert_eq!(
-            writable_anchor(&client, Some(("edit-3".into(), 3)))?,
-            Some(("edit-3".into(), 3))
+            *seen_anchor.lock().unwrap(),
+            Some(Some(("inh-1".into(), 1)))
         );
-        assert_eq!(writable_anchor(&client, None)?, None);
 
         stop.store(true, Ordering::SeqCst);
         let _ = std::os::unix::net::UnixStream::connect(&socket);

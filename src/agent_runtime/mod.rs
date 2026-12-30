@@ -23,7 +23,11 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicI32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -257,6 +261,7 @@ pub enum TurnEvent {
     PermissionClosed(String),
     ControlFailed(String),
     HistoryWarning(HistoryWarning),
+    Disconnected(String),
     Finished(TurnStatus),
 }
 
@@ -285,12 +290,30 @@ impl HistoryWarning {
     }
 }
 
+struct WorkerHandle {
+    thread: Option<thread::JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    child_pgid: Arc<AtomicI32>,
+}
+
+struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().expect("agent worker state");
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
 pub struct RunningTurn {
     pub id: String,
     pub events: async_channel::Receiver<TurnEvent>,
     pub created_thread: Option<AgentThread>,
     control: mpsc::Sender<Input>,
     cancel_on_drop: bool,
+    worker: Option<WorkerHandle>,
 }
 
 impl RunningTurn {
@@ -305,6 +328,53 @@ impl RunningTurn {
             option: option_id.map(str::to_owned),
         })?)
     }
+
+    pub(super) fn join_within(&mut self, timeout: Duration) {
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if wait_worker_done(&worker.done, timeout)
+            && let Some(handle) = worker.thread.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    pub(super) fn shutdown_and_join(&mut self, timeout: Duration) {
+        self.events.close();
+        let _ = self.cancel();
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if !wait_worker_done(&worker.done, timeout) {
+            let pgid = worker.child_pgid.load(Ordering::SeqCst);
+            if pgid > 0 {
+                // Fallback kill for a detached CLI or adapter process group if
+                // the worker thread did not unwind within the bounded timeout.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+                let _ = wait_worker_done(&worker.done, Duration::from_millis(500));
+            }
+        }
+        if worker.thread.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = worker.thread.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_worker_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cvar) = done;
+    let guard = lock.lock().expect("agent worker state");
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, timeout, |finished| !*finished)
+        .expect("agent worker state");
+    *guard
 }
 
 impl Drop for RunningTurn {
@@ -502,6 +572,8 @@ impl AgentRuntime {
         row.updated = storage::now();
         self.store.save(&row)?;
         let created_thread = inline.then(|| row.clone());
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let child_pgid = Arc::new(AtomicI32::new(0));
         let mut work = Work {
             store: self.store.clone(),
             row,
@@ -511,13 +583,16 @@ impl AgentRuntime {
             receipt_offset: 0,
             tool_titles: HashMap::new(),
             owner: None,
+            child_pgid: child_pgid.clone(),
         };
         let helper = self.helper.clone();
         let pool = Arc::downgrade(&self.idle);
         let control = transport.tx.clone();
-        thread::Builder::new()
+        let worker_done = done.clone();
+        let worker = thread::Builder::new()
             .name("notebook-agent".into())
             .spawn(move || {
+                let _signal = DoneSignal(worker_done);
                 let scope = transport.scope();
                 let result = transport.run(&agent, &helper, new_session, &mut work);
                 let reuse = matches!(result, Ok(TurnStatus::Complete | TurnStatus::Cancelled))
@@ -595,6 +670,11 @@ impl AgentRuntime {
             created_thread,
             control,
             cancel_on_drop: true,
+            worker: Some(WorkerHandle {
+                thread: Some(worker),
+                done,
+                child_pgid,
+            }),
         })
     }
 }
@@ -701,6 +781,7 @@ struct Work {
     receipt_offset: u64,
     tool_titles: HashMap<String, String>,
     owner: Option<TurnOwner>,
+    child_pgid: Arc<AtomicI32>,
 }
 
 const CHART_GUIDANCE: &str = r#"For native interactive line charts, use Matplotlib with one set of linear axes and automatic limits.
