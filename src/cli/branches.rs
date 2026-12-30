@@ -28,7 +28,7 @@ pub(super) enum Checkpoint {
     /// Remove an unused checkpoint.
     Delete {
         checkpoint: String,
-        /// Remove the local checkpoint catalog entry and local copy without contacting Colab.
+        /// Permanently delete local checkpoint data, saved notebook copies, and the catalog entry without contacting Colab.
         #[arg(long, alias = "local-only")]
         prune: bool,
     },

@@ -488,6 +488,7 @@ struct SharedState {
     document_version: i32,
     diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     diagnostics_version: u64,
+    diagnostics_doc_version: Option<i32>,
 }
 
 type PendingMap = HashMap<i64, mpsc::Sender<Result<Value>>>;
@@ -559,6 +560,7 @@ impl LspClient {
             document_version: 0,
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
+            diagnostics_doc_version: None,
         }));
         let diag_notify = Arc::new(Condvar::new());
 
@@ -687,6 +689,10 @@ impl LspClient {
                 .unwrap_or_else(|poison| poison.into_inner());
             state.shadow = shadow;
             state.document_version = self.document_version;
+            // Invalidate pre-edit diagnostics immediately so slow LSP responses (>400ms)
+            // never cause callers to observe stale diagnostics from a previous version.
+            state.diagnostics.clear();
+            state.diagnostics_doc_version = None;
         }
 
         if !self.document_opened {
@@ -778,13 +784,34 @@ impl LspClient {
         Ok(parse_definition(&response, &self.document_uri, &shadow))
     }
 
-    /// Return the latest published diagnostics grouped by `cell_id`.
+    /// Return the latest published diagnostics grouped by `cell_id` for the current
+    /// shadow document version (empty while diagnostics for the current version are pending).
     pub fn diagnostics(&self) -> HashMap<String, Vec<LspDiagnostic>> {
-        self.shared
+        let state = self
+            .shared
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .diagnostics
-            .clone()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.diagnostics_doc_version == Some(state.document_version) {
+            state.diagnostics.clone()
+        } else {
+            HashMap::new()
+        }
+    }
+
+    /// Return the latest diagnostics only once a `publishDiagnostics` notification matching the
+    /// current shadow document version has arrived; `None` while still awaiting fresh diagnostics.
+    pub fn diagnostics_for_current_version(&self) -> Option<HashMap<String, Vec<LspDiagnostic>>> {
+        let state = self
+            .shared
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        (state.diagnostics_doc_version == Some(state.document_version))
+            .then(|| state.diagnostics.clone())
+    }
+
+    /// Current monotonically increasing shadow document version sent to the LSP server.
+    pub fn document_version(&self) -> i32 {
+        self.document_version
     }
 
     /// Monotonically increasing counter incremented each time
@@ -1104,6 +1131,7 @@ fn handle_publish_diagnostics(
     }
 
     state.diagnostics = mapped;
+    state.diagnostics_doc_version = Some(state.document_version);
     state.diagnostics_version += 1;
     diag_notify.notify_all();
 }
@@ -1974,6 +2002,7 @@ while True:
             document_version: 2,
             diagnostics: HashMap::new(),
             diagnostics_version: 0,
+            diagnostics_doc_version: None,
         }));
         let notify = Arc::new(Condvar::new());
         let make_params = |version: Option<i64>, msg: &str| {
@@ -2000,6 +2029,7 @@ while True:
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 0);
             assert!(guard.diagnostics.is_empty());
+            assert_eq!(guard.diagnostics_doc_version, None);
         }
 
         // Future/mismatched version 3 must also be ignored.
@@ -2008,6 +2038,7 @@ while True:
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 0);
             assert!(guard.diagnostics.is_empty());
+            assert_eq!(guard.diagnostics_doc_version, None);
         }
 
         // Matching version 2 is accepted.
@@ -2015,6 +2046,7 @@ while True:
         {
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 1);
+            assert_eq!(guard.diagnostics_doc_version, Some(2));
             assert_eq!(guard.diagnostics["c2"][0].message, "current");
         }
 
@@ -2023,7 +2055,117 @@ while True:
         {
             let guard = shared.lock().unwrap();
             assert_eq!(guard.diagnostics_version, 2);
+            assert_eq!(guard.diagnostics_doc_version, Some(2));
             assert_eq!(guard.diagnostics["c2"][0].message, "unversioned");
         }
+    }
+
+    #[test]
+    fn sync_cells_invalidates_stale_diagnostics_during_slow_lsp_response() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let script_path = tmp.path().join("slow_lsp.py");
+        let mock_server = r#"
+import json
+import sys
+import time
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        stripped = line.decode("ascii", errors="replace").strip()
+        if not stripped:
+            if headers:
+                break
+            continue
+        if ":" in stripped:
+            k, v = stripped.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    body = sys.stdin.buffer.read(length)
+    return json.loads(body.decode("utf-8")) if len(body) == length else None
+
+def send_msg(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(data)}\r\n\r\n".encode("ascii") + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"textDocumentSync": 1}}})
+    elif method == "textDocument/didOpen":
+        td = params["textDocument"]
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": td["uri"],
+                "version": td["version"],
+                "diagnostics": [{
+                    "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 3}},
+                    "severity": 1,
+                    "message": "stale v1 error",
+                }],
+            },
+        })
+    elif method == "textDocument/didChange":
+        td = params["textDocument"]
+        # Simulate slow analysis exceeding desktop's 400ms wait window.
+        time.sleep(0.55)
+        send_msg({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": td["uri"],
+                "version": td["version"],
+                "diagnostics": [],
+            },
+        })
+    elif method == "shutdown":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": None})
+    elif method == "exit":
+        sys.exit(0)
+"#;
+        fs::write(&script_path, mock_server)?;
+        let launch = LspLaunch::new(
+            LspBackend::Ty,
+            "python3",
+            ["-u", script_path.to_str().unwrap()],
+        );
+        let mut client =
+            LspClient::start_with_timeout(&launch, tmp.path(), Duration::from_secs(5))?;
+
+        client.sync_cells(vec![("c1".into(), "bad".into())])?;
+        assert!(client.wait_for_diagnostics(1, Duration::from_secs(5)));
+        assert_eq!(client.diagnostics()["c1"][0].message, "stale v1 error");
+        assert!(client.diagnostics_for_current_version().is_some());
+
+        // Edit fixes the error; wait_for_diagnostics times out after 100ms before slow LSP replies.
+        let prev_ver = client.diagnostics_version();
+        client.sync_cells(vec![("c1".into(), "x = 1".into())])?;
+        assert!(!client.wait_for_diagnostics(prev_ver + 1, Duration::from_millis(100)));
+        assert!(
+            client.diagnostics().is_empty(),
+            "stale pre-edit diagnostics must not be returned after sync_cells"
+        );
+        assert!(client.diagnostics_for_current_version().is_none());
+
+        // Once the slow LSP finishes analyzing version 2, fresh diagnostics are available.
+        assert!(client.wait_for_diagnostics(prev_ver + 1, Duration::from_secs(5)));
+        assert_eq!(
+            client.diagnostics_for_current_version(),
+            Some(HashMap::new())
+        );
+
+        client.shutdown()?;
+        Ok(())
     }
 }

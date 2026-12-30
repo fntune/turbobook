@@ -285,6 +285,8 @@ pub struct StdinPrompt {
     pub prompt: String,
     #[serde(default)]
     pub password: bool,
+    #[serde(default)]
+    pub sequence: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -954,6 +956,8 @@ pub enum Request {
     StdinReply {
         run: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
     },
     WidgetUpdate {
         widget_id: String,

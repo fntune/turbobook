@@ -394,6 +394,7 @@ enum Focus {
     },
     Stdin {
         run: String,
+        sequence: u64,
         prompt: String,
         password: bool,
         input: String,
@@ -608,11 +609,19 @@ struct Notebook {
     overview_output: Vec<Line<'static>>,
     pending_scrollback: Vec<Line<'static>>,
     default_sql_connection: String,
+    pending_sql_connections: HashMap<String, String>,
 }
 
 struct KeyResult {
     exit: bool,
     redraw: bool,
+}
+
+struct PublishOutcome {
+    id: Option<String>,
+    expect_cell_rev: Option<(String, u64)>,
+    mutated_seq: Option<u64>,
+    is_markdown_submit: bool,
 }
 
 impl Notebook {
@@ -658,6 +667,7 @@ impl Notebook {
             overview_output: Vec::new(),
             pending_scrollback: Vec::new(),
             default_sql_connection: "local".into(),
+            pending_sql_connections: HashMap::new(),
         };
         let mut ignored = Vec::new();
         notebook.apply_projection(projection, true, &mut ignored);
@@ -665,20 +675,84 @@ impl Notebook {
         Ok(notebook)
     }
 
+    fn displayed_sql_connection(&self, target_id: Option<&str>) -> &str {
+        if let Some(id) = target_id {
+            if let Some(pending) = self.pending_sql_connections.get(id) {
+                return pending.as_str();
+            }
+            return self
+                .cells
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.sql_connection.as_deref())
+                .filter(|c| !c.is_empty())
+                .unwrap_or("local");
+        }
+        &self.default_sql_connection
+    }
+
+    fn sync_pending_sql_connection_for_cell(&mut self, cell: &CellState) {
+        if cell.kind != CellKind::Sql {
+            self.pending_sql_connections.remove(&cell.id);
+            return;
+        }
+        let server_conn = cell
+            .sql_connection
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .unwrap_or("local");
+        if self
+            .pending_sql_connections
+            .get(&cell.id)
+            .is_some_and(|pending| pending == server_conn)
+        {
+            self.pending_sql_connections.remove(&cell.id);
+        }
+    }
+
     fn configure_sql_cell_connection(
         &mut self,
         cell: Cell,
+        connection: &str,
         deferred_run_id: Option<String>,
     ) -> Result<Cell> {
-        let Reply::Cell(updated) = self.request(Request::SetSqlMeta {
-            id: cell.id.clone(),
-            connection: Some(self.default_sql_connection.clone()),
-            into: cell.sql_into.clone(),
-        })?
-        else {
-            bail!("Could not configure the SQL connection.");
+        self.configure_sql_cell_connection_by_id(
+            &cell.id,
+            cell.sql_into.clone(),
+            connection,
+            deferred_run_id,
+        )
+    }
+
+    fn configure_sql_cell_connection_by_id(
+        &mut self,
+        cell_id: &str,
+        sql_into: Option<String>,
+        connection: &str,
+        deferred_run_id: Option<String>,
+    ) -> Result<Cell> {
+        let meta_reply = self.request(Request::SetSqlMeta {
+            id: cell_id.to_owned(),
+            connection: Some(connection.to_owned()),
+            into: sql_into,
+        });
+        let updated = match meta_reply {
+            Ok(Reply::Cell(updated)) => {
+                self.pending_sql_connections.remove(&updated.id);
+                self.target = Some(Target::from(&updated));
+                updated
+            }
+            Ok(_) => {
+                self.pending_sql_connections
+                    .insert(cell_id.to_owned(), connection.to_owned());
+                bail!("Could not configure the SQL connection.");
+            }
+            Err(error) => {
+                self.pending_sql_connections
+                    .insert(cell_id.to_owned(), connection.to_owned());
+                return Err(error);
+            }
         };
-        self.target = Some(Target::from(&updated));
         if let Some(req_id) = deferred_run_id {
             let _ = self.request(Request::Run {
                 cell: updated.id.clone(),
@@ -689,10 +763,12 @@ impl Notebook {
         Ok(updated)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_stdin_key(
         &mut self,
         key: KeyEvent,
         run: String,
+        sequence: u64,
         prompt: String,
         password: bool,
         mut input: String,
@@ -704,6 +780,7 @@ impl Notebook {
                 let reply = self.request(Request::StdinReply {
                     run: run.clone(),
                     text: input.clone(),
+                    sequence: Some(sequence),
                 });
                 match reply {
                     Ok(_) => {
@@ -715,15 +792,27 @@ impl Notebook {
                         });
                     }
                     Err(error) => {
-                        if self.state.active.as_deref() != Some(run.as_str())
-                            || self.state.stdin_prompt.as_ref().map(|p| p.run.as_str())
-                                != Some(run.as_str())
-                        {
-                            self.state.stdin_prompt = None;
+                        let same_prompt = self.state.active.as_deref() == Some(run.as_str())
+                            && self
+                                .state
+                                .stdin_prompt
+                                .as_ref()
+                                .is_some_and(|p| p.run == run && p.sequence == sequence);
+                        if !same_prompt {
+                            if self
+                                .state
+                                .stdin_prompt
+                                .as_ref()
+                                .is_some_and(|p| p.run == run && p.sequence == sequence)
+                            {
+                                self.state.stdin_prompt = None;
+                            }
                             self.focus = *previous;
+                            analyze_focus(self);
                         } else {
                             self.focus = Focus::Stdin {
                                 run,
+                                sequence,
                                 prompt,
                                 password,
                                 input,
@@ -747,6 +836,7 @@ impl Notebook {
         }
         self.focus = Focus::Stdin {
             run,
+            sequence,
             prompt,
             password,
             input,
@@ -822,6 +912,13 @@ impl Notebook {
             .collect();
         self.cell_previews
             .retain(|id, _| valid_cells.contains(id.as_str()));
+        let live_cell_ids: HashSet<String> = self.cells.iter().map(|c| c.id.clone()).collect();
+        self.pending_sql_connections
+            .retain(|id, _| live_cell_ids.contains(id));
+        let cells_snapshot = self.cells.clone();
+        for cell in &cells_snapshot {
+            self.sync_pending_sql_connection_for_cell(cell);
+        }
 
         if new_session {
             self.runs.clear();
@@ -905,6 +1002,7 @@ impl Notebook {
                     if cell.outputs.count == 0 {
                         self.cell_previews.remove(&cell.id);
                     }
+                    self.sync_pending_sql_connection_for_cell(&cell);
                     if let Some(current) = self
                         .cells
                         .get_mut(index)
@@ -923,6 +1021,7 @@ impl Notebook {
                 CellChange::Delete { id } => {
                     self.cells.retain(|cell| cell.id != id);
                     self.cell_previews.remove(&id);
+                    self.pending_sql_connections.remove(&id);
                 }
                 CellChange::Move { id, index } => {
                     if let Some(pos) = self.cells.iter().position(|cell| cell.id == id) {
@@ -1449,30 +1548,54 @@ impl Notebook {
         Ok(())
     }
 
-    fn publish(&mut self, run: bool, screen: &mut InlineScreen) -> Result<Option<String>> {
-        self.drain_stream(screen)?;
-        let mut source = self.editor.source();
-        let expected = self.target.clone();
-        if let Some(target) = &expected {
-            let Some(cell) = self.cells.iter().find(|cell| cell.id == target.id) else {
-                bail!("This cell was deleted. Use :keep to copy your draft into a new cell.");
-            };
-            let published = Target::from(cell);
-            self.resolve_target_merge(target, &mut source, published)?;
-        }
-
+    fn submit_publish_requests(
+        &mut self,
+        run: bool,
+        source: &mut String,
+        mut screen: Option<&mut InlineScreen>,
+    ) -> Result<Option<PublishOutcome>> {
         let mut attempt = 0;
-        let (id, expect_cell_rev, mutated_seq, is_markdown_submit) = loop {
+        let result = loop {
             let kind = self.active_kind();
             let should_execute = run && kind.is_executable();
             let is_markdown_submit = run && kind == CellKind::Markdown;
             let before_seq = self.cursor.sequence;
             let request_id = should_execute.then(|| uuid::Uuid::new_v4().simple().to_string());
             let mut deferred_sql_run_id = None;
+            let mut pending_sql_conn: Option<String> = None;
             let request = if let Some(target) = self.target.clone() {
-                if source == target.base {
+                let pending_for_target = (kind == CellKind::Sql)
+                    .then(|| self.pending_sql_connections.get(&target.id).cloned())
+                    .flatten();
+                if *source == target.base {
+                    if let Some(desired_conn) = pending_for_target {
+                        let sql_into = self
+                            .cells
+                            .iter()
+                            .find(|c| c.id == target.id)
+                            .and_then(|c| c.sql_into.clone());
+                        let updated = self.configure_sql_cell_connection_by_id(
+                            &target.id,
+                            sql_into,
+                            &desired_conn,
+                            request_id,
+                        )?;
+                        let id = updated.id.clone();
+                        let rev = updated.revision;
+                        break PublishOutcome {
+                            id: Some(id.clone()),
+                            expect_cell_rev: Some((id, rev)),
+                            mutated_seq: Some(before_seq),
+                            is_markdown_submit: false,
+                        };
+                    }
                     let Some(request_id) = request_id else {
-                        break (Some(target.id), None, None, is_markdown_submit);
+                        break PublishOutcome {
+                            id: Some(target.id),
+                            expect_cell_rev: None,
+                            mutated_seq: None,
+                            is_markdown_submit,
+                        };
                     };
                     Request::Run {
                         cell: target.id,
@@ -1480,11 +1603,18 @@ impl Notebook {
                         request_id,
                     }
                 } else {
+                    let run_id = if let Some(desired_conn) = pending_for_target {
+                        pending_sql_conn = Some(desired_conn);
+                        deferred_sql_run_id = request_id;
+                        None
+                    } else {
+                        request_id
+                    };
                     Request::Edit {
                         cell: target.id,
                         revision: target.revision,
                         source: source.clone(),
-                        run: request_id,
+                        run: run_id,
                     }
                 }
             } else {
@@ -1492,6 +1622,7 @@ impl Notebook {
                     return Ok(None);
                 }
                 let run_id = if kind == CellKind::Sql && self.default_sql_connection != "local" {
+                    pending_sql_conn = Some(self.default_sql_connection.clone());
                     deferred_sql_run_id = request_id;
                     None
                 } else {
@@ -1508,22 +1639,25 @@ impl Notebook {
             let action = Action::for_request(&request);
             match self.request_raw(request) {
                 Ok(Reply::Cell(mut cell)) => {
-                    let is_new_cell = self.target.is_none();
                     self.target = Some(Target::from(&cell));
                     self.insert_at = None;
                     if cell.kind == CellKind::Sql
-                        && is_new_cell
-                        && self.default_sql_connection != "local"
+                        && let Some(desired_conn) = pending_sql_conn
                     {
-                        match self.configure_sql_cell_connection(cell.clone(), deferred_sql_run_id)
-                        {
+                        match self.configure_sql_cell_connection(
+                            cell.clone(),
+                            &desired_conn,
+                            deferred_sql_run_id,
+                        ) {
                             Ok(updated) => cell = updated,
                             Err(error) => {
-                                let _ = self.sync_stream_until(
-                                    screen,
-                                    Duration::from_millis(250),
-                                    |nb| nb.cells.iter().any(|c| c.id == cell.id),
-                                );
+                                if let Some(screen) = screen.as_deref_mut() {
+                                    let _ = self.sync_stream_until(
+                                        screen,
+                                        Duration::from_millis(250),
+                                        |nb| nb.cells.iter().any(|c| c.id == cell.id),
+                                    );
+                                }
                                 return Err(error);
                             }
                         }
@@ -1532,15 +1666,20 @@ impl Notebook {
                     let rev = cell.revision;
                     let md_submit = run && cell.kind == CellKind::Markdown;
                     self.target = Some(Target::from(&cell));
-                    break (
-                        Some(id.clone()),
-                        Some((id, rev)),
-                        Some(before_seq),
-                        md_submit,
-                    );
+                    break PublishOutcome {
+                        id: Some(id.clone()),
+                        expect_cell_rev: Some((id, rev)),
+                        mutated_seq: Some(before_seq),
+                        is_markdown_submit: md_submit,
+                    };
                 }
                 Ok(Reply::Run(run_reply)) => {
-                    break (run_reply.cell, None, Some(before_seq), false);
+                    break PublishOutcome {
+                        id: run_reply.cell,
+                        expect_cell_rev: None,
+                        mutated_seq: Some(before_seq),
+                        is_markdown_submit: false,
+                    };
                 }
                 Ok(_) => bail!("Could not confirm the cell edit."),
                 Err(error)
@@ -1555,7 +1694,7 @@ impl Notebook {
                     }) {
                         Ok(Reply::Cell(cell)) => {
                             let published = Target::from(&cell);
-                            self.resolve_target_merge(&target, &mut source, published)?;
+                            self.resolve_target_merge(&target, source, published)?;
                         }
                         _ => bail!(
                             "This cell was deleted. Use :keep to copy your draft into a new cell."
@@ -1564,6 +1703,30 @@ impl Notebook {
                 }
                 Err(error) => return Err(anyhow!(action.message(&error))),
             }
+        };
+        Ok(Some(result))
+    }
+
+    fn publish(&mut self, run: bool, screen: &mut InlineScreen) -> Result<Option<String>> {
+        self.drain_stream(screen)?;
+        let mut source = self.editor.source();
+        let expected = self.target.clone();
+        if let Some(target) = &expected {
+            let Some(cell) = self.cells.iter().find(|cell| cell.id == target.id) else {
+                bail!("This cell was deleted. Use :keep to copy your draft into a new cell.");
+            };
+            let published = Target::from(cell);
+            self.resolve_target_merge(target, &mut source, published)?;
+        }
+
+        let Some(PublishOutcome {
+            id,
+            expect_cell_rev,
+            mutated_seq,
+            is_markdown_submit,
+        }) = self.submit_publish_requests(run, &mut source, Some(screen))?
+        else {
+            return Ok(None);
         };
 
         if let Some(before_seq) = mutated_seq {
@@ -1803,7 +1966,8 @@ impl Notebook {
                 && updated.sql_connection.is_none()
                 && self.default_sql_connection != "local"
             {
-                match self.configure_sql_cell_connection(updated.clone(), None) {
+                let desired_conn = self.default_sql_connection.clone();
+                match self.configure_sql_cell_connection(updated.clone(), &desired_conn, None) {
                     Ok(with_conn) => updated = with_conn,
                     Err(error) => {
                         let _ = self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
@@ -1856,11 +2020,7 @@ impl Notebook {
             .filter(|c| c.kind == CellKind::Sql)
         {
             let before_seq = self.cursor.sequence;
-            let _ = self.request(Request::SetSqlMeta {
-                id: cell.id.clone(),
-                connection: Some(name.to_owned()),
-                into: cell.sql_into.clone(),
-            })?;
+            self.configure_sql_cell_connection_by_id(&cell.id, cell.sql_into.clone(), name, None)?;
             self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
                 nb.cursor.sequence > before_seq
             })?;
@@ -3205,12 +3365,14 @@ impl Notebook {
             }
             Focus::Stdin {
                 run,
+                sequence,
                 prompt,
                 password,
                 input,
                 previous,
             } => {
-                return self.handle_stdin_key(key, run, prompt, password, input, previous);
+                return self
+                    .handle_stdin_key(key, run, sequence, prompt, password, input, previous);
             }
             Focus::Recent { paths, mut index } => {
                 match key.code {
@@ -3310,10 +3472,11 @@ fn analyze_focus(notebook: &mut Notebook) {
         match &mut notebook.focus {
             Focus::Stdin {
                 run,
+                sequence,
                 prompt: current_prompt,
                 password: current_password,
                 ..
-            } if *run == prompt.run => {
+            } if *run == prompt.run && *sequence == prompt.sequence => {
                 *current_prompt = prompt.prompt;
                 *current_password = prompt.password;
             }
@@ -3322,6 +3485,7 @@ fn analyze_focus(notebook: &mut Notebook) {
                 if let Focus::Stdin { previous, .. } = focus {
                     notebook.focus = Focus::Stdin {
                         run: prompt.run,
+                        sequence: prompt.sequence,
                         prompt: prompt.prompt,
                         password: prompt.password,
                         input: String::new(),
@@ -3334,6 +3498,7 @@ fn analyze_focus(notebook: &mut Notebook) {
                 let previous = std::mem::replace(&mut notebook.focus, Focus::Input);
                 notebook.focus = Focus::Stdin {
                     run: prompt.run,
+                    sequence: prompt.sequence,
                     prompt: prompt.prompt,
                     password: prompt.password,
                     input: String::new(),
@@ -4470,13 +4635,9 @@ fn draw(screen: &mut InlineScreen, notebook: &mut Notebook) -> Result<Rect> {
                             spans.push(Span::styled("md", style_green()));
                         }
                         CellKind::Sql => {
-                            let conn = notebook
-                                .target
-                                .as_ref()
-                                .and_then(|t| notebook.cells.iter().find(|c| c.id == t.id))
-                                .and_then(|c| c.sql_connection.as_deref())
-                                .filter(|c| !c.is_empty())
-                                .unwrap_or(&notebook.default_sql_connection);
+                            let conn = notebook.displayed_sql_connection(
+                                notebook.target.as_ref().map(|t| t.id.as_str()),
+                            );
                             spans.push(Span::styled(" · ", style_muted()));
                             spans.push(Span::styled(
                                 format!("sql @{}", visible_text(conn)),
@@ -4848,6 +5009,7 @@ mod tests {
                                         run: "run-1".into(),
                                         prompt: "Secret: ".into(),
                                         password: true,
+                                        sequence: 1,
                                     }),
                                     kernel_pid: None,
                                     kernel_rss_bytes: None,
@@ -4867,11 +5029,16 @@ mod tests {
                                 thread::sleep(Duration::from_millis(10));
                             }
                         }
-                        Request::StdinReply { run, text } => {
-                            recorded
-                                .lock()
-                                .unwrap()
-                                .push(Request::StdinReply { run, text });
+                        Request::StdinReply {
+                            run,
+                            text,
+                            sequence,
+                        } => {
+                            recorded.lock().unwrap().push(Request::StdinReply {
+                                run,
+                                text,
+                                sequence,
+                            });
                             send_json(reader.get_mut(), &Reply::Ok);
                         }
                         Request::SetSqlMeta {
@@ -4950,12 +5117,14 @@ mod tests {
             overview_output: Vec::new(),
             pending_scrollback: Vec::new(),
             default_sql_connection: "warehouse".into(),
+            pending_sql_connections: HashMap::new(),
         };
         analyze_focus(&mut notebook);
         assert!(matches!(
             notebook.focus,
             Focus::Stdin {
                 ref run,
+                sequence: 1,
                 password: true,
                 ..
             } if run == "run-1"
@@ -4965,6 +5134,7 @@ mod tests {
         for ch in ['p', 'w', '1'] {
             let Focus::Stdin {
                 run,
+                sequence,
                 prompt,
                 password,
                 input,
@@ -4977,6 +5147,7 @@ mod tests {
                 .handle_stdin_key(
                     KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
                     run,
+                    sequence,
                     prompt,
                     password,
                     input,
@@ -4987,9 +5158,56 @@ mod tests {
         assert_eq!(notebook.editor.source(), "existing_code = 1");
         assert!(notebook.draft_dirty_since.is_none());
 
-        // Enter submits StdinReply and restores previous Focus::Input.
+        // Consecutive stdin prompt on the SAME run with incremented sequence clears prior
+        // password buffer instead of reusing it.
+        notebook.state.stdin_prompt = Some(StdinPrompt {
+            run: "run-1".into(),
+            prompt: "Name: ".into(),
+            password: false,
+            sequence: 2,
+        });
+        analyze_focus(&mut notebook);
+        assert!(matches!(
+            notebook.focus,
+            Focus::Stdin {
+                ref run,
+                sequence: 2,
+                password: false,
+                ref input,
+                ..
+            } if run == "run-1" && input.is_empty()
+        ));
+
+        // Type new plain input for sequence 2 and submit.
+        for ch in ['a', 'd', 'a'] {
+            let Focus::Stdin {
+                run,
+                sequence,
+                prompt,
+                password,
+                input,
+                previous,
+            } = std::mem::replace(&mut notebook.focus, Focus::Input)
+            else {
+                panic!("expected Focus::Stdin");
+            };
+            notebook
+                .handle_stdin_key(
+                    KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                    run,
+                    sequence,
+                    prompt,
+                    password,
+                    input,
+                    previous,
+                )
+                .unwrap();
+        }
+
+        // Enter submits StdinReply with sequence: Some(2) and restores previous Focus::Input.
         let Focus::Stdin {
             run,
+            sequence,
             prompt,
             password,
             input,
@@ -5002,6 +5220,7 @@ mod tests {
             .handle_stdin_key(
                 KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
                 run,
+                sequence,
                 prompt,
                 password,
                 input,
@@ -5016,15 +5235,17 @@ mod tests {
             run: "run-1".into(),
             prompt: "Again: ".into(),
             password: false,
+            sequence: 3,
         });
         analyze_focus(&mut notebook);
-        assert!(matches!(notebook.focus, Focus::Stdin { .. }));
+        assert!(matches!(notebook.focus, Focus::Stdin { sequence: 3, .. }));
         notebook.stream.disconnected = true;
         analyze_focus(&mut notebook);
         assert!(matches!(notebook.focus, Focus::Input));
         assert!(notebook.state.stdin_prompt.is_none());
 
-        // SetSqlMeta failure propagates BEFORE sending Request::Run, and target stays bound.
+        // SetSqlMeta failure propagates BEFORE sending Request::Run, retains pending connection,
+        // and target stays bound.
         let new_sql_cell = Cell {
             id: "sql-cell-1".into(),
             kind: CellKind::Sql,
@@ -5044,7 +5265,7 @@ mod tests {
         };
         notebook.target = Some(Target::from(&new_sql_cell));
         let sql_err = notebook
-            .configure_sql_cell_connection(new_sql_cell, Some("req-sql-run".into()))
+            .configure_sql_cell_connection(new_sql_cell, "warehouse", Some("req-sql-run".into()))
             .unwrap_err();
         assert!(
             sql_err.to_string().contains("Could not apply the edits"),
@@ -5054,11 +5275,23 @@ mod tests {
             notebook.target.as_ref().map(|t| t.id.as_str()),
             Some("sql-cell-1")
         );
+        assert_eq!(
+            notebook
+                .pending_sql_connections
+                .get("sql-cell-1")
+                .map(String::as_str),
+            Some("warehouse")
+        );
+        assert_eq!(
+            notebook.displayed_sql_connection(Some("sql-cell-1")),
+            "warehouse"
+        );
 
         let calls = received.lock().unwrap().clone();
         assert!(calls.contains(&Request::StdinReply {
             run: "run-1".into(),
-            text: "pw1".into(),
+            text: "ada".into(),
+            sequence: Some(2),
         }));
         assert!(
             calls
@@ -5069,6 +5302,323 @@ mod tests {
             !calls.iter().any(|r| matches!(r, Request::Run { .. })),
             "Request::Run must not be dispatched when SetSqlMeta fails"
         );
+        drop(notebook);
+        done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn sql_retry_after_failed_set_sql_meta_syncs_connection_before_running() {
+        use std::{io::BufRead, os::unix::net::UnixListener, sync::atomic::AtomicUsize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "fedcba9876543210fedcba9876543210";
+        let sock_path = dir.path().join(format!("{session_id}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        fn send_json(stream: &mut UnixStream, value: &impl serde::Serialize) {
+            let mut bytes = serde_json::to_vec(value).unwrap();
+            bytes.push(b'\n');
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+
+        let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let recorded = received.clone();
+        let set_meta_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_counter = set_meta_attempts.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if server_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let recorded = recorded.clone();
+                let attempts = attempts_counter.clone();
+                let stream_done = server_done.clone();
+                thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_value::<Request>(val["request"].clone()) else {
+                        return;
+                    };
+                    match req {
+                        Request::AttachAs { .. } => {
+                            send_json(reader.get_mut(), &Reply::Ok);
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::Subscribe { .. } => {
+                            let projection = Projection {
+                                cursor: Cursor {
+                                    session: session_id.into(),
+                                    sequence: 1,
+                                },
+                                state: SessionState {
+                                    path: None,
+                                    lifetime: Lifetime::Editor,
+                                    python: PathBuf::new(),
+                                    revision: 1,
+                                    saved_revision: 1,
+                                    active: None,
+                                    pending: Vec::new(),
+                                    pause: None,
+                                    drafts: Vec::new(),
+                                    recovered_drafts: Vec::new(),
+                                    recovery_available: false,
+                                    editor_count: 1,
+                                    unknown_runs: Vec::new(),
+                                    stdin_prompt: None,
+                                    kernel_pid: None,
+                                    kernel_rss_bytes: None,
+                                    python_version: None,
+                                    vars_generation: 0,
+                                    backend: turbobook::colab::KernelBackend::Local,
+                                    drive: None,
+                                },
+                                cells: Vec::new(),
+                                runs: Vec::new(),
+                            };
+                            send_json(
+                                reader.get_mut(),
+                                &StreamFrame::Projection(Box::new(projection)),
+                            );
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::Add {
+                            kind,
+                            source,
+                            index,
+                            run,
+                        } => {
+                            recorded.lock().unwrap().push(Request::Add {
+                                kind,
+                                source: source.clone(),
+                                index,
+                                run,
+                            });
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Cell(Cell {
+                                    id: "sql-retry-1".into(),
+                                    kind,
+                                    source,
+                                    revision: 1,
+                                    outputs: Vec::new(),
+                                    result_revision: None,
+                                    result_actor: None,
+                                    previous_session: false,
+                                    exec_count: None,
+                                    exec_ms: None,
+                                    collapsed: false,
+                                    output_collapsed: false,
+                                    sql_connection: None,
+                                    sql_into: None,
+                                    cell_view: None,
+                                }),
+                            );
+                        }
+                        Request::SetSqlMeta {
+                            id,
+                            connection,
+                            into,
+                        } => {
+                            recorded.lock().unwrap().push(Request::SetSqlMeta {
+                                id: id.clone(),
+                                connection: connection.clone(),
+                                into: into.clone(),
+                            });
+                            let n = attempts.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // First SetSqlMeta attempt fails transiently.
+                                send_json(
+                                    reader.get_mut(),
+                                    &Reply::Error {
+                                        code: "conflict".into(),
+                                        message: "temporary SQL meta failure".into(),
+                                        cause: None,
+                                    },
+                                );
+                            } else {
+                                // Second attempt succeeds and bumps cell revision to 2.
+                                send_json(
+                                    reader.get_mut(),
+                                    &Reply::Cell(Cell {
+                                        id,
+                                        kind: CellKind::Sql,
+                                        source: "SELECT 42".into(),
+                                        revision: 2,
+                                        outputs: Vec::new(),
+                                        result_revision: None,
+                                        result_actor: None,
+                                        previous_session: false,
+                                        exec_count: None,
+                                        exec_ms: None,
+                                        collapsed: false,
+                                        output_collapsed: false,
+                                        sql_connection: connection,
+                                        sql_into: into,
+                                        cell_view: None,
+                                    }),
+                                );
+                            }
+                        }
+                        Request::Run {
+                            cell,
+                            revision,
+                            request_id,
+                        } => {
+                            recorded.lock().unwrap().push(Request::Run {
+                                cell: cell.clone(),
+                                revision,
+                                request_id,
+                            });
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Run(turbobook::protocol::Run {
+                                    id: "run-sql-1".into(),
+                                    cell: Some(cell),
+                                    revision: Some(revision),
+                                    source: "SELECT 42".into(),
+                                    actor: "terminal".into(),
+                                    started: false,
+                                    outcome: None,
+                                    outputs: Vec::new(),
+                                    duration_ms: None,
+                                }),
+                            );
+                        }
+                        other => {
+                            recorded.lock().unwrap().push(other);
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                    }
+                });
+            }
+        });
+
+        let test_client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+        let attachment = test_client.attach_as(ActorKind::Terminal).unwrap();
+        let named = test_client.named(attachment.id().to_owned());
+        let (stream, projection) = StreamReader::open(named.clone()).unwrap();
+        let mut notebook = Notebook {
+            client: named,
+            attachment,
+            stream,
+            cursor: projection.cursor.clone(),
+            state: projection.state.clone(),
+            cells: Vec::new(),
+            runs: HashMap::new(),
+            run_order: Vec::new(),
+            fetched_run_outputs: HashMap::new(),
+            cell_previews: HashMap::new(),
+            editor: Editor::new("SELECT 42", true),
+            target: None,
+            draft_kind: CellKind::Sql,
+            insert_at: None,
+            focus: Focus::Input,
+            notice: String::new(),
+            last_draft: None,
+            conflict: None,
+            reviewed_pause: None,
+            started: HashSet::new(),
+            finished_runs: HashSet::new(),
+            streams: BTreeMap::new(),
+            has_scrollback: false,
+            spinner_index: 0,
+            last_spin: Instant::now(),
+            draft_dirty_since: None,
+            view_mode: ViewMode::Repl,
+            overview_scroll: 0,
+            overview_output: Vec::new(),
+            pending_scrollback: Vec::new(),
+            default_sql_connection: "warehouse".into(),
+            pending_sql_connections: HashMap::new(),
+        };
+
+        // Attempt 1: New SQL cell Add succeeds (sql_connection: None), SetSqlMeta fails.
+        let mut source = notebook.editor.source();
+        assert!(
+            notebook
+                .submit_publish_requests(true, &mut source, None)
+                .is_err()
+        );
+        assert_eq!(
+            notebook.target.as_ref().map(|t| t.id.as_str()),
+            Some("sql-retry-1")
+        );
+        assert_eq!(
+            notebook
+                .pending_sql_connections
+                .get("sql-retry-1")
+                .map(String::as_str),
+            Some("warehouse")
+        );
+        assert_eq!(
+            notebook.displayed_sql_connection(Some("sql-retry-1")),
+            "warehouse"
+        );
+        assert!(
+            !received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, Request::Run { .. })),
+            "Run must not execute when initial SetSqlMeta fails"
+        );
+
+        // Attempt 2: Retry execution on the SAME cell (which now has an ID!).
+        // Must retry SetSqlMeta for "warehouse" and ONLY THEN dispatch Run at revision 2.
+        let mut retry_source = notebook.editor.source();
+        let published = notebook
+            .submit_publish_requests(true, &mut retry_source, None)
+            .expect("retry publish should succeed");
+        assert!(published.is_some());
+        assert!(notebook.pending_sql_connections.is_empty());
+
+        let calls = received.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            4,
+            "expected Add, SetSqlMeta(fail), SetSqlMeta(ok), Run: {calls:?}"
+        );
+        assert!(matches!(calls[0], Request::Add { run: None, .. }));
+        assert!(matches!(
+            &calls[1],
+            Request::SetSqlMeta {
+                id,
+                connection: Some(conn),
+                ..
+            } if id == "sql-retry-1" && conn == "warehouse"
+        ));
+        assert!(matches!(
+            &calls[2],
+            Request::SetSqlMeta {
+                id,
+                connection: Some(conn),
+                ..
+            } if id == "sql-retry-1" && conn == "warehouse"
+        ));
+        assert!(matches!(
+            &calls[3],
+            Request::Run {
+                cell,
+                revision: 2,
+                ..
+            } if cell == "sql-retry-1"
+        ));
+
         drop(notebook);
         done.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&sock_path);

@@ -762,7 +762,7 @@ fn execute(
                 client.switch_backend(target).with_context(|| {
                     let active_backend = get_snapshot(&client)
                         .map(|snapshot| snapshot.backend.kind_name())
-                        .unwrap_or("local");
+                        .unwrap_or("unknown");
                     format!(
                         "session {} remains active on backend '{active_backend}'",
                         client.id()
@@ -1253,9 +1253,9 @@ fn execute(
             }
             ColabCommand::Start { gpu, tpu, high_mem } => {
                 let spec = if let Some(accel) = gpu {
-                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                    turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?
                 } else if let Some(accel) = tpu {
-                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                    turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?
                 } else {
                     turbobook::colab::ColabRuntimeSpec::cpu(high_mem)
                 };
@@ -1354,14 +1354,14 @@ fn build_start_kernel_target(
             runtime_name,
         }))
     } else if let Some(accel) = gpu {
-        let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+        let spec = turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?;
         Ok(Some(turbobook::colab::KernelTarget::ColabNew {
             variant: spec.variant,
             accelerator: spec.accelerator,
             shape: spec.shape,
         }))
     } else if let Some(accel) = tpu {
-        let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
+        let spec = turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?;
         Ok(Some(turbobook::colab::KernelTarget::ColabNew {
             variant: spec.variant,
             accelerator: spec.accelerator,

@@ -13,7 +13,9 @@ pub(in crate::session) mod checkpoints;
 mod compare;
 mod deletion;
 mod queue;
-pub(in crate::session) use checkpoints::{DeferredBranchOp, PendingCapture};
+pub(in crate::session) use checkpoints::{
+    DeferredBranchOp, PendingCapture, PendingReconnectCheckpoint,
+};
 use compare::peer_snapshot;
 pub(super) use deletion::DeletionTarget;
 
@@ -44,16 +46,24 @@ struct Point {
     pending_op: Option<PendingPointOp>,
 }
 
+fn session_socket_alive(session_root: &Path, session_id: &str) -> bool {
+    executions::valid_id(session_id)
+        && UnixStream::connect(client::session_socket(session_root, session_id)).is_ok()
+}
+
 impl Point {
     fn active_pending_op(
         &self,
         session_root: &Path,
         current_session: Option<&str>,
+        active_ops: &HashMap<String, PendingOpKind>,
     ) -> Option<PendingOpKind> {
         let op = self.pending_op.as_ref()?;
-        let alive = current_session == Some(op.session.as_str())
-            || (executions::valid_id(&op.session)
-                && client::session_socket(session_root, &op.session).exists());
+        let alive = if current_session == Some(op.session.as_str()) {
+            active_ops.get(&self.info.id) == Some(&op.kind)
+        } else {
+            session_socket_alive(session_root, &op.session)
+        };
         alive.then_some(op.kind)
     }
 }
@@ -138,12 +148,17 @@ impl Family {
         info.path.as_deref().context("Missing private branch file.")
     }
 
-    fn bytes(&self, session_root: &Path, current_session: Option<&str>) -> u64 {
+    fn bytes(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+        active_ops: &HashMap<String, PendingOpKind>,
+    ) -> u64 {
         self.points
             .iter()
             .map(|p| {
                 let extra_copy = p.info.downloaded
-                    || p.active_pending_op(session_root, current_session)
+                    || p.active_pending_op(session_root, current_session, active_ops)
                         == Some(PendingOpKind::Downloading);
                 p.info.size_bytes * (1 + u64::from(extra_copy))
             })
@@ -182,6 +197,7 @@ pub(super) struct Branch {
     changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
     lease: Option<File>,
+    active_point_ops: HashMap<String, PendingOpKind>,
 }
 
 fn key(path: &Path) -> String {
@@ -292,6 +308,7 @@ impl Branch {
             changes: None,
             preview: None,
             lease: None,
+            active_point_ops: HashMap::new(),
         };
         if !enabled && private.is_none() {
             return Ok(branch);
@@ -390,6 +407,12 @@ impl Branch {
     fn budget(&self) -> Result<u64> {
         Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
     }
+    fn set_active_point_op(&mut self, id: &str, kind: PendingOpKind) {
+        self.active_point_ops.insert(id.to_owned(), kind);
+    }
+    fn clear_active_point_op(&mut self, id: &str) {
+        self.active_point_ops.remove(id);
+    }
     fn usage(
         &self,
         session_root: &Path,
@@ -409,11 +432,11 @@ impl Branch {
             if path == self.dir
                 && let Some(family) = current
             {
-                bytes += family.bytes(session_root, current_session);
+                bytes += family.bytes(session_root, current_session, &self.active_point_ops);
             } else if let Some(family) =
                 storage::read_optional::<Family>(&path.join("family.json"))?
             {
-                bytes += family.bytes(session_root, current_session);
+                bytes += family.bytes(session_root, current_session, &self.active_point_ops);
             }
         }
         Ok(bytes)
@@ -492,7 +515,7 @@ fn original(config: &Config, id: &str, backend: &KernelBackend) -> BranchInfo {
 }
 
 impl Session {
-    fn init_family(&mut self) -> Result<()> {
+    pub(super) fn init_family(&mut self) -> Result<()> {
         if self.branch.enabled {
             return Ok(());
         }
@@ -566,10 +589,7 @@ impl Session {
                         &self.config.root,
                         path,
                     ))?
-                    .filter(|id| {
-                        executions::valid_id(id)
-                            && client::session_socket(&self.config.root, id).exists()
-                    });
+                    .filter(|id| session_socket_alive(&self.config.root, id));
                 }
                 if info.parent.is_some() {
                     info.available &= self.available(family.inputs(&info.id)?);
@@ -607,8 +627,11 @@ impl Session {
     }
 
     fn available(&self, point: &Point) -> bool {
-        if point.active_pending_op(&self.config.root, Some(&self.config.id))
-            == Some(PendingOpKind::Deleting)
+        if point.active_pending_op(
+            &self.config.root,
+            Some(&self.config.id),
+            &self.branch.active_point_ops,
+        ) == Some(PendingOpKind::Deleting)
         {
             return false;
         }
@@ -697,8 +720,11 @@ impl Session {
                     .ok_or_else(|| {
                         Fault::missing("Open the notebook that owns this checkpoint.")
                     })?;
-                if point.active_pending_op(&self.config.root, Some(&self.config.id))
-                    == Some(PendingOpKind::Deleting)
+                if point.active_pending_op(
+                    &self.config.root,
+                    Some(&self.config.id),
+                    &self.branch.active_point_ops,
+                ) == Some(PendingOpKind::Deleting)
                 {
                     return Err(Fault::conflict("This checkpoint is being deleted."));
                 }

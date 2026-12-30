@@ -11,10 +11,10 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{ffi::OsStrExt, net::UnixStream},
+    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -632,7 +632,33 @@ impl Client {
     }
 
     pub fn stdin_reply(&self, run: String, text: String) -> Result<()> {
-        let Reply::Ok = self.call(Request::StdinReply { run, text })?.checked()? else {
+        let Reply::Ok = self
+            .call(Request::StdinReply {
+                run,
+                text,
+                sequence: None,
+            })?
+            .checked()?
+        else {
+            bail!("invalid stdin reply");
+        };
+        Ok(())
+    }
+
+    pub fn stdin_reply_with_sequence(
+        &self,
+        run: String,
+        text: String,
+        sequence: u64,
+    ) -> Result<()> {
+        let Reply::Ok = self
+            .call(Request::StdinReply {
+                run,
+                text,
+                sequence: Some(sequence),
+            })?
+            .checked()?
+        else {
             bail!("invalid stdin reply");
         };
         Ok(())
@@ -1097,15 +1123,36 @@ pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn resolve_python_with_deadline(
+    python: Option<&Path>,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<PathBuf> {
+    let (_, path) = resolve_python_with_version_deadline(python, cwd, deadline)?;
+    Ok(path)
+}
+
 pub(crate) fn resolve_python_with_version(
     python: Option<&Path>,
     cwd: &Path,
 ) -> Result<(String, PathBuf)> {
+    resolve_python_with_version_deadline(python, cwd, Instant::now() + Duration::from_secs(15))
+}
+
+fn resolve_python_with_version_deadline(
+    python: Option<&Path>,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<(String, PathBuf)> {
     if let Some(python) = python {
-        return probe_python(&resolve_relative(python, cwd)?, cwd);
+        return probe_python_with_deadline(&resolve_relative(python, cwd)?, cwd, deadline);
     }
     for candidate in python_candidates(cwd) {
-        if let Ok(found) = probe_python(&candidate, cwd) {
+        if Instant::now() >= deadline {
+            bail!("Python interpreter discovery timed out");
+        }
+        let per_probe = (Instant::now() + Duration::from_secs(5)).min(deadline);
+        if let Ok(found) = probe_python_with_deadline(&candidate, cwd, per_probe) {
             return Ok(found);
         }
     }
@@ -1165,21 +1212,84 @@ fn python_source_label(candidate: &Path, executable: &Path) -> String {
 }
 
 fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
-    let output = Command::new(candidate)
+    probe_python_with_deadline(candidate, cwd, Instant::now() + Duration::from_secs(5))
+}
+
+fn probe_python_with_deadline(
+    candidate: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<(String, PathBuf)> {
+    if Instant::now() >= deadline {
+        bail!("probing Python at {} timed out", candidate.display());
+    }
+    let mut child = Command::new(candidate)
         .args([
             "-c",
             "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n{sys.executable}') if sys.version_info >= (3, 12) else sys.exit(1)",
         ])
         .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .process_group(0)
+        .spawn()
         .with_context(|| format!("launch Python at {}", candidate.display()))?;
+    let pgid = libc::pid_t::try_from(child.id()).ok();
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .context("Python probe stdout was not piped")?;
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = stdout_tx.send(res);
+    });
+    let kill_pg = |pgid: Option<libc::pid_t>, child: &mut std::process::Child| {
+        if let Some(pgid) = pgid {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    kill_pg(pgid, &mut child);
+                    let _ = stdout_handle.join();
+                    bail!("probing Python at {} timed out", candidate.display());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match stdout_rx.recv_timeout(remaining) {
+        Ok(res) => {
+            let _ = stdout_handle.join();
+            res?
+        }
+        Err(_) => {
+            if let Some(pgid) = pgid {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = stdout_handle.join();
+            bail!("probing Python at {} timed out", candidate.display());
+        }
+    };
     ensure!(
-        output.status.success(),
+        status.success(),
         "{} must be Python 3.12 or later",
         candidate.display()
     );
-    let stdout = std::str::from_utf8(&output.stdout)?;
+    let stdout = std::str::from_utf8(&stdout_bytes)?;
     let mut lines = stdout.lines();
     let version = lines.next().unwrap_or("").trim().to_owned();
     let path = PathBuf::from(lines.next().unwrap_or("").trim());

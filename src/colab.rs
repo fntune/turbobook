@@ -17,12 +17,15 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
 const COLAB_FAST_API_TIMEOUT: Duration = Duration::from_secs(45);
 const COLAB_DEFAULT_API_TIMEOUT: Duration = Duration::from_secs(120);
+// Covers Python runtime lookup + 120s transfer budget with margin.
+const COLAB_TRANSFER_API_TIMEOUT: Duration = Duration::from_secs(155);
 const COLAB_OAUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub const COLAB_SCRIPT: &str = include_str!("../runtime/turbobook_runtime/colab_worker.py");
@@ -302,6 +305,26 @@ pub fn parse_accelerator_spec(input: &str, high_mem: bool) -> Result<ColabRuntim
     }
 }
 
+pub fn parse_gpu_accelerator_spec(input: &str, high_mem: bool) -> Result<ColabRuntimeSpec> {
+    let spec = parse_accelerator_spec(input, high_mem)?;
+    ensure!(
+        spec.variant == "VARIANT_GPU",
+        "unsupported Colab GPU accelerator '{}'. Choose a GPU accelerator: gpu, g4, t4, l4, a100, h100 (or v100 on REST).",
+        input.trim()
+    );
+    Ok(spec)
+}
+
+pub fn parse_tpu_accelerator_spec(input: &str, high_mem: bool) -> Result<ColabRuntimeSpec> {
+    let spec = parse_accelerator_spec(input, high_mem)?;
+    ensure!(
+        spec.variant == "VARIANT_TPU",
+        "unsupported Colab TPU accelerator '{}'. Choose a TPU accelerator: tpu, v5e1, v6e1 (or v28 on REST).",
+        input.trim()
+    );
+    Ok(spec)
+}
+
 pub fn config_dir_from(override_dir: Option<OsString>, home: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = override_dir
         && !dir.is_empty()
@@ -390,13 +413,21 @@ fn installed_cli_python_from(
         .then_some(python)
 }
 
-fn resolve_bridge_python(python: Option<&Path>) -> Result<PathBuf> {
+fn resolve_bridge_python_with_deadline(
+    python: Option<&Path>,
+    deadline: Instant,
+) -> Result<PathBuf> {
+    if Instant::now() >= deadline {
+        bail!("Colab bridge Python discovery timed out");
+    }
     if let Some(installed) = installed_cli_python() {
         return Ok(installed);
     }
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    if let Ok(resolved) = crate::client::resolve_python(python, &cwd) {
-        return Ok(resolved);
+    match crate::client::resolve_python_with_deadline(python, &cwd, deadline) {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) if Instant::now() >= deadline => return Err(error),
+        Err(_) => {}
     }
     if let Some(candidate) = crate::client::find_python_candidate(python, &cwd) {
         return Ok(candidate);
@@ -418,6 +449,7 @@ fn default_timeout_for_action(action: &str) -> Duration {
         "auth_oauth_login" => COLAB_OAUTH_LOGIN_TIMEOUT,
         "auth_status" | "auth_logout" | "list_specs" | "list_runtimes" | "get_runtime"
         | "delete_runtime" => COLAB_FAST_API_TIMEOUT,
+        "upload_file" | "download_file" => COLAB_TRANSFER_API_TIMEOUT,
         _ => COLAB_DEFAULT_API_TIMEOUT,
     }
 }
@@ -434,31 +466,56 @@ pub fn call_colab_api_with_timeout(
     params: Value,
     timeout: Duration,
 ) -> Result<Value> {
-    let py = resolve_bridge_python(python)?;
+    let deadline = Instant::now() + timeout;
+    let py = resolve_bridge_python_with_deadline(python, deadline).with_context(|| {
+        if Instant::now() >= deadline {
+            format!("Colab API action '{action}' timed out after {timeout:?}")
+        } else {
+            format!("resolve Python interpreter for Colab API action '{action}'")
+        }
+    })?;
     let payload = serde_json::to_vec(&json!({
         "action": action,
         "params": params,
     }))?;
-    run_colab_bridge_with_timeout(&py, action, &payload, timeout)
+    run_colab_bridge_with_deadline(&py, action, &payload, deadline, timeout)
 }
 
-fn terminate_process_group(child: &mut std::process::Child) {
-    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+fn kill_process_group(pgid: Option<libc::pid_t>) {
+    if let Some(pgid) = pgid {
         // SAFETY: child was spawned in its own process group (`process_group(0)`).
         unsafe {
             libc::kill(-pgid, libc::SIGKILL);
         }
     }
+}
+
+fn terminate_process_group(child: &mut std::process::Child, pgid: Option<libc::pid_t>) {
+    kill_process_group(pgid);
     let _ = child.kill();
     let _ = child.wait();
 }
 
+#[cfg(test)]
 fn run_colab_bridge_with_timeout(
     py: &Path,
     action: &str,
     payload: &[u8],
     timeout: Duration,
 ) -> Result<Value> {
+    run_colab_bridge_with_deadline(py, action, payload, Instant::now() + timeout, timeout)
+}
+
+fn run_colab_bridge_with_deadline(
+    py: &Path,
+    action: &str,
+    payload: &[u8],
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<Value> {
+    if Instant::now() >= deadline {
+        bail!("Colab API action '{action}' timed out after {timeout:?}");
+    }
     let mut child = Command::new(py)
         .args(["-I", "-u", "-c", COLAB_SCRIPT, "--api"])
         .stdin(Stdio::piped())
@@ -467,6 +524,7 @@ fn run_colab_bridge_with_timeout(
         .process_group(0)
         .spawn()
         .with_context(|| format!("launch Colab bridge with {}", py.display()))?;
+    let pgid = libc::pid_t::try_from(child.id()).ok();
 
     let mut stdout_pipe = child
         .stdout
@@ -476,65 +534,118 @@ fn run_colab_bridge_with_timeout(
         .stderr
         .take()
         .context("Colab bridge stderr was not piped")?;
+    let mut stdin_pipe = child.stdin.take();
 
-    let stdout_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf)?;
-        Ok(buf)
+        let res = stdout_pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = stdout_tx.send(res);
     });
-    let stderr_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_handle = thread::spawn(move || {
         let mut buf = Vec::new();
-        stderr_pipe.read_to_end(&mut buf)?;
-        Ok(buf)
+        let res = stderr_pipe.read_to_end(&mut buf).map(|_| buf);
+        let _ = stderr_tx.send(res);
+    });
+    let payload_owned = payload.to_vec();
+    let (stdin_tx, stdin_rx) = mpsc::channel();
+    let stdin_handle = thread::spawn(move || {
+        let res = if let Some(mut stdin) = stdin_pipe.take() {
+            stdin.write_all(&payload_owned)
+        } else {
+            Ok(())
+        };
+        let _ = stdin_tx.send(res);
     });
 
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(error) = stdin.write_all(payload)
-    {
-        drop(stdin);
-        terminate_process_group(&mut child);
+    let abort_timeout = |child: &mut std::process::Child,
+                         stdin_handle: thread::JoinHandle<()>,
+                         stdout_handle: thread::JoinHandle<()>,
+                         stderr_handle: thread::JoinHandle<()>|
+     -> anyhow::Error {
+        terminate_process_group(child, pgid);
+        let _ = stdin_handle.join();
         let _ = stdout_handle.join();
         let _ = stderr_handle.join();
-        return Err(error).with_context(|| format!("write Colab bridge request for '{action}'"));
-    }
+        anyhow!("Colab API action '{action}' timed out after {timeout:?}")
+    };
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(status) => break status,
             None => {
                 if Instant::now() >= deadline {
-                    terminate_process_group(&mut child);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    bail!("Colab API action '{action}' timed out after {timeout:?}");
+                    return Err(abort_timeout(
+                        &mut child,
+                        stdin_handle,
+                        stdout_handle,
+                        stderr_handle,
+                    ));
                 }
                 thread::sleep(Duration::from_millis(10));
             }
         }
     };
 
-    let stdout_bytes = stdout_handle
-        .join()
-        .map_err(|_| anyhow!("Colab bridge stdout reader panicked"))??;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| anyhow!("Colab bridge stderr reader panicked"))??;
+    let stdout_bytes =
+        match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(abort_timeout(
+                    &mut child,
+                    stdin_handle,
+                    stdout_handle,
+                    stderr_handle,
+                ));
+            }
+        };
+    let stderr_bytes =
+        match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(abort_timeout(
+                    &mut child,
+                    stdin_handle,
+                    stdout_handle,
+                    stderr_handle,
+                ));
+            }
+        };
+    let stdin_result =
+        match stdin_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(res) => res,
+            Err(_) => {
+                return Err(abort_timeout(
+                    &mut child,
+                    stdin_handle,
+                    stdout_handle,
+                    stderr_handle,
+                ));
+            }
+        };
+    let _ = stdin_handle.join();
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
 
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
-    let line = stdout
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .with_context(|| {
+    let line = match stdout.lines().rev().find(|line| !line.trim().is_empty()) {
+        Some(line) => line,
+        None => {
+            if let Err(error) = stdin_result
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(error)
+                    .with_context(|| format!("write Colab bridge request for '{action}'"));
+            }
             let err = stderr.trim();
             if err.is_empty() {
-                format!("Colab bridge exited with status {status}")
-            } else {
-                format!("Colab bridge failed: {err}")
+                bail!("Colab bridge exited with status {status}");
             }
-        })?;
+            bail!("Colab bridge failed: {err}");
+        }
+    };
     let env: ApiEnvelope = serde_json::from_str(line)
         .with_context(|| format!("decode Colab bridge reply for '{action}'"))?;
     if !env.ok {
@@ -588,6 +699,22 @@ pub(crate) struct RuntimeAllocation {
 }
 
 impl RuntimeAllocation {
+    #[cfg(test)]
+    pub(crate) fn test_created(name: impl Into<String>) -> Self {
+        Self {
+            name: normalize_runtime_name(&name.into()),
+            created: true,
+        }
+    }
+
+    pub(crate) fn release_if_created(&self, python: Option<&Path>) -> Result<()> {
+        if !self.created {
+            return Ok(());
+        }
+        delete_runtime(python, &self.name)?;
+        Ok(())
+    }
+
     pub(crate) fn startup_failed(
         &self,
         python: Option<&Path>,
@@ -611,12 +738,63 @@ impl RuntimeAllocation {
     }
 }
 
+/// Ownership guard for a confirmed newly allocated Colab runtime until the session explicitly
+/// installs the worker. If dropped before `disarm()`, releases the confirmed new allocation.
+pub(crate) struct OwnedColabAllocation {
+    allocation: Option<RuntimeAllocation>,
+    python: Option<PathBuf>,
+}
+
+impl OwnedColabAllocation {
+    pub(crate) fn new(allocation: RuntimeAllocation, python: Option<PathBuf>) -> Self {
+        Self {
+            allocation: Some(allocation),
+            python,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.allocation = None;
+    }
+
+    pub(crate) fn startup_failed(mut self, error: anyhow::Error) -> anyhow::Error {
+        match self.allocation.take() {
+            Some(allocation) => allocation.startup_failed(self.python.as_deref(), error),
+            None => error,
+        }
+    }
+
+    pub(crate) fn release(mut self) -> Result<()> {
+        if let Some(allocation) = self.allocation.take() {
+            allocation.release_if_created(self.python.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OwnedColabAllocation {
+    fn drop(&mut self) {
+        if let Some(allocation) = self.allocation.take() {
+            let _ = allocation.release_if_created(self.python.as_deref());
+        }
+    }
+}
+
 pub(crate) fn allocate_runtime(
     python: Option<&Path>,
     spec: &ColabRuntimeSpec,
     current_runtime: Option<&str>,
 ) -> Result<(ColabRuntime, RuntimeAllocation)> {
-    let data = call_colab_api(
+    allocate_runtime_with_timeout(python, spec, current_runtime, COLAB_DEFAULT_API_TIMEOUT)
+}
+
+pub(crate) fn allocate_runtime_with_timeout(
+    python: Option<&Path>,
+    spec: &ColabRuntimeSpec,
+    current_runtime: Option<&str>,
+    timeout: Duration,
+) -> Result<(ColabRuntime, RuntimeAllocation)> {
+    let data = call_colab_api_with_timeout(
         python,
         "create_runtime",
         json!({
@@ -624,6 +802,7 @@ pub(crate) fn allocate_runtime(
             "accelerator": spec.accelerator,
             "shape": spec.shape,
         }),
+        timeout,
     )
     .context("Colab allocation failed. To check for an active runtime, run `turbobook colab runtimes`. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
     let runtime = data.get("runtime").unwrap_or(&Value::Null);
@@ -652,12 +831,21 @@ fn allocation_name(name: &str) -> Option<String> {
 }
 
 pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRuntime> {
-    let data = call_colab_api(
+    get_runtime_with_timeout(python, runtime_name, COLAB_FAST_API_TIMEOUT)
+}
+
+pub(crate) fn get_runtime_with_timeout(
+    python: Option<&Path>,
+    runtime_name: &str,
+    timeout: Duration,
+) -> Result<ColabRuntime> {
+    let data = call_colab_api_with_timeout(
         python,
         "get_runtime",
         json!({
             "runtime_name": normalize_runtime_name(runtime_name),
         }),
+        timeout,
     )?;
     let rt = data
         .get("runtime")
@@ -666,7 +854,8 @@ pub fn get_runtime(python: Option<&Path>, runtime_name: &str) -> Result<ColabRun
     Ok(serde_json::from_value(rt)?)
 }
 
-/// Returns true when a Colab API error confirms the target runtime no longer exists.
+/// Returns true when a `colab::get_runtime` API error explicitly confirms the target runtime no
+/// longer exists. Do NOT pass arbitrary Jupyter kernel startup HTTP 404 errors to this helper.
 pub fn is_runtime_not_found(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}").to_ascii_lowercase();
     text.contains("no longer in the signed-in colab account")
@@ -935,5 +1124,108 @@ mod tests {
             start.elapsed()
         );
         Ok(())
+    }
+
+    #[test]
+    fn colab_bridge_timeout_kills_descendant_holding_stdout_after_parent_exits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("orphan-stdout-bridge");
+        // Parent exits immediately with status 0 while descendant keeps stdout open.
+        fs::write(&script, "#!/bin/sh\nsleep 30 &\nexit 0\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let start = Instant::now();
+        let err = run_colab_bridge_with_timeout(
+            &script,
+            "get_runtime",
+            b"{}",
+            Duration::from_millis(120),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "descendant holding stdout blocked bridge for {:?}",
+            start.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn colab_bridge_timeout_handles_large_unread_stdin_and_hanging_discovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ignore_stdin = dir.path().join("ignore-stdin");
+        fs::write(&ignore_stdin, "#!/bin/sh\nsleep 30\n")?;
+        fs::set_permissions(&ignore_stdin, fs::Permissions::from_mode(0o700))?;
+        let big_payload = vec![b'x'; 256 * 1024];
+        let start = Instant::now();
+        let err = run_colab_bridge_with_timeout(
+            &ignore_stdin,
+            "upload_file",
+            &big_payload,
+            Duration::from_millis(120),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "unread stdin blocked bridge for {:?}",
+            start.elapsed()
+        );
+
+        // Hanging interpreter probe must also stay inside the single total timeout.
+        let hanging_py = dir.path().join("hanging-python");
+        fs::write(&hanging_py, "#!/bin/sh\nsleep 30\n")?;
+        fs::set_permissions(&hanging_py, fs::Permissions::from_mode(0o700))?;
+        let start_probe = Instant::now();
+        let probe_err = crate::client::resolve_python_with_deadline(
+            Some(&hanging_py),
+            dir.path(),
+            Instant::now() + Duration::from_millis(120),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(probe_err.contains("timed out"), "{probe_err}");
+        assert!(
+            start_probe.elapsed() < Duration::from_secs(2),
+            "hanging python probe blocked for {:?}",
+            start_probe.elapsed()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_and_tpu_accelerator_parsers_enforce_category_and_timeouts_align() {
+        assert_eq!(
+            parse_gpu_accelerator_spec("t4", false).unwrap().accelerator,
+            "T4"
+        );
+        assert_eq!(
+            parse_gpu_accelerator_spec("A100", true).unwrap().shape,
+            "SHAPE_HIGHMEM"
+        );
+        assert!(parse_gpu_accelerator_spec("cpu", false).is_err());
+        assert!(parse_gpu_accelerator_spec("none", false).is_err());
+        assert!(parse_gpu_accelerator_spec("tpu", false).is_err());
+        assert!(parse_gpu_accelerator_spec("v5e1", false).is_err());
+
+        assert_eq!(
+            parse_tpu_accelerator_spec("v5e1", false)
+                .unwrap()
+                .accelerator,
+            "v5e1"
+        );
+        assert_eq!(
+            parse_tpu_accelerator_spec("tpu", true).unwrap().shape,
+            "SHAPE_HIGHMEM"
+        );
+        assert!(parse_tpu_accelerator_spec("T4", false).is_err());
+        assert!(parse_tpu_accelerator_spec("gpu", false).is_err());
+        assert!(parse_tpu_accelerator_spec("cpu", false).is_err());
+
+        // Transfer bridge timeouts must cover Python lookup + 120s transfer (>= 150s).
+        assert!(default_timeout_for_action("upload_file") >= Duration::from_secs(150));
+        assert!(default_timeout_for_action("download_file") >= Duration::from_secs(150));
     }
 }

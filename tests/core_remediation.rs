@@ -205,3 +205,91 @@ fn cli_session_start_validates_accelerator_before_open_and_reports_retained_sess
         &[],
     );
 }
+
+#[test]
+fn cli_rejects_mismatched_gpu_and_tpu_accelerator_categories_before_opening_session() {
+    let temp = tempfile::Builder::new()
+        .prefix("tb-accel-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("work");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    for (args, expected) in [
+        (&["session", "start", "--tpu", "T4"][..], "TPU accelerator"),
+        (&["session", "start", "--gpu", "cpu"][..], "GPU accelerator"),
+        (
+            &["session", "start", "--gpu", "v5e1"][..],
+            "GPU accelerator",
+        ),
+        (&["session", "start", "--tpu", "cpu"][..], "TPU accelerator"),
+        (&["colab", "start", "--tpu", "T4"][..], "TPU accelerator"),
+        (&["colab", "start", "--gpu", "cpu"][..], "GPU accelerator"),
+    ] {
+        let out = run_cli(&work_dir, &runtime_dir, &state_dir, args, &[]);
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}: {}",
+            combined_output(&out)
+        );
+        let text = combined_output(&out);
+        assert!(
+            text.contains(expected),
+            "expected '{expected}' in output for {args:?}: {text}"
+        );
+    }
+
+    let listed = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["session", "list"],
+        &[],
+    );
+    assert!(listed.status.success());
+    let list_json: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(
+        list_json["data"].as_array().unwrap().len(),
+        0,
+        "category-mismatched accelerator flags must not open a session"
+    );
+}
+
+#[test]
+fn cli_checkpoint_delete_help_warns_prune_permanently_deletes_local_data() {
+    let temp = tempfile::Builder::new()
+        .prefix("tb-help-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let out = run_cli(
+        temp.path(),
+        &runtime_dir,
+        &state_dir,
+        &["checkpoint", "delete", "--help"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "checkpoint delete --help failed: {}",
+        combined_output(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Permanently delete local checkpoint data"),
+        "expected permanent local deletion warning in help text: {stdout}"
+    );
+    assert!(
+        stdout.contains("saved notebook copies"),
+        "expected saved notebook copy warning in help text: {stdout}"
+    );
+}

@@ -265,6 +265,10 @@ struct WorkerLaunch<'a> {
     timeout: Duration,
 }
 
+pub(crate) const COLAB_STARTUP_TIMEOUT: Duration = Duration::from_secs(65);
+const LOCAL_STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
+const SANDBOX_STARTUP_TIMEOUT: Duration = Duration::from_secs(18);
+
 /// Execution and selected state on one compute host. Dropping the runtime releases its resources.
 pub(crate) trait NotebookRuntime: Sized {
     fn launch(
@@ -273,6 +277,17 @@ pub(crate) trait NotebookRuntime: Sized {
         backend: &crate::colab::KernelBackend,
         restart: bool,
         branch: bool,
+        tx: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        Self::launch_with_timeout(python, cwd, backend, restart, branch, None, tx)
+    }
+    fn launch_with_timeout(
+        python: &Path,
+        cwd: &Path,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+        branch: bool,
+        timeout: Option<Duration>,
         tx: Sender<WorkerEvent>,
     ) -> Result<Self>;
     fn execute(&mut self, run: &str, source: &str) -> Result<()>;
@@ -294,16 +309,20 @@ pub(crate) trait NotebookRuntime: Sized {
 }
 
 impl NotebookRuntime for Worker {
-    fn launch(
+    fn launch_with_timeout(
         python: &Path,
         cwd: &Path,
         backend: &crate::colab::KernelBackend,
         restart: bool,
         branch: bool,
+        timeout: Option<Duration>,
         tx: Sender<WorkerEvent>,
     ) -> Result<Self> {
         match backend {
-            crate::colab::KernelBackend::Sandbox => Worker::start_sandbox(python, cwd, tx),
+            crate::colab::KernelBackend::Sandbox => match timeout {
+                Some(t) => Worker::start_sandbox_with_timeout(python, cwd, Some(t), tx),
+                None => Worker::start_sandbox(python, cwd, tx),
+            },
             crate::colab::KernelBackend::Local => Worker::start(python, cwd, tx),
             crate::colab::KernelBackend::Colab {
                 runtime_name,
@@ -317,7 +336,10 @@ impl NotebookRuntime for Worker {
                     "restart": restart,
                     "branch": branch,
                 });
-                Worker::start_colab(python, cwd, &connect, tx)
+                match timeout {
+                    Some(t) => Worker::start_colab_with_timeout(python, cwd, &connect, Some(t), tx),
+                    None => Worker::start_colab(python, cwd, &connect, tx),
+                }
             }
         }
     }
@@ -412,7 +434,7 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE],
                 initial_frame: None,
-                timeout: Duration::from_secs(8),
+                timeout: LOCAL_STARTUP_TIMEOUT,
             },
             sink,
         )
@@ -420,6 +442,19 @@ impl Worker {
 
     /// Run Python in a disposable Docker container with no host mounts or network.
     pub fn start_sandbox(python: &Path, cwd: &Path, sink: Sender<WorkerEvent>) -> Result<Self> {
+        Self::start_sandbox_with_timeout(python, cwd, None, sink)
+    }
+
+    fn start_sandbox_with_timeout(
+        python: &Path,
+        cwd: &Path,
+        timeout: Option<Duration>,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        let timeout = timeout
+            .map(|t| t.min(SANDBOX_STARTUP_TIMEOUT))
+            .unwrap_or(SANDBOX_STARTUP_TIMEOUT);
+        anyhow::ensure!(!timeout.is_zero(), "sandbox startup timed out");
         Self::start_internal(
             python,
             cwd,
@@ -428,20 +463,34 @@ impl Worker {
                 python_flags: &[],
                 arguments: &[SNAPSHOT_CODEC, EXPLORE, "--container"],
                 initial_frame: None,
-                timeout: Duration::from_secs(18),
+                timeout,
             },
             sink,
         )
     }
 
     /// Start the remote Google Colab bridge worker, sending the connect command over the private
-    /// `socketpair` (never CLI argv) and waiting up to 35s for the remote Jupyter kernel handshake.
+    /// `socketpair` (never CLI argv) and waiting up to 65s for the remote Jupyter kernel handshake.
     pub fn start_colab(
         python: &Path,
         cwd: &Path,
         connect: &Value,
         sink: Sender<WorkerEvent>,
     ) -> Result<Self> {
+        Self::start_colab_with_timeout(python, cwd, connect, None, sink)
+    }
+
+    pub(crate) fn start_colab_with_timeout(
+        python: &Path,
+        cwd: &Path,
+        connect: &Value,
+        timeout: Option<Duration>,
+        sink: Sender<WorkerEvent>,
+    ) -> Result<Self> {
+        let timeout = timeout
+            .map(|t| t.min(COLAB_STARTUP_TIMEOUT))
+            .unwrap_or(COLAB_STARTUP_TIMEOUT);
+        anyhow::ensure!(!timeout.is_zero(), "Colab worker startup timed out");
         let installed = crate::colab::installed_cli_python();
         Self::start_internal(
             installed.as_deref().unwrap_or(python),
@@ -451,7 +500,7 @@ impl Worker {
                 python_flags: &["-I"],
                 arguments: &[SNAPSHOT_CODEC, COLAB_FORMATTERS],
                 initial_frame: Some(connect),
-                timeout: Duration::from_secs(35),
+                timeout,
             },
             sink,
         )

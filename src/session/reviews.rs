@@ -21,12 +21,34 @@ struct Entry {
     deletion: Option<Result<branches::DeletionTarget>>,
     expires: Instant,
     turn_closed: bool,
-    data: Option<Reply>,
+    resolving: Option<Decision>,
+}
+
+struct IdempotencyOutcome {
+    id: String,
+    input_hash: String,
+    decision: Decision,
+    runs: Vec<String>,
+    cells: Vec<(String, u64)>,
+    expires: Instant,
+}
+
+struct DataReceipt {
+    actor: String,
+    turn: String,
+    expires: Instant,
+    payload: Option<Reply>,
+}
+
+fn submission_hash(item: &Submission) -> String {
+    storage::digest(&serde_json::to_vec(item).expect("submission serializes"))
 }
 
 #[derive(Default)]
 pub(super) struct AgentState {
     reviews: VecDeque<Entry>,
+    outcomes: HashMap<(String, String, String), IdempotencyOutcome>,
+    data_receipts: HashMap<String, DataReceipt>,
     pub(super) owners: HashMap<String, String>,
     pub(super) colab_kernel_requests: HashSet<String>,
     pub(super) experiments: HashMap<String, experiments::Queued>,
@@ -41,13 +63,24 @@ impl AgentState {
         Ok(())
     }
 
+    fn prune_expired(&mut self, now: Instant) {
+        self.reviews
+            .retain(|entry| entry.expires > now || entry.resolving.is_some());
+        self.outcomes.retain(|_, outcome| outcome.expires > now);
+        self.data_receipts
+            .retain(|_, receipt| receipt.expires > now);
+    }
+
     fn review_entry(&self, id: &str) -> Result<&Entry, Fault> {
         let entry = self
             .reviews
             .iter()
             .find(|e| e.review.id == id)
             .ok_or_else(|| Fault::missing("The review has expired or the kernel changed."))?;
-        if entry.review.decision.is_none() && entry.expires <= Instant::now() {
+        if entry.review.decision.is_none()
+            && entry.resolving.is_none()
+            && entry.expires <= Instant::now()
+        {
             return Err(Fault::conflict("This request expired. Ask again."));
         }
         Ok(entry)
@@ -58,6 +91,17 @@ impl AgentState {
     }
 
     pub(super) fn reviewed_data(&self, id: &str, actor: &str) -> Response {
+        if let Some(receipt) = self.data_receipts.get(id) {
+            if receipt.actor != actor {
+                return Err(Fault::conflict(
+                    "This data receipt belongs to another agent turn.",
+                ));
+            }
+            if receipt.expires <= Instant::now() {
+                return Err(Fault::conflict("This data receipt has expired."));
+            }
+            return Ok(receipt.payload.clone().unwrap_or(Reply::ReviewDataPending));
+        }
         let entry = self.review_entry(id)?;
         if entry.review.actor != actor {
             return Err(Fault::conflict(
@@ -67,24 +111,16 @@ impl AgentState {
         if entry.turn_closed || entry.expires <= Instant::now() {
             return Err(Fault::conflict("This data receipt has expired."));
         }
-        if entry.review.decision != Some(Decision::Allow)
-            || !matches!(
-                entry.review.item.action,
-                Action::Import { .. } | Action::Preview { .. }
-            )
-        {
-            return Err(Fault::invalid(
-                "There is no approved data operation for this review.",
-            ));
-        }
-        Ok(entry.data.clone().unwrap_or(Reply::ReviewDataPending))
+        Err(Fault::invalid(
+            "There is no approved data operation for this review.",
+        ))
     }
 
     pub(super) fn pending(&self) -> Vec<Review> {
         let now = Instant::now();
         self.reviews
             .iter()
-            .filter(|e| e.review.decision.is_none() && e.expires > now)
+            .filter(|e| e.review.decision.is_none() && e.resolving.is_none() && e.expires > now)
             .map(|e| e.review.clone())
             .collect()
     }
@@ -231,14 +267,10 @@ impl Session {
     }
 
     pub(super) fn finish_review_data(&mut self, id: &str, reply: Reply) {
-        if let Some(entry) = self
-            .guided
-            .reviews
-            .iter_mut()
-            .find(|entry| entry.review.id == id)
-            && !entry.turn_closed
+        if let Some(receipt) = self.guided.data_receipts.get_mut(id)
+            && receipt.expires > Instant::now()
         {
-            entry.data = Some(reply);
+            receipt.payload = Some(reply);
             self.emit("review_data_ready", None, None, None);
         }
     }
@@ -383,6 +415,8 @@ impl Session {
     }
 
     pub(super) fn submit_review(&mut self, item: Submission, actor: &str) -> Response {
+        let now = Instant::now();
+        self.guided.prune_expired(now);
         if let Some(previous) = self.guided.reviews.iter().find(|entry| {
             entry.review.actor == actor
                 && entry.review.item.turn == item.turn
@@ -397,6 +431,22 @@ impl Session {
                 self.guided.review(&previous.review.id)?.clone(),
             ));
         }
+        let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
+        if let Some(outcome) = self.guided.outcomes.get(&outcome_key) {
+            if outcome.input_hash != submission_hash(&item) {
+                return Err(Fault::conflict(
+                    "Request ID already used with different input.",
+                ));
+            }
+            return Ok(Reply::Review(Review {
+                id: outcome.id.clone(),
+                actor: actor.to_owned(),
+                item,
+                decision: Some(outcome.decision),
+                runs: outcome.runs.clone(),
+                cells: outcome.cells.clone(),
+            }));
+        }
         self.validate_action(&item, actor)?;
         let decision = match &item.action {
             Action::Cells { run, .. }
@@ -407,24 +457,30 @@ impl Session {
             Action::Cells { .. } | Action::Branch { .. } => None,
             _ => item.policy.turbo().then_some(Decision::Allow),
         };
-        let now = Instant::now();
-        self.guided.reviews.retain(|entry| entry.expires > now);
         let pending_count = self
             .guided
             .reviews
             .iter()
-            .filter(|entry| entry.review.decision.is_none())
+            .filter(|entry| entry.review.decision.is_none() && entry.resolving.is_none())
             .count();
         if decision.is_none() && pending_count >= MAX_REVIEWS {
             return Err(Fault::conflict(
                 "Too many pending requests. Decide or wait until an earlier request expires.",
             ));
         }
-        self.prune_retained_reviews(if decision.is_some() {
-            MAX_RETAINED_REVIEWS.saturating_sub(1)
-        } else {
-            MAX_RETAINED_REVIEWS
-        });
+        let undecided_count = self
+            .guided
+            .reviews
+            .iter()
+            .filter(|entry| entry.review.decision.is_none())
+            .count();
+        // Retain all compact idempotency outcomes for the full REVIEW_LIFETIME; reject new
+        // submissions once capacity is exhausted instead of evicting and risking duplicate writes.
+        if self.guided.outcomes.len() + undecided_count >= MAX_RETAINED_REVIEWS {
+            return Err(Fault::conflict(
+                "Too many recent review requests in this window. Wait for earlier requests to expire before submitting more.",
+            ));
+        }
         // Keep the version and any error private. Submitting a review must not reveal child IDs.
         let deletion = match &item.action {
             Action::Branch {
@@ -448,7 +504,7 @@ impl Session {
             deletion,
             expires: now + REVIEW_LIFETIME,
             turn_closed: false,
-            data: None,
+            resolving: None,
         });
         if let Some(decision) = decision {
             return self.resolve_review(&id, decision, actor);
@@ -486,60 +542,54 @@ impl Session {
             self.guided.owners.remove(&id);
             self.request_exploration_close(&id)?;
         }
-        for entry in &mut self.guided.reviews {
+        self.guided
+            .data_receipts
+            .retain(|_, receipt| !(receipt.actor == actor && receipt.turn == turn));
+        let mut newly_decided = Vec::new();
+        for (idx, entry) in self.guided.reviews.iter_mut().enumerate() {
             if entry.review.actor == actor && entry.review.item.turn == turn {
                 entry.turn_closed = true;
-                entry.data = None;
                 if entry.review.decision.is_none()
+                    && entry.resolving.is_none()
                     && (cancel || !matches!(entry.review.item.action, Action::Cells { .. }))
                 {
                     entry.review.decision = Some(Decision::Reject);
+                    entry.deletion = None;
+                    newly_decided.push(idx);
                 }
             }
         }
+        for idx in newly_decided {
+            let key = (
+                self.guided.reviews[idx].review.actor.clone(),
+                self.guided.reviews[idx].review.item.turn.clone(),
+                self.guided.reviews[idx].review.item.request_id.clone(),
+            );
+            let outcome = IdempotencyOutcome {
+                id: self.guided.reviews[idx].review.id.clone(),
+                input_hash: submission_hash(&self.guided.reviews[idx].review.item),
+                decision: self.guided.reviews[idx]
+                    .review
+                    .decision
+                    .expect("newly decided"),
+                runs: self.guided.reviews[idx].review.runs.clone(),
+                cells: self.guided.reviews[idx].review.cells.clone(),
+                expires: self.guided.reviews[idx].expires,
+            };
+            self.guided.outcomes.insert(key, outcome);
+        }
+        self.compact_closed_reviews();
         self.emit("review_closed", None, Some(actor), None);
-        self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
         Ok(Reply::Ok)
     }
 
-    fn prune_retained_reviews(&mut self, max_retained: usize) {
-        let mut decided_count = self
-            .guided
+    /// Release heavyweight `Submission` payloads for closed-turn decided reviews once their
+    /// compact idempotency outcome is stored in `self.guided.outcomes`. Never touches pending,
+    /// in-progress, open-turn reviews, idempotency outcomes, or active `data_receipts`.
+    fn compact_closed_reviews(&mut self) {
+        self.guided
             .reviews
-            .iter()
-            .filter(|entry| entry.review.decision.is_some())
-            .count();
-        while decided_count > max_retained {
-            // Evict closed-turn decided records first, then other decided records without
-            // active unread data receipts, and never evict undecided pending proposals.
-            let candidate = self
-                .guided
-                .reviews
-                .iter()
-                .position(|entry| entry.turn_closed && entry.review.decision.is_some())
-                .or_else(|| {
-                    self.guided.reviews.iter().position(|entry| {
-                        entry.review.decision.is_some()
-                            && !(entry.review.decision == Some(Decision::Allow)
-                                && !entry.turn_closed
-                                && matches!(
-                                    entry.review.item.action,
-                                    Action::Import { .. } | Action::Preview { .. }
-                                ))
-                    })
-                })
-                .or_else(|| {
-                    self.guided
-                        .reviews
-                        .iter()
-                        .position(|entry| entry.review.decision.is_some())
-                });
-            let Some(index) = candidate else {
-                break;
-            };
-            self.guided.reviews.remove(index);
-            decided_count -= 1;
-        }
+            .retain(|entry| !(entry.turn_closed && entry.review.decision.is_some()));
     }
 
     pub(super) fn finalize_deferred_branch_review(
@@ -548,19 +598,43 @@ impl Session {
         reviewer: &str,
         succeeded: bool,
     ) {
-        if let Some(entry) = self
+        if let Some(index) = self
             .guided
             .reviews
-            .iter_mut()
-            .find(|entry| entry.review.id == id)
+            .iter()
+            .position(|entry| entry.review.id == id)
         {
-            entry.review.decision = Some(if succeeded {
+            if self.guided.reviews[index].review.decision.is_some() {
+                // Single final decision invariant: never overwrite an already-decided review.
+                self.guided.reviews[index].resolving = None;
+                return;
+            }
+            self.guided.reviews[index].resolving = None;
+            self.guided.reviews[index].deletion = None;
+            self.guided.reviews[index].review.decision = Some(if succeeded {
                 Decision::Allow
             } else {
                 Decision::Reject
             });
+            let outcome = IdempotencyOutcome {
+                id: self.guided.reviews[index].review.id.clone(),
+                input_hash: submission_hash(&self.guided.reviews[index].review.item),
+                decision: self.guided.reviews[index]
+                    .review
+                    .decision
+                    .expect("just decided"),
+                runs: self.guided.reviews[index].review.runs.clone(),
+                cells: self.guided.reviews[index].review.cells.clone(),
+                expires: self.guided.reviews[index].expires,
+            };
+            let key = (
+                self.guided.reviews[index].review.actor.clone(),
+                self.guided.reviews[index].review.item.turn.clone(),
+                self.guided.reviews[index].review.item.request_id.clone(),
+            );
+            self.guided.outcomes.insert(key, outcome);
+            self.compact_closed_reviews();
             self.emit("review_closed", None, Some(reviewer), None);
-            self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
         }
     }
 
@@ -570,13 +644,16 @@ impl Session {
         decision: Decision,
         reviewer: &str,
     ) -> Result<Option<branches::DeferredBranchOp>, Fault> {
-        if decision != Decision::Allow {
+        let entry = self.guided.review_entry(id)?;
+        if entry.resolving.is_some() {
+            return Err(Fault::conflict("This request is already being resolved."));
+        }
+        if decision != Decision::Allow || entry.review.decision.is_some() {
             return Ok(None);
         }
-        let review = self.guided.review(id)?.clone();
-        if review.decision.is_some() {
-            return Ok(None);
-        }
+        let review = entry.review.clone();
+        let entry_revision = entry.revision;
+        let entry_variables = entry.variables;
         let Action::Branch {
             proposal: BranchProposal::CreateCheckpoint { names },
         } = &review.item.action
@@ -591,20 +668,25 @@ impl Session {
         if reviewer.starts_with("agent:") || reviewer == review.actor {
             return Err(Fault::invalid("Branch requests require a user decision."));
         }
-        let entry = self
-            .guided
-            .reviews
-            .iter()
-            .find(|e| e.review.id == id)
-            .expect("review exists");
-        if entry.revision != self.revision || entry.variables != self.vars_generation {
+        if entry_revision != self.revision || entry_variables != self.vars_generation {
             return Err(Fault::conflict(
                 "The notebook or runtime changed. Reject this request and ask again.",
             ));
         }
         self.validate_action(&review.item, &review.actor)?;
-        self.start_async_capture(names, Some((id.to_owned(), reviewer.to_owned())))
-            .map(Some)
+        // Reserve the review in an explicit in-progress state BEFORE dispatching async capture
+        // so concurrent ResolveReview or EndAgentTurn cannot flip or duplicate its decision.
+        if let Some(entry) = self.guided.reviews.iter_mut().find(|e| e.review.id == id) {
+            entry.resolving = Some(Decision::Allow);
+        }
+        match self.start_async_capture(names, Some((id.to_owned(), reviewer.to_owned()))) {
+            Ok(op) => Ok(Some(op)),
+            Err(fault) => {
+                // Settle the review immediately so the waiting agent does not hang for 30m.
+                self.finalize_deferred_branch_review(id, reviewer, false);
+                Err(fault)
+            }
+        }
     }
 
     pub(super) fn resolve_review(
@@ -613,7 +695,11 @@ impl Session {
         decision: Decision,
         reviewer: &str,
     ) -> Response {
-        let mut review = self.guided.review(id)?.clone();
+        let entry = self.guided.review_entry(id)?;
+        if entry.resolving.is_some() {
+            return Err(Fault::conflict("This request is already being resolved."));
+        }
+        let mut review = entry.review.clone();
         if let Some(done) = review.decision {
             return if done == decision {
                 Ok(Reply::Review(review))
@@ -659,6 +745,22 @@ impl Session {
                     } else {
                         Decision::Reject
                     });
+                    let entry_snapshot = &self.guided.reviews[index];
+                    let outcome_key = (
+                        entry_snapshot.review.actor.clone(),
+                        entry_snapshot.review.item.turn.clone(),
+                        entry_snapshot.review.item.request_id.clone(),
+                    );
+                    let outcome = IdempotencyOutcome {
+                        id: entry_snapshot.review.id.clone(),
+                        input_hash: submission_hash(&entry_snapshot.review.item),
+                        decision: entry_snapshot.review.decision.expect("decided"),
+                        runs: entry_snapshot.review.runs.clone(),
+                        cells: entry_snapshot.review.cells.clone(),
+                        expires: entry_snapshot.expires,
+                    };
+                    self.guided.outcomes.insert(outcome_key, outcome);
+                    self.compact_closed_reviews();
                     self.emit("review_closed", None, Some(reviewer), None);
                     return reply;
                 }
@@ -722,20 +824,49 @@ impl Session {
         }
         review.decision = Some(decision);
         self.guided.reviews[index].review = review.clone();
-        if let Some(action) = data_operation
-            && let Err(error) = self.start_review_data(id, &action, &review.actor)
-        {
-            self.finish_review_data(
-                id,
-                Reply::Error {
-                    code: error.code.into(),
-                    message: error.message,
-                    cause: error.cause,
-                },
-            );
+        self.guided.reviews[index].deletion = None;
+        let turn_closed = self.guided.reviews[index].turn_closed;
+        let expires = self.guided.reviews[index].expires;
+        let entry_ref = &self.guided.reviews[index];
+        let outcome = IdempotencyOutcome {
+            id: entry_ref.review.id.clone(),
+            input_hash: submission_hash(&entry_ref.review.item),
+            decision,
+            runs: entry_ref.review.runs.clone(),
+            cells: entry_ref.review.cells.clone(),
+            expires,
+        };
+        let outcome_key = (
+            entry_ref.review.actor.clone(),
+            entry_ref.review.item.turn.clone(),
+            entry_ref.review.item.request_id.clone(),
+        );
+        self.guided.outcomes.insert(outcome_key, outcome);
+        if let Some(action) = data_operation {
+            if !turn_closed {
+                self.guided.data_receipts.insert(
+                    id.to_owned(),
+                    DataReceipt {
+                        actor: review.actor.clone(),
+                        turn: review.item.turn.clone(),
+                        expires,
+                        payload: None,
+                    },
+                );
+            }
+            if let Err(error) = self.start_review_data(id, &action, &review.actor) {
+                self.finish_review_data(
+                    id,
+                    Reply::Error {
+                        code: error.code.into(),
+                        message: error.message,
+                        cause: error.cause,
+                    },
+                );
+            }
         }
+        self.compact_closed_reviews();
         self.emit("review_closed", None, Some(reviewer), None);
-        self.prune_retained_reviews(MAX_RETAINED_REVIEWS);
         Ok(Reply::Review(review))
     }
 
