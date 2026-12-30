@@ -1102,3 +1102,181 @@ def test_sql_error_and_schema_error_scrub_credentials(worker: WorkerClient) -> N
     )
     assert secret_pw not in scrubbed
     assert "[REDACTED]" in scrubbed
+
+
+def test_sqlite_memory_rollback_on_failed_multistatement(worker: WorkerClient) -> None:
+    mem_conn = {"name": "rollback_mem", "type": "sqlite", "path": ":memory:"}
+    worker.execute_sql(
+        "rb-setup",
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)",
+        connection=mem_conn,
+    )
+    _, outcome, _ = worker.collect("rb-setup")
+    assert outcome == "succeeded"
+
+    # Statement 1 inserts a row; statement 2 fails -> statement 1 MUST be rolled back.
+    worker.execute_sql(
+        "rb-fail",
+        "INSERT INTO items VALUES (1, 'ghost'); SELECT * FROM missing_table;",
+        connection=mem_conn,
+    )
+    _, outcome, _ = worker.collect("rb-fail")
+    assert outcome == "failed"
+
+    # Next unrelated cell commits cleanly and MUST NOT commit the failed cell's write.
+    worker.execute_sql("rb-check", "SELECT COUNT(*) AS n FROM items", connection=mem_conn)
+    outputs, outcome, _ = worker.collect("rb-check")
+    assert outcome == "succeeded", outputs
+    table = json.loads(outputs[0]["data"][TABLE_MIME])
+    assert table["rows"] == [[0]]
+
+
+def test_duckdb_unregisters_deleted_and_reset_dataframes(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_worker_module()
+
+    class FakeRelation:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self.description = [("n", "BIGINT")]
+            self._rows = rows
+            self.fetchall_called = False
+            self.fetchmany_sizes: list[int] = []
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            self.fetchall_called = True
+            return list(self._rows)
+
+        def fetchmany(self, size: int) -> list[tuple[Any, ...]]:
+            self.fetchmany_sizes.append(size)
+            return list(self._rows[:size])
+
+    class FakeDuckDBConn:
+        def __init__(self) -> None:
+            self.registered: dict[str, Any] = {}
+            self.unregistered: list[str] = []
+            self.last_rel: FakeRelation | None = None
+
+        def register(self, name: str, obj: Any) -> None:
+            self.registered[name] = obj
+
+        def unregister(self, name: str) -> None:
+            self.unregistered.append(name)
+            self.registered.pop(name, None)
+
+        def execute(self, _sql: str) -> FakeRelation:
+            self.last_rel = FakeRelation([(i,) for i in range(150)])
+            return self.last_rel
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    fake_conn = FakeDuckDBConn()
+    fake_mod = type(sys)("duckdb")
+    fake_mod.connect = lambda _path: fake_conn  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "duckdb", fake_mod)
+
+    class FakeDF:
+        shape = (1, 1)
+        columns = ["x"]
+        dtypes = ["int64"]
+
+    fake_pandas = type(sys)("pandas")
+    fake_pandas.DataFrame = FakeDF  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pandas", fake_pandas)
+
+    ns: dict[str, Any] = {"df_a": FakeDF(), "df_b": FakeDF()}
+    emitted: list[dict[str, Any]] = []
+    cap = mod._Capture("run-unreg", emitted.append)
+    engine = mod._SqlEngine()
+
+    # Without `into`, fetchmany(101) is used instead of fetchall().
+    engine.execute("SELECT 1", None, ns, None, cap)
+    assert set(fake_conn.registered) == {"df_a", "df_b"}
+    assert fake_conn.last_rel is not None
+    assert not fake_conn.last_rel.fetchall_called
+    assert fake_conn.last_rel.fetchmany_sizes == [101]
+    preview = json.loads(emitted[-1]["output"]["data"][TABLE_MIME])
+    assert len(preview["rows"]) == 100
+    assert preview["total_rows"] == 101 and preview["omitted_rows"] == 1
+
+    # Deleting `df_a` and rebinding `df_b` to a non-DF unregisters both on next query.
+    del ns["df_a"]
+    ns["df_b"] = 123
+    ns["df_c"] = FakeDF()
+    engine.execute("SELECT 1", None, ns, "bound_df", cap)
+    assert fake_conn.last_rel.fetchall_called
+    assert set(fake_conn.registered) == {"df_c"}
+    assert {"df_a", "df_b"}.issubset(set(fake_conn.unregistered))
+
+    # Resetting namespace bindings unregisters `df_c` without dropping the memory connection.
+    engine.reset_namespace_bindings()
+    assert "df_c" in fake_conn.unregistered
+    assert fake_conn.registered == {}
+    assert ("duckdb", ":memory:") in engine._memory_conns
+
+
+def test_sqlite_bounded_fetchmany_without_into_and_full_with_into(worker: WorkerClient) -> None:
+    mem_conn = {"name": "bounded_mem", "type": "sqlite", "path": ":memory:"}
+    worker.execute_sql(
+        "b-no-into",
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 250) SELECT x FROM cnt",
+        connection=mem_conn,
+    )
+    outputs, outcome, _ = worker.collect("b-no-into")
+    assert outcome == "succeeded", outputs
+    table = json.loads(outputs[0]["data"][TABLE_MIME])
+    assert len(table["rows"]) == 100
+    assert table["total_rows"] == 101
+    assert table["omitted_rows"] == 1
+
+    worker.execute_sql(
+        "b-with-into",
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 250) SELECT x FROM cnt",
+        connection=mem_conn,
+        into="all_rows",
+    )
+    outputs, outcome, _ = worker.collect("b-with-into")
+    assert outcome == "succeeded", outputs
+    table2 = json.loads(outputs[0]["data"][TABLE_MIME])
+    assert table2["total_rows"] == 250
+    worker.execute("b-len", "len(all_rows)")
+    outputs, outcome, _ = worker.collect("b-len")
+    assert outcome == "succeeded" and outputs[0]["text"] == "250"
+
+
+def test_widgets_weak_cleanup_preserves_live_widgets(worker: WorkerClient) -> None:
+    worker.execute(
+        "wg1",
+        """w = _tb.slider("Alpha", 0, 10, value=1)
+w = _tb.slider("Alpha", 0, 10, value=2)
+import gc; gc.collect()
+w""",
+    )
+    outputs, outcome, _ = worker.collect("wg1")
+    assert outcome == "succeeded", outputs
+    p1 = json.loads(outputs[0]["data"][WIDGET_MIME])
+    p2 = json.loads(outputs[1]["data"][WIDGET_MIME])
+    # Live widget updates normally; replaced widget is eligible for GC without breaking active one.
+    worker.send_raw({"command": "widget_update", "widget_id": p1["widget_id"], "value": 9})
+    worker.send_raw({"command": "widget_update", "widget_id": p2["widget_id"], "value": 7})
+    worker.execute("wg2", "w.value")
+    outputs, outcome, _ = worker.collect("wg2")
+    assert outcome == "succeeded" and outputs[0]["text"] == "7"
+
+
+def test_colab_table_formatter_supports_polars() -> None:
+    from runtime.turbobook_runtime.tables import register_table_formatter
+
+    pl = pytest.importorskip("polars")
+    shell = pytest.importorskip("IPython.core.interactiveshell").InteractiveShell()
+    register_table_formatter(shell)
+    frame = pl.DataFrame({"city": ["NYC", "SF"], "temp": [22.5, 18.0]})
+    data, _ = shell.display_formatter.format(frame)
+    assert TABLE_MIME in data
+    assert data[TABLE_MIME]["columns"] == [
+        {"name": "city", "dtype": "String"},
+        {"name": "temp", "dtype": "Float64"},
+    ]
+    assert data[TABLE_MIME]["rows"] == [["NYC", 22.5], ["SF", 18.0]]

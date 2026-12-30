@@ -13,6 +13,7 @@ Two execution modes:
 """
 
 import base64
+import contextlib
 import datetime
 import hashlib
 import http.server
@@ -41,7 +42,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NamedTuple, NoReturn
 
 if sys.flags.isolated and importlib.util.find_spec("colab_cli") is not None:
     import keyring
@@ -68,6 +69,12 @@ KEYRING_TB_USER = "oauth_token"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_TEXT_BYTES = 1024 * 1024
 MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_PNG_BYTES = 2 * 1024 * 1024
+MAX_PNG_B64_BYTES = 4 * ((MAX_PNG_BYTES + 2) // 3)
+MAX_EVALUE_BYTES = 4096
+MAX_TB_LINE_BYTES = 2048
+MAX_TB_LINES = 20
+MAX_WS_FRAGMENTS = 1024
 PROXY_REFRESH_MARGIN_SECS = 300
 MAX_EXPLORATIONS = 4
 EXPERIMENT_TIMEOUT = 120.0
@@ -161,21 +168,66 @@ def _read_keyring_secret(service: str, account: str) -> str | None:
     return None
 
 
+_KEYRING_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _write_atomic_file(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            except FileExistsError:
+                continue
+            tmp_path = candidate
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+            tmp_path = None
+            return
+        raise OSError("Could not create a temporary file")
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        raise
+
+
 def _write_keyring_secret(service: str, account: str, secret: str) -> bool:
+    if not _KEYRING_LABEL_RE.fullmatch(service) or not _KEYRING_LABEL_RE.fullmatch(account):
+        return False
     if sys.platform == "darwin":
+        try:
+            hex_secret = secret.encode("utf-8").hex()
+            cmd = f'add-generic-password -U -s "{service}" -a "{account}" -X {hex_secret}\n'
+            proc = subprocess.run(
+                ["security", "-i"],
+                input=cmd,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    if sys.platform.startswith("linux") and shutil.which("secret-tool"):
         try:
             proc = subprocess.run(
                 [
-                    "security",
-                    "add-generic-password",
-                    "-U",
-                    "-s",
+                    "secret-tool",
+                    "store",
+                    "--label=Turbobook Google OAuth",
+                    "service",
                     service,
-                    "-a",
+                    "username",
                     account,
-                    "-w",
-                    secret,
                 ],
+                input=secret,
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -187,18 +239,33 @@ def _write_keyring_secret(service: str, account: str, secret: str) -> bool:
     return False
 
 
-def _delete_keyring_secret(service: str, account: str) -> None:
+def _delete_keyring_secret(service: str, account: str) -> bool:
     if sys.platform == "darwin":
         try:
-            subprocess.run(
+            proc = subprocess.run(
                 ["security", "delete-generic-password", "-s", service, "-a", account],
                 capture_output=True,
                 text=True,
                 timeout=3,
                 check=False,
             )
+            # 44 is errSecItemNotFound (already absent).
+            return proc.returncode in (0, 44)
         except Exception:
-            pass
+            return False
+    if sys.platform.startswith("linux") and shutil.which("secret-tool"):
+        try:
+            proc = subprocess.run(
+                ["secret-tool", "clear", "service", service, "username", account],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    return True
 
 
 def _config_dir() -> Path:
@@ -367,9 +434,7 @@ def _resolve_custom_oauth_token() -> tuple[str, dict[str, Any]] | None:
     def _save(updated: dict[str, Any]) -> None:
         encoded = json.dumps(updated)
         if not _write_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER, encoded):
-            token_file.parent.mkdir(parents=True, exist_ok=True)
-            token_file.write_text(encoded, encoding="utf-8")
-            os.chmod(token_file, 0o600)
+            _write_atomic_file(token_file, encoded.encode("utf-8"), mode=0o600)
 
     return _extract_token_from_json(_parse_saved_oauth(raw, source), source, save_fn=_save)
 
@@ -465,20 +530,26 @@ def _run_pkce_oauth_login() -> dict[str, Any]:
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlsplit(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-            if params.get("state", [None])[0] != state:
-                result_box["error"] = "OAuth state mismatch"
-            elif "error" in params:
-                result_box["error"] = params["error"][0]
-            else:
-                result_box["code"] = params.get("code", [None])[0]
+            if parsed.path != "/callback":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if not done.is_set():
+                params = urllib.parse.parse_qs(parsed.query)
+                if params.get("state", [None])[0] != state:
+                    result_box["error"] = "OAuth state mismatch"
+                elif "error" in params:
+                    result_box["error"] = params["error"][0]
+                else:
+                    result_box["code"] = params.get("code", [None])[0]
+                done.set()
             body = b"<html><body><h3>Turbobook Google sign-in complete.</h3><p>You can close this tab.</p></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            done.set()
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
@@ -537,9 +608,7 @@ def _run_pkce_oauth_login() -> dict[str, Any]:
     encoded = json.dumps(tok)
     if not _write_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER, encoded):
         token_file = _config_dir() / "google-oauth-token.json"
-        token_file.parent.mkdir(parents=True, exist_ok=True)
-        token_file.write_text(encoded, encoding="utf-8")
-        os.chmod(token_file, 0o600)
+        _write_atomic_file(token_file, encoded.encode("utf-8"), mode=0o600)
     return {"authenticated": True, "source": "turbobook-oauth"}
 
 
@@ -646,8 +715,12 @@ class _WebSocketClient:
 
         raw_sock = socket.create_connection((host, port), timeout=timeout)
         if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
-            sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+            try:
+                ctx = ssl.create_default_context()
+                sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
+            except BaseException:
+                raw_sock.close()
+                raise
         else:
             sock = raw_sock
         sock.settimeout(timeout)
@@ -741,6 +814,8 @@ class _WebSocketClient:
     def recv_text(self) -> str | None:
         fragments: list[bytes] = []
         message_opcode: int | None = None
+        total_bytes = 0
+        fragment_count = 0
         while True:
             head = self._recv_exact(2)
             fin = (head[0] & 0x80) != 0
@@ -774,17 +849,27 @@ class _WebSocketClient:
             if opcode == 0xA:  # Pong
                 continue
             if opcode in (0x1, 0x2):
+                if message_opcode is not None:
+                    raise RuntimeError("Interleaved WebSocket data frame")
                 message_opcode = opcode
                 fragments = [payload]
+                total_bytes = len(payload)
+                fragment_count = 1
             elif opcode == 0x0:
+                if message_opcode is None:
+                    raise RuntimeError("Unexpected WebSocket continuation frame")
+                fragment_count += 1
+                total_bytes += len(payload)
+                if fragment_count > MAX_WS_FRAGMENTS:
+                    raise RuntimeError(f"WebSocket message exceeded {MAX_WS_FRAGMENTS} fragments")
+                if total_bytes > MAX_FRAME_BYTES:
+                    raise RuntimeError(f"WebSocket message too large ({total_bytes} bytes)")
                 fragments.append(payload)
             else:
                 continue
 
             if fin:
                 full = b"".join(fragments)
-                if message_opcode == 0x2:
-                    return full.decode("utf-8", errors="replace")
                 return full.decode("utf-8", errors="replace")
 
     def close(self) -> None:
@@ -1093,13 +1178,7 @@ def api_download_file(params: dict[str, Any]) -> dict[str, Any]:
         timeout=120.0,
         secrets_to_scrub=[proxy_token],
     )
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=local_path.parent, delete=False) as tmp:
-        tmp.write(raw)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_name = tmp.name
-    os.replace(tmp_name, local_path)
+    _write_atomic_file(local_path, raw)
     return {"local_path": str(local_path), "bytes": len(raw)}
 
 
@@ -1168,13 +1247,7 @@ def api_drive_download(params: dict[str, Any]) -> dict[str, Any]:
         secrets_to_scrub=[token],
     )
     dest = Path(params["local_path"])
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
-        tmp.write(raw)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        tmp_name = tmp.name
-    os.replace(tmp_name, dest)
+    _write_atomic_file(dest, raw)
     digest = hashlib.sha256(raw).hexdigest()
     return {"file": meta, "local_path": str(dest), "sha256": digest, "bytes": len(raw)}
 
@@ -1188,16 +1261,15 @@ def api_drive_upload_update(params: dict[str, Any]) -> dict[str, Any]:
 
     if not force and (expected_rev or expected_mod):
         remote = api_drive_get_meta({"file_id": file_id, "token": token})["file"]
-        rev_changed = expected_rev and remote.get("headRevisionId") and (
-            remote.get("headRevisionId") != expected_rev
-        )
-        mod_changed = (
-            not expected_rev
-            and expected_mod
-            and remote.get("modifiedTime")
-            and remote.get("modifiedTime") != expected_mod
-        )
-        if rev_changed or mod_changed:
+        remote_rev = remote.get("headRevisionId")
+        remote_mod = remote.get("modifiedTime")
+        if expected_rev and remote_rev:
+            if remote_rev != expected_rev:
+                return {"conflict": True, "remote": remote}
+        elif expected_mod and remote_mod:
+            if remote_mod != expected_mod:
+                return {"conflict": True, "remote": remote}
+        else:
             return {"conflict": True, "remote": remote}
 
     local_path = Path(params["local_path"])
@@ -1320,10 +1392,12 @@ def run_api_mode() -> int:
 
 
 def _api_auth_logout(_: dict[str, Any]) -> dict[str, Any]:
-    _delete_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER)
+    deleted = _delete_keyring_secret(KEYRING_TB_SERVICE, KEYRING_TB_USER)
     token_file = _config_dir() / "google-oauth-token.json"
     if token_file.exists():
         token_file.unlink()
+    if not deleted:
+        raise RuntimeError("Could not remove saved Google OAuth credentials from the system keyring.")
     return {"logged_out": True}
 
 
@@ -1344,7 +1418,19 @@ print("__TB_INFO__" + _tb_j.dumps({
 """.strip()
 
 _REMOTE_VARS_CODE = """
-import json as _tb_j, types as _tb_t
+import json as _tb_j, reprlib as _tb_rl, types as _tb_t
+_tb_repr = _tb_rl.Repr()
+_tb_repr.maxlevel = 3
+_tb_repr.maxtuple = 6
+_tb_repr.maxlist = 6
+_tb_repr.maxarray = 6
+_tb_repr.maxdict = 4
+_tb_repr.maxset = 6
+_tb_repr.maxfrozenset = 6
+_tb_repr.maxdeque = 6
+_tb_repr.maxstring = 96
+_tb_repr.maxlong = 40
+_tb_repr.maxother = 120
 _tb_skip = {"In", "Out", "get_ipython", "exit", "quit", "open", "display"}
 _tb_out = []
 for _tb_k, _tb_v in list(globals().items()):
@@ -1362,14 +1448,14 @@ for _tb_k, _tb_v in list(globals().items()):
     except Exception:
         pass
     try:
-        if hasattr(_tb_v, "dtypes") and hasattr(_tb_v, "columns"):
-            _tb_cols = [[str(c), str(_tb_v.dtypes[c])] for c in list(_tb_v.columns)[:32]]
-        elif hasattr(_tb_v, "schema") and isinstance(_tb_v.schema, dict):
+        if hasattr(_tb_v, "schema") and hasattr(_tb_v.schema, "items"):
             _tb_cols = [[str(c), str(dt)] for c, dt in list(_tb_v.schema.items())[:32]]
+        elif hasattr(_tb_v, "dtypes") and hasattr(_tb_v, "columns"):
+            _tb_cols = [[str(c), str(dt)] for c, dt in zip(list(_tb_v.columns)[:32], list(_tb_v.dtypes)[:32])]
     except Exception:
         pass
     try:
-        _tb_prev = repr(_tb_v)[:160]
+        _tb_prev = " ".join(_tb_repr.repr(_tb_v).splitlines())[:160]
     except Exception:
         _tb_prev = f"<{_tb_ty}>"
     _tb_out.append({
@@ -1385,6 +1471,135 @@ for _tb_k, _tb_v in list(globals().items()):
 print("__TB_VARS__" + _tb_j.dumps(_tb_out))
 """.strip()
 
+_REMOTE_SQL_HELPERS = r"""
+import contextlib as _cl, datetime as _dt, decimal as _dec, json as _j, math as _m
+import numbers as _num, os as _os, re as _re, sqlite3 as _sq, sys as _sys, urllib.parse as _up
+
+def _split_sql(s):
+    out, buf, i, n = [], [], 0, len(s)
+    sq = dq = lc = bc = False
+    tag = None
+    while i < n:
+        c, nx = s[i], s[i + 1] if i + 1 < n else ""
+        if lc:
+            buf.append(c); lc = c != "\n"; i += 1
+        elif bc:
+            if c == "*" and nx == "/": buf.append("*/"); bc = False; i += 2
+            else: buf.append(c); i += 1
+        elif tag is not None:
+            if s.startswith(tag, i): buf.append(tag); i += len(tag); tag = None
+            else: buf.append(c); i += 1
+        elif sq:
+            buf.append(c)
+            if c == "'" and nx == "'": buf.append(nx); i += 2
+            else: sq = c != "'"; i += 1
+        elif dq:
+            buf.append(c)
+            if c == '"' and nx == '"': buf.append(nx); i += 2
+            else: dq = c != '"'; i += 1
+        elif c == "-" and nx == "-": buf.append("--"); lc = True; i += 2
+        elif c == "/" and nx == "*": buf.append("/*"); bc = True; i += 2
+        elif c == "'": sq = True; buf.append(c); i += 1
+        elif c == '"': dq = True; buf.append(c); i += 1
+        elif c == "$":
+            m = _re.match(r"^\$[A-Za-z0-9_]*\$", s[i:])
+            if m: tag = m.group(0); buf.append(tag); i += len(tag)
+            else: buf.append(c); i += 1
+        elif c == ";":
+            t = "".join(buf).strip()
+            if t: out.append(t)
+            buf = []; i += 1
+        else:
+            buf.append(c); i += 1
+    t = "".join(buf).strip()
+    if t: out.append(t)
+    return out
+
+def _clip_s(t, lim):
+    e = t[:lim].encode("utf-8", errors="replace")
+    if len(t) > lim or len(e) > lim:
+        return e[:max(lim - 3, 0)].decode("utf-8", errors="ignore") + "…", True
+    return e.decode("utf-8"), False
+
+def _enc_s(v):
+    return _j.dumps(v, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8", errors="replace")
+
+def _scalar_s(v):
+    pd = _sys.modules.get("pandas")
+    if v is None or v is getattr(pd, "NA", None) or v is getattr(pd, "NaT", None): return None, False
+    np = _sys.modules.get("numpy")
+    if isinstance(v, bool) or isinstance(v, getattr(np, "bool_", ())): return bool(v), False
+    if isinstance(v, _num.Integral):
+        iv = int(v)
+        if -(2**53 - 1) <= iv <= 2**53 - 1: return iv, False
+        return _clip_s(str(iv), 1024) if iv.bit_length() <= 4096 else (("-…" if iv < 0 else "…"), True)
+    if isinstance(v, _num.Real):
+        fv = float(v); return (fv if _m.isfinite(fv) else None), False
+    if isinstance(v, _dec.Decimal): return _clip_s(str(v), 1024)
+    if isinstance(v, (_dt.date, _dt.time)): return _clip_s(v.isoformat(), 1024)
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        raw = bytes(v); c = raw[:256]; t, tr = _clip_s(repr(c), 1024)
+        return t, tr or len(raw) > len(c)
+    return _clip_s(v if isinstance(v, str) else repr(v), 1024)
+
+def _table_s(tot, ncols, names, types, rows):
+    cols = [{"name": _clip_s(str(n), 256)[0], "dtype": _clip_s(str(t), 128)[0]} for n, t in zip(names[:32], types[:32])]
+    vals = []
+    p = {"total_rows": tot, "total_columns": ncols, "columns": cols, "rows": vals,
+         "omitted_rows": tot, "omitted_columns": max(0, ncols - len(cols)), "truncated_values": 0}
+    av = 256 * 1024 - len(_enc_s(p)) - 32
+    for r in rows[:100]:
+        sc = [_scalar_s(v) for v in r[:32]]
+        cv = [v for v, _ in sc]
+        av -= len(_enc_s(cv)) + 1
+        if av < 0: break
+        vals.append(cv); p["truncated_values"] += sum(tr for _, tr in sc)
+    p["omitted_rows"] = tot - len(vals)
+    tr = [f"{tot:,} rows × {ncols:,} columns", " | ".join(_clip_s(c["name"], 24)[0] for c in cols[:8])]
+    tr.extend(" | ".join(_clip_s("null" if v is None else str(v), 24)[0] for v in r[:8]) for r in vals[:8])
+    if tot > 8 or ncols > 8 or p["truncated_values"]: tr.append("… (preview)")
+    return "\n".join(tr), _enc_s(p).decode("utf-8")
+
+def _sync_ddb(conn, ns, track):
+    rm = ns.setdefault("__turbobook_duckdb_reg__", {})
+    ts = tuple(t for t in (getattr(_sys.modules.get(l), c, None)
+               for l, c in (("pandas", "DataFrame"), ("polars", "DataFrame"), ("pyarrow", "Table"))) if t is not None)
+    cur = {k: v for k, v in list(ns.items()) if k.isidentifier() and not k.startswith("_") and isinstance(v, ts)}
+    if track:
+        for stale in rm.get(id(conn), set()) - cur.keys():
+            with _cl.suppress(Exception): conn.unregister(stale)
+    done = set()
+    for k, v in cur.items():
+        try: conn.register(k, v); done.add(k)
+        except Exception: pass
+    if track: rm[id(conn)] = done
+
+def _open_sql(kind, path, ns, *, create=True, readonly=False):
+    conns = ns.setdefault("__turbobook_sql_conns__", {})
+    if path == ":memory:":
+        c = conns.get((kind, ":memory:"))
+        if c is None and create:
+            if kind == "sqlite": c = _sq.connect(":memory:")
+            else:
+                import duckdb as _d
+                c = _d.connect(":memory:")
+            conns[(kind, ":memory:")] = c
+        return c, False
+    if readonly and not _os.path.exists(path): return None, False
+    if kind == "sqlite":
+        if readonly: return _sq.connect("file:" + _up.quote(path, safe="/") + "?mode=ro", uri=True), True
+        return _sq.connect(path), True
+    import duckdb as _d
+    return (_d.connect(path, read_only=True) if readonly else _d.connect(path)), True
+""".strip()
+
+
+_JSON_MIMES = frozenset((
+    "application/json",
+    "application/vnd.turbobook.table+json",
+    "application/vnd.turbobook.chart+json",
+))
+
 
 def _jupyter_output_to_turbobook(
     msg_type: str, content: dict[str, Any], secrets_to_scrub: list[str]
@@ -1399,26 +1614,65 @@ def _jupyter_output_to_turbobook(
     if msg_type in ("execute_result", "display_data"):
         raw_data = content.get("data") or {}
         data: dict[str, str] = {}
+        notes: list[str] = []
         for mime, val in raw_data.items():
             if isinstance(val, list) and all(isinstance(x, str) for x in val):
                 val = "".join(val)
-            payload = val if isinstance(val, str) else json.dumps(val)
             if mime == "image/png":
+                if not isinstance(val, str):
+                    continue
                 # Colab wraps base64 lines. Live previews and exports require a single line.
-                payload = payload.replace("\r", "").replace("\n", "")
+                payload = val.replace("\r", "").replace("\n", "")
+                if len(payload.encode("ascii", errors="ignore")) > MAX_PNG_B64_BYTES:
+                    notes.append("[PNG omitted: exceeds 2 MiB limit]")
+                    continue
+                data[mime] = payload
+                continue
+            if mime in _JSON_MIMES:
+                try:
+                    payload = (
+                        val if isinstance(val, str)
+                        else json.dumps(val, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    )
+                except (TypeError, ValueError):
+                    continue
+                scrubbed = _scrub_text(payload, secrets_to_scrub)
+                if len(scrubbed.encode("utf-8", errors="replace")) > MAX_TEXT_BYTES:
+                    notes.append(f"[{mime} omitted: exceeds size limit]")
+                    continue
+                data[mime] = scrubbed
+                continue
+            payload = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, default=str)
             data[mime] = _clip(_scrub_text(payload, secrets_to_scrub))
-        text = data.get("text/plain")
-        return {
+        if notes:
+            base = data.get("text/plain", "")
+            joined = "\n".join(notes)
+            data["text/plain"] = _clip(f"{base}\n{joined}".lstrip("\n"))
+        result: dict[str, Any] = {
             "type": msg_type,
-            "text": text,
+            "text": data.get("text/plain"),
             "data": data,
         }
+        while len(json.dumps(result, separators=(",", ":")).encode("utf-8", errors="replace")) > MAX_FRAME_BYTES - 4096:
+            drop = [k for k in data if k != "text/plain"]
+            if not drop:
+                data["text/plain"] = _clip(data.get("text/plain", ""), MAX_EVALUE_BYTES)
+                result["text"] = data["text/plain"]
+                break
+            largest = max(drop, key=lambda k: len(data[k]))
+            del data[largest]
+            base = data.get("text/plain", "")
+            data["text/plain"] = _clip(f"{base}\n[{largest} omitted: frame exceeds 8 MiB limit]".lstrip("\n"))
+            result["text"] = data["text/plain"]
+        return result
 
     if msg_type == "error":
-        ename = _scrub_text(str(content.get("ename", "Error")), secrets_to_scrub)
-        evalue = _scrub_text(str(content.get("evalue", "")), secrets_to_scrub)
+        ename = _clip(_scrub_text(str(content.get("ename", "Error")), secrets_to_scrub), 256)
+        evalue = _clip(_scrub_text(str(content.get("evalue", "")), secrets_to_scrub), MAX_EVALUE_BYTES)
+        raw_tb = list(content.get("traceback") or [])[-MAX_TB_LINES:]
         tb = [
-            _scrub_text(str(line), secrets_to_scrub) for line in (content.get("traceback") or [])
+            _clip(_scrub_text(str(line), secrets_to_scrub), MAX_TB_LINE_BYTES)
+            for line in raw_tb
         ]
         summary = f"{ename}: {evalue}" if evalue else ename
         return {
@@ -1429,6 +1683,12 @@ def _jupyter_output_to_turbobook(
             "traceback": tb,
         }
     return None
+
+
+class _ProxyConnection(NamedTuple):
+    url: str
+    token: str
+    expire_ts: float | None
 
 
 def _colab_connection(spec: dict[str, Any] | None) -> dict[str, str]:
@@ -1455,9 +1715,8 @@ class _ColabKernelBridge:
         self.events: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.access_token = ""
         self.runtime_name = ""
-        self.proxy_url = ""
-        self.proxy_token = ""
-        self.proxy_expire_ts: float | None = None
+        self._conn_lock = threading.Lock()
+        self._conn_state: list[_ProxyConnection] = [_ProxyConnection("", "", None)]
         self.kernel_id = ""
         self.session_id = uuid.uuid4().hex
         self.ws: _WebSocketClient | None = None
@@ -1465,6 +1724,9 @@ class _ColabKernelBridge:
         self._lock = threading.Lock()
         self._active_run: str | None = None
         self._active_msg_id: str | None = None
+        self._active_sent = False
+        self._stdin_waiting_run: str | None = None
+        self._pending_interrupts: set[str] = set()
         self._active_done = threading.Event()
         self._active_reply: dict[str, Any] | None = None
         self._active_idle = False
@@ -1485,8 +1747,64 @@ class _ColabKernelBridge:
         self.active_exploration: tuple[str, _ColabKernelBridge] | None = None
         self.exploration_enabled = bool(snapshot_codec) and os.environ.get("TURBOBOOK_COLAB_EXPLORE") == "1"
 
+    def _proxy_conn(self) -> _ProxyConnection:
+        with self._conn_lock:
+            return self._conn_state[0]
+
+    def _set_proxy_conn(self, url: str, token: str, expire_ts: float | None) -> None:
+        with self._conn_lock:
+            self._conn_state[0] = _ProxyConnection(url, token, expire_ts)
+
+    @property
+    def proxy_url(self) -> str:
+        return self._proxy_conn().url
+
+    @proxy_url.setter
+    def proxy_url(self, value: str) -> None:
+        with self._conn_lock:
+            cur = self._conn_state[0]
+            self._conn_state[0] = _ProxyConnection(value, cur.token, cur.expire_ts)
+
+    @property
+    def proxy_token(self) -> str:
+        return self._proxy_conn().token
+
+    @proxy_token.setter
+    def proxy_token(self, value: str) -> None:
+        with self._conn_lock:
+            cur = self._conn_state[0]
+            self._conn_state[0] = _ProxyConnection(cur.url, value, cur.expire_ts)
+
+    @property
+    def proxy_expire_ts(self) -> float | None:
+        return self._proxy_conn().expire_ts
+
+    @proxy_expire_ts.setter
+    def proxy_expire_ts(self, value: float | None) -> None:
+        with self._conn_lock:
+            cur = self._conn_state[0]
+            self._conn_state[0] = _ProxyConnection(cur.url, cur.token, value)
+
     def _secrets(self) -> list[str]:
         return [s for s in (self.access_token, self.proxy_token) if s]
+
+    def _encode_event_frame(self, item: dict[str, Any]) -> bytes | None:
+        try:
+            frame = json.dumps(item, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+            if len(frame) <= MAX_FRAME_BYTES:
+                return frame
+            reason = f"Event exceeded the {MAX_FRAME_BYTES // (1024 * 1024)} MiB frame limit."
+        except (TypeError, ValueError) as err:
+            reason = f"Event serialization failed: {err}"
+        if item.get("event") == "output" and "run" in item:
+            fallback = {
+                "event": "output",
+                "run": item["run"],
+                "output": {"type": "error", "text": _clip(_scrub_text(reason, self._secrets()), 1024)},
+            }
+            return json.dumps(fallback, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n"
+        logging.getLogger(__name__).warning("Dropped unserializable Colab event: %s", reason)
+        return None
 
     def _writer_loop(self) -> None:
         try:
@@ -1494,8 +1812,9 @@ class _ColabKernelBridge:
                 item = self.events.get()
                 if item is None:
                     return
-                frame = json.dumps(item, separators=(",", ":")).encode("utf-8") + b"\n"
-                self.connection.sendall(frame)
+                frame = self._encode_event_frame(item)
+                if frame is not None:
+                    self.connection.sendall(frame)
         except OSError:
             return
 
@@ -1512,9 +1831,7 @@ class _ColabKernelBridge:
         ptok = str(conn.get("token") or "")
         if not url or not ptok:
             raise RuntimeError("Colab runtime connectionInfo missing url or token")
-        self.proxy_url = url
-        self.proxy_token = ptok
-        self.proxy_expire_ts = _parse_iso_timestamp(conn.get("expireTime"))
+        self._set_proxy_conn(url, ptok, _parse_iso_timestamp(conn.get("expireTime")))
 
     def _create_kernel(self) -> None:
         resp = _http_json(
@@ -1600,12 +1917,13 @@ class _ColabKernelBridge:
         return msg_id
 
     def _ws_reader_loop(self) -> None:
+        disconnect_reason: str | None = None
         try:
             while not self.stop_event.is_set() and self.ws is not None:
                 raw = self.ws.recv_text()
                 if raw is None:
-                    if not self.stop_event.is_set() and self._active_run is not None:
-                        self._active_outcome = "failed"
+                    if not self.stop_event.is_set():
+                        disconnect_reason = "WebSocket closed by remote kernel"
                     break
                 try:
                     msg = json.loads(raw)
@@ -1614,16 +1932,21 @@ class _ColabKernelBridge:
                 self._dispatch_jupyter_msg(msg)
         except Exception as err:
             if not self.stop_event.is_set():
+                disconnect_reason = str(err)
+        finally:
+            if disconnect_reason is not None and not self.stop_event.is_set():
                 if self._active_run is not None:
                     self._active_outcome = "failed"
                 if not self.exploration:
                     self.events.put(
                         {
                             "event": "startup_error",
-                            "message": _scrub_text(f"Colab kernel disconnected: {err}", self._secrets()),
+                            "message": _scrub_text(
+                                f"Colab kernel disconnected: {disconnect_reason}",
+                                self._secrets(),
+                            ),
                         }
                     )
-        finally:
             self._active_done.set()
             with self._lock:
                 for entry in self._pending_rpc.values():
@@ -1661,6 +1984,8 @@ class _ColabKernelBridge:
             return
 
         if msg_type == "input_request":
+            with self._lock:
+                self._stdin_waiting_run = active_run
             self.events.put(
                 {
                     "event": "stdin_request",
@@ -1804,12 +2129,19 @@ class _ColabKernelBridge:
             {
                 "event": "ready",
                 "version": 2,
-                "pid": info.get("pid") or os.getpid(),
-                "python_version": info.get("python_version") or "3.12 (Colab)",
+                "pid": info.get("pid"),
+                "python_version": info.get("python_version"),
                 "rss_bytes": self._last_rss,
                 "kernel_id": self.kernel_id,
             }
         )
+
+    def _consume_pending_interrupt(self, run: str) -> bool:
+        with self._lock:
+            if run in self._pending_interrupts:
+                self._pending_interrupts.discard(run)
+                return True
+            return False
 
     def _handle_execute(self, run: str, source: str) -> None:
         self._active_done.clear()
@@ -1819,8 +2151,22 @@ class _ColabKernelBridge:
         self._active_saw_error = False
         msg_id = uuid.uuid4().hex
         with self._lock:
+            if run in self._pending_interrupts:
+                self._pending_interrupts.discard(run)
+                self._active_outcome = "interrupted"
+                self.events.put(
+                    {
+                        "event": "finished",
+                        "run": run,
+                        "outcome": "interrupted",
+                        "rss_bytes": None if self.exploration else self._last_rss,
+                    }
+                )
+                return
             self._active_run = run
             self._active_msg_id = msg_id
+            self._active_sent = False
+            self._stdin_waiting_run = None
         try:
             msg = {
                 "channel": "shell",
@@ -1845,6 +2191,14 @@ class _ColabKernelBridge:
             }
             assert self.ws is not None
             self.ws.send_text(json.dumps(msg))
+            should_interrupt = False
+            with self._lock:
+                self._active_sent = True
+                if run in self._pending_interrupts:
+                    self._pending_interrupts.discard(run)
+                    should_interrupt = True
+            if should_interrupt:
+                self._handle_interrupt()
             if not self._active_done.wait(EXPERIMENT_TIMEOUT if self.exploration else None):
                 self._handle_interrupt()
                 raise TimeoutError("The Colab experiment timed out.")
@@ -1867,6 +2221,9 @@ class _ColabKernelBridge:
             with self._lock:
                 self._active_run = None
                 self._active_msg_id = None
+                self._active_sent = False
+                self._stdin_waiting_run = None
+                self._pending_interrupts.discard(run)
             self.events.put(
                 {
                     "event": "finished",
@@ -1897,8 +2254,8 @@ class _ColabKernelBridge:
         )
         child.events = self.events
         child.access_token = self.access_token
-        child.proxy_token = self.proxy_token
-        child.proxy_url = self.proxy_url
+        child._conn_lock = self._conn_lock
+        child._conn_state = self._conn_state
         with self._lock:
             if self.stop_event.is_set():
                 raise RuntimeError("The Colab connection closed.")
@@ -2106,16 +2463,26 @@ print("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))
         try:
             if not self.exploration_enabled:
                 raise RuntimeError("Colab Explore is disabled pending verification on your runtime.")
+            if self._consume_pending_interrupt(run):
+                self.events.put({"event": "finished", "run": run, "outcome": "interrupted"})
+                return
             child = self._new_exploration() if identifier == "" else self.explorations.get(identifier)
             if child is None:
                 raise ValueError("This exploration is not open.")
+            if self._consume_pending_interrupt(run):
+                self.events.put({"event": "finished", "run": run, "outcome": "interrupted"})
+                return
             if names:
                 if identifier:
                     raise ValueError("Import variables before running a named exploration.")
                 result = self._import_exploration(child, names)
                 if result["skipped"]:
                     raise ValueError("Cannot import all selected variables.")
-            self.active_exploration = (run, child)
+            if self._consume_pending_interrupt(run):
+                self.events.put({"event": "finished", "run": run, "outcome": "interrupted"})
+                return
+            with self._lock:
+                self.active_exploration = (run, child)
             child._handle_execute(run, source)
         except (OSError, ValueError, RuntimeError) as error:
             self.events.put(
@@ -2127,34 +2494,53 @@ print("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))
             )
             self.events.put({"event": "finished", "run": run, "outcome": "failed"})
         finally:
-            self.active_exploration = None
+            with self._lock:
+                self.active_exploration = None
+                self._pending_interrupts.discard(run)
             if not identifier and child is not None:
                 self._cleanup_exploration(child)
 
     def _interrupt_run(self, run: str) -> None:
-        active = self.active_exploration
-        if active is not None and run == active[0]:
-            active[1]._handle_interrupt()
-        elif run == self._active_run:
-            self._handle_interrupt()
+        target: _ColabKernelBridge | None = None
+        with self._lock:
+            self._pending_interrupts.add(run)
+            active = self.active_exploration
+            if active is not None and run == active[0]:
+                child = active[1]
+                with child._lock:
+                    child._pending_interrupts.add(run)
+                    if child._active_run == run and child._active_sent:
+                        child._pending_interrupts.discard(run)
+                        target = child
+            elif run == self._active_run and self._active_sent:
+                self._pending_interrupts.discard(run)
+                target = self
+        if target is not None:
+            target._handle_interrupt()
 
     def _handle_interrupt(self) -> None:
-        if not self.proxy_url or not self.kernel_id:
+        conn = self._proxy_conn()
+        if not conn.url or not self.kernel_id:
             return
         try:
             _http_json(
                 "POST",
-                f"{self.proxy_url}/api/kernels/{self.kernel_id}/interrupt",
-                headers=_proxy_headers(self.proxy_token),
+                f"{conn.url}/api/kernels/{self.kernel_id}/interrupt",
+                headers=_proxy_headers(conn.token),
                 timeout=10.0,
                 secrets_to_scrub=self._secrets(),
             )
         except Exception:
             pass
 
-    def _handle_stdin_reply(self, text: str | None) -> None:
+    def _handle_stdin_reply(self, text: str | None, run: str | None = None) -> None:
         if self.ws is None:
             return
+        with self._lock:
+            expected = self._stdin_waiting_run or self._active_run
+            if run and expected is not None and run != expected:
+                return
+            self._stdin_waiting_run = None
         try:
             self._send_jupyter("stdin", "input_reply", {"value": "" if text is None else text})
         except Exception:
@@ -2257,51 +2643,123 @@ sys.stdout.write("__TB_EXPLORE__" + json.dumps(reply) + "\\n")
             self.events.put({"event": "finished", "run": run, "outcome": "failed"})
             return
         payload = json.dumps({"sql": sql, "connection": connection, "into": into})
-        code = f"""
-import json as _tb_j, sqlite3 as _tb_sq, sys as _tb_sys
-from contextlib import closing as _tb_closing
-from IPython.display import display as _tb_disp
-_tb_req = _tb_j.loads({payload!r})
-_tb_conn_spec = _tb_req["connection"]
-_tb_kind = _tb_conn_spec["type"]
-if _tb_kind == "sqlite":
-    with _tb_closing(_tb_sq.connect(_tb_conn_spec["path"])) as _tb_c:
-        _tb_cur = _tb_c.execute(_tb_req["sql"])
-        _tb_cols = [{{"name": d[0], "dtype": "text"}} for d in (_tb_cur.description or [])]
-        _tb_rows = [list(r) for r in (_tb_cur.fetchall() if _tb_cur.description else [])]
-        _tb_c.commit()
-else:
-    import duckdb as _tb_d
-    with _tb_closing(_tb_d.connect(_tb_conn_spec["path"])) as _tb_c:
-        _tb_types = tuple(getattr(_tb_sys.modules.get(lib), cls, None)
-                          for lib, cls in (("pandas", "DataFrame"), ("polars", "DataFrame"),
-                                           ("pyarrow", "Table")))
-        for name, value in list(notebook_ns.items()):
-            if (name.isidentifier() and not name.startswith("_")
-                    and any(type(value) is cls for cls in _tb_types)):
-                _tb_c.register(name, value)
-        _tb_rel = _tb_c.execute(_tb_req["sql"])
-        _tb_cols = [{{"name": d[0], "dtype": str(d[1])}} for d in (_tb_rel.description or [])]
-        _tb_rows = [list(r) for r in (_tb_rel.fetchall() if _tb_rel.description else [])]
-_tb_into = _tb_req.get("into")
-if _tb_into and _tb_into.isidentifier():
+        body = _REMOTE_SQL_HELPERS + "\n" + r"""
+from IPython.display import display as _disp
+req = _j.loads(_req_json)
+kind, path, into = req["connection"]["type"], req["connection"]["path"], req.get("into")
+bind = bool(into and into.isidentifier())
+stmts = _split_sql(req["sql"])
+cols, types, rows, tot, rc = [], [], [], 0, -1
+if stmts:
+    c, close = _open_sql(kind, path, notebook_ns)
     try:
-        import pandas as _tb_pd
-        notebook_ns[_tb_into] = _tb_pd.DataFrame(_tb_rows, columns=[c["name"] for c in _tb_cols])
-    except ImportError:
-        notebook_ns[_tb_into] = [dict(zip([c["name"] for c in _tb_cols], r)) for r in _tb_rows]
-_tb_tbl = {{
-    "columns": _tb_cols[:32],
-    "rows": _tb_rows[:100],
-    "total_rows": len(_tb_rows),
-    "total_columns": len(_tb_cols),
-    "omitted_rows": max(0, len(_tb_rows) - 100),
-    "omitted_columns": max(0, len(_tb_cols) - 32),
-    "truncated_values": 0,
-}}
-_tb_disp({{"application/vnd.turbobook.table+json": _tb_j.dumps(_tb_tbl), "text/plain": f"Table ({{len(_tb_rows)}} rows x {{len(_tb_cols)}} cols)"}}, raw=True)
+        if kind == "sqlite":
+            cur = c.cursor()
+            for s in stmts:
+                cur.execute(s)
+                if cur.description:
+                    cols = [str(d[0]) for d in cur.description]
+                    types = ["text"] * len(cols)
+                    f = [tuple(r) for r in (cur.fetchall() if bind else cur.fetchmany(101))]
+                    tot, rows = len(f), (f if bind else f[:100])
+                else: rc = cur.rowcount
+            c.commit()
+        else:
+            _sync_ddb(c, notebook_ns, track=not close)
+            for s in stmts:
+                rel = c.execute(s)
+                if rel.description:
+                    cols = [str(d[0]) for d in rel.description]
+                    types = [str(d[1]) if len(d) > 1 and d[1] is not None else "ANY" for d in rel.description]
+                    f = [tuple(r) for r in (rel.fetchall() if bind else rel.fetchmany(101))]
+                    tot, rows = len(f), (f if bind else f[:100])
+                else: rc = getattr(rel, "rowcount", -1)
+    except BaseException:
+        if kind != "sqlite" or getattr(c, "in_transaction", False):
+            with _cl.suppress(Exception): c.rollback()
+        raise
+    finally:
+        if close: c.close()
+    if cols:
+        txt, tbl = _table_s(tot, len(cols), cols, types, rows)
+        _disp({"application/vnd.turbobook.table+json": tbl, "text/plain": txt}, raw=True)
+        if bind:
+            try:
+                import pandas as _pd
+                notebook_ns[into] = _pd.DataFrame(rows, columns=cols)
+            except ImportError:
+                notebook_ns[into] = [dict(zip(cols, r)) for r in rows]
+    else:
+        print(f"OK ({rc} rows affected)" if rc >= 0 else "OK")
+        if bind: notebook_ns[into] = []
 """.strip()
-        self._handle_execute(run, f"exec({code!r}, {{'notebook_ns': globals()}})")
+        self._handle_execute(run, f"exec({body!r}, {{'notebook_ns': globals(), '_req_json': {payload!r}}})")
+
+    def _handle_introspect_schema(
+        self, request_id: str, connection: dict[str, Any] | None
+    ) -> None:
+        try:
+            spec = _colab_connection(connection)
+        except ValueError:
+            self.events.put({
+                "event": "schema", "request_id": request_id, "tables": [], "error": _SQL_ERROR,
+            })
+            return
+        payload = json.dumps(spec)
+        body = _REMOTE_SQL_HELPERS + "\n" + r"""
+spec = _j.loads(_spec_json)
+kind, path, tables = spec["type"], spec["path"], []
+c, close = _open_sql(kind, path, notebook_ns, create=False, readonly=True)
+if kind == "sqlite":
+    if c is not None:
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            for (n,) in cur.fetchall():
+                esc = str(n).replace('"', '""')
+                cur.execute(f'PRAGMA table_info("{esc}")')
+                tables.append({"name": str(n), "columns": [{"name": str(r[1]), "dtype": str(r[2] or "ANY")} for r in cur.fetchall()]})
+        finally:
+            if close: c.close()
+else:
+    grouped = {}
+    if c is not None:
+        try:
+            _sync_ddb(c, notebook_ns, track=not close)
+            cur = c.execute("SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_schema NOT IN ('information_schema', 'pg_catalog') ORDER BY table_name, ordinal_position")
+            for t, col, dt in cur.fetchall():
+                grouped.setdefault(str(t), []).append({"name": str(col), "dtype": str(dt)})
+        finally:
+            if close: c.close()
+    for t, cs in grouped.items(): tables.append({"name": t, "columns": cs})
+    if path == ":memory:":
+        seen = set(grouped)
+        for k, v in sorted(notebook_ns.items()):
+            if k in seen or not k.isidentifier() or k.startswith("_"): continue
+            if hasattr(v, "schema") and hasattr(v.schema, "items"):
+                tables.append({"name": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in list(v.schema.items())[:200]]})
+            elif hasattr(v, "dtypes") and hasattr(v, "columns"):
+                tables.append({"name": k, "columns": [{"name": str(n), "dtype": str(d)} for n, d in zip(list(v.columns)[:200], list(v.dtypes)[:200])]})
+print("__TB_SCHEMA__" + _j.dumps(tables))
+""".strip()
+        try:
+            out = self._silent_exec(
+                f"exec({body!r}, {{'notebook_ns': globals(), '_spec_json': {payload!r}}})",
+                timeout=6.0, checked=True,
+            )
+            tables: list[dict[str, Any]] = []
+            for line in reversed(out.splitlines()):
+                if line.startswith("__TB_SCHEMA__"):
+                    tables = json.loads(line[len("__TB_SCHEMA__") :])
+                    break
+            self.events.put({"event": "schema", "request_id": request_id, "tables": tables})
+        except Exception as err:
+            self.events.put({
+                "event": "schema",
+                "request_id": request_id,
+                "tables": [],
+                "error": _clip(_scrub_text(str(err), self._secrets()), 1024),
+            })
 
     def serve(self) -> None:
         writer = threading.Thread(target=self._writer_loop, daemon=True)
@@ -2375,7 +2833,7 @@ _tb_disp({{"application/vnd.turbobook.table+json": _tb_j.dumps(_tb_tbl), "text/p
                         target=self._interrupt_run, args=(cmd["run"],), daemon=True
                     ).start()
                 elif kind == "stdin_reply":
-                    self._handle_stdin_reply(cmd.get("text"))
+                    self._handle_stdin_reply(cmd.get("text"), cmd.get("run"))
                 elif kind == "inspect_vars":
                     threading.Thread(
                         target=self._handle_inspect_vars,
@@ -2394,19 +2852,11 @@ _tb_disp({{"application/vnd.turbobook.table+json": _tb_j.dumps(_tb_tbl), "text/p
                         daemon=True,
                     ).start()
                 elif kind == "introspect_schema":
-                    schema_error = None
-                    try:
-                        _colab_connection(cmd.get("connection"))
-                    except ValueError:
-                        schema_error = _SQL_ERROR
-                    self.events.put(
-                        {
-                            "event": "schema",
-                            "request_id": str(cmd["request_id"]),
-                            "tables": [],
-                            "error": schema_error,
-                        }
-                    )
+                    threading.Thread(
+                        target=self._handle_introspect_schema,
+                        args=(str(cmd["request_id"]), cmd.get("connection")),
+                        daemon=True,
+                    ).start()
                 elif kind == "widget_update":
                     pass
         finally:

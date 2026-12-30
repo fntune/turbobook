@@ -198,16 +198,13 @@ fn experiment_while_disconnected(
     drop(remote);
     fs::write(&release, b"")?;
     wait_for_file(&finished)?;
-    // The worker sends its final status after the experiment writes the receipt.
-    thread::sleep(Duration::from_millis(150));
 
     let remote = Client::connect_remote(connection, &session)?;
-    let Reply::Run(result) = remote
-        .call(Request::GetRun { id: run.clone() })?
-        .checked()?
-    else {
-        bail!("expected the completed experiment after reconnect");
-    };
+    let (result, pause) = wait_for_run(&remote, run)?;
+    ensure!(
+        pause.is_none(),
+        "unexpected pause after experiment reconnect"
+    );
     assert_eq!(result.outcome, Some(Outcome::Succeeded));
     assert!(result.cell.is_none());
     assert!(result.outputs.iter().any(|output| {

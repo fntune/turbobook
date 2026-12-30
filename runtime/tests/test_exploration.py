@@ -363,3 +363,57 @@ def _wait_for_cleanup(pid: int) -> None:
     while containers := _sandbox_containers(pid):
         assert time.monotonic() < until, f"Test containers remained after shutdown: {containers}"
         time.sleep(0.05)
+
+
+def test_named_exploration_survives_presend_validation_error(notebook: Notebook) -> None:
+    notebook.run("setup", "x = 10")
+    notebook.explore("create_exploration", id="durable")
+    notebook.explore("import_variables", id="durable", names=["x"])
+
+    # Passing `names` to a named exploration raises ValueError before send -> must NOT close peer.
+    outputs, outcome = notebook.run("bad-args", "x + 1", exploration="durable", names=["x"])
+    assert outcome == "failed"
+    assert "Import variables before running a named exploration" in outputs[0]["text"]
+
+    # The healthy named exploration remains open and keeps its imported state.
+    outputs, outcome = notebook.run("still-alive", "x + 32", exploration="durable")
+    assert outcome == "succeeded", outputs
+    assert outputs[-1]["text"] == "42"
+    notebook.explore("close_exploration", id="durable")
+
+
+def test_container_endpoint_closed_when_forwarding_threads_exit() -> None:
+    import io
+    import threading
+
+    ext: dict[str, Any] = {"__name__": "_tb_explore_unit"}
+    exec(compile(SOURCES[1] + "\n" + SOURCES[2], "<explore>", "exec"), ext)
+
+    a, endpoint = socket.socketpair()
+    try:
+        r_fd, w_fd = os.pipe()
+        os.write(w_fd, b"hello")
+        os.close(w_fd)
+        stdout_pipe = os.fdopen(r_fd, "rb", buffering=0)
+        stdin_sink = io.BytesIO()
+        remaining = [2]
+        lock = threading.Lock()
+        t_out = threading.Thread(
+            target=ext["_pipe_to_socket"], args=(stdout_pipe, endpoint, remaining, lock)
+        )
+        t_in = threading.Thread(
+            target=ext["_socket_to_pipe"], args=(endpoint, stdin_sink, remaining, lock)
+        )
+        t_out.start()
+        t_in.start()
+        assert a.recv(16) == b"hello"
+        a.sendall(b"world")
+        a.close()
+        t_out.join(timeout=3)
+        t_in.join(timeout=3)
+        assert not t_out.is_alive() and not t_in.is_alive()
+        assert endpoint.fileno() == -1
+    finally:
+        a.close()
+        if endpoint.fileno() != -1:
+            endpoint.close()

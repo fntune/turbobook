@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -14,6 +15,8 @@ from uuid import uuid4
 
 class TerminalTest(unittest.TestCase):
     def setUp(self) -> None:
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required for terminal tests")
         binary = os.environ.get("TURBOBOOK_TEST_BINARY", "target/debug/turbobook")
         self.binary = Path(binary).resolve(strict=True)
         self.directory = tempfile.TemporaryDirectory(prefix="tb", dir="/tmp")
@@ -63,6 +66,10 @@ class TerminalTest(unittest.TestCase):
             env=self.environment,
             text=True,
         )
+        if not result.stdout.strip():
+            if check:
+                self.fail(f"CLI returned empty stdout (rc={result.returncode}): {result.stderr}")
+            return {}
         return json.loads(result.stdout)
 
     def keys(self, *keys: str) -> None:

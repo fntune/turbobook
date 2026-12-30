@@ -8,7 +8,9 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -443,7 +445,13 @@ def test_explore_deletes_child_kernel_on_disconnect_or_setup_error(
                 hold_operation()
             if stage == "websocket_error":
                 raise OSError("WebSocket handshake failed for mock-token")
-        return Mock(recv_text=Mock(return_value=None))
+        closed = threading.Event()
+
+        def recv_text() -> None:
+            closed.wait(5)
+            return None
+
+        return Mock(recv_text=Mock(side_effect=recv_text), close=Mock(side_effect=closed.set))
 
     def import_variables(
         _bridge: colab_worker._ColabKernelBridge,
@@ -597,6 +605,488 @@ def test_explore_confirms_previous_cleanup_before_allocating_another_kernel(
         assert set(bridge.explorations) == {"new"}
         bridge._exploration_action({"op": "close_exploration", "id": "new"})
         assert calls[-1] == ("DELETE", f"{url}/new")
+
+
+def test_clean_ws_close_notifies_disconnect_only_for_unexpected_primary_close() -> None:
+    # 1. Unexpected clean WS close on primary bridge emits startup_error and fails active run.
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock(recv_text=Mock(return_value=None))
+        bridge._active_run = "r1"
+        bridge._ws_reader_loop()
+        assert bridge._active_outcome == "failed"
+        ev = bridge.events.get_nowait()
+        assert ev is not None and ev["event"] == "startup_error"
+        assert "closed" in ev["message"].lower()
+
+    # 2. Child exploration bridge clean close does NOT emit startup_error to main event stream.
+    with socket.socket() as conn:
+        child = colab_worker._ColabKernelBridge(conn, exploration=True)
+        child.ws = Mock(recv_text=Mock(return_value=None))
+        child._ws_reader_loop()
+        assert child.events.empty()
+
+    # 3. Intentional shutdown (stop_event set) does NOT emit startup_error.
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock(recv_text=Mock(return_value=None))
+        bridge.stop_event.set()
+        bridge._ws_reader_loop()
+        assert bridge.events.empty()
+
+
+def test_colab_sql_parity_and_schema_introspection(tmp_path: Path) -> None:
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child = socket.socketpair()
+        host.settimeout(15)
+        env = {**os.environ, **server.env_vars()}
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(child.fileno())],
+            pass_fds=(child.fileno(),),
+            env=env,
+        )
+        child.close()
+        reader = host.makefile("rb")
+
+        def send(obj: dict[str, Any]) -> None:
+            host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+        def recv() -> dict[str, Any]:
+            line = reader.readline()
+            assert line, "colab worker disconnected"
+            return json.loads(line.decode("utf-8"))
+
+        def run_sql(run: str, sql: str, conn: dict[str, Any], into: str | None = None) -> tuple[list[dict[str, Any]], str]:
+            send({"command": "execute_sql", "run": run, "sql": sql, "connection": conn, "into": into})
+            outs = []
+            while True:
+                ev = recv()
+                if ev["event"] == "finished":
+                    return outs, ev["outcome"]
+                if ev["event"] == "output":
+                    outs.append(ev["output"])
+
+        try:
+            send({"command": "connect", "runtime_name": rt["name"]})
+            assert recv()["event"] == "ready"
+
+            mem = {"type": "sqlite", "path": ":memory:"}
+            # Multi-statement SQLite persists :memory: table across cells.
+            outs, outcome = run_sql(
+                "s1",
+                "CREATE TABLE t (id INTEGER, raw BLOB, num REAL); "
+                "INSERT INTO t VALUES (1, X'deadbeef', 9e999), (2, X'0102', 3.5); "
+                "SELECT id, raw, num FROM t ORDER BY id;",
+                mem,
+            )
+            assert outcome == "succeeded", outs
+            tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert tbl["rows"][0][0] == 1
+            assert "deadbeef" in tbl["rows"][0][1] or "\\xde" in tbl["rows"][0][1]
+            # Infinity/NaN serialized safely as null (valid JSON).
+            assert tbl["rows"][0][2] is None
+            assert tbl["rows"][1][2] == 3.5
+
+            # Failed multi-statement rolls back uncommitted writes on :memory: SQLite.
+            _, fail_out = run_sql("s2", "INSERT INTO t VALUES (3, X'00', 1.0); SELECT * FROM nope;", mem)
+            assert fail_out == "failed"
+            outs, outcome = run_sql("s3", "SELECT COUNT(*) AS n FROM t", mem)
+            assert outcome == "succeeded"
+            assert json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[2]]
+
+            # Wide >32-column query slices BOTH columns and every row to 32 items.
+            wide_sql = "SELECT " + ", ".join(f"{i} AS c{i}" for i in range(40))
+            outs, outcome = run_sql("s4", wide_sql, mem)
+            assert outcome == "succeeded", outs
+            wide_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert wide_tbl["total_columns"] == 40
+            assert wide_tbl["omitted_columns"] == 8
+            assert len(wide_tbl["columns"]) == 32
+            assert len(wide_tbl["rows"][0]) == 32
+
+            # Bounded fetchmany when into is None vs full rows when into is set.
+            many_sql = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 150) SELECT n FROM c"
+            outs, outcome = run_sql("s5", many_sql, mem)
+            assert outcome == "succeeded"
+            many_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert len(many_tbl["rows"]) == 100 and many_tbl["total_rows"] == 101
+
+            outs, outcome = run_sql("s6", many_sql, mem, into="full_res")
+            assert outcome == "succeeded"
+            full_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert full_tbl["total_rows"] == 150
+
+            # introspect_schema returns real :memory: SQLite tables.
+            send({"command": "introspect_schema", "request_id": "sch1", "connection": mem})
+            sch = recv()
+            assert sch["event"] == "schema" and sch["request_id"] == "sch1"
+            assert sch["tables"] == [{
+                "name": "t",
+                "columns": [
+                    {"name": "id", "dtype": "INTEGER"},
+                    {"name": "raw", "dtype": "BLOB"},
+                    {"name": "num", "dtype": "REAL"},
+                ],
+            }]
+
+            # introspect_schema on nonexistent file returns [] without creating the file.
+            missing = tmp_path / "never_created.sqlite"
+            send({"command": "introspect_schema", "request_id": "sch2", "connection": {"type": "sqlite", "path": str(missing)}})
+            sch2 = recv()
+            assert sch2["tables"] == [] and not sch2.get("error")
+            assert not missing.exists()
+
+            # Unsupported backend returns explicit error.
+            send({"command": "introspect_schema", "request_id": "sch3", "connection": {"type": "postgres"}})
+            sch3 = recv()
+            assert sch3["tables"] == [] and "DuckDB and SQLite" in sch3["error"]
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+
+
+def test_colab_png_budget_error_bounds_and_writer_loop_resilience() -> None:
+    # 1.5 MiB raw PNG (~2 MiB base64) stays intact (no base64 truncation).
+    medium_b64 = "A" * (1500 * 1024 * 4 // 3)
+    out_ok = colab_worker._jupyter_output_to_turbobook(
+        "display_data", {"data": {"image/png": medium_b64, "text/plain": "fig"}}, []
+    )
+    assert out_ok is not None
+    assert out_ok["data"]["image/png"] == medium_b64
+
+    # Oversized >2 MiB raw PNG is cleanly omitted with explanation instead of corrupting base64.
+    oversized_b64 = "A" * (colab_worker.MAX_PNG_B64_BYTES + 100)
+    out_big = colab_worker._jupyter_output_to_turbobook(
+        "display_data", {"data": {"image/png": oversized_b64, "text/plain": "bigfig"}}, []
+    )
+    assert out_big is not None
+    assert "image/png" not in out_big["data"]
+    assert "exceeds 2 MiB limit" in out_big["data"]["text/plain"]
+
+    # Huge error evalue & traceback are bounded.
+    err = colab_worker._jupyter_output_to_turbobook(
+        "error",
+        {
+            "ename": "RuntimeError",
+            "evalue": "E" * 50_000,
+            "traceback": [f"line {i} " + "x" * 5000 for i in range(60)],
+        },
+        [],
+    )
+    assert err is not None
+    assert len(err["evalue"].encode("utf-8")) <= colab_worker.MAX_EVALUE_BYTES + 32
+    assert len(err["traceback"]) == colab_worker.MAX_TB_LINES
+    assert all(len(line.encode("utf-8")) <= colab_worker.MAX_TB_LINE_BYTES + 32 for line in err["traceback"])
+
+    # _writer_loop survives NaN / non-serializable events and keeps delivering subsequent events.
+    host, child = socket.socketpair()
+    host.settimeout(5)
+    try:
+        bridge = colab_worker._ColabKernelBridge(child)
+        writer = threading.Thread(target=bridge._writer_loop, daemon=True)
+        writer.start()
+        bridge.events.put({"event": "output", "run": "r1", "output": {"type": "stdout", "bad": float("nan")}})
+        bridge.events.put({"event": "finished", "run": "r1", "outcome": "succeeded"})
+        bridge.events.put(None)
+        reader = host.makefile("rb")
+        ev1 = json.loads(reader.readline())
+        ev2 = json.loads(reader.readline())
+        assert ev1["event"] == "output" and ev1["output"]["type"] == "error"
+        assert ev2 == {"event": "finished", "run": "r1", "outcome": "succeeded"}
+        reader.close()
+        writer.join(timeout=3)
+    finally:
+        host.close()
+        child.close()
+
+
+def test_colab_early_interrupt_and_stdin_run_guard() -> None:
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        bridge.ws = Mock()
+        # Early interrupt before _handle_execute runs skips remote execution completely.
+        bridge._interrupt_run("early-run")
+        bridge._handle_execute("early-run", "print('should not run')")
+        bridge.ws.send_text.assert_not_called()
+        fin = bridge.events.get_nowait()
+        assert fin is not None and fin["event"] == "finished" and fin["outcome"] == "interrupted"
+
+        # Early interrupt during experiment setup stops before creating exploration kernel.
+        bridge.exploration_enabled = True
+        bridge._new_exploration = Mock(side_effect=AssertionError("should not create kernel"))
+        bridge._interrupt_run("exp-early")
+        bridge._handle_experiment("exp-early", "", "1 + 1", [])
+        fin2 = bridge.events.get_nowait()
+        assert fin2 is not None and fin2["event"] == "finished" and fin2["outcome"] == "interrupted"
+
+        # stdin_reply ignores mismatched run ID and accepts matching run ID.
+        bridge._stdin_waiting_run = "run-A"
+        bridge._handle_stdin_reply("wrong", run="run-B")
+        bridge.ws.send_text.assert_not_called()
+        bridge._handle_stdin_reply("right", run="run-A")
+        bridge.ws.send_text.assert_called_once()
+
+
+def test_colab_keyring_no_argv_secret_linux_secret_tool_and_atomic_write(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    secret_json = json.dumps({"access_token": "tok-super-secret", "refresh_token": "ref-secret"})
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> Any:
+        calls.append((list(args), kwargs.get("input")))
+        return Mock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(colab_worker.subprocess, "run", fake_run)
+
+    # macOS: secret passed via stdin hex to `security -i`, NEVER in argv!
+    monkeypatch.setattr(colab_worker.sys, "platform", "darwin")
+    assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", secret_json)
+    argv, stdin_data = calls[-1]
+    assert argv == ["security", "-i"]
+    assert "tok-super-secret" not in " ".join(argv)
+    assert stdin_data is not None and secret_json.encode("utf-8").hex() in stdin_data
+
+    # Linux: secret-tool store via stdin and secret-tool clear on logout (failure raises).
+    monkeypatch.setattr(colab_worker.sys, "platform", "linux")
+    monkeypatch.setattr(colab_worker.shutil, "which", lambda name: "/usr/bin/secret-tool" if name == "secret-tool" else None)
+    assert colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", secret_json)
+    argv, stdin_data = calls[-1]
+    assert argv[:2] == ["secret-tool", "store"]
+    assert "tok-super-secret" not in " ".join(argv)
+    assert stdin_data == secret_json
+
+    monkeypatch.setenv("TURBOBOOK_CONFIG_DIR", str(tmp_path))
+    assert colab_worker._api_auth_logout({}) == {"logged_out": True}
+    assert calls[-1][0][:2] == ["secret-tool", "clear"]
+    assert colab_worker.KEYRING_TB_SERVICE in calls[-1][0]
+    assert colab_worker.KEYRING_COLAB_CLI_SERVICE not in calls[-1][0]
+
+    monkeypatch.setattr(colab_worker.subprocess, "run", lambda *_a, **_kw: Mock(returncode=1))
+    with pytest.raises(RuntimeError, match="Could not remove saved Google OAuth credentials"):
+        colab_worker._api_auth_logout({})
+
+    # Atomic private write sets 0o600 and cleans up temp file on replace failure.
+    dest = tmp_path / "tok.json"
+    colab_worker._write_atomic_file(dest, b'{"ok":1}', mode=0o600)
+    assert (dest.stat().st_mode & 0o777) == 0o600
+    assert dest.read_bytes() == b'{"ok":1}'
+
+    dir_target = tmp_path / "is_a_dir"
+    dir_target.mkdir()
+    with pytest.raises(OSError):
+        colab_worker._write_atomic_file(dir_target, b"data", mode=0o600)
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_pkce_oauth_ignores_favicon_and_keeps_first_callback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import urllib.parse
+    import urllib.request
+
+    monkeypatch.setenv("TURBOBOOK_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "google-oauth.json").write_text(
+        json.dumps({"installed": {"client_id": "cid-123"}}), encoding="utf-8"
+    )
+    monkeypatch.setattr(colab_worker, "_write_keyring_secret", lambda *_a: False)
+
+    def fake_browser(url: str) -> bool:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        redirect = qs["redirect_uri"][0]
+        state = qs["state"][0]
+        origin = redirect.rsplit("/callback", 1)[0]
+
+        def drive_requests() -> None:
+            # 1. Pre-callback /favicon.ico returns 404 without aborting login.
+            try:
+                urllib.request.urlopen(f"{origin}/favicon.ico", timeout=3)
+            except urllib.error.HTTPError as err:
+                assert err.code == 404
+            # 2. Legitimate OAuth callback succeeds.
+            with urllib.request.urlopen(f"{redirect}?state={state}&code=auth-code-xyz", timeout=3) as r:
+                assert r.status == 200
+            # 3. Post-callback /favicon.ico and bogus callback cannot overwrite result_box.
+            for extra in (f"{origin}/favicon.ico", f"{redirect}?state=wrong&error=evil"):
+                try:
+                    urllib.request.urlopen(extra, timeout=3)
+                except Exception:
+                    pass
+
+        threading.Thread(target=drive_requests, daemon=True).start()
+        return True
+
+    class FakeResp:
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def read(self) -> bytes:
+            return json.dumps({"access_token": "at-ok", "expires_in": 3600}).encode("utf-8")
+
+    orig_urlopen = urllib.request.urlopen
+
+    def fake_urlopen(req: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(req, urllib.request.Request) and req.full_url == colab_worker._oauth_token_url():
+            return FakeResp()
+        return orig_urlopen(req, *args, **kwargs)
+
+    monkeypatch.setattr(colab_worker.webbrowser, "open", fake_browser)
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    result = colab_worker._run_pkce_oauth_login()
+    assert result == {"authenticated": True, "source": "turbobook-oauth"}
+    tok_file = tmp_path / "google-oauth-token.json"
+    assert (tok_file.stat().st_mode & 0o777) == 0o600
+    assert json.loads(tok_file.read_text(encoding="utf-8"))["access_token"] == "at-ok"
+
+
+def test_websocket_fragment_limits_and_interleaved_ping(monkeypatch: pytest.MonkeyPatch) -> None:
+    import struct
+
+    def make_server_frame(opcode: int, payload: bytes, *, fin: bool = True) -> bytes:
+        b0 = (0x80 if fin else 0) | (opcode & 0x0F)
+        n = len(payload)
+        if n < 126:
+            return bytes([b0, n]) + payload
+        if n < 65536:
+            return bytes([b0, 126]) + struct.pack("!H", n) + payload
+        return bytes([b0, 127]) + struct.pack("!Q", n) + payload
+
+    # 1. Interleaved Ping inside fragmented text succeeds and responds with Pong.
+    s_srv, s_cli = socket.socketpair()
+    try:
+        ws = colab_worker._WebSocketClient.__new__(colab_worker._WebSocketClient)
+        ws._sock = s_cli
+        ws._leftover = b""
+        ws._send_lock = threading.Lock()
+        ws._closed = False
+
+        s_srv.sendall(
+            make_server_frame(0x1, b"hel", fin=False)
+            + make_server_frame(0x9, b"ping", fin=True)
+            + make_server_frame(0x0, b"lo", fin=True)
+        )
+        assert ws.recv_text() == "hello"
+        pong_hdr = s_srv.recv(2)
+        assert (pong_hdr[0] & 0x0F) == 0xA
+
+        # 2. Cumulative fragment bytes exceeding MAX_FRAME_BYTES are rejected.
+        monkeypatch.setattr(colab_worker, "MAX_FRAME_BYTES", 10)
+        s_srv.sendall(
+            make_server_frame(0x1, b"123456", fin=False)
+            + make_server_frame(0x0, b"78901", fin=True)
+        )
+        with pytest.raises(RuntimeError, match="WebSocket message too large"):
+            ws.recv_text()
+
+        # 3. Unexpected continuation frame without initial data frame is rejected.
+        s_srv.sendall(make_server_frame(0x0, b"orphan", fin=True))
+        with pytest.raises(RuntimeError, match="Unexpected WebSocket continuation"):
+            ws.recv_text()
+    finally:
+        s_srv.close()
+        s_cli.close()
+
+
+def test_colab_polars_vars_and_bounded_repr() -> None:
+    import contextlib
+    import io
+
+    pl = pytest.importorskip("polars")
+    pd = pytest.importorskip("pandas")
+    ns: dict[str, Any] = {
+        "pl_df": pl.DataFrame({"a": [1, 2], "b": ["x", "y"]}),
+        "dup_pd": pd.DataFrame([[1, 2]], columns=["v", "v"]),
+        "huge": list(range(100_000)),
+    }
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        exec(colab_worker._REMOTE_VARS_CODE, ns)
+    line = next(ln for ln in buf.getvalue().splitlines() if ln.startswith("__TB_VARS__"))
+    by_name = {v["name"]: v for v in json.loads(line[len("__TB_VARS__") :])}
+    assert by_name["pl_df"]["columns"] == [["a", "Int64"], ["b", "String"]]
+    assert len(by_name["dup_pd"]["columns"]) == 2
+    assert "..." in by_name["huge"]["preview"] and len(by_name["huge"]["preview"]) <= 160
+
+
+def test_colab_proxy_refresh_propagates_to_exploration_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(colab_worker, "_http_json", Mock(return_value={"id": "child-k"}))
+    closed = threading.Event()
+    monkeypatch.setattr(
+        colab_worker,
+        "_WebSocketClient",
+        Mock(return_value=Mock(recv_text=Mock(side_effect=lambda: (closed.wait(5), None)[1]), close=Mock(side_effect=closed.set))),
+    )
+    with socket.socket() as conn:
+        parent = colab_worker._ColabKernelBridge(conn, snapshot_codec="codec")
+        parent._set_proxy_conn("https://old.invalid", "tok-1", 1000.0)
+        parent.kernel_id = "main-k"
+        child = parent._new_exploration()
+        try:
+            assert child.proxy_token == "tok-1"
+            parent._set_proxy_conn("https://new.invalid", "tok-2", 2000.0)
+            assert child.proxy_url == "https://new.invalid"
+            assert child.proxy_token == "tok-2"
+        finally:
+            closed.set()
+            parent._cleanup_exploration(child)
+
+
+def test_drive_upload_conflict_modified_time_fallback_and_missing_meta_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    local = tmp_path / "nb.ipynb"
+    local.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(colab_worker, "resolve_access_token", lambda _t=None: ("tok", {}))
+    patch_mock = Mock(return_value={"id": "f1", "modifiedTime": "2026-01-02T00:00:00Z"})
+    monkeypatch.setattr(colab_worker, "_http_json", patch_mock)
+
+    # Remote omits headRevisionId but modifiedTime changed -> must detect conflict!
+    monkeypatch.setattr(
+        colab_worker,
+        "api_drive_get_meta",
+        lambda _p: {"file": {"id": "f1", "modifiedTime": "2026-01-02T00:00:00Z"}},
+    )
+    res = colab_worker.api_drive_upload_update({
+        "file_id": "f1",
+        "local_path": str(local),
+        "expected_revision_id": "rev-1",
+        "expected_modified_time": "2026-01-01T00:00:00Z",
+    })
+    assert res["conflict"] is True
+    patch_mock.assert_not_called()
+
+    # Remote omits BOTH headRevisionId and modifiedTime -> refuse overwrite!
+    monkeypatch.setattr(colab_worker, "api_drive_get_meta", lambda _p: {"file": {"id": "f1"}})
+    res2 = colab_worker.api_drive_upload_update({
+        "file_id": "f1",
+        "local_path": str(local),
+        "expected_revision_id": "rev-1",
+        "expected_modified_time": "2026-01-01T00:00:00Z",
+    })
+    assert res2["conflict"] is True
+    patch_mock.assert_not_called()
+
+    # Remote omits headRevisionId and modifiedTime matches -> allow upload.
+    monkeypatch.setattr(
+        colab_worker,
+        "api_drive_get_meta",
+        lambda _p: {"file": {"id": "f1", "modifiedTime": "2026-01-01T00:00:00Z"}},
+    )
+    res3 = colab_worker.api_drive_upload_update({
+        "file_id": "f1",
+        "local_path": str(local),
+        "expected_revision_id": "rev-1",
+        "expected_modified_time": "2026-01-01T00:00:00Z",
+    })
+    assert res3["conflict"] is False
+    patch_mock.assert_called_once()
 
 
 if __name__ == "__main__":

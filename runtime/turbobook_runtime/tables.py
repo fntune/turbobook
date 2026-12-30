@@ -116,14 +116,24 @@ def _pandas_table(value: Any) -> tuple[str, str]:
     return _capture_table(count, width + levels, subset.columns, subset.dtypes, rows)
 
 
+def _polars_table(value: Any) -> tuple[str, str]:
+    count, width = value.shape
+    subset = value.head(MAX_TABLE_ROWS).select(value.columns[:MAX_TABLE_COLUMNS])
+    return _capture_table(count, width, subset.columns, subset.dtypes, subset.iter_rows())
+
+
 def register_table_formatter(shell: Any) -> None:
     """Add a native preview alongside the kernel's normal plain-text result."""
     from IPython.core.formatters import BaseFormatter
 
     class TableFormatter(BaseFormatter):
         def __call__(self, obj: Any) -> dict[str, Any] | None:
-            if not self.enabled or not isinstance(obj, getattr(sys.modules.get("pandas"), "DataFrame", ())):
+            if not self.enabled:
                 return None
-            return json.loads(_pandas_table(obj)[1])
+            if isinstance(obj, getattr(sys.modules.get("pandas"), "DataFrame", ())):
+                return json.loads(_pandas_table(obj)[1])
+            if isinstance(obj, getattr(sys.modules.get("polars"), "DataFrame", ())):
+                return json.loads(_polars_table(obj)[1])
+            return None
 
     shell.display_formatter.formatters[TABLE_MIME] = TableFormatter(format_type=TABLE_MIME)

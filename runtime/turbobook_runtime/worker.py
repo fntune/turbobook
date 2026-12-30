@@ -40,10 +40,14 @@ from typing import Any, NoReturn
 # Direct script and module runs use the same helpers as the embedded worker.
 if "_capture_table" not in globals():
     if __name__ == "__main__":
-        from tables import MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table
+        from tables import (
+            MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME,
+            _capture_table, _clip, _encode, _pandas_table, _polars_table,
+        )
     else:
         from runtime.turbobook_runtime.tables import (
-            MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME, _capture_table, _clip, _encode, _pandas_table,
+            MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TABLE_MIME,
+            _capture_table, _clip, _encode, _pandas_table, _polars_table,
         )
 
 # ---------------------------------------------------------------------------
@@ -189,9 +193,7 @@ def _table(value: Any) -> tuple[str, str] | None:
         return _pandas_table(value)
     polars = sys.modules.get("polars")
     if isinstance(value, getattr(polars, "DataFrame", ())):
-        count, width = value.shape
-        subset = value.head(MAX_TABLE_ROWS).select(value.columns[:MAX_TABLE_COLUMNS])
-        return _capture_table(count, width, subset.columns, subset.dtypes, subset.iter_rows())
+        return _polars_table(value)
     return None
 
 
@@ -1822,6 +1824,15 @@ class _SqlEngine:
 
     def __init__(self) -> None:
         self._memory_conns: dict[tuple[str, str], Any] = {}
+        self._duckdb_registered: dict[int, set[str]] = {}
+
+    def reset_namespace_bindings(self) -> None:
+        for (kind, _), conn in list(self._memory_conns.items()):
+            if kind != "duckdb":
+                continue
+            for name in self._duckdb_registered.pop(id(conn), ()):
+                with contextlib.suppress(Exception):
+                    conn.unregister(name)
 
     def _get_sqlite_conn(self, spec: dict[str, Any]) -> tuple[Any, bool]:
         import sqlite3
@@ -1860,20 +1871,34 @@ class _SqlEngine:
             should_close = True
 
         if namespace is not None:
-            self._register_namespace_dataframes(conn, namespace)
+            self._register_namespace_dataframes(conn, namespace, track=not should_close)
         return conn, should_close
 
-    def _register_namespace_dataframes(self, conn: Any, namespace: dict[str, Any]) -> None:
+    def _register_namespace_dataframes(
+        self, conn: Any, namespace: dict[str, Any], *, track: bool = True
+    ) -> None:
         pyarrow = sys.modules.get("pyarrow")
         pa_table = getattr(pyarrow, "Table", ())
+        current: dict[str, Any] = {}
         for name, val in list(namespace.items()):
             if not name.isidentifier() or name.startswith("_"):
                 continue
             if _is_pandas_df(val) or _is_polars_df(val) or isinstance(val, pa_table):
-                try:
-                    conn.register(name, val)
-                except Exception:
-                    pass
+                current[name] = val
+        if track:
+            stale = self._duckdb_registered.get(id(conn), set()) - current.keys()
+            for name in stale:
+                with contextlib.suppress(Exception):
+                    conn.unregister(name)
+        registered: set[str] = set()
+        for name, val in current.items():
+            try:
+                conn.register(name, val)
+                registered.add(name)
+            except Exception:
+                pass
+        if track:
+            self._duckdb_registered[id(conn)] = registered
 
     def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
         kind = spec["type"]
@@ -2048,10 +2073,19 @@ class _SqlEngine:
         if not statements:
             return
 
+        bind_into = bool(into and into.isidentifier())
         col_names: list[str] = []
         col_types: list[str] = []
         rows: list[tuple[Any, ...]] = []
+        total_rows = 0
         rowcount: int = -1
+
+        def _fetch(cursor: Any) -> tuple[list[tuple[Any, ...]], int]:
+            if not bind_into and callable(getattr(cursor, "fetchmany", None)):
+                fetched = [tuple(r) for r in cursor.fetchmany(MAX_TABLE_ROWS + 1)]
+                return fetched[:MAX_TABLE_ROWS], len(fetched)
+            fetched = [tuple(r) for r in cursor.fetchall()]
+            return (fetched if bind_into else fetched[:MAX_TABLE_ROWS]), len(fetched)
 
         if kind == "sqlite":
             conn, should_close = self._get_sqlite_conn(spec)
@@ -2061,11 +2095,16 @@ class _SqlEngine:
                     cur.execute(stmt)
                     if cur.description:
                         col_names = [str(desc[0]) for desc in cur.description]
-                        rows = [tuple(r) for r in cur.fetchall()]
+                        rows, total_rows = _fetch(cur)
                         col_types = _infer_column_types(col_names, rows)
                     else:
                         rowcount = cur.rowcount
                 conn.commit()
+            except BaseException:
+                if getattr(conn, "in_transaction", False):
+                    with contextlib.suppress(Exception):
+                        conn.rollback()
+                raise
             finally:
                 if should_close:
                     conn.close()
@@ -2081,9 +2120,13 @@ class _SqlEngine:
                             str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY"
                             for desc in rel.description
                         ]
-                        rows = [tuple(r) for r in rel.fetchall()]
+                        rows, total_rows = _fetch(rel)
                     else:
                         rowcount = getattr(rel, "rowcount", -1)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+                raise
             finally:
                 if should_close:
                     conn.close()
@@ -2097,7 +2140,7 @@ class _SqlEngine:
                         cur.execute(stmt)
                         if cur.description:
                             col_names = [str(desc[0]) for desc in cur.description]
-                            rows = [tuple(r) for r in cur.fetchall()]
+                            rows, total_rows = _fetch(cur)
                             col_types = _infer_column_types(col_names, rows)
                         else:
                             rowcount = cur.rowcount
@@ -2111,19 +2154,35 @@ class _SqlEngine:
                         res = sa_conn.execute(sqlalchemy.text(stmt))
                         if res.returns_rows:
                             col_names = [str(k) for k in res.keys()]
-                            rows = [tuple(r) for r in res.fetchall()]
+                            rows, total_rows = _fetch(res)
                             col_types = _infer_column_types(col_names, rows)
                         else:
                             rowcount = res.rowcount
                     sa_conn.commit()
                 elif mode == "bigquery":
+                    import itertools
+
                     for stmt in statements:
                         job = handle.query(stmt)
                         res = job.result()
                         if res.schema:
                             col_names = [field.name for field in res.schema]
                             col_types = [field.field_type for field in res.schema]
-                            rows = [tuple(r.values()) for r in res]
+                            if bind_into:
+                                rows = [tuple(r.values()) for r in res]
+                                total_rows = len(rows)
+                            else:
+                                fetched = [
+                                    tuple(r.values())
+                                    for r in itertools.islice(res, MAX_TABLE_ROWS + 1)
+                                ]
+                                rows = fetched[:MAX_TABLE_ROWS]
+                                raw_total = getattr(res, "total_rows", None)
+                                total_rows = (
+                                    raw_total
+                                    if isinstance(raw_total, int) and raw_total >= len(fetched)
+                                    else len(fetched)
+                                )
                 elif mode == "clickhouse_connect":
                     for stmt in statements:
                         res = handle.query(stmt)
@@ -2133,7 +2192,12 @@ class _SqlEngine:
                                 str(t.name) if hasattr(t, "name") else str(t)
                                 for t in getattr(res, "column_types", ["ANY"] * len(col_names))
                             ]
-                            rows = [tuple(r) for r in res.result_rows]
+                            result_rows = res.result_rows
+                            total_rows = len(result_rows)
+                            rows = [
+                                tuple(r)
+                                for r in (result_rows if bind_into else result_rows[:MAX_TABLE_ROWS])
+                            ]
             finally:
                 if mode == "sqlalchemy":
                     engine, sa_conn = handle
@@ -2144,19 +2208,19 @@ class _SqlEngine:
 
         if col_names:
             text, preview = _capture_table(
-                len(rows),
+                total_rows,
                 len(col_names),
                 col_names[:MAX_TABLE_COLUMNS],
                 col_types[:MAX_TABLE_COLUMNS],
                 (row[:MAX_TABLE_COLUMNS] for row in rows[:MAX_TABLE_ROWS]),
             )
             capture.display_data({"text/plain": text, TABLE_MIME: preview})
-            if into and into.isidentifier():
+            if bind_into:
                 namespace[into] = _build_bound_result(col_names, col_types, rows)
         else:
             msg = f"OK ({rowcount} rows affected)\n" if rowcount >= 0 else "OK\n"
             capture.stream("stdout", msg)
-            if into and into.isidentifier():
+            if bind_into:
                 namespace[into] = _TableResult([], [], [])
 
     def introspect_schema(
@@ -2303,7 +2367,7 @@ class _Worker:
         self.events: queue.SimpleQueue[dict[str, Any]] = queue.SimpleQueue()
         self.capture: _Capture | None = None
         self._widgets_lock = threading.Lock()
-        self._widgets: dict[str, _Widget] = {}
+        self._widgets: weakref.WeakValueDictionary[str, _Widget] = weakref.WeakValueDictionary()
         self._tb_api = _TurbobookAPI(self)
         self._magic = _MagicRunner(self)
         self._sql = _SqlEngine()
@@ -2335,6 +2399,7 @@ class _Worker:
     def _reset_namespace(self) -> None:
         with self._widgets_lock:
             self._widgets.clear()
+        self._sql.reset_namespace_bindings()
         self.namespace.clear()
         self.namespace.update(
             {
@@ -2457,12 +2522,20 @@ class _Worker:
                     message.get("request_id", ""),
                     message.get("connection"),
                 )
-            elif cmd.startswith("checkpoint_") and self.explorer is not None:
-                self.events.put(self.extension["checkpoint_event"](
-                    message, lambda: self.extension["checkpoint_command"](
-                        self.namespace, message, self.runtime_kind
-                    )
-                ))
+            elif cmd.startswith("checkpoint_"):
+                if self.explorer is None:
+                    self.events.put({
+                        "event": "checkpoint",
+                        "request_id": message.get("request_id", ""),
+                        "result": None,
+                        "error": "Checkpoints are not enabled in this worker.",
+                    })
+                else:
+                    self.events.put(self.extension["checkpoint_event"](
+                        message, lambda: self.extension["checkpoint_command"](
+                            self.namespace, message, self.runtime_kind
+                        )
+                    ))
             elif cmd == "exploration_request" and self.explorer is not None:
                 self.explorer.request(message["request_id"], message["action"])
             elif cmd == "execute_experiment" and self.explorer is not None:
@@ -2536,7 +2609,8 @@ class _Worker:
                         "execute", "execute_sql", "inspect_vars", "complete", "introspect_schema",
                         "exploration_request", "execute_experiment", "install_snapshot",
                         "checkpoint_capture", "checkpoint_restore", "checkpoint_delete",
-                        "checkpoint_read", "checkpoint_write", "checkpoint_discard",
+                        "checkpoint_download", "checkpoint_read", "checkpoint_write",
+                        "checkpoint_discard",
                     ):
                         self.commands.put(message)
                     elif cmd == "interrupt":

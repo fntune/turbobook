@@ -22,6 +22,7 @@ import uuid
 from typing import Any
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_EXEC_LOCK = threading.Lock()
 
 
 def _ws_recv_frame(sock: Any) -> tuple[int, bytes] | None:
@@ -571,80 +572,81 @@ class MockColabServer:
 
             import sys
 
-            prev_ipy = sys.modules.get("IPython")
-            prev_ipy_disp = sys.modules.get("IPython.display")
-            sys.modules["IPython"] = fake_ipy
-            sys.modules["IPython.display"] = fake_ipy_display
-            try:
-                tree = ast.parse(code, mode="exec")
-                last_expr = None
-                if tree.body and isinstance(tree.body[-1], ast.Expr):
-                    last_expr = ast.Expression(tree.body.pop().value)
-                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                    exec(compile(tree, "<colab>", "exec"), ns)
-                    result = eval(compile(last_expr, "<colab>", "eval"), ns) if last_expr is not None else None
-                stdout_text = out_buf.getvalue()
-                stderr_text = err_buf.getvalue()
-                # A shell reply can arrive before the final IOPub data.
-                if stdout_text:
-                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
-                    send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
-                if stderr_text:
-                    send_msg("iopub", "stream", {"name": "stderr", "text": stderr_text}, parent_header)
-                if result is not None and not silent:
+            with _EXEC_LOCK:
+                prev_ipy = sys.modules.get("IPython")
+                prev_ipy_disp = sys.modules.get("IPython.display")
+                sys.modules["IPython"] = fake_ipy
+                sys.modules["IPython.display"] = fake_ipy_display
+                try:
+                    tree = ast.parse(code, mode="exec")
+                    last_expr = None
+                    if tree.body and isinstance(tree.body[-1], ast.Expr):
+                        last_expr = ast.Expression(tree.body.pop().value)
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        exec(compile(tree, "<colab>", "exec"), ns)
+                        result = eval(compile(last_expr, "<colab>", "eval"), ns) if last_expr is not None else None
+                    stdout_text = out_buf.getvalue()
+                    stderr_text = err_buf.getvalue()
+                    # A shell reply can arrive before the final IOPub data.
+                    if stdout_text:
+                        send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
+                        send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
+                    if stderr_text:
+                        send_msg("iopub", "stream", {"name": "stderr", "text": stderr_text}, parent_header)
+                    if result is not None and not silent:
+                        send_msg(
+                            "iopub",
+                            "execute_result",
+                            {"data": {"text/plain": repr(result)}, "metadata": {}},
+                            parent_header,
+                        )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                    if not stdout_text:
+                        send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
+                except KeyboardInterrupt:
                     send_msg(
                         "iopub",
-                        "execute_result",
-                        {"data": {"text/plain": repr(result)}, "metadata": {}},
+                        "error",
+                        {"ename": "KeyboardInterrupt", "evalue": "interrupted", "traceback": ["KeyboardInterrupt"]},
                         parent_header,
                     )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-                if not stdout_text:
-                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
-            except KeyboardInterrupt:
-                send_msg(
-                    "iopub",
-                    "error",
-                    {"ename": "KeyboardInterrupt", "evalue": "interrupted", "traceback": ["KeyboardInterrupt"]},
-                    parent_header,
-                )
-                send_msg(
-                    "shell",
-                    "execute_reply",
-                    {"status": "abort", "ename": "KeyboardInterrupt", "evalue": "interrupted"},
-                    parent_header,
-                )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-            except Exception as err:
-                stdout_text = out_buf.getvalue()
-                if stdout_text:
-                    send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
-                send_msg(
-                    "iopub",
-                    "error",
-                    {
-                        "ename": type(err).__name__,
-                        "evalue": str(err),
-                        "traceback": [f"{type(err).__name__}: {err}"],
-                    },
-                    parent_header,
-                )
-                send_msg(
-                    "shell",
-                    "execute_reply",
-                    {"status": "error", "ename": type(err).__name__, "evalue": str(err)},
-                    parent_header,
-                )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-            finally:
-                if prev_ipy is None:
-                    sys.modules.pop("IPython", None)
-                else:
-                    sys.modules["IPython"] = prev_ipy
-                if prev_ipy_disp is None:
-                    sys.modules.pop("IPython.display", None)
-                else:
-                    sys.modules["IPython.display"] = prev_ipy_disp
+                    send_msg(
+                        "shell",
+                        "execute_reply",
+                        {"status": "abort", "ename": "KeyboardInterrupt", "evalue": "interrupted"},
+                        parent_header,
+                    )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                except Exception as err:
+                    stdout_text = out_buf.getvalue()
+                    if stdout_text:
+                        send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
+                    send_msg(
+                        "iopub",
+                        "error",
+                        {
+                            "ename": type(err).__name__,
+                            "evalue": str(err),
+                            "traceback": [f"{type(err).__name__}: {err}"],
+                        },
+                        parent_header,
+                    )
+                    send_msg(
+                        "shell",
+                        "execute_reply",
+                        {"status": "error", "ename": type(err).__name__, "evalue": str(err)},
+                        parent_header,
+                    )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                finally:
+                    if prev_ipy is None:
+                        sys.modules.pop("IPython", None)
+                    else:
+                        sys.modules["IPython"] = prev_ipy
+                    if prev_ipy_disp is None:
+                        sys.modules.pop("IPython.display", None)
+                    else:
+                        sys.modules["IPython.display"] = prev_ipy_disp
 
         while True:
             frame = _ws_recv_frame(sock)
