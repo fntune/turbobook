@@ -13598,3 +13598,769 @@ fn current_run_persistence_error_displayed_when_cell_produced_zero_normal_output
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn fresh_subscription_obsolete_initial_projection_does_not_retire_reader_and_retries_until_caught_up(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, CellState, Outcome, Projection, SessionState};
+
+    cx.update(gpui_kit::init);
+    let actor = Actor {
+        id: "u1".into(),
+        kind: ActorKind::Mac,
+    };
+    let make_projection = |session: &str, seq: u64| Projection {
+        cursor: Cursor {
+            session: session.into(),
+            sequence: seq,
+        },
+        state: SessionState {
+            path: None,
+            python: PathBuf::from("python3"),
+            lifetime: Lifetime::Editor,
+            revision: 1,
+            saved_revision: 1,
+            drafts: Vec::new(),
+            editor_count: 1,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            unknown_runs: Vec::new(),
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            backend: Default::default(),
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            stdin_prompt: None,
+            drive: None,
+            draft_generation: 0,
+            kernel_generation: 0,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
+        },
+        cells: vec![CellState {
+            id: "row-0".into(),
+            kind: CellKind::Code,
+            source: "w = slider()".into(),
+            revision: 1,
+            result_revision: Some(1),
+            result_actor: Some(actor.clone()),
+            previous_session: false,
+            exec_count: Some(1),
+            exec_ms: Some(2),
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: 1,
+                },
+                count: 1,
+            },
+        }],
+        runs: vec![RunState {
+            id: "run-f3".into(),
+            cell: Some("row-0".into()),
+            revision: Some(1),
+            source: "w = slider()".into(),
+            actor: actor.clone(),
+            started: true,
+            outcome: Some(Outcome::Succeeded),
+            outputs: OutputRange {
+                owner: OutputOwner::Run {
+                    id: "run-f3".into(),
+                },
+                count: 1,
+            },
+            duration_ms: Some(2),
+            kernel_generation: Some(0),
+        }],
+    };
+
+    let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.test_connected_override = true;
+        book.widgets.test_connected_sink = Some(Vec::new());
+        book.apply_projection_with_kernel_generation(
+            make_projection("sess-f3", 10),
+            0,
+            false,
+            w,
+            cx,
+        );
+        // Register live widget on row-0!
+        let cell_owner = OutputOwner::Cell {
+            id: "row-0".into(),
+            generation: 1,
+        };
+        let tok = Arc::new(());
+        book.outputs.insert(
+            cell_owner.clone(),
+            LoadedOutput {
+                pending: Some(tok.clone()),
+                requested: 1,
+                ..Default::default()
+            },
+        );
+        let mut data = std::collections::BTreeMap::new();
+        data.insert(
+            "application/vnd.turbobook.widget+json".into(),
+            serde_json::json!({
+                "widget_id": "w_f3",
+                "kind": "checkbox",
+                "label": "enabled",
+                "value": false,
+            })
+            .to_string(),
+        );
+        book.complete_output(
+            &cell_owner,
+            &tok,
+            Ok(vec![PresentedOutput::prepare(Output {
+                kind: "display_data".into(),
+                data,
+                ..Default::default()
+            })]),
+            w,
+            cx,
+        );
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // 1. Stream resumes at event 10 -> widget replay starts and queues a widget update.
+            book.stream_frame(
+                Ok(crate::connection::ReceivedFrame::new(StreamFrame::Resumed(
+                    Cursor {
+                        session: "sess-f3".into(),
+                        sequence: 10,
+                    },
+                ))),
+                w,
+                cx,
+            );
+            assert!(book.is_resumed_widget_replay_pending());
+            book.send_widget_update("w_f3".into(), serde_json::json!(true), w, cx);
+            let probe_gen = book.resume_generation;
+            let conn_gen = book.generation;
+
+            // Exhaust status probes -> triggers fresh subscription recovery attempt #1!
+            book.handle_resumed_status_probe_failure(
+                "sess-f3".into(),
+                probe_gen,
+                3,
+                &anyhow::anyhow!("status probe failed"),
+                w,
+                cx,
+            );
+            assert_eq!(book.test_subscription_recovery_attempts, 1);
+
+            // 2. BEFORE fresh subscription installs, existing reader advances to event 11!
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-f3".into(),
+                        sequence: 11,
+                    },
+                    kind: "noop".into(),
+                    actor: None,
+                    state: None,
+                    cell: None,
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert_eq!(book.state.as_ref().unwrap().event, 11);
+
+            // 3. Fresh subscription returns obsolete initial Projection(event=10 < 11)!
+            let sub_gen_before = book.subscription_generation;
+            let (_, rx_obsolete) = async_channel::bounded(1);
+            book.finish_fresh_subscription_recovery(
+                "sess-f3",
+                conn_gen,
+                probe_gen,
+                Ok(crate::connection::FreshSubscription::for_test(
+                    crate::connection::ReceivedFrame::reconnected(StreamFrame::Projection(
+                        Box::new(make_projection("sess-f3", 10)),
+                    )),
+                    rx_obsolete,
+                )),
+                w,
+                cx,
+            );
+
+            // Existing reader MUST NOT be retired, replay MUST stay pending, and recovery retries!
+            assert_eq!(
+                book.subscription_generation, sub_gen_before,
+                "obsolete fresh Projection(10 < 11) MUST NOT retire existing subscription reader"
+            );
+            assert!(
+                book.is_resumed_widget_replay_pending(),
+                "widget replay must remain pending after rejecting obsolete fresh Projection"
+            );
+            assert_eq!(
+                book.test_subscription_recovery_attempts, 2,
+                "obsolete fresh Projection must trigger bounded retry"
+            );
+            assert!(book.status_probe_recovery_error.is_none());
+
+            // 4. Retry succeeds with fresh Projection(event=11 >= 11) -> retires old reader,
+            //    completes widget replay, and flushes queued widget update!
+            let (_, rx_fresh) = async_channel::bounded(1);
+            book.finish_fresh_subscription_recovery(
+                "sess-f3",
+                conn_gen,
+                probe_gen,
+                Ok(crate::connection::FreshSubscription::for_test(
+                    crate::connection::ReceivedFrame::reconnected(StreamFrame::Projection(
+                        Box::new(make_projection("sess-f3", 11)),
+                    )),
+                    rx_fresh,
+                )),
+                w,
+                cx,
+            );
+            assert!(
+                book.subscription_generation > sub_gen_before,
+                "valid fresh Projection(11 >= 11) must install new subscription reader"
+            );
+            assert!(
+                !book.is_resumed_widget_replay_pending(),
+                "valid fresh Projection must complete resumed widget replay"
+            );
+            assert!(book.status_probe_recovery_error.is_none());
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_f3".to_owned(), serde_json::json!(true))][..]),
+                "queued widget update must flush cleanly once fresh Projection >= 11 is installed"
+            );
+
+            // 5. Bounded retry exhaustion: 4 consecutive obsolete projections surface visible
+            //    Retry error without retiring the live reader!
+            book.stream_frame(
+                Ok(crate::connection::ReceivedFrame::new(StreamFrame::Resumed(
+                    Cursor {
+                        session: "sess-f3".into(),
+                        sequence: 11,
+                    },
+                ))),
+                w,
+                cx,
+            );
+            let probe_gen_2 = book.resume_generation;
+            let conn_gen_2 = book.generation;
+            book.handle_resumed_status_probe_failure(
+                "sess-f3".into(),
+                probe_gen_2,
+                3,
+                &anyhow::anyhow!("status probe failed"),
+                w,
+                cx,
+            );
+            let sub_gen_stable = book.subscription_generation;
+            let attempts_start = book.test_subscription_recovery_attempts;
+            for _ in 0..4 {
+                let (_, rx_stale) = async_channel::bounded(1);
+                book.finish_fresh_subscription_recovery(
+                    "sess-f3",
+                    conn_gen_2,
+                    probe_gen_2,
+                    Ok(crate::connection::FreshSubscription::for_test(
+                        crate::connection::ReceivedFrame::reconnected(StreamFrame::Projection(
+                            Box::new(make_projection("sess-f3", 10)),
+                        )),
+                        rx_stale,
+                    )),
+                    w,
+                    cx,
+                );
+            }
+            assert_eq!(book.subscription_generation, sub_gen_stable);
+            assert_eq!(book.test_subscription_recovery_attempts, attempts_start + 3);
+            assert!(
+                book.status_probe_recovery_error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("obsolete snapshot")),
+                "exhausted obsolete fresh-subscription retries must surface visible Retry error"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn drive_pull_empty_saved_cell_never_reattaches_historical_in_session_run(cx: &mut TestAppContext) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::{Actor, CellState, Outcome, Output, Projection, SessionState};
+
+    cx.update(gpui_kit::init);
+    let actor = Actor {
+        id: "u1".into(),
+        kind: ActorKind::Mac,
+    };
+    let make_session_state =
+        |last_pull: Option<turbobook::protocol::DrivePullCompletion>| SessionState {
+            path: None,
+            python: PathBuf::from("python3"),
+            lifetime: Lifetime::Editor,
+            revision: 2,
+            saved_revision: 2,
+            drafts: Vec::new(),
+            editor_count: 1,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            unknown_runs: Vec::new(),
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            backend: Default::default(),
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            stdin_prompt: None,
+            drive: None,
+            draft_generation: 0,
+            kernel_generation: 0,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: last_pull,
+        };
+
+    let mut book_entity: Option<Entity<Notebook>> = None;
+    let window = cx.add_window(|w, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snap = many_cells(2);
+            snap.id = "sess-f5".into();
+            snap.event = 1;
+            snap.cells[0].source = "if show:\n    print(42)".into();
+            snap.cells[0].revision = 1;
+            snap.cells[0].result_revision = Some(1);
+            snap.cells[0].result_actor = Some(actor.clone());
+            snap.cells[0].previous_session = false;
+            snap.cells[1].source = "x = 1".into();
+            snap.cells[1].revision = 1;
+            snap.cells[1].result_revision = Some(1);
+            snap.cells[1].result_actor = Some(actor.clone());
+            snap.cells[1].previous_session = false;
+            book.receive(snap, w, cx);
+            book
+        });
+        book_entity = Some(book.clone());
+        Root::new(book, w, cx)
+    });
+    let book = book_entity.unwrap();
+    cx.run_until_parked();
+
+    let run_42_range = OutputRange {
+        owner: OutputOwner::Run {
+            id: "run-print-42".into(),
+        },
+        count: 1,
+    };
+    let run_42_state = RunState {
+        id: "run-print-42".into(),
+        cell: Some("row-0".into()),
+        revision: Some(1),
+        source: "if show:\n    print(42)".into(),
+        actor: actor.clone(),
+        started: true,
+        outcome: Some(Outcome::Succeeded),
+        outputs: run_42_range.clone(),
+        duration_ms: Some(4),
+        kernel_generation: Some(0),
+    };
+    let run_x_err_range = OutputRange {
+        owner: OutputOwner::Run {
+            id: "run-x-persist-err".into(),
+        },
+        count: 1,
+    };
+    let run_x_err_state = RunState {
+        id: "run-x-persist-err".into(),
+        cell: Some("row-1".into()),
+        revision: Some(1),
+        source: "x = 1".into(),
+        actor: actor.clone(),
+        started: true,
+        outcome: Some(Outcome::Succeeded),
+        outputs: run_x_err_range.clone(),
+        duration_ms: Some(2),
+        kernel_generation: Some(0),
+    };
+
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            // Step 1: In-session run with `show = True` prints `42` under actor `u1` at rev 1,
+            // AND `row-1` ran `x = 1` with 0 normal outputs + post-finish recovery error.
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 2,
+                    },
+                    count: 1,
+                },
+            );
+            book.upsert_run(run_42_state.clone(), false);
+            book.cell_outputs.insert(
+                "row-1".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-1".into(),
+                        generation: 2,
+                    },
+                    count: 0,
+                },
+            );
+            book.upsert_run(run_x_err_state.clone(), false);
+            assert_eq!(
+                book.current_cell_output_range("row-0"),
+                Some(run_42_range.clone())
+            );
+            assert_eq!(book.result_range("row-0"), Some(run_42_range.clone()));
+            assert_eq!(
+                book.current_cell_output_range("row-1"),
+                Some(run_x_err_range.clone())
+            );
+            assert_eq!(book.result_range("row-1"), Some(run_x_err_range.clone()));
+
+            // Step 2 (Server sets `previous_session: true` on pulled empty cell):
+            // Pull saved empty version (`show = False`, 0 outputs, same revision 1 & actor u1)!
+            book.apply_projection_with_kernel_generation(
+                Projection {
+                    cursor: Cursor {
+                        session: "sess-f5".into(),
+                        sequence: 2,
+                    },
+                    state: make_session_state(Some(turbobook::protocol::DrivePullCompletion {
+                        operation_id: "op-pull-empty-1".into(),
+                        committed: true,
+                        discard_drafts: true,
+                    })),
+                    cells: vec![
+                        CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "if show:\n    print(42)".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: true,
+                            exec_count: Some(1),
+                            exec_ms: Some(1),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 3,
+                                },
+                                count: 0,
+                            },
+                        },
+                        CellState {
+                            id: "row-1".into(),
+                            kind: CellKind::Code,
+                            source: "x = 1".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: false,
+                            exec_count: Some(2),
+                            exec_ms: Some(2),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-1".into(),
+                                    generation: 2,
+                                },
+                                count: 0,
+                            },
+                        },
+                    ],
+                    runs: vec![run_42_state.clone(), run_x_err_state.clone()],
+                },
+                0,
+                false,
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.current_cell_output_range("row-0"),
+                None,
+                "cell view must show NO historical 42 when pulled empty cell sets previous_session=true"
+            );
+            assert_eq!(
+                book.result_range("row-0"),
+                None,
+                "Space inspector must show NO historical 42 when pulled empty cell sets previous_session=true"
+            );
+
+            // Step 3 (Defense-in-depth — EVEN IF server sets `previous_session: false`!):
+            // Re-run `row-0` producing `42` (`run-print-42-b`), then pull empty saved version
+            // whose cell output generation advances (`4 -> 5`) with `count == 0` and
+            // `previous_session: false`!
+            let run_42_b = RunState {
+                id: "run-print-42-b".into(),
+                outputs: OutputRange {
+                    owner: OutputOwner::Run {
+                        id: "run-print-42-b".into(),
+                    },
+                    count: 1,
+                },
+                ..run_42_state.clone()
+            };
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-f5".into(),
+                        sequence: 3,
+                    },
+                    kind: "run_finished".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "if show:\n    print(42)".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: false,
+                            exec_count: Some(3),
+                            exec_ms: Some(4),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 4,
+                                },
+                                count: 1,
+                            },
+                        },
+                    }),
+                    run: Some(RunChange::Upsert {
+                        run: run_42_b.clone(),
+                    }),
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.current_cell_output_range("row-0"),
+                Some(run_42_b.outputs.clone())
+            );
+            // Also record a fresh in-session 0-output run with persistence error on `row-1`!
+            let run_x_b = RunState {
+                id: "run-x-persist-err-b".into(),
+                outputs: OutputRange {
+                    owner: OutputOwner::Run {
+                        id: "run-x-persist-err-b".into(),
+                    },
+                    count: 1,
+                },
+                ..run_x_err_state.clone()
+            };
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-f5".into(),
+                        sequence: 4,
+                    },
+                    kind: "run_finished".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 1,
+                        cell: CellState {
+                            id: "row-1".into(),
+                            kind: CellKind::Code,
+                            source: "x = 1".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: false,
+                            exec_count: Some(4),
+                            exec_ms: Some(2),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-1".into(),
+                                    generation: 4,
+                                },
+                                count: 0,
+                            },
+                        },
+                    }),
+                    run: Some(RunChange::Upsert {
+                        run: run_x_b.clone(),
+                    }),
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            let tok_err = Arc::new(());
+            book.outputs.insert(
+                run_x_b.outputs.owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok_err.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run_x_b.outputs.owner,
+                &tok_err,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "error".into(),
+                    ename: Some("Error".into()),
+                    evalue: Some("recovery: still visible".into()),
+                    traceback: vec!["recovery: still visible".into()],
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            // Now pull/reload arrives with `previous_session: false` on `row-0`, advancing its
+            // output generation `4 -> 5` with `count == 0`, while `row-1` keeps generation 4!
+            book.apply_projection_with_kernel_generation(
+                Projection {
+                    cursor: Cursor {
+                        session: "sess-f5".into(),
+                        sequence: 5,
+                    },
+                    state: make_session_state(None),
+                    cells: vec![
+                        CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "if show:\n    print(42)".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: false,
+                            exec_count: Some(1),
+                            exec_ms: Some(1),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 5,
+                                },
+                                count: 0,
+                            },
+                        },
+                        CellState {
+                            id: "row-1".into(),
+                            kind: CellKind::Code,
+                            source: "x = 1".into(),
+                            revision: 1,
+                            result_revision: Some(1),
+                            result_actor: Some(actor.clone()),
+                            previous_session: false,
+                            exec_count: Some(4),
+                            exec_ms: Some(2),
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-1".into(),
+                                    generation: 4,
+                                },
+                                count: 0,
+                            },
+                        },
+                    ],
+                    runs: vec![run_42_b, run_x_b.clone()],
+                },
+                0,
+                false,
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.current_cell_output_range("row-0"),
+                None,
+                "defense-in-depth must prevent cell view from re-attaching historical 42 on empty pulled cell"
+            );
+            assert_eq!(
+                book.result_range("row-0"),
+                None,
+                "defense-in-depth must prevent Space inspector from re-attaching historical 42 on empty pulled cell"
+            );
+            // Meanwhile `x = 1` in-session 0-output run with post-finish recovery error STILL works!
+            assert_eq!(
+                book.current_cell_output_range("row-1"),
+                Some(run_x_b.outputs.clone()),
+                "x = 1 in-session 0-output recovery error must still render in cell view"
+            );
+            assert_eq!(
+                book.result_range("row-1"),
+                Some(run_x_b.outputs),
+                "x = 1 in-session 0-output recovery error must still render in Space inspector"
+            );
+
+            // Step 4: Verify Space inspector on `row-0` does not show historical 42!
+            book.active = "row-0".into();
+            book.inspect(Inspector::Output("row-0".into()), w, cx);
+        });
+        w.render_frame(cx);
+        assert!(
+            w.within((
+                gpui_kit::ElementId::from("cell"),
+                gpui_kit::SharedString::from("row-0"),
+            ))
+            .try_find("cell-output")
+            .is_none(),
+            "empty pulled cell row-0 must render no cell-output"
+        );
+        assert!(
+            w.try_find("notebook-inspector").is_none(),
+            "Space inspector on empty pulled cell row-0 must not open for historical 42"
+        );
+    })
+    .unwrap();
+}

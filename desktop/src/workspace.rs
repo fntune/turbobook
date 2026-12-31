@@ -366,6 +366,7 @@ impl Workspace {
                 batch_queries.push(crate::bookmarks::SavedBatchQuery {
                     path: raw_path.clone(),
                     acquire_scope: true,
+                    defer_key_reuse: false,
                 });
                 ix
             });
@@ -374,6 +375,7 @@ impl Workspace {
                 batch_queries.push(crate::bookmarks::SavedBatchQuery {
                     path: dir.clone(),
                     acquire_scope: true,
+                    defer_key_reuse: false,
                 });
                 ix
             });
@@ -385,6 +387,7 @@ impl Workspace {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: dir.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             });
             ix
         });
@@ -397,6 +400,7 @@ impl Workspace {
                 batch_queries.push(crate::bookmarks::SavedBatchQuery {
                     path: target.clone(),
                     acquire_scope: false,
+                    defer_key_reuse: false,
                 });
                 ix
             });
@@ -405,6 +409,7 @@ impl Workspace {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: dir.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             });
         }
         let project_folders_query_start = batch_queries.len();
@@ -412,6 +417,7 @@ impl Workspace {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: raw_root.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             });
         }
         let recent_paths_query_start = batch_queries.len();
@@ -419,6 +425,7 @@ impl Workspace {
             batch_queries.push(crate::bookmarks::SavedBatchQuery {
                 path: raw_recent.clone(),
                 acquire_scope: false,
+                defer_key_reuse: true,
             });
         }
 
@@ -428,30 +435,59 @@ impl Workspace {
                 .map(Some)
                 .collect();
 
-        // Update stored Open Recent paths to their resolved destinations BEFORE any tabs or
-        // explicit cold-launch paths can reuse their old keys.
+        // Two-phase durability ordering: Phase 1 (`resolve_saved_batch`) persisted
+        // non-clobbering destinations (e.g. C) while keeping un-migrated recent keys (e.g. B)
+        // intact on disk. Durably rewrite `native-recent.json` under `native-recent.lock`
+        // FIRST, and ONLY AFTER durable persistence succeeds, run Phase 2
+        // (`finalize_vacated_bookmark_keys`) to commit deferred key reuses (e.g. A -> B)!
         let mut resolved_recent_pairs: Vec<(PathBuf, PathBuf)> =
             Vec::with_capacity(saved_recent_paths.len());
-        let mut recent_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (offset, raw_recent) in saved_recent_paths.iter().enumerate() {
             let resolved_entry = batch_results[recent_paths_query_start + offset]
                 .take()
                 .expect("batch result for saved recent notebook");
-            let resolved = resolved_entry.resolved;
-            resolved_recent_pairs.push((raw_recent.clone(), resolved.clone()));
-            if resolved != *raw_recent && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                recent_replacements.push((raw_recent.clone(), resolved));
-            }
+            resolved_recent_pairs.push((raw_recent.clone(), resolved_entry.resolved));
         }
-        filter_unpinned_project_replacements(&saved_recent_paths, &mut recent_replacements);
-        let recent_overrides: Vec<(PathBuf, PathBuf)> = resolved_recent_pairs
+        let mut remaining_recent_paths = saved_recent_paths.clone();
+        let mut remaining_pairs: Vec<(PathBuf, PathBuf)> = resolved_recent_pairs
             .into_iter()
-            .filter(|(raw, live)| {
-                live != raw && !recent_replacements.iter().any(|(old, _)| old == raw)
-            })
+            .filter(|(raw, live)| live != raw)
             .collect();
-        if !recent_replacements.is_empty() || !recent_overrides.is_empty() {
-            crate::replace_recent_notebooks(&recent_replacements, &recent_overrides, cx);
+        let max_passes = remaining_pairs.len().max(1);
+        for _ in 0..max_passes {
+            let mut recent_replacements: Vec<(PathBuf, PathBuf)> = remaining_pairs
+                .iter()
+                .filter(|(_, live)| crate::bookmarks::has_persisted_bookmark(live, cx))
+                .cloned()
+                .collect();
+            filter_unpinned_project_replacements(&remaining_recent_paths, &mut recent_replacements);
+            let recent_overrides: Vec<(PathBuf, PathBuf)> = remaining_pairs
+                .iter()
+                .filter(|(raw, _)| !recent_replacements.iter().any(|(old, _)| old == raw))
+                .cloned()
+                .collect();
+            if recent_replacements.is_empty() && recent_overrides.is_empty() {
+                break;
+            }
+            let vacated =
+                crate::replace_recent_notebooks(&recent_replacements, &recent_overrides, cx);
+            if vacated.is_empty() {
+                break;
+            }
+            let committed_phase2 = crate::bookmarks::finalize_vacated_bookmark_keys(&vacated, cx);
+            for (old, new) in &recent_replacements {
+                if vacated.contains(old) {
+                    for slot in &mut remaining_recent_paths {
+                        if slot == old {
+                            *slot = new.clone();
+                        }
+                    }
+                }
+            }
+            remaining_pairs.retain(|(raw, _)| !vacated.contains(raw));
+            if !committed_phase2 || remaining_pairs.is_empty() {
+                break;
+            }
         }
 
         // Migrate remembered project folders atomically first so `resolve_project` sees the
@@ -1265,6 +1301,7 @@ impl Workspace {
                 .map(|(_, lookup)| crate::bookmarks::SavedBatchQuery {
                     path: lookup.clone(),
                     acquire_scope: true,
+                    defer_key_reuse: false,
                 })
                 .collect();
             let resolved_batch = crate::bookmarks::resolve_saved_batch(&queries, cx);

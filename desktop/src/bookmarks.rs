@@ -321,6 +321,10 @@ impl<H> ScopeTable<H> {
 pub(crate) struct SavedBatchQuery {
     pub(crate) path: PathBuf,
     pub(crate) acquire_scope: bool,
+    /// When `true` (e.g. an un-migrated `native-recent.json` entry), Phase 1 MUST NOT
+    /// remove or reuse the matched persisted bookmark key until the caller durably
+    /// rewrites the external reference file and calls `finalize_vacated_bookmark_keys`.
+    pub(crate) defer_key_reuse: bool,
 }
 
 /// Resolution result returned by `resolve_saved_batch`.
@@ -328,6 +332,20 @@ pub(crate) struct SavedBatchQuery {
 pub(crate) struct ResolvedSavedPath {
     pub(crate) resolved: PathBuf,
     pub(crate) scope: Option<ScopeGuard>,
+}
+
+/// Result of resolving an `Open Recent` entry without letting a foreign live alias
+/// mask a pinned/unresolved original bookmark.
+pub(crate) enum RecentBookmarkLookup {
+    Ready {
+        path: PathBuf,
+        scope: Option<ScopeGuard>,
+    },
+    #[cfg_attr(
+        not(any(test, all(target_os = "macos", feature = "mac-app-store"))),
+        allow(dead_code)
+    )]
+    Unavailable(PathBuf),
 }
 
 /// Refcounted RAII lease keeping a security-scoped resource active while held
@@ -395,6 +413,23 @@ impl Drop for ActiveScope {
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+#[derive(Clone, Debug)]
+struct PendingKeyVacation {
+    blocking_recent_paths: HashSet<PathBuf>,
+    dest_key: String,
+}
+
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+#[derive(Clone, Debug)]
+struct DeferredKeyCommit {
+    old_key: String,
+    new_key: String,
+    resolved_path: PathBuf,
+    renewed_encoded: String,
+    blocking_recent_paths: HashSet<PathBuf>,
+}
+
+#[cfg(all(target_os = "macos", feature = "mac-app-store"))]
 struct BookmarkStore {
     storage_path: PathBuf,
     data: BookmarkFile,
@@ -405,6 +440,15 @@ struct BookmarkStore {
     /// its original persisted bookmark key on disk, so workspace/preferences never persist
     /// a migrated path without a matching valid bookmark on disk.
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
+    /// Persisted bookmark keys that failed resolution and must NOT be shadowed by foreign
+    /// live aliases or overwritten by ordinary Save until they can be resolved again.
+    pinned_unresolved_keys: HashSet<String>,
+    /// Persisted bookmark keys whose replacement bookmark has already been persisted at
+    /// `dest_key`, waiting for un-migrated `native-recent.json` entries to be durably
+    /// rewritten before the old key may be vacated/reused in Phase 2.
+    pending_vacations: BTreeMap<String, PendingKeyVacation>,
+    /// Deferred Phase-2 bookmark key reuses waiting on `pending_vacations` to vacate.
+    deferred_commits: Vec<DeferredKeyCommit>,
     scopes: ScopeTable<ActiveScope>,
     #[cfg(test)]
     last_durability_error: Option<String>,
@@ -425,6 +469,9 @@ impl BookmarkStore {
             data,
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
+            pinned_unresolved_keys: HashSet::new(),
+            pending_vacations: BTreeMap::new(),
+            deferred_commits: Vec::new(),
             scopes: ScopeTable::default(),
             #[cfg(test)]
             last_durability_error: None,
@@ -574,12 +621,25 @@ impl BookmarkStore {
         path.to_path_buf()
     }
 
+    fn is_key_pinned_for_other(&self, path: &Path, canonical: &Path) -> bool {
+        let path_key = path.to_string_lossy();
+        let canon_key = canonical.to_string_lossy();
+        self.pinned_unresolved_keys.contains(path_key.as_ref())
+            || self.pinned_unresolved_keys.contains(canon_key.as_ref())
+            || self.pending_vacations.contains_key(path_key.as_ref())
+            || self.pending_vacations.contains_key(canon_key.as_ref())
+    }
+
     fn record_path(&mut self, path: &Path) {
-        self.scopes.retire_relocation(path);
+        self.record_path_with_mode(path, true);
+    }
+
+    fn record_save_path(&mut self, path: &Path) {
+        self.record_path_with_mode(path, false);
+    }
+
+    fn record_path_with_mode(&mut self, path: &Path, allow_replace_pinned: bool) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if canonical != path {
-            self.scopes.retire_relocation(&canonical);
-        }
         let Some(encoded) =
             Self::create_bookmark_base64(&canonical).or_else(|| Self::create_bookmark_base64(path))
         else {
@@ -587,6 +647,22 @@ impl BookmarkStore {
         };
         let key = canonical.to_string_lossy().into_owned();
         let path_key = path.to_string_lossy().into_owned();
+
+        // Ordinary Save MUST NEVER overwrite a persisted bookmark key currently pinned for
+        // another unresolved or un-migrated original file; keep live access working via
+        // in-memory aliases while preserving the occupied persisted key intact.
+        if !allow_replace_pinned && self.is_key_pinned_for_other(path, &canonical) {
+            self.session_aliases.insert(key.clone(), encoded.clone());
+            if path_key != key {
+                self.session_aliases.insert(path_key, encoded);
+            }
+            return;
+        }
+
+        self.scopes.retire_relocation(path);
+        if canonical != path {
+            self.scopes.retire_relocation(&canonical);
+        }
 
         // If replacing a previously moved path P (where P -> Q failed renewal), persist a
         // fresh working bookmark for Q before replacing P and always drop conflicting reverse
@@ -650,6 +726,12 @@ impl BookmarkStore {
             true
         };
         if persisted {
+            self.pinned_unresolved_keys.remove(&key);
+            self.pinned_unresolved_keys.remove(&path_key);
+            self.pending_vacations.remove(&key);
+            self.pending_vacations.remove(&path_key);
+            self.deferred_commits
+                .retain(|c| c.new_key != key && c.new_key != path_key);
             self.session_aliases.remove(&key);
             self.session_aliases.remove(&path_key);
             self.unpersisted_reverse.remove(&canonical);
@@ -807,6 +889,130 @@ impl BookmarkStore {
         }
     }
 
+    fn acquire_persisted_recent_entry(
+        &mut self,
+        target: &Path,
+        matched_key: &str,
+        encoded: &str,
+    ) -> RecentBookmarkLookup {
+        let exact_match = Path::new(matched_key) == target;
+        let Ok(raw_bytes) = BASE64.decode(encoded) else {
+            self.pinned_unresolved_keys.insert(matched_key.to_owned());
+            return RecentBookmarkLookup::Unavailable(target.to_path_buf());
+        };
+        let resolved = objc2::rc::autoreleasepool(|_| {
+            let ns_data = NSData::with_bytes(&raw_bytes);
+            let mut is_stale = Bool::NO;
+            // SAFETY: `is_stale` is a valid stack pointer to `objc2::runtime::Bool`.
+            let url = unsafe {
+                NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                    &ns_data,
+                    NSURLBookmarkResolutionOptions::WithSecurityScope,
+                    None,
+                    &mut is_stale,
+                )
+            }
+            .ok()?;
+            let resolved_path = url.to_file_path()?;
+            let scope = self.scopes.acquire_or_start(&resolved_path, || {
+                // SAFETY: `url` is a valid security-scoped NSURL resolved above.
+                let ok = unsafe { url.startAccessingSecurityScopedResource() };
+                ok.then(|| ActiveScope { url: url.clone() })
+            });
+            self.pinned_unresolved_keys.remove(matched_key);
+            let relocated = resolved_path != Path::new(matched_key);
+            if scope.is_some()
+                && (is_stale.as_bool() || relocated)
+                && !self.pending_vacations.contains_key(matched_key)
+            {
+                let new_key = resolved_path.to_string_lossy().into_owned();
+                let dest_occupied =
+                    new_key != matched_key && self.data.entries.contains_key(&new_key);
+                if !dest_occupied
+                    && let Ok(refreshed) = url
+                        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                            NSURLBookmarkCreationOptions::WithSecurityScope,
+                            None,
+                            None,
+                        )
+                {
+                    let new_encoded = BASE64.encode(refreshed.to_vec());
+                    let prev_old = if new_key != matched_key {
+                        self.data.entries.remove(matched_key)
+                    } else {
+                        None
+                    };
+                    let prev_new = self.data.entries.insert(new_key.clone(), new_encoded);
+                    if self.persist().committed_on_disk() {
+                        self.session_aliases.remove(&new_key);
+                        self.unpersisted_reverse.remove(&resolved_path);
+                    } else {
+                        match prev_new {
+                            Some(prev) => {
+                                self.data.entries.insert(new_key.clone(), prev);
+                            }
+                            None => {
+                                self.data.entries.remove(&new_key);
+                            }
+                        }
+                        if let Some(old_val) = prev_old {
+                            self.data.entries.insert(matched_key.to_owned(), old_val);
+                        }
+                    }
+                }
+            }
+            Some((resolved_path, scope))
+        });
+        match resolved {
+            Some((resolved_base, scope)) => {
+                let final_path = if exact_match {
+                    resolved_base
+                } else if let Ok(rel) = target.strip_prefix(matched_key) {
+                    resolved_base.join(rel)
+                } else {
+                    target.to_path_buf()
+                };
+                RecentBookmarkLookup::Ready {
+                    path: final_path,
+                    scope: scope.map(ScopeGuard::from_active),
+                }
+            }
+            None => {
+                self.pinned_unresolved_keys.insert(matched_key.to_owned());
+                RecentBookmarkLookup::Unavailable(target.to_path_buf())
+            }
+        }
+    }
+
+    fn acquire_recent(&mut self, path: &Path) -> RecentBookmarkLookup {
+        if let Some((persisted_key, persisted_encoded)) = self.data.find_matching_key(path) {
+            let persisted_key = persisted_key.to_owned();
+            let persisted_encoded = persisted_encoded.to_owned();
+            let pinned_unresolved = self.pinned_unresolved_keys.contains(&persisted_key);
+            let foreign_alias_at_key = self
+                .unpersisted_reverse
+                .get(Path::new(&persisted_key))
+                .is_some_and(|orig| !same_or_canonical_path(orig, Path::new(&persisted_key)));
+            let alias_overrides = find_matching_key_in_map(&self.session_aliases, path)
+                .is_some_and(|(ak, _)| {
+                    Path::new(ak).components().count()
+                        >= Path::new(&persisted_key).components().count()
+                });
+            if pinned_unresolved || foreign_alias_at_key || !alias_overrides {
+                return self.acquire_persisted_recent_entry(
+                    path,
+                    &persisted_key,
+                    &persisted_encoded,
+                );
+            }
+        }
+        let (resolved, scope) = self.acquire_path(path, false);
+        RecentBookmarkLookup::Ready {
+            path: resolved,
+            scope,
+        }
+    }
+
     fn resolve_saved_batch(&mut self, queries: &[SavedBatchQuery]) -> Vec<ResolvedSavedPath> {
         if queries.is_empty() {
             return Vec::new();
@@ -870,22 +1076,47 @@ impl BookmarkStore {
         let snapshot_aliases = self.session_aliases.clone();
         let snapshot_unpersisted_reverse = self.unpersisted_reverse.clone();
 
-        let (results, mut relocations) = objc2::rc::autoreleasepool(|_| {
+        let (
+            results,
+            mut relocations,
+            unresolved_keys,
+            resolved_keys,
+            same_dest_resolved_keys,
+            deferred_recent_keys,
+        ) = objc2::rc::autoreleasepool(|_| {
             let mut cache: BTreeMap<String, Option<CachedResolution>> = BTreeMap::new();
             let mut results = Vec::with_capacity(queries.len());
+            let mut deferred_recent_keys: BTreeMap<String, HashSet<PathBuf>> = BTreeMap::new();
             for query in queries {
                 let lookup_path = self.remap_only(&query.path);
-                let Some((matched_key, encoded)) = Self::find_matching_entry_in(
-                    &snapshot_entries,
-                    &snapshot_aliases,
-                    &lookup_path,
-                ) else {
+                let matched = if query.defer_key_reuse {
+                    // Recent entries must resolve against persisted entries when present so
+                    // a foreign alias cannot mask an unresolved/un-migrated recent key.
+                    find_matching_key_in_map(&snapshot_entries, &lookup_path)
+                        .map(|(k, e)| (k.to_owned(), e.to_owned()))
+                        .or_else(|| {
+                            Self::find_matching_entry_in(
+                                &snapshot_entries,
+                                &snapshot_aliases,
+                                &lookup_path,
+                            )
+                        })
+                } else {
+                    Self::find_matching_entry_in(&snapshot_entries, &snapshot_aliases, &lookup_path)
+                };
+                let Some((matched_key, encoded)) = matched else {
                     results.push(ResolvedSavedPath {
                         resolved: lookup_path,
                         scope: None,
                     });
                     continue;
                 };
+                if query.defer_key_reuse {
+                    deferred_recent_keys
+                        .entry(matched_key.clone())
+                        .or_default()
+                        .insert(query.path.clone());
+                }
                 if !cache.contains_key(&matched_key) {
                     let resolved = decode_bookmark_entry(&encoded);
                     cache.insert(matched_key.clone(), resolved);
@@ -964,9 +1195,22 @@ impl BookmarkStore {
                 }
             }
 
+            let mut unresolved_keys = HashSet::new();
+            let mut resolved_keys = HashSet::new();
+            let mut same_dest_resolved_keys = HashSet::new();
             let mut relocations = Vec::new();
-            for (matched_key, entry) in cache.into_iter().filter_map(|(k, v)| v.map(|e| (k, e))) {
+            for (matched_key, maybe_entry) in cache {
+                let Some(entry) = maybe_entry else {
+                    if snapshot_entries.contains_key(&matched_key) {
+                        unresolved_keys.insert(matched_key);
+                    }
+                    continue;
+                };
+                resolved_keys.insert(matched_key.clone());
                 let relocated = entry.resolved_path != Path::new(&matched_key);
+                if !relocated {
+                    same_dest_resolved_keys.insert(matched_key.clone());
+                }
                 let needs_renewal = entry.is_stale || relocated;
                 if !needs_renewal {
                     continue;
@@ -1007,25 +1251,43 @@ impl BookmarkStore {
                     renewed_encoded,
                 });
             }
-            (results, relocations)
+            (
+                results,
+                relocations,
+                unresolved_keys,
+                resolved_keys,
+                same_dest_resolved_keys,
+                deferred_recent_keys,
+            )
         });
 
-        // Never overwrite ANY persisted key in `snapshot_entries` (including unresolved
-        // destination entries or non-relocating entries) unless that key itself is vacating
-        // to a different destination with a valid renewal in this same atomic batch.
-        let mut vacating_keys: HashSet<String> = relocations
+        for key in &resolved_keys {
+            self.pinned_unresolved_keys.remove(key);
+        }
+        for key in unresolved_keys {
+            self.pinned_unresolved_keys.insert(key);
+        }
+
+        // Fixed-point pass 1: never overwrite ANY persisted key in `snapshot_entries`
+        // (including unresolved destination entries or non-relocating entries for a different
+        // file) unless that key itself is vacating with a valid renewal or already resolves
+        // to the exact same destination file (e.g. crash recovery after Phase 1).
+        let mut full_vacating_keys: HashSet<String> = relocations
             .iter()
             .filter(|r| r.renewed_encoded.is_some() && r.new_key != r.old_key)
             .map(|r| r.old_key.clone())
             .collect();
-        let mut pinned_old_keys: HashSet<String> = snapshot_entries
+        let mut hard_pinned_keys: HashSet<String> = snapshot_entries
             .keys()
-            .filter(|k| !vacating_keys.contains(k.as_str()))
+            .filter(|k| {
+                !full_vacating_keys.contains(k.as_str())
+                    && !same_dest_resolved_keys.contains(k.as_str())
+            })
             .cloned()
             .collect();
         for r in &relocations {
             if r.needs_renewal && r.renewed_encoded.is_none() {
-                pinned_old_keys.insert(r.old_key.clone());
+                hard_pinned_keys.insert(r.old_key.clone());
             }
         }
         loop {
@@ -1033,11 +1295,11 @@ impl BookmarkStore {
             for r in &mut relocations {
                 if r.renewed_encoded.is_some()
                     && r.new_key != r.old_key
-                    && pinned_old_keys.contains(&r.new_key)
+                    && hard_pinned_keys.contains(&r.new_key)
                 {
                     r.renewed_encoded = None;
-                    vacating_keys.remove(&r.old_key);
-                    pinned_old_keys.insert(r.old_key.clone());
+                    full_vacating_keys.remove(&r.old_key);
+                    hard_pinned_keys.insert(r.old_key.clone());
                     changed = true;
                 }
             }
@@ -1046,17 +1308,61 @@ impl BookmarkStore {
             }
         }
 
-        // Apply all removals first, then all additions, and persist atomically.
-        let has_renewals = relocations.iter().any(|r| r.renewed_encoded.is_some());
-        let batch_persisted = if has_renewals {
+        // Fixed-point pass 2 (Two-phase durability for `native-recent.json`):
+        // In Phase 1, do NOT remove or overwrite any persisted key referenced by an
+        // un-migrated recent entry (or already in `self.pending_vacations`). Persist
+        // non-clobbering destination entries (e.g. `C -> C`) in Phase 1 while keeping `B`
+        // intact on disk and deferring `A -> B` to Phase 2 (`finalize_vacated_bookmark_keys`).
+        let mut phase1_protected_old_keys: HashSet<String> =
+            self.pending_vacations.keys().cloned().collect();
+        for r in &relocations {
+            if r.renewed_encoded.is_some()
+                && r.new_key != r.old_key
+                && deferred_recent_keys.contains_key(&r.old_key)
+            {
+                phase1_protected_old_keys.insert(r.old_key.clone());
+            }
+        }
+        let mut phase1_commit: Vec<bool> = relocations
+            .iter()
+            .map(|r| r.renewed_encoded.is_some())
+            .collect();
+        let mut phase1_pinned_keys = hard_pinned_keys;
+        phase1_pinned_keys.extend(phase1_protected_old_keys.iter().cloned());
+        loop {
+            let mut changed = false;
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx]
+                    && r.new_key != r.old_key
+                    && phase1_pinned_keys.contains(&r.new_key)
+                {
+                    phase1_commit[idx] = false;
+                    phase1_pinned_keys.insert(r.old_key.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Apply Phase-1 removals (ONLY for non-protected old keys) and Phase-1 additions,
+        // then persist atomically.
+        let has_phase1_commits = phase1_commit.iter().any(|&ok| ok);
+        let batch_persisted = if has_phase1_commits {
             let pre_commit_entries = self.data.entries.clone();
-            for r in &relocations {
-                if r.renewed_encoded.is_some() && r.new_key != r.old_key {
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx]
+                    && r.new_key != r.old_key
+                    && !phase1_protected_old_keys.contains(&r.old_key)
+                {
                     self.data.entries.remove(&r.old_key);
                 }
             }
-            for r in &relocations {
-                if let Some(ref encoded) = r.renewed_encoded {
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx]
+                    && let Some(ref encoded) = r.renewed_encoded
+                {
                     self.data.entries.insert(r.new_key.clone(), encoded.clone());
                 }
             }
@@ -1071,14 +1377,25 @@ impl BookmarkStore {
         };
 
         let mut scope_relocations = Vec::new();
-        for r in &relocations {
+        for (idx, r) in relocations.iter().enumerate() {
             if r.relocated {
                 scope_relocations.push((PathBuf::from(&r.old_key), r.resolved_path.clone()));
             }
             if !r.needs_renewal {
                 continue;
             }
-            if batch_persisted && r.renewed_encoded.is_some() {
+            if batch_persisted && phase1_commit[idx] {
+                if r.new_key != r.old_key
+                    && let Some(blocking) = deferred_recent_keys.get(&r.old_key)
+                {
+                    self.pending_vacations.insert(
+                        r.old_key.clone(),
+                        PendingKeyVacation {
+                            blocking_recent_paths: blocking.clone(),
+                            dest_key: r.new_key.clone(),
+                        },
+                    );
+                }
                 self.session_aliases.remove(&r.new_key);
                 self.unpersisted_reverse.remove(&r.resolved_path);
                 if let Ok(canon) = std::fs::canonicalize(&r.resolved_path) {
@@ -1087,6 +1404,23 @@ impl BookmarkStore {
                     self.unpersisted_reverse.remove(&canon);
                 }
             } else {
+                if batch_persisted
+                    && !phase1_commit[idx]
+                    && let Some(ref renewed) = r.renewed_encoded
+                {
+                    self.deferred_commits
+                        .retain(|c| c.old_key != r.old_key || c.new_key != r.new_key);
+                    self.deferred_commits.push(DeferredKeyCommit {
+                        old_key: r.old_key.clone(),
+                        new_key: r.new_key.clone(),
+                        resolved_path: r.resolved_path.clone(),
+                        renewed_encoded: renewed.clone(),
+                        blocking_recent_paths: deferred_recent_keys
+                            .get(&r.old_key)
+                            .cloned()
+                            .unwrap_or_default(),
+                    });
+                }
                 self.session_aliases
                     .insert(r.new_key.clone(), r.old_encoded.clone());
                 let canon_resolved = std::fs::canonicalize(&r.resolved_path)
@@ -1112,6 +1446,113 @@ impl BookmarkStore {
         self.scopes.apply_batch_relocations(&scope_relocations);
         results
     }
+
+    fn finalize_vacated_bookmark_keys(&mut self, migrated_recent_paths: &[PathBuf]) -> bool {
+        if migrated_recent_paths.is_empty()
+            || (self.pending_vacations.is_empty() && self.deferred_commits.is_empty())
+        {
+            return false;
+        }
+        let prev_vacations = self.pending_vacations.clone();
+        let prev_deferred = self.deferred_commits.clone();
+        for vacation in self.pending_vacations.values_mut() {
+            for migrated in migrated_recent_paths {
+                vacation.blocking_recent_paths.remove(migrated);
+            }
+        }
+        let newly_vacated: HashSet<String> = self
+            .pending_vacations
+            .iter()
+            .filter(|(_, v)| v.blocking_recent_paths.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if newly_vacated.is_empty() {
+            return false;
+        }
+
+        let mut available_keys = newly_vacated.clone();
+        let mut commit_mask = vec![false; self.deferred_commits.len()];
+        loop {
+            let mut changed = false;
+            for (idx, commit) in self.deferred_commits.iter().enumerate() {
+                if commit_mask[idx] {
+                    continue;
+                }
+                let blocked_by_vacation = self.pending_vacations.contains_key(&commit.new_key)
+                    && !newly_vacated.contains(&commit.new_key);
+                let blocked_by_unresolved = self.pinned_unresolved_keys.contains(&commit.new_key);
+                let dest_free = available_keys.contains(&commit.new_key)
+                    || !self.data.entries.contains_key(&commit.new_key);
+                if !blocked_by_vacation && !blocked_by_unresolved && dest_free {
+                    commit_mask[idx] = true;
+                    if commit.blocking_recent_paths.is_empty() {
+                        available_keys.insert(commit.old_key.clone());
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let pre_commit_entries = self.data.entries.clone();
+        for key in &newly_vacated {
+            if let Some(vac) = self.pending_vacations.get(key)
+                && self.data.entries.contains_key(&vac.dest_key)
+            {
+                self.data.entries.remove(key);
+            }
+        }
+        for (idx, commit) in self.deferred_commits.iter().enumerate() {
+            if commit_mask[idx] && commit.blocking_recent_paths.is_empty() {
+                self.data.entries.remove(&commit.old_key);
+            }
+        }
+        for (idx, commit) in self.deferred_commits.iter().enumerate() {
+            if commit_mask[idx] {
+                self.data
+                    .entries
+                    .insert(commit.new_key.clone(), commit.renewed_encoded.clone());
+            }
+        }
+
+        if !self.persist().committed_on_disk() {
+            self.data.entries = pre_commit_entries;
+            self.pending_vacations = prev_vacations;
+            self.deferred_commits = prev_deferred;
+            return false;
+        }
+
+        for key in &newly_vacated {
+            self.pending_vacations.remove(key);
+        }
+        let mut remaining_deferred = Vec::new();
+        for (idx, commit) in self.deferred_commits.drain(..).enumerate() {
+            if commit_mask[idx] {
+                if !commit.blocking_recent_paths.is_empty() {
+                    self.pending_vacations.insert(
+                        commit.old_key.clone(),
+                        PendingKeyVacation {
+                            blocking_recent_paths: commit.blocking_recent_paths,
+                            dest_key: commit.new_key.clone(),
+                        },
+                    );
+                }
+                self.session_aliases.remove(&commit.new_key);
+                self.unpersisted_reverse.remove(&commit.resolved_path);
+                if let Ok(canon) = std::fs::canonicalize(&commit.resolved_path) {
+                    self.session_aliases
+                        .remove(canon.to_string_lossy().as_ref());
+                    self.unpersisted_reverse.remove(&canon);
+                }
+            } else {
+                remaining_deferred.push(commit);
+            }
+        }
+        self.deferred_commits = remaining_deferred;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1130,11 +1571,30 @@ impl Drop for TestScopeHandle {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug)]
+struct TestPendingKeyVacation {
+    blocking_recent_paths: HashSet<PathBuf>,
+    dest_key: PathBuf,
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct TestDeferredKeyCommit {
+    old_key: PathBuf,
+    new_key: PathBuf,
+    resolved_path: PathBuf,
+    blocking_recent_paths: HashSet<PathBuf>,
+}
+
+#[cfg(test)]
 pub(crate) struct TestBookmarkHarness {
     storage_path: Option<PathBuf>,
     entries: BTreeMap<PathBuf, PathBuf>,
     session_aliases: BTreeMap<PathBuf, PathBuf>,
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
+    pinned_unresolved_keys: HashSet<PathBuf>,
+    pending_vacations: BTreeMap<PathBuf, TestPendingKeyVacation>,
+    deferred_commits: Vec<TestDeferredKeyCommit>,
     unresolved_bookmarks: HashSet<PathBuf>,
     fail_renewals: HashSet<PathBuf>,
     fail_all_renewals: bool,
@@ -1156,6 +1616,9 @@ impl TestBookmarkHarness {
             entries: BTreeMap::new(),
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
+            pinned_unresolved_keys: HashSet::new(),
+            pending_vacations: BTreeMap::new(),
+            deferred_commits: Vec::new(),
             unresolved_bookmarks: HashSet::new(),
             fail_renewals: HashSet::new(),
             fail_all_renewals: false,
@@ -1262,8 +1725,31 @@ impl TestBookmarkHarness {
     /// any conflicting unpersisted moved target Q before replacing P, and clear conflicting
     /// reverse aliases so Q and replacement P never collapse into one path.
     pub(crate) fn record_path(&mut self, path: &Path) {
-        self.scopes.retire_relocation(path);
+        self.record_path_with_mode(path, true);
+    }
+
+    pub(crate) fn record_save_path(&mut self, path: &Path) {
+        self.record_path_with_mode(path, false);
+    }
+
+    fn is_key_pinned_for_other(&self, path: &Path, canonical: &Path) -> bool {
+        self.pinned_unresolved_keys.contains(path)
+            || self.pinned_unresolved_keys.contains(canonical)
+            || self.pending_vacations.contains_key(path)
+            || self.pending_vacations.contains_key(canonical)
+    }
+
+    fn record_path_with_mode(&mut self, path: &Path, allow_replace_pinned: bool) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if !allow_replace_pinned && self.is_key_pinned_for_other(path, &canonical) {
+            self.session_aliases
+                .insert(path.to_path_buf(), path.to_path_buf());
+            if canonical != path {
+                self.session_aliases.insert(canonical.clone(), canonical);
+            }
+            return;
+        }
+        self.scopes.retire_relocation(path);
         if canonical != path {
             self.scopes.retire_relocation(&canonical);
         }
@@ -1304,6 +1790,12 @@ impl TestBookmarkHarness {
             }
             return;
         }
+        self.pinned_unresolved_keys.remove(path);
+        self.pinned_unresolved_keys.remove(&canonical);
+        self.pending_vacations.remove(path);
+        self.pending_vacations.remove(&canonical);
+        self.deferred_commits
+            .retain(|c| c.new_key != path && c.new_key != canonical);
         for target in &refreshed_targets {
             self.session_aliases.remove(target);
         }
@@ -1554,6 +2046,83 @@ impl TestBookmarkHarness {
         (final_path, scope)
     }
 
+    fn acquire_persisted_recent_test(
+        &mut self,
+        target: &Path,
+        matched_key: &Path,
+        resolved_base: &Path,
+    ) -> RecentBookmarkLookup {
+        if self.unresolved_bookmarks.contains(matched_key) {
+            self.pinned_unresolved_keys
+                .insert(matched_key.to_path_buf());
+            return RecentBookmarkLookup::Unavailable(target.to_path_buf());
+        }
+        self.pinned_unresolved_keys.remove(matched_key);
+        let exact_match = matched_key == target;
+        let final_path = if exact_match {
+            resolved_base.to_path_buf()
+        } else if let Ok(rel) = target.strip_prefix(matched_key) {
+            resolved_base.join(rel)
+        } else {
+            target.to_path_buf()
+        };
+        let starts = Arc::clone(&self.starts);
+        let stops = Arc::clone(&self.stops);
+        let resolved_for_handle = resolved_base.to_path_buf();
+        let scope = self.scopes.acquire_or_start(resolved_base, move || {
+            if let Ok(mut guard) = starts.lock() {
+                guard.push(resolved_for_handle.clone());
+            }
+            Some(TestScopeHandle {
+                path: resolved_for_handle,
+                stops,
+            })
+        });
+        if resolved_base != matched_key && !self.pending_vacations.contains_key(matched_key) {
+            let dest_occupied = self.entries.contains_key(resolved_base);
+            let renewal_blocked =
+                dest_occupied || self.fail_all_renewals || self.fail_renewals.contains(matched_key);
+            if !renewal_blocked {
+                let pre_commit_entries = self.entries.clone();
+                self.entries.remove(matched_key);
+                self.entries
+                    .insert(resolved_base.to_path_buf(), resolved_base.to_path_buf());
+                if self.persist_entries().committed_on_disk() {
+                    self.session_aliases.remove(resolved_base);
+                    self.unpersisted_reverse.remove(resolved_base);
+                } else {
+                    self.entries = pre_commit_entries;
+                }
+            }
+        }
+        RecentBookmarkLookup::Ready {
+            path: final_path,
+            scope: scope.map(ScopeGuard::from_test),
+        }
+    }
+
+    pub(crate) fn acquire_recent_test(&mut self, path: &Path) -> RecentBookmarkLookup {
+        if let Some((persisted_key, resolved_base)) = Self::find_in_map(&self.entries, path) {
+            let pinned_unresolved = self.pinned_unresolved_keys.contains(&persisted_key);
+            let foreign_alias_at_key = self
+                .unpersisted_reverse
+                .get(&persisted_key)
+                .is_some_and(|orig| !same_or_canonical_path(orig, &persisted_key));
+            let alias_overrides =
+                Self::find_in_map(&self.session_aliases, path).is_some_and(|(ak, _)| {
+                    ak.components().count() >= persisted_key.components().count()
+                });
+            if pinned_unresolved || foreign_alias_at_key || !alias_overrides {
+                return self.acquire_persisted_recent_test(path, &persisted_key, &resolved_base);
+            }
+        }
+        let (resolved, scope) = self.acquire_test(path);
+        RecentBookmarkLookup::Ready {
+            path: resolved,
+            scope: scope.map(ScopeGuard::from_test),
+        }
+    }
+
     pub(crate) fn persisted_entries(&self) -> &BTreeMap<PathBuf, PathBuf> {
         &self.entries
     }
@@ -1578,15 +2147,27 @@ impl TestBookmarkHarness {
 
         let mut results = Vec::with_capacity(queries.len());
         let mut touched: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+        let mut deferred_recent_keys: BTreeMap<PathBuf, HashSet<PathBuf>> = BTreeMap::new();
 
         for query in queries {
             let lookup_path = self.remap_only(&query.path);
-            let Some((matched_key, resolved_base)) =
+            let matched = if query.defer_key_reuse {
+                Self::find_in_map(&snapshot_entries, &lookup_path).or_else(|| {
+                    Self::find_entry_in(&snapshot_entries, &snapshot_aliases, &lookup_path)
+                })
+            } else {
                 Self::find_entry_in(&snapshot_entries, &snapshot_aliases, &lookup_path)
-            else {
+            };
+            let Some((matched_key, resolved_base)) = matched else {
                 results.push((lookup_path, None));
                 continue;
             };
+            if query.defer_key_reuse {
+                deferred_recent_keys
+                    .entry(matched_key.clone())
+                    .or_default()
+                    .insert(query.path.clone());
+            }
             if self.unresolved_bookmarks.contains(&matched_key) {
                 touched.insert(matched_key, None);
                 results.push((lookup_path, None));
@@ -1654,6 +2235,23 @@ impl TestBookmarkHarness {
             }
         }
 
+        let mut same_dest_resolved_keys = HashSet::new();
+        for (key, maybe_resolved) in &touched {
+            match maybe_resolved {
+                Some(dest) => {
+                    self.pinned_unresolved_keys.remove(key);
+                    if dest == key {
+                        same_dest_resolved_keys.insert(key.clone());
+                    }
+                }
+                None => {
+                    if snapshot_entries.contains_key(key) {
+                        self.pinned_unresolved_keys.insert(key.clone());
+                    }
+                }
+            }
+        }
+
         let mut relocations: Vec<BatchRelocation> = touched
             .into_iter()
             .filter_map(|(old_key, resolved)| {
@@ -1674,31 +2272,31 @@ impl TestBookmarkHarness {
             })
             .collect();
 
-        // Pin EVERY persisted key in `snapshot_entries` that is NOT vacating to a
-        // different destination with a valid renewal in this batch (preserving
-        // unresolved destination bookmarks and non-relocating entries intact!).
-        let mut vacating_keys: HashSet<PathBuf> = relocations
+        // Fixed-point pass 1: pin EVERY persisted key in `snapshot_entries` that is NOT
+        // vacating to a different destination with a valid renewal in this batch and NOT
+        // already resolving to the exact same destination file (crash recovery after Phase 1).
+        let mut full_vacating_keys: HashSet<PathBuf> = relocations
             .iter()
             .filter(|r| r.renewable && r.resolved_base != r.old_key)
             .map(|r| r.old_key.clone())
             .collect();
-        let mut pinned_old_keys: HashSet<PathBuf> = snapshot_entries
+        let mut hard_pinned_keys: HashSet<PathBuf> = snapshot_entries
             .keys()
-            .filter(|k| !vacating_keys.contains(*k))
+            .filter(|k| !full_vacating_keys.contains(*k) && !same_dest_resolved_keys.contains(*k))
             .cloned()
             .collect();
         for r in &relocations {
             if r.needs_renewal && !r.renewable {
-                pinned_old_keys.insert(r.old_key.clone());
+                hard_pinned_keys.insert(r.old_key.clone());
             }
         }
         loop {
             let mut changed = false;
             for r in &mut relocations {
-                if r.renewable && pinned_old_keys.contains(&r.resolved_base) {
+                if r.renewable && hard_pinned_keys.contains(&r.resolved_base) {
                     r.renewable = false;
-                    vacating_keys.remove(&r.old_key);
-                    pinned_old_keys.insert(r.old_key.clone());
+                    full_vacating_keys.remove(&r.old_key);
+                    hard_pinned_keys.insert(r.old_key.clone());
                     changed = true;
                 }
             }
@@ -1707,16 +2305,47 @@ impl TestBookmarkHarness {
             }
         }
 
-        let has_renewals = relocations.iter().any(|r| r.renewable);
-        let batch_persisted = if has_renewals {
+        // Fixed-point pass 2 (Two-phase durability for `native-recent.json`).
+        let mut phase1_protected_old_keys: HashSet<PathBuf> =
+            self.pending_vacations.keys().cloned().collect();
+        for r in &relocations {
+            if r.renewable
+                && r.resolved_base != r.old_key
+                && deferred_recent_keys.contains_key(&r.old_key)
+            {
+                phase1_protected_old_keys.insert(r.old_key.clone());
+            }
+        }
+        let mut phase1_commit: Vec<bool> = relocations.iter().map(|r| r.renewable).collect();
+        let mut phase1_pinned_keys = hard_pinned_keys;
+        phase1_pinned_keys.extend(phase1_protected_old_keys.iter().cloned());
+        loop {
+            let mut changed = false;
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx]
+                    && r.resolved_base != r.old_key
+                    && phase1_pinned_keys.contains(&r.resolved_base)
+                {
+                    phase1_commit[idx] = false;
+                    phase1_pinned_keys.insert(r.old_key.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let has_phase1_commits = phase1_commit.iter().any(|&ok| ok);
+        let batch_persisted = if has_phase1_commits {
             let pre_commit_entries = self.entries.clone();
-            for r in &relocations {
-                if r.renewable {
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx] && !phase1_protected_old_keys.contains(&r.old_key) {
                     self.entries.remove(&r.old_key);
                 }
             }
-            for r in &relocations {
-                if r.renewable {
+            for (idx, r) in relocations.iter().enumerate() {
+                if phase1_commit[idx] {
                     self.entries
                         .insert(r.resolved_base.clone(), r.resolved_base.clone());
                 }
@@ -1732,12 +2361,23 @@ impl TestBookmarkHarness {
         };
 
         let mut scope_relocations = Vec::new();
-        for r in &relocations {
+        for (idx, r) in relocations.iter().enumerate() {
             scope_relocations.push((r.old_key.clone(), r.resolved_base.clone()));
             if !r.needs_renewal {
                 continue;
             }
-            if batch_persisted && r.renewable {
+            if batch_persisted && phase1_commit[idx] {
+                if r.resolved_base != r.old_key
+                    && let Some(blocking) = deferred_recent_keys.get(&r.old_key)
+                {
+                    self.pending_vacations.insert(
+                        r.old_key.clone(),
+                        TestPendingKeyVacation {
+                            blocking_recent_paths: blocking.clone(),
+                            dest_key: r.resolved_base.clone(),
+                        },
+                    );
+                }
                 self.session_aliases.remove(&r.resolved_base);
                 self.unpersisted_reverse.remove(&r.resolved_base);
                 if let Ok(canon) = std::fs::canonicalize(&r.resolved_base) {
@@ -1745,6 +2385,19 @@ impl TestBookmarkHarness {
                     self.unpersisted_reverse.remove(&canon);
                 }
             } else {
+                if batch_persisted && !phase1_commit[idx] && r.renewable {
+                    self.deferred_commits
+                        .retain(|c| c.old_key != r.old_key || c.new_key != r.resolved_base);
+                    self.deferred_commits.push(TestDeferredKeyCommit {
+                        old_key: r.old_key.clone(),
+                        new_key: r.resolved_base.clone(),
+                        resolved_path: r.resolved_base.clone(),
+                        blocking_recent_paths: deferred_recent_keys
+                            .get(&r.old_key)
+                            .cloned()
+                            .unwrap_or_default(),
+                    });
+                }
                 self.session_aliases
                     .insert(r.resolved_base.clone(), r.resolved_base.clone());
                 let orig_persisted = snapshot_unpersisted_reverse
@@ -1764,6 +2417,114 @@ impl TestBookmarkHarness {
         }
         self.scopes.apply_batch_relocations(&scope_relocations);
         results
+    }
+
+    pub(crate) fn finalize_vacated_bookmark_keys_test(
+        &mut self,
+        migrated_recent_paths: &[PathBuf],
+    ) -> bool {
+        if migrated_recent_paths.is_empty()
+            || (self.pending_vacations.is_empty() && self.deferred_commits.is_empty())
+        {
+            return false;
+        }
+        let prev_vacations = self.pending_vacations.clone();
+        let prev_deferred = self.deferred_commits.clone();
+        for vacation in self.pending_vacations.values_mut() {
+            for migrated in migrated_recent_paths {
+                vacation.blocking_recent_paths.remove(migrated);
+            }
+        }
+        let newly_vacated: HashSet<PathBuf> = self
+            .pending_vacations
+            .iter()
+            .filter(|(_, v)| v.blocking_recent_paths.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        if newly_vacated.is_empty() {
+            return false;
+        }
+
+        let mut available_keys = newly_vacated.clone();
+        let mut commit_mask = vec![false; self.deferred_commits.len()];
+        loop {
+            let mut changed = false;
+            for (idx, commit) in self.deferred_commits.iter().enumerate() {
+                if commit_mask[idx] {
+                    continue;
+                }
+                let blocked_by_vacation = self.pending_vacations.contains_key(&commit.new_key)
+                    && !newly_vacated.contains(&commit.new_key);
+                let blocked_by_unresolved = self.pinned_unresolved_keys.contains(&commit.new_key);
+                let dest_free = available_keys.contains(&commit.new_key)
+                    || !self.entries.contains_key(&commit.new_key);
+                if !blocked_by_vacation && !blocked_by_unresolved && dest_free {
+                    commit_mask[idx] = true;
+                    if commit.blocking_recent_paths.is_empty() {
+                        available_keys.insert(commit.old_key.clone());
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let pre_commit_entries = self.entries.clone();
+        for key in &newly_vacated {
+            if let Some(vac) = self.pending_vacations.get(key)
+                && self.entries.contains_key(&vac.dest_key)
+            {
+                self.entries.remove(key);
+            }
+        }
+        for (idx, commit) in self.deferred_commits.iter().enumerate() {
+            if commit_mask[idx] && commit.blocking_recent_paths.is_empty() {
+                self.entries.remove(&commit.old_key);
+            }
+        }
+        for (idx, commit) in self.deferred_commits.iter().enumerate() {
+            if commit_mask[idx] {
+                self.entries
+                    .insert(commit.new_key.clone(), commit.new_key.clone());
+            }
+        }
+
+        if !self.persist_entries().committed_on_disk() {
+            self.entries = pre_commit_entries;
+            self.pending_vacations = prev_vacations;
+            self.deferred_commits = prev_deferred;
+            return false;
+        }
+
+        for key in &newly_vacated {
+            self.pending_vacations.remove(key);
+        }
+        let mut remaining_deferred = Vec::new();
+        for (idx, commit) in self.deferred_commits.drain(..).enumerate() {
+            if commit_mask[idx] {
+                if !commit.blocking_recent_paths.is_empty() {
+                    self.pending_vacations.insert(
+                        commit.old_key.clone(),
+                        TestPendingKeyVacation {
+                            blocking_recent_paths: commit.blocking_recent_paths,
+                            dest_key: commit.new_key.clone(),
+                        },
+                    );
+                }
+                self.session_aliases.remove(&commit.new_key);
+                self.unpersisted_reverse.remove(&commit.resolved_path);
+                if let Ok(canon) = std::fs::canonicalize(&commit.resolved_path) {
+                    self.session_aliases.remove(&canon);
+                    self.unpersisted_reverse.remove(&canon);
+                }
+            } else {
+                remaining_deferred.push(commit);
+            }
+        }
+        self.deferred_commits = remaining_deferred;
+        true
     }
 }
 
@@ -1796,6 +2557,77 @@ pub(crate) fn record(path: &Path, cx: &mut App) {
         }
     }
     let _ = (path, cx);
+}
+
+/// Record a bookmark during ordinary Save without overwriting a persisted key that is
+/// currently pinned for another unresolved or un-migrated original file.
+pub(crate) fn record_save(path: &Path, cx: &mut App) {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if cx.has_global::<BookmarkStore>() {
+            cx.global_mut::<BookmarkStore>().record_save_path(path);
+            return;
+        }
+    }
+    #[cfg(test)]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            cx.global_mut::<TestBookmarkHarness>()
+                .record_save_path(path);
+            return;
+        }
+    }
+    let _ = (path, cx);
+}
+
+/// Phase-2 commit: finalize deferred bookmark key reuses and remove old keys ONLY AFTER
+/// `native-recent.json` has been durably rewritten on disk to drop references to those keys.
+pub(crate) fn finalize_vacated_bookmark_keys(
+    migrated_recent_paths: &[PathBuf],
+    cx: &mut App,
+) -> bool {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if cx.has_global::<BookmarkStore>() {
+            return cx
+                .global_mut::<BookmarkStore>()
+                .finalize_vacated_bookmark_keys(migrated_recent_paths);
+        }
+    }
+    #[cfg(test)]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            return cx
+                .global_mut::<TestBookmarkHarness>()
+                .finalize_vacated_bookmark_keys_test(migrated_recent_paths);
+        }
+    }
+    let _ = (migrated_recent_paths, cx);
+    false
+}
+
+/// Resolve an `Open Recent` path without following a live alias belonging to a different
+/// original file when the key holds a pinned/unresolved original bookmark.
+pub(crate) fn acquire_recent(path: &Path, cx: &mut App) -> RecentBookmarkLookup {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if cx.has_global::<BookmarkStore>() {
+            return cx.global_mut::<BookmarkStore>().acquire_recent(path);
+        }
+    }
+    #[cfg(test)]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            return cx
+                .global_mut::<TestBookmarkHarness>()
+                .acquire_recent_test(path);
+        }
+    }
+    let _ = cx;
+    RecentBookmarkLookup::Ready {
+        path: path.to_path_buf(),
+        scope: None,
+    }
 }
 
 /// Resolve a batch of saved paths against a single immutable snapshot of the
@@ -2229,14 +3061,17 @@ mod tests {
             SavedBatchQuery {
                 path: a.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: false,
+                defer_key_reuse: false,
             },
         ]);
         assert_eq!(resolved[0].0, b);
@@ -2265,10 +3100,12 @@ mod tests {
             SavedBatchQuery {
                 path: a.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
         ]);
         assert_eq!(res_fail[0].0, b);
@@ -2290,10 +3127,12 @@ mod tests {
             SavedBatchQuery {
                 path: a.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
         ]);
         assert_eq!(res_partial[0].0, b);
@@ -2326,10 +3165,12 @@ mod tests {
             SavedBatchQuery {
                 path: a.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
         ]);
         assert_eq!(res[0].0, b);
@@ -2368,10 +3209,12 @@ mod tests {
             SavedBatchQuery {
                 path: a.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
             SavedBatchQuery {
                 path: b.clone(),
                 acquire_scope: true,
+                defer_key_reuse: false,
             },
         ]);
         assert_eq!(res_pre[0].0, b);
@@ -2398,6 +3241,9 @@ mod tests {
             data: BookmarkFile::default(),
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
+            pinned_unresolved_keys: HashSet::new(),
+            pending_vacations: BTreeMap::new(),
+            deferred_commits: Vec::new(),
             scopes: ScopeTable::default(),
             last_durability_error: None,
         };
@@ -2450,6 +3296,7 @@ mod tests {
         let resolved = harness.resolve_saved_batch_test(&[SavedBatchQuery {
             path: a.clone(),
             acquire_scope: true,
+            defer_key_reuse: false,
         }]);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].0, b);
@@ -2472,6 +3319,7 @@ mod tests {
         let res_unres = unresolved.resolve_saved_batch_test(&[SavedBatchQuery {
             path: a.clone(),
             acquire_scope: true,
+            defer_key_reuse: false,
         }]);
         assert_eq!(res_unres[0].0, b);
         assert!(res_unres[0].1.is_some());
@@ -2498,6 +3346,9 @@ mod tests {
             data: BookmarkFile::default(),
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
+            pinned_unresolved_keys: HashSet::new(),
+            pending_vacations: BTreeMap::new(),
+            deferred_commits: Vec::new(),
             scopes: ScopeTable::default(),
             last_durability_error: None,
         };
@@ -2511,6 +3362,7 @@ mod tests {
         let res = store.resolve_saved_batch(&[SavedBatchQuery {
             path: dir.path().join("B.tb"),
             acquire_scope: false,
+            defer_key_reuse: false,
         }]);
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].resolved, dir.path().join("B.tb"));
@@ -2518,6 +3370,29 @@ mod tests {
             store.data.entries.get(&b_key).map(String::as_str),
             Some("dW5yZXNvbHZlZC1ib29rbWFyaw=="),
             "unresolved persisted bookmark must remain preserved intact"
+        );
+        // F6: Even when a foreign live alias exists at B (e.g. from A -> B), `acquire_recent`
+        // for B MUST report Unavailable instead of following A's alias, AND ordinary Save
+        // (`record_save_path`) at B MUST NOT overwrite B's unresolved persisted bookmark!
+        let a_path = dir.path().join("A.tb");
+        let b_path = dir.path().join("B.tb");
+        std::fs::write(&b_path, "{}").unwrap();
+        store
+            .session_aliases
+            .insert(b_key.clone(), "YWxpYXMtZm9yLWE=".into());
+        store.unpersisted_reverse.insert(b_path.clone(), a_path);
+        assert!(
+            matches!(
+                store.acquire_recent(&b_path),
+                RecentBookmarkLookup::Unavailable(p) if p == b_path
+            ),
+            "Open Recent for pinned unresolved B must return Unavailable instead of following foreign alias"
+        );
+        store.record_save_path(&b_path);
+        assert_eq!(
+            store.data.entries.get(&b_key).map(String::as_str),
+            Some("dW5yZXNvbHZlZC1ib29rbWFyaw=="),
+            "ordinary Save at B must NOT overwrite pinned unresolved bookmark B"
         );
     }
 }
