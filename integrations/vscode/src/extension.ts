@@ -361,6 +361,7 @@ export async function executeCell(
   let confirmedOutcome: RunStateResult | undefined;
   let runExpired = false;
   let runTerminated = false;
+  let revisionErrorReported = false;
   let latestState: RunStateResult | undefined;
   let executionEnded = false;
   interface ObserveAttempt {
@@ -411,6 +412,19 @@ export async function executeCell(
       return false;
     }
     return candidate.outcome !== null && candidate.outcome !== undefined;
+  };
+
+  const isTerminalRevisionError = (error: unknown): boolean =>
+    error instanceof CliError
+    && error.kind === "source_changed"
+    && hasTerminalRunOutcome(error.cause, activeRun?.id, identity.data.id);
+
+  const claimTerminalRevisionError = (): boolean => {
+    if (revisionErrorReported) {
+      return false;
+    }
+    revisionErrorReported = true;
+    return true;
   };
 
   const validateRunIdentity = (run: RunStateResult["run"]) => {
@@ -518,6 +532,7 @@ export async function executeCell(
   const claimAttemptError = (
     attempt: ObserveAttempt,
     caller: "execute" | "refresh" | "stop",
+    error: unknown,
   ): boolean => {
     if (attempt.errorReported) {
       return false;
@@ -526,6 +541,10 @@ export async function executeCell(
       return false;
     }
     if (caller === "stop" && (attempt.executeAttached || attempt.refreshAttached)) {
+      return false;
+    }
+    if (isTerminalRevisionError(error) && !claimTerminalRevisionError()) {
+      attempt.errorReported = true;
       return false;
     }
     attempt.errorReported = true;
@@ -550,7 +569,7 @@ export async function executeCell(
       if (confirmed) {
         return confirmed;
       }
-      claimAttemptError(observation, "execute");
+      claimAttemptError(observation, "execute", observeError);
       throw observeError;
     }
   };
@@ -594,7 +613,13 @@ export async function executeCell(
               vscode.window.setStatusBarMessage(`Turbobook: ${label}`, 6500);
             }
           } catch (recordError) {
-            onStopError?.(recordError);
+            if (isTerminalRevisionError(recordError)) {
+              if (!observeInFlight?.executeAttached && claimTerminalRevisionError()) {
+                onStopError?.(recordError);
+              }
+            } else {
+              onStopError?.(recordError);
+            }
             return undefined;
           }
         } else if (executionEnded && !latchedOutcome() && !runExpired && !runTerminated) {
@@ -614,7 +639,7 @@ export async function executeCell(
           } catch (waitError) {
             // Single-caller error reporting: if executeCell or Refresh is already
             // awaiting this shared observation, that caller owns reporting the error.
-            if (claimAttemptError(observation, "stop")) {
+            if (claimAttemptError(observation, "stop", waitError)) {
               onStopError?.(waitError);
             }
           }
@@ -644,7 +669,7 @@ export async function executeCell(
     try {
       state = await observation.promise;
     } catch (waitError) {
-      if (claimAttemptError(observation, "refresh")) {
+      if (claimAttemptError(observation, "refresh", waitError)) {
         throw waitError;
       }
       return undefined;

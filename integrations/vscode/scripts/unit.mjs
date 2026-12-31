@@ -947,6 +947,192 @@ process.exit(4);
       }
     }
   }
+
+  // Case 8 (P3.1): Paused run at rev 3 + TWO concurrent Refresh calls + ONE Stop call
+  // returning a direct confirmed `canceled` run at rev 4 while the shared wait also returns
+  // the same canceled run at rev 4 -> MUST report `source_changed` ONLY ONCE in BOTH
+  // response orders (`stop_first` and `wait_first`), with 1 wait call and 0 tracked runs!
+  for (const responseOrder of ["stop_first", "wait_first"]) {
+    let sharedWaitCalls = 0;
+    let reportedErrors = 0;
+    let refresh1Errors = 0;
+    let refresh2Errors = 0;
+    let stopErrors = 0;
+    let resolveSharedWait;
+    let resolveStop;
+    const runId = `run-paused-direct-cancel-rev4-${responseOrder}`;
+
+    await executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: {
+            id: runId,
+            cell: "cell-1",
+            revision: 3,
+            started: false,
+            outcome: null,
+            outputs: { count: 0 },
+          },
+          pause: { id: "pause-direct-cancel", reason: "run_failed" },
+        }),
+        wait: () => {
+          sharedWaitCalls += 1;
+          return new Promise((resolve) => {
+            resolveSharedWait = resolve;
+          });
+        },
+        stopRun: () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      (err) => {
+        assert.ok(err instanceof CliError && err.kind === "source_changed");
+        stopErrors += 1;
+        reportedErrors += 1;
+      },
+    );
+    const [tracked] = [...activeRuns.get(uri.toString())];
+
+    const refresh1Promise = tracked.refresh().catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "source_changed");
+      refresh1Errors += 1;
+      reportedErrors += 1;
+      return undefined;
+    });
+    const refresh2Promise = tracked.refresh().catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "source_changed");
+      refresh2Errors += 1;
+      reportedErrors += 1;
+      return undefined;
+    });
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(sharedWaitCalls, 1, `shared wait must deduplicate (${responseOrder})`);
+
+    const canceledRev4 = {
+      run: {
+        id: runId,
+        cell: "cell-1",
+        revision: 4,
+        started: false,
+        outcome: "canceled",
+        outputs: { count: 0 },
+      },
+      pause: null,
+    };
+
+    if (responseOrder === "stop_first") {
+      resolveStop({ kind: "canceled", state: canceledRev4 });
+      await stopPromise;
+      assert.equal(activeRuns.size, 0, "Stop direct cancellation at rev 4 must untrack immediately");
+      assert.equal(stopErrors, 1);
+      resolveSharedWait(canceledRev4);
+      await Promise.all([refresh1Promise, refresh2Promise]);
+      assert.equal(refresh1Errors + refresh2Errors, 0, "shared wait must not emit duplicate revision error");
+    } else {
+      resolveSharedWait(canceledRev4);
+      await Promise.all([refresh1Promise, refresh2Promise]);
+      assert.equal(activeRuns.size, 0, "shared wait at rev 4 must untrack immediately");
+      assert.equal(refresh1Errors + refresh2Errors, 1);
+      resolveStop({ kind: "canceled", state: canceledRev4 });
+      await stopPromise;
+      assert.equal(stopErrors, 0, "late direct Stop cancellation must not emit duplicate revision error");
+    }
+
+    assert.equal(sharedWaitCalls, 1);
+    assert.equal(
+      reportedErrors,
+      1,
+      `direct Stop cancellation + shared wait at rev 4 (${responseOrder}) must emit exactly 1 error notification`,
+    );
+    assert.equal(activeRuns.size, 0);
+  }
+
+  // Case 9 (P3.1 transient separation): Independent transient transport/network errors MUST
+  // still be reported separately from the terminal changed-revision latch!
+  {
+    let sharedWaitCalls = 0;
+    let stopErrors = 0;
+    let refreshErrors = 0;
+    let resolveStop;
+    let rejectSharedWait;
+    const runId = "run-paused-direct-cancel-vs-transient-wait";
+
+    await executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: {
+            id: runId,
+            cell: "cell-1",
+            revision: 3,
+            started: false,
+            outcome: null,
+            outputs: { count: 0 },
+          },
+          pause: { id: "pause-transient-sep", reason: "run_failed" },
+        }),
+        wait: () => {
+          sharedWaitCalls += 1;
+          return new Promise((_, reject) => {
+            rejectSharedWait = reject;
+          });
+        },
+        stopRun: () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      (err) => {
+        assert.ok(err instanceof CliError && err.kind === "source_changed");
+        stopErrors += 1;
+      },
+    );
+    const [tracked] = [...activeRuns.get(uri.toString())];
+
+    const refreshPromise = tracked.refresh().catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "other");
+      refreshErrors += 1;
+      return undefined;
+    });
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+
+    resolveStop({
+      kind: "canceled",
+      state: {
+        run: {
+          id: runId,
+          cell: "cell-1",
+          revision: 4,
+          started: false,
+          outcome: "canceled",
+          outputs: { count: 0 },
+        },
+        pause: null,
+      },
+    });
+    await stopPromise;
+    assert.equal(stopErrors, 1);
+    assert.equal(activeRuns.size, 0);
+
+    // Independent transient network failure on the already-in-flight wait is NOT suppressed.
+    rejectSharedWait(new CliError("Socket disconnected", "other"));
+    await refreshPromise;
+    assert.equal(sharedWaitCalls, 1);
+    assert.equal(refreshErrors, 1, "independent transient wait error must still be reported separately");
+    assert.equal(activeRuns.size, 0);
+  }
   files.dispose();
 }
 

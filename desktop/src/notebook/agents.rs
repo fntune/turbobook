@@ -642,7 +642,7 @@ impl Notebook {
                 return;
             };
             let Some(store) = project.store_clone() else {
-                self.unsaved_hosted_reply_prompt(false, window, cx, leave);
+                self.unsaved_hosted_reply_prompt(false, None, window, cx, leave);
                 return;
             };
             let records = project.unsaved_hosted_reply_records();
@@ -749,7 +749,7 @@ impl Notebook {
                         if has_unattempted_terminal {
                             notebook.check_agent_before_leaving(window, cx, leave);
                         } else {
-                            notebook.unsaved_hosted_reply_prompt(false, window, cx, leave);
+                            notebook.unsaved_hosted_reply_prompt(false, None, window, cx, leave);
                         }
                     } else {
                         notebook.check_agent_before_leaving(window, cx, leave);
@@ -853,21 +853,32 @@ impl Notebook {
     fn unsaved_hosted_reply_prompt(
         &mut self,
         copied: bool,
+        confirmed_versions: Option<Vec<crate::agent_ui::UnsavedHostedReplyVersion>>,
         window: &mut Window,
         cx: &mut Context<Self>,
         leave: LeaveAction,
     ) {
+        let confirmed = confirmed_versions.unwrap_or_else(|| {
+            self.last_agent_project(window, cx)
+                .map(Project::unsaved_hosted_reply_versions)
+                .unwrap_or_default()
+        });
         self.closing = true;
         let detail = if copied {
-            "Copied the reply text to the clipboard. Try to save again or keep this project open."
+            "Copied the reply text to the clipboard. Try to save again, choose Discard & Close to drop the copied unsaved reply so this window can close, or keep this project open."
         } else {
-            "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, or keep this project open."
+            "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, choose Discard & Close to drop the current unsaved reply so this window can close, or keep this project open."
+        };
+        let buttons: &[&str] = if copied {
+            &["Retry Save", "Discard & Close", "Keep Open"]
+        } else {
+            &["Retry Save", "Copy Reply", "Discard & Close", "Keep Open"]
         };
         let answer = window.prompt(
             PromptLevel::Warning,
             "Could not save the agent reply",
             Some(detail),
-            &["Retry Save", "Copy Reply", "Keep Open"],
+            buttons,
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
@@ -876,10 +887,15 @@ impl Notebook {
                 notebook.closing = false;
                 match answer {
                     Ok(0) => notebook.check_agent_before_leaving(window, cx, leave),
-                    Ok(1) => {
-                        let replies = notebook
+                    Ok(1) if !copied => {
+                        let (replies, copied_versions) = notebook
                             .last_agent_project(window, cx)
-                            .map(Project::unsaved_hosted_replies)
+                            .map(|project| {
+                                (
+                                    project.unsaved_hosted_replies(),
+                                    project.unsaved_hosted_reply_versions(),
+                                )
+                            })
                             .unwrap_or_default();
                         if replies.is_empty() {
                             notebook.cancel_pending_close(window, cx);
@@ -887,8 +903,24 @@ impl Notebook {
                             cx.notify();
                         } else {
                             cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
-                            notebook.unsaved_hosted_reply_prompt(true, window, cx, leave);
+                            notebook.unsaved_hosted_reply_prompt(
+                                true,
+                                Some(copied_versions),
+                                window,
+                                cx,
+                                leave,
+                            );
                         }
+                    }
+                    Ok(choice) if (copied && choice == 1) || (!copied && choice == 2) => {
+                        if let Some(project) = notebook.agents.project.clone()
+                            && notebook.last_agent_project(window, cx).is_some()
+                        {
+                            project.update(cx, |project, cx| {
+                                project.discard_confirmed_unsaved_replies(&confirmed, cx);
+                            });
+                        }
+                        notebook.check_agent_before_leaving(window, cx, leave);
                     }
                     _ => {
                         notebook.cancel_pending_close(window, cx);
@@ -4767,5 +4799,311 @@ sys.stdout.flush()
         );
         cx.simulate_prompt_answer("Keep Open");
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn close_guard_discard_and_close_unblocks_quit_after_remote_delete_without_resurrecting(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
+            serde_json::json!({
+                "id": tid,
+                "title": tid,
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": [{
+                    "id": uid,
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": resp,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_a = uuid::Uuid::new_v4().to_string();
+        let turn_a = uuid::Uuid::new_v4().to_string();
+        let thread_b = uuid::Uuid::new_v4().to_string();
+        let turn_b = uuid::Uuid::new_v4().to_string();
+
+        let running_a = make_row(&thread_a, &turn_a, "Running", "");
+        let saved_a = make_row(&thread_a, &turn_a, "Complete", "Copy me before discard A");
+        let running_b = make_row(&thread_b, &turn_b, "Running", "");
+        let saved_b = make_row(&thread_b, &turn_b, "Complete", "Saved B");
+
+        let helper = root.join("fake-close-discard-remote-delete-helper");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "RecoverReply":
+    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
+    row = json.loads({saved_a:?}) if tid == {thread_a:?} else json.loads({saved_b:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+elif op == "ListReadOnly":
+    # Remote client deleted Thread A, leaving only Thread B.
+    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({saved_b:?})]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                thread_a = thread_a,
+                saved_a = saved_a.to_string(),
+                saved_b = saved_b.to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target_a = ThreadId(thread_a.clone());
+        let target_b = ThreadId(thread_b.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(
+                root.clone(),
+                vec![
+                    serde_json::from_value(running_a).unwrap(),
+                    serde_json::from_value(running_b).unwrap(),
+                ],
+            );
+            for (target, uid, text) in [
+                (&target_a, &turn_a, "Copy me before discard A"),
+                (&target_b, &turn_b, "Saved B"),
+            ] {
+                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
+                live.status = TurnStatus::Complete;
+                live.text = text.into();
+                live.unsaved = true;
+                p.live.insert(target.clone(), live);
+            }
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // Attempt close -> Thread A is remotely deleted, so close guard opens prompt with Copy Reply.
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert!(cx.has_pending_prompt());
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(p.thread(&thread_a).is_none());
+            assert!(p.is_thread_deleted(&thread_a));
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(p.unsaved_hosted_replies(), vec!["Copy me before discard A"]);
+            assert_eq!(p.thread(&thread_b).unwrap().turns[0].response, "Saved B");
+        });
+
+        // Copy Reply writes retained text to clipboard and re-opens prompt with Discard & Close.
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Copy me before discard A".into())
+        );
+        assert!(cx.has_pending_prompt());
+
+        // Choosing Discard & Close clears the confirmed unsaved reply, preserves remote deletion
+        // (never resurrects Thread A), and closes the window cleanly!
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(
+            cx.update(|cx| cx.windows()).is_empty(),
+            "Discard & Close must allow the last project window to close cleanly"
+        );
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a),
+                "Discard & Close must preserve remote deletion and never recreate Thread A"
+            );
+            assert!(
+                !p.has_unsaved_hosted_replies(),
+                "confirmed unsaved reply must be cleared after Discard & Close"
+            );
+            assert!(p.error.is_none());
+            assert_eq!(p.thread(&thread_b).unwrap().turns[0].response, "Saved B");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn close_guard_discard_and_close_reprompts_if_new_unsaved_reply_arrives_while_open(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
+            serde_json::json!({
+                "id": tid,
+                "title": tid,
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": [{
+                    "id": uid,
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": resp,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_a = uuid::Uuid::new_v4().to_string();
+        let turn_a = uuid::Uuid::new_v4().to_string();
+        let thread_b = uuid::Uuid::new_v4().to_string();
+        let turn_b = uuid::Uuid::new_v4().to_string();
+
+        let running_a = make_row(&thread_a, &turn_a, "Running", "");
+        let running_b = make_row(&thread_b, &turn_b, "Running", "");
+
+        // Host rejects RecoverReply (both threads remotely deleted / host unavailable), so
+        // unsaved replies must be resolved explicitly via the prompt.
+        let helper = root.join("fake-close-discard-new-reply-helper");
+        std::fs::write(
+            &helper,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "RecoverReply":
+    sys.stdout.write(json.dumps({"error": {"message": "thread was deleted remotely"}}) + "\n")
+elif op == "ListReadOnly":
+    sys.stdout.write(json.dumps({"ok": {"value": []}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({"error": {"message": "thread was deleted remotely"}}) + "\n")
+sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target_a = ThreadId(thread_a.clone());
+        let target_b = ThreadId(thread_b.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(
+                root.clone(),
+                vec![
+                    serde_json::from_value(running_a).unwrap(),
+                    serde_json::from_value(running_b).unwrap(),
+                ],
+            );
+            let mut live_a = crate::agent_ui::LiveTurn::fixture(&turn_a, "Explore");
+            live_a.status = TurnStatus::Complete;
+            live_a.text = "First unsaved reply A".into();
+            live_a.unsaved = true;
+            p.live.insert(target_a.clone(), live_a);
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // First close attempt prompts for Reply A.
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert!(cx.has_pending_prompt());
+
+        // User copies Reply A -> clipboard has Reply A, prompt re-opens with confirmed = [A].
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("First unsaved reply A".into())
+        );
+        assert!(cx.has_pending_prompt());
+
+        // WHILE the prompt for Reply A is open, a SECOND unsaved hosted reply B arrives!
+        project.update(cx, |p, _| {
+            let mut live_b = crate::agent_ui::LiveTurn::fixture(&turn_b, "Follow up");
+            live_b.status = TurnStatus::Complete;
+            live_b.text = "Second newly arrived reply B".into();
+            live_b.unsaved = true;
+            p.live.insert(target_b.clone(), live_b);
+        });
+
+        // Clicking Discard & Close MUST clear ONLY Reply A and re-prompt for Reply B without
+        // closing the window!
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows()),
+            vec![*window],
+            "window MUST stay open when a newly arrived unsaved reply was not in the confirmed snapshot"
+        );
+        assert!(
+            cx.has_pending_prompt(),
+            "close guard MUST re-prompt for the newly arrived unsaved reply B"
+        );
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["Second newly arrived reply B"],
+                "only the confirmed Reply A should have been discarded"
+            );
+        });
+
+        // If Reply B's text ALSO changes while the second prompt is open, Discard & Close
+        // must NOT silently drop the updated text either!
+        project.update(cx, |p, _| {
+            let live_b = p.live.get_mut(&target_b).unwrap();
+            live_b.text = "Second newly arrived reply B (updated)".into();
+        });
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        assert!(cx.has_pending_prompt());
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["Second newly arrived reply B (updated)"]
+            );
+        });
+
+        // Copying and then confirming Discard & Close on the updated Reply B finally closes cleanly!
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Second newly arrived reply B (updated)".into())
+        );
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+        assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
     }
 }

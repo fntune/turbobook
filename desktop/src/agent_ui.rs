@@ -256,6 +256,14 @@ struct UnsavedReply {
     status: TurnStatus,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct UnsavedHostedReplyVersion {
+    pub thread_id: String,
+    pub turn_id: Option<String>,
+    pub text: String,
+    pub status: TurnStatus,
+}
+
 fn saved_confirms_unsaved(
     saved: &crate::agent_runtime::TurnRecord,
     expected_text: &str,
@@ -381,6 +389,99 @@ impl Project {
             }
         }
         replies
+    }
+
+    pub fn unsaved_hosted_reply_versions(&self) -> Vec<UnsavedHostedReplyVersion> {
+        let mut versions = Vec::new();
+        for (target, turn) in &self.live {
+            if turn.unsaved {
+                let version = UnsavedHostedReplyVersion {
+                    thread_id: target.0.clone(),
+                    turn_id: turn.id.clone(),
+                    text: turn.text.clone(),
+                    status: turn.status.clone(),
+                };
+                if !versions.contains(&version) {
+                    versions.push(version);
+                }
+            }
+        }
+        for ((thread_id, turn_id), reply) in &self.unsaved_replies {
+            let version = UnsavedHostedReplyVersion {
+                thread_id: thread_id.clone(),
+                turn_id: Some(turn_id.clone()),
+                text: reply.text.clone(),
+                status: reply.status.clone(),
+            };
+            if !versions.contains(&version) {
+                versions.push(version);
+            }
+        }
+        versions
+    }
+
+    pub fn discard_confirmed_unsaved_replies(
+        &mut self,
+        confirmed: &[UnsavedHostedReplyVersion],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if confirmed.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let before_unsaved = self.unsaved_replies.len();
+        self.unsaved_replies.retain(|(thread_id, turn_id), reply| {
+            !confirmed.iter().any(|version| {
+                version.thread_id == *thread_id
+                    && version.turn_id.as_deref() == Some(turn_id.as_str())
+                    && version.text == reply.text
+                    && version.status == reply.status
+            })
+        });
+        if self.unsaved_replies.len() != before_unsaved {
+            changed = true;
+        }
+
+        let mut remove_live = Vec::new();
+        for (target, live) in &mut self.live {
+            if !live.unsaved {
+                continue;
+            }
+            let matches_confirmed = confirmed.iter().any(|version| {
+                version.thread_id == target.0
+                    && version.turn_id == live.id
+                    && version.text == live.text
+                    && version.status == live.status
+            });
+            if !matches_confirmed {
+                continue;
+            }
+            changed = true;
+            if live.status != TurnStatus::Running || !self.thread_indices.contains_key(&target.0) {
+                remove_live.push((target.clone(), live.id.clone(), live.observer_generation));
+            } else {
+                live.unsaved = false;
+            }
+        }
+        for (target, turn_id, observer_generation) in remove_live {
+            self.live.remove(&target);
+            if let Some(turn_id) = turn_id {
+                self.pending_reads.remove(&(
+                    target.0.clone(),
+                    turn_id.clone(),
+                    observer_generation,
+                ));
+                self.reconnect_attempts.remove(&(target.0.clone(), turn_id));
+            }
+            self.clear_reload_error_if_owned(&target.0, observer_generation);
+        }
+
+        if changed {
+            self.clear_save_warning_if_saved();
+            self.catalog_revision += 1;
+            cx.emit(ProjectEvent::Catalog);
+        }
+        changed
     }
 
     pub fn unsaved_hosted_reply_records(&self) -> Vec<crate::agent_runtime::RecoveredReply> {
@@ -8670,5 +8771,105 @@ sys.stdout.flush()
                 assert_eq!(p.unsaved_hosted_replies(), vec!["Delayed unsaved A"]);
             });
         }
+    }
+
+    #[gpui_kit::test]
+    fn discard_confirmed_unsaved_replies_only_clears_exact_confirmed_versions(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_deleted = ThreadId("thread-deleted".into());
+        let thread_live = ThreadId("thread-live".into());
+        let thread_updated = ThreadId("thread-updated".into());
+
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            // Retained unsaved reply on a remotely deleted thread.
+            p.record_deleted_thread(thread_deleted.0.clone(), 1);
+            p.unsaved_replies.insert(
+                (thread_deleted.0.clone(), "turn-del".into()),
+                UnsavedReply {
+                    text: "Deleted thread reply".into(),
+                    activity: vec![],
+                    links: vec![],
+                    status: TurnStatus::Complete,
+                },
+            );
+            // Live unsaved reply whose text will stay unchanged.
+            let mut live_same = LiveTurn::fixture("turn-live", "Prompt");
+            live_same.status = TurnStatus::Complete;
+            live_same.text = "Unchanged live reply".into();
+            live_same.unsaved = true;
+            p.live.insert(thread_live.clone(), live_same);
+            // Live unsaved reply whose text/status will change before discard.
+            let mut live_updated = LiveTurn::fixture("turn-upd", "Prompt");
+            live_updated.status = TurnStatus::Running;
+            live_updated.text = "Partial text".into();
+            live_updated.unsaved = true;
+            p.live.insert(thread_updated.clone(), live_updated);
+            p.retain_unsaved(&thread_updated);
+            p.set_error(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p
+        });
+
+        let confirmed = project.read_with(cx, |p, _| p.unsaved_hosted_reply_versions());
+        assert_eq!(confirmed.len(), 3);
+
+        // While prompt is open:
+        // 1) thread_updated receives more text and finishes Complete.
+        // 2) A brand-new unsaved reply arrives on thread-new.
+        project.update(cx, |p, _| {
+            let upd = p.live.get_mut(&thread_updated).unwrap();
+            upd.text = "Partial text + final sentence".into();
+            upd.status = TurnStatus::Complete;
+            p.retain_unsaved(&thread_updated);
+
+            p.unsaved_replies.insert(
+                ("thread-new".into(), "turn-new".into()),
+                UnsavedReply {
+                    text: "Newly arrived reply".into(),
+                    activity: vec![],
+                    links: vec![],
+                    status: TurnStatus::Complete,
+                },
+            );
+        });
+
+        // Discarding confirmed versions clears ONLY the exact matches (thread_deleted & thread_live).
+        project.update(cx, |p, cx| {
+            assert!(p.discard_confirmed_unsaved_replies(&confirmed, cx));
+            assert!(p.thread(&thread_deleted.0).is_none());
+            assert!(p.is_thread_deleted(&thread_deleted.0));
+            assert!(
+                !p.unsaved_replies
+                    .contains_key(&(thread_deleted.0.clone(), "turn-del".into()))
+            );
+            assert!(!p.live.contains_key(&thread_live));
+
+            // Updated reply and newly arrived reply MUST remain intact!
+            assert!(p.has_unsaved_hosted_replies());
+            let mut remaining = p.unsaved_hosted_replies();
+            remaining.sort();
+            assert_eq!(
+                remaining,
+                vec!["Newly arrived reply", "Partial text + final sentence"]
+            );
+            // Warning stays while other unsaved replies remain.
+            assert!(p.error.is_some());
+        });
+
+        // Snapshotting and discarding the remaining versions clears everything and the warning.
+        let remaining_confirmed = project.read_with(cx, |p, _| p.unsaved_hosted_reply_versions());
+        project.update(cx, |p, cx| {
+            assert!(p.discard_confirmed_unsaved_replies(&remaining_confirmed, cx));
+            assert!(!p.has_unsaved_hosted_replies());
+            assert!(p.error.is_none());
+            assert!(p.thread(&thread_deleted.0).is_none());
+        });
     }
 }
