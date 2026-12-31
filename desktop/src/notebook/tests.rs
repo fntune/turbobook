@@ -5624,17 +5624,57 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
                 "80 ms debounce firing while disconnected must retain pending widget value"
             );
 
-            // Reconnect to the SAME session -> projection reconciles & flushes pending update!
+            // Reconnect to the SAME session -> projection bumps row-0 generation (2 -> 3), so
+            // reconnect retry waits until generation 3 hydrates and confirms `w_undo` still exists!
             book.widgets.test_connected_sink = Some(Vec::new());
             book.project(make_proj("test", 3, 3), w, cx);
+            assert!(
+                book.widgets.has_pending_update("w_undo"),
+                "reconnect must defer retry until changed cell output generation finishes hydrating"
+            );
+            let owner_gen3 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 3,
+            };
+            let tok3 = Arc::new(());
+            let mut data3 = std::collections::BTreeMap::new();
+            data3.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_undo",
+                    "kind": "input",
+                    "label": "Filter",
+                    "value": "init"
+                })
+                .to_string(),
+            );
+            book.outputs.insert(
+                owner_gen3.clone(),
+                LoadedOutput {
+                    pending: Some(tok3.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner_gen3,
+                &tok3,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data: data3,
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
             assert!(!book.widgets.has_pending_update("w_undo"));
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
                 Some(&[("w_undo".to_owned(), serde_json::json!("v2"))][..]),
-                "reconnecting to same session must flush retained widget update"
+                "reconnecting to same session must flush retained widget update once output hydrates"
             );
 
-            // Also verify StreamFrame::Resumed flushes a retained update on same-session resume!
+            // Also verify StreamFrame::Resumed defers until replay settles, then flushes on same-session resume!
             book.widgets.test_connected_sink = None;
             book.schedule_widget_update("w_undo".into(), serde_json::json!("v3"), w, cx);
             assert_eq!(
@@ -5650,6 +5690,19 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
                 w,
                 cx,
             );
+            assert!(
+                book.widgets.has_pending_update("w_undo"),
+                "StreamFrame::Resumed must defer retry until missed replay settles"
+            );
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
             assert!(!book.widgets.has_pending_update("w_undo"));
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
@@ -6013,7 +6066,8 @@ fn ssh_reconnection_retains_and_retries_failed_widget_update_on_resume(cx: &mut 
             );
             assert!(!book.widgets.has_in_flight_update("w_ssh"));
 
-            // Automatic SSH reconnect completes and emits `StreamFrame::Resumed` -> retries automatically!
+            // Automatic SSH reconnect completes and emits `StreamFrame::Resumed` -> defers
+            // briefly for replay, then retries automatically once replay settles!
             book.stream_frame(
                 Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
                     session: "test".into(),
@@ -6022,11 +6076,21 @@ fn ssh_reconnection_retains_and_retries_failed_widget_update_on_resume(cx: &mut 
                 w,
                 cx,
             );
+            assert!(book.widgets.has_pending_update("w_ssh"));
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
             assert!(!book.widgets.has_pending_update("w_ssh"));
             assert_eq!(
                 book.widgets.test_connected_sink.as_deref(),
                 Some(&[("w_ssh".to_owned(), serde_json::json!("v2"))][..]),
-                "StreamFrame::Resumed must automatically retry retained widget update"
+                "StreamFrame::Resumed must automatically retry retained widget update after replay settles"
             );
 
             // 2. Out-of-order race: `StreamFrame::Resumed` arrives BEFORE the failing RPC callback!
@@ -6058,9 +6122,18 @@ fn ssh_reconnection_retains_and_retries_failed_widget_update_on_resume(cx: &mut 
                     .is_empty()
             );
 
-            // Now the stale RPC fails -> sees resume_epoch advanced and immediately retries ONCE!
+            // Now the stale RPC fails during resumed replay -> requeued until replay settles!
             book.widgets.test_defer_dispatch_errors = false;
             book.deliver_deferred_widget_errors(w, cx);
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
             assert!(!book.widgets.has_pending_update("w_race"));
             assert!(!book.widgets.has_in_flight_update("w_race"));
             assert_eq!(
@@ -7578,7 +7651,8 @@ fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_ret
             assert_eq!(book.widgets.failed_attempts("w_split"), Some(3));
             assert!(!book.widgets.has_retry_task("w_split"));
 
-            // Actual transport recovery (`StreamFrame::Resumed`) DOES retry the exhausted widget!
+            // Actual transport recovery (`StreamFrame::Resumed`) defers for replay, then DOES
+            // retry the exhausted widget once replay settles!
             book.widgets.test_next_dispatch_errors.clear();
             book.stream_frame(
                 Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
@@ -7588,6 +7662,16 @@ fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_ret
                 w,
                 cx,
             );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 3);
+        })
+        .unwrap();
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
             assert_eq!(book.widgets.test_dispatched_requests.len(), 4);
             assert!(book.widgets.failed_error("w_split").is_none());
             assert_eq!(
@@ -8093,7 +8177,7 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
 
     let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
         let mut book = Notebook::unconnected(None, cx);
-        let mut snap = many_cells(3);
+        let mut snap = many_cells(4);
         let actor = Actor {
             id: "mac-1".into(),
             kind: ActorKind::Mac,
@@ -8131,15 +8215,28 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
             text: Some("max1\n".into()),
             ..Default::default()
         }];
+        // Cell 3: imported cell with outputs and NO `result_actor` / `result_revision`,
+        // edited locally without publishing!
+        snap.cells[3].source = "print('imported1')".into();
+        snap.cells[3].revision = 1;
+        snap.cells[3].result_revision = None;
+        snap.cells[3].result_actor = None;
+        snap.cells[3].outputs = vec![Output {
+            kind: "stream".into(),
+            name: Some("stdout".into()),
+            text: Some("imported1\n".into()),
+            ..Default::default()
+        }];
         book.receive(snap, w, cx);
         book.enter_now("row-0", false, false, w, cx);
         book.ensure_field("row-1", w, cx);
         book.ensure_field("row-2", w, cx);
+        book.ensure_field("row-3", w, cx);
         book
     });
     cx.run_until_parked();
 
-    // Edit row-0 and row-2 locally without publishing; leave row-1 untouched.
+    // Edit row-0, row-2, and row-3 locally without publishing; leave row-1 untouched.
     let (ipynb_spec, html_spec) = window
         .update(cx, |book, w, cx| {
             book.fields["row-0"]
@@ -8148,6 +8245,9 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
             book.fields["row-2"]
                 .input
                 .update(cx, |i, cx| i.set_value("print('max2')", w, cx));
+            book.fields["row-3"]
+                .input
+                .update(cx, |i, cx| i.set_value("print('imported2')", w, cx));
             (
                 book.collect_export_spec("Edited", cx),
                 book.collect_export_spec("Edited", cx),
@@ -8155,13 +8255,19 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
         })
         .unwrap();
 
+    // Verify imported cell without `result_actor` records `result_revision = Some(0)` & distinct
+    // `source_revision = 2` without fabricating a result_actor!
+    assert_eq!(ipynb_spec.cells[3].stored.source_revision(), 2);
+    assert_eq!(ipynb_spec.cells[3].stored.result_revision(), Some(0));
+    assert!(ipynb_spec.cells[3].stored.result_actor().is_none());
+
     write_export_file(&ipynb_path, ExportFormat::Ipynb, ipynb_spec).unwrap();
     write_export_file(&html_path, ExportFormat::Html, html_spec).unwrap();
 
     // 1. Reopen exported .ipynb via `turbobook::storage::read_notebook` (`ipynb::parse_ipynb`)
     //    and verify staleness metadata!
     let (reopened, _) = turbobook::storage::read_notebook(&ipynb_path).unwrap();
-    assert_eq!(reopened.cells.len(), 3);
+    assert_eq!(reopened.cells.len(), 4);
 
     // Cell 0: newly edited source `print(2)` with old output `1\n`, bumped source_revision=3 != result_revision=2!
     assert_eq!(reopened.cells[0].source, "print(2)");
@@ -8179,24 +8285,33 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
     assert_eq!(reopened.cells[1].source_revision(), 2);
     assert_eq!(reopened.cells[1].result_revision(), Some(2));
 
-    // Cell 2: u64::MAX boundary keeps source_revision == u64::MAX and lowers result_revision to u64::MAX - 1!
+    // Cell 2: u64::MAX boundary preserves original result_revision == Some(u64::MAX) untouched
+    // and picks a distinct nonzero source_revision (u64::MAX - 1)!
     assert_eq!(reopened.cells[2].source, "print('max2')");
-    assert_eq!(reopened.cells[2].source_revision(), u64::MAX);
-    assert_eq!(reopened.cells[2].result_revision(), Some(u64::MAX - 1));
+    assert_eq!(reopened.cells[2].source_revision(), u64::MAX - 1);
+    assert_eq!(reopened.cells[2].result_revision(), Some(u64::MAX));
     assert_ne!(
         reopened.cells[2].result_revision(),
         Some(reopened.cells[2].source_revision())
     );
 
-    // 2. Verify HTML export renders stale-output warnings ONLY for the 2 edited cells, NOT the fresh cell!
+    // Cell 3: imported cell without result_actor keeps source_revision == 2 (and once w10-core
+    // updates src/ipynb.rs:167,355 to persist/reopen authorless result_revision, result_revision == Some(0))!
+    assert_eq!(reopened.cells[3].source, "print('imported2')");
+    assert_eq!(reopened.cells[3].source_revision(), 2);
+    assert!(reopened.cells[3].result_actor().is_none());
+    // INTEGRATOR_WIRE: assert_eq!(reopened.cells[3].result_revision(), Some(0));
+
+    // 2. Verify HTML export renders stale-output warnings ONLY for the 3 edited cells, NOT the fresh cell!
     let html = std::fs::read_to_string(&html_path).unwrap();
     assert!(html.contains("print(2)"));
     assert!(html.contains("print(&#39;fresh&#39;)"));
     assert!(html.contains("print(&#39;max2&#39;)"));
+    assert!(html.contains("print(&#39;imported2&#39;)"));
     assert_eq!(
         html.matches("class=\"stale-warning\"").count(),
-        2,
-        "expected stale-output warning banner for exactly the 2 edited cells (row-0 and row-2), got HTML:\n{html}"
+        3,
+        "expected stale-output warning banner for exactly the 3 edited cells (row-0, row-2, row-3), got HTML:\n{html}"
     );
 }
 
@@ -8364,7 +8479,8 @@ fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once(
 
             // 2. Automatic subscription reconnect delivering a full snapshot (`reconnected == true`)
             //    after another client split/deleted row-1 (same session, same kernel_generation):
-            //    MUST prune vanished w_deleted first AND trigger ONE retry pass for surviving w_survive!
+            //    MUST prune vanished w_deleted immediately, wait for changed row-0 gen 2 output
+            //    to hydrate, and THEN trigger ONE retry pass for verified surviving w_survive!
             book.stream_frame(
                 Ok(ReceivedFrame::reconnected(StreamFrame::Projection(
                     Box::new(make_split_proj(3, false)),
@@ -8377,9 +8493,51 @@ fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once(
                 "vanished widget must be pruned before reconnect retry"
             );
             assert!(book.widgets.failed_error("w_deleted").is_none());
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                6,
+                "changed cell output generation must wait for hydration before retrying w_survive"
+            );
+
+            // Hydrate row-0 generation 2 confirming `w_survive` still exists -> retries ONCE!
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok_gen2 = Arc::new(());
+            let mut data_gen2 = std::collections::BTreeMap::new();
+            data_gen2.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_survive",
+                    "kind": "checkbox",
+                    "label": "w_survive",
+                    "value": false
+                })
+                .to_string(),
+            );
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok_gen2.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok_gen2,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data: data_gen2,
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
             assert!(
                 book.widgets.failed_error("w_survive").is_none(),
-                "surviving exhausted widget must be retried on automatic reconnect full snapshot"
+                "surviving exhausted widget must be retried once output hydration confirms it exists"
             );
             assert_eq!(book.widgets.test_dispatched_requests.len(), 7);
             assert_eq!(
@@ -8428,6 +8586,1112 @@ fn automatic_reconnect_full_snapshot_retries_surviving_exhausted_widget_once(
             );
             assert!(book.widgets.failed_error("w_survive").is_none());
             assert!(book.widget_owners.is_empty());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn destructive_drive_pull_blocks_keep_as_cell_and_collapse_controls_and_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::Outcome;
+
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/pull-keep-collapse.tb");
+    let book = cx.update(|cx| {
+        cx.new(|cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            book
+        })
+    });
+    let window = cx.open_window(gpui_kit::size(px(1100.), px(700.)), |w, cx| {
+        book.update(cx, |book, cx| {
+            let mut snap = many_cells(2);
+            snap.id = "sess-keep-collapse".into();
+            snap.path = Some(path.clone());
+            snap.cells[0].source = "print('hi')".into();
+            snap.cells[0].result_revision = Some(1);
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 1,
+                    },
+                    count: 1,
+                },
+            );
+            book.receive(snap, w, cx);
+            let mut scratch_run = scratch("scratch-1");
+            scratch_run.started = true;
+            scratch_run.outcome = Some(Outcome::Succeeded);
+            book.upsert_run(scratch_run, true);
+            book.shell.pane_open = true;
+            book.shell.tab = crate::appearance::PaneTab::Activity;
+            book.shell.selected_run = Some("scratch-1".into());
+            book.enter_now("row-0", false, false, w, cx);
+            book.focus.focus(w, cx);
+        });
+        Root::new(book.clone(), w, cx)
+    });
+    cx.run_until_parked();
+
+    let (pull_id, pre_pull) = cx
+        .update_window(window.into(), |_, w, cx| {
+            let (pull_id, pre_pull) = book.update(cx, |book, cx| {
+                book.test_commands.clear();
+                book.begin_pending_destructive_drive_pull(cx)
+                    .expect("start destructive pull")
+            });
+            w.render_frame(cx);
+
+            // 1. Activity -> Keep as Cell button is disabled AND direct dispatch is blocked!
+            assert_eq!(
+                w.find("keep").disabled(),
+                Some(true),
+                "Keep as Cell button must be disabled during active destructive Drive pull"
+            );
+            book.update(cx, |book, cx| {
+                book.keep_run_as_cell("scratch-1".into(), w, cx);
+                book.command(
+                    Request::Keep {
+                        id: "scratch-1".into(),
+                    },
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.test_commands.is_empty(),
+                    "Keep as Cell must send ZERO Request::Keep during active destructive Drive pull"
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Google Drive pull"))
+                );
+            });
+
+            // 2. Rendered cell/output collapse buttons AND direct methods are disabled/blocked!
+            w.click(
+                (
+                    gpui_kit::ElementId::from("toggle-cell-collapse"),
+                    gpui_kit::SharedString::from("row-0"),
+                ),
+                cx,
+            );
+            w.click(
+                (
+                    gpui_kit::ElementId::from("toggle-output-collapse"),
+                    gpui_kit::SharedString::from("row-0"),
+                ),
+                cx,
+            );
+            book.update(cx, |book, cx| {
+                assert!(!book.is_cell_collapsed("row-0"));
+                assert!(!book.is_output_collapsed("row-0"));
+                book.toggle_cell_collapsed("row-0", cx);
+                book.set_cell_collapsed("row-0", true, cx);
+                book.toggle_output_collapsed("row-0", cx);
+                assert!(!book.is_cell_collapsed("row-0"));
+                assert!(!book.is_output_collapsed("row-0"));
+                assert!(
+                    book.test_commands.is_empty(),
+                    "cell/output collapse must send ZERO Request::SetCellCollapsed during pull"
+                );
+            });
+
+            // 3. Keyboard shortcuts (`zc`, `za`, `zo`, `o`) are blocked in command mode!
+            book.update(cx, |book, cx| {
+                book.focus.focus(w, cx);
+                book.select_cell_command_mode("row-0", w, cx);
+            });
+            w.render_frame(cx);
+            for keys in [
+                &["z", "c"][..],
+                &["z", "a"][..],
+                &["z", "o"][..],
+                &["o"][..],
+            ] {
+                for key in keys {
+                    w.press(key, cx);
+                }
+            }
+            book.update(cx, |book, _| {
+                assert!(!book.is_cell_collapsed("row-0"));
+                assert!(!book.is_output_collapsed("row-0"));
+                assert!(
+                    book.test_commands.is_empty(),
+                    "collapse keyboard shortcuts (zc/za/zo/o) must send ZERO mutations during pull"
+                );
+            });
+
+            (pull_id, pre_pull)
+        })
+        .unwrap();
+
+    // 4. After pull finishes, Keep as Cell, collapse controls, and shortcuts resume working!
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                Some("sess-keep-collapse"),
+                None,
+                Some(pull_id),
+                &pre_pull,
+                Err(anyhow::anyhow!("pull finished")),
+                w,
+                cx,
+            );
+            assert!(book.pending_destructive_pull.is_none());
+
+            book.keep_run_as_cell("scratch-1".into(), w, cx);
+            book.toggle_cell_collapsed("row-0", cx);
+            book.toggle_output_collapsed("row-0", cx);
+            assert!(book.is_cell_collapsed("row-0"));
+            assert!(book.is_output_collapsed("row-0"));
+            assert_eq!(book.test_commands.len(), 3);
+            assert!(matches!(&book.test_commands[0], Request::Keep { id } if id == "scratch-1"));
+            assert!(matches!(
+                &book.test_commands[1],
+                Request::SetCellCollapsed {
+                    id,
+                    collapsed: Some(true),
+                    output_collapsed: None
+                } if id == "row-0"
+            ));
+            assert!(matches!(
+                &book.test_commands[2],
+                Request::SetCellCollapsed {
+                    id,
+                    collapsed: None,
+                    output_collapsed: Some(true)
+                } if id == "row-0"
+            ));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn older_same_session_projection_rejected_before_mutating_kernel_generation_or_widgets(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output, Projection};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(1);
+        snap.id = "sess-order".into();
+        snap.event = 11;
+        snap.kernel_generation = 2;
+        book.receive_with_kernel_generation(snap, 2, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Register a live gen-2 widget + run + cached output + pending value at event 11, gen 2.
+            let owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: owner.clone(),
+                    count: 1,
+                },
+            );
+            let tok = Arc::new(());
+            let mut data = std::collections::BTreeMap::new();
+            data.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_gen2",
+                    "kind": "checkbox",
+                    "label": "Gen2",
+                    "value": false
+                })
+                .to_string(),
+            );
+            book.outputs.insert(
+                owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data,
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+            book.upsert_run_with_kernel_generation(scratch("run-gen2"), false, Some(2));
+            book.send_widget_update("w_gen2".into(), serde_json::json!(true), w, cx);
+            let client_id_before = book.widget_client_id.clone();
+            assert_eq!(book.kernel_generation, Some(2));
+            assert!(book.widget_owners.contains_key("w_gen2"));
+            assert!(book.widgets.has_pending_update("w_gen2"));
+            assert!(book.runs.contains_key("run-gen2"));
+
+            // Deliver queued older full Projection at event 10, gen 1 -> MUST be rejected at the
+            // very top BEFORE mutating kernel_generation, widgets, widget_owners, runs, or outputs!
+            let stale_proj = Projection {
+                cursor: Cursor {
+                    session: "sess-order".into(),
+                    sequence: 10,
+                },
+                state: test_projection_session_state(1, 1),
+                cells: vec![CellState {
+                    id: "row-0".into(),
+                    kind: CellKind::Code,
+                    source: "old".into(),
+                    revision: 1,
+                    result_revision: None,
+                    result_actor: None,
+                    previous_session: false,
+                    exec_count: None,
+                    exec_ms: None,
+                    collapsed: false,
+                    output_collapsed: false,
+                    sql_connection: None,
+                    sql_into: None,
+                    cell_view: None,
+                    outputs: OutputRange {
+                        owner: OutputOwner::Cell {
+                            id: "row-0".into(),
+                            generation: 1,
+                        },
+                        count: 0,
+                    },
+                }],
+                runs: Vec::new(),
+            };
+            book.apply_projection_with_kernel_generation(stale_proj, 1, false, w, cx);
+
+            assert_eq!(book.state.as_ref().unwrap().event, 11);
+            assert_eq!(
+                book.kernel_generation,
+                Some(2),
+                "stale older same-session projection must NOT mutate kernel_generation"
+            );
+            assert_eq!(
+                book.widget_client_id, client_id_before,
+                "stale older same-session projection must NOT reset widget_client_id"
+            );
+            assert!(
+                book.widget_owners.contains_key("w_gen2"),
+                "stale older same-session projection must NOT clear widget_owners"
+            );
+            assert!(
+                book.widgets.has_pending_update("w_gen2"),
+                "stale older same-session projection must NOT clear pending widget updates"
+            );
+            assert_eq!(
+                book.widgets.values.get("w_gen2"),
+                Some(&serde_json::json!(true))
+            );
+            assert!(book.runs.contains_key("run-gen2"));
+            assert!(book.outputs.contains_key(&owner));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::{Actor, Outcome, Output};
+
+    cx.update(gpui_kit::init);
+    let actor = Actor {
+        id: "mac-1".into(),
+        kind: ActorKind::Mac,
+    };
+    let checkbox_output = |label: &str| {
+        let mut data = std::collections::BTreeMap::new();
+        data.insert("text/plain".to_owned(), format!("Checkbox({label}, False)"));
+        data.insert(
+            "application/vnd.turbobook.widget+json".to_owned(),
+            serde_json::json!({
+                "widget_id": "w_1",
+                "kind": "checkbox",
+                "label": label,
+                "value": false
+            })
+            .to_string(),
+        );
+        Output {
+            kind: "display_data".into(),
+            text: Some(format!("Checkbox({label}, False)")),
+            data,
+            ..Default::default()
+        }
+    };
+
+    let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+    let window = cx.open_window(gpui_kit::size(px(940.), px(700.)), |w, cx| {
+        book.update(cx, |book, cx| {
+            let mut snap = many_cells(2);
+            snap.id = "sess-kgen-widgets".into();
+            snap.kernel_generation = 0;
+            snap.cells[0].source = "a = _tb.checkbox('A')".into();
+            snap.cells[0].revision = 1;
+            snap.cells[0].result_revision = Some(1);
+            snap.cells[0].result_actor = Some(actor.clone());
+            snap.cells[1].source = "b = _tb.checkbox('B')".into();
+            snap.cells[1].revision = 1;
+            book.receive_with_kernel_generation(snap, 0, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+        });
+        Root::new(book.clone(), w, cx)
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, w, cx| {
+        // 1. Run `a = _tb.checkbox("A")` in kernel generation 0 -> widget w_1 registered for gen 0.
+        book.update(cx, |book, cx| {
+            let run_a_owner = OutputOwner::Run { id: "run-a".into() };
+            let cell_a_owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            book.upsert_run_with_kernel_generation(
+                RunState {
+                    id: "run-a".into(),
+                    cell: Some("row-0".into()),
+                    revision: Some(1),
+                    source: "a = _tb.checkbox('A')".into(),
+                    actor: actor.clone(),
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    outputs: OutputRange {
+                        owner: run_a_owner.clone(),
+                        count: 1,
+                    },
+                    duration_ms: Some(10),
+                },
+                false,
+                Some(0),
+            );
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: cell_a_owner.clone(),
+                    count: 1,
+                },
+            );
+            assert_eq!(
+                book.output_owner_interactive_generation(&run_a_owner),
+                Some(Some(0))
+            );
+            assert_eq!(
+                book.output_owner_interactive_generation(&cell_a_owner),
+                Some(Some(0))
+            );
+            for owner in [&run_a_owner, &cell_a_owner] {
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    owner,
+                    &tok,
+                    Ok(vec![PresentedOutput::prepare(checkbox_output("A"))]),
+                    w,
+                    cx,
+                );
+            }
+            assert_eq!(book.widgets.widget_generation("w_1"), Some(Some(0)));
+
+            // 2. Restart kernel WITHOUT clearing outputs -> kernel_generation advances 0 -> 1!
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-kgen-widgets".into(),
+                        sequence: 2,
+                    },
+                    kind: "kernel_restarted".into(),
+                    actor: None,
+                    state: None,
+                    cell: None,
+                    run: None,
+                    edit: None,
+                },
+                Some(1),
+                w,
+                cx,
+            );
+            assert_eq!(book.kernel_generation, Some(1));
+            assert!(book.widgets.values.is_empty());
+            assert!(book.widget_owners.is_empty());
+            assert_eq!(
+                book.output_owner_interactive_generation(&run_a_owner),
+                None,
+                "pre-restart Run output from gen 0 must NOT be interactive at gen 1"
+            );
+            assert_eq!(
+                book.output_owner_interactive_generation(&cell_a_owner),
+                None,
+                "pre-restart Cell output from gen 0 must NOT be interactive at gen 1"
+            );
+
+            // Re-hydrating Cell A after restart MUST downgrade statically and NOT register in WidgetHost!
+            let tok_re = Arc::new(());
+            book.outputs.insert(
+                cell_a_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok_re.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &cell_a_owner,
+                &tok_re,
+                Ok(vec![PresentedOutput::prepare(checkbox_output("A"))]),
+                w,
+                cx,
+            );
+            assert!(
+                !book.widget_owners.contains_key("w_1"),
+                "re-hydrating pre-restart widget output must NEVER register it in widget_owners"
+            );
+            assert!(book.widgets.widget_generation("w_1").is_none());
+
+            // 3. Run `b = _tb.checkbox("B")` in kernel generation 1 (reusing widget_id "w_1"!)
+            book.state.as_mut().unwrap().cells[1].result_revision = Some(1);
+            book.state.as_mut().unwrap().cells[1].result_actor = Some(actor.clone());
+            let run_b_owner = OutputOwner::Run { id: "run-b".into() };
+            let cell_b_owner = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 1,
+            };
+            book.upsert_run_with_kernel_generation(
+                RunState {
+                    id: "run-b".into(),
+                    cell: Some("row-1".into()),
+                    revision: Some(1),
+                    source: "b = _tb.checkbox('B')".into(),
+                    actor: actor.clone(),
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    outputs: OutputRange {
+                        owner: run_b_owner.clone(),
+                        count: 1,
+                    },
+                    duration_ms: Some(10),
+                },
+                false,
+                Some(1),
+            );
+            book.cell_outputs.insert(
+                "row-1".into(),
+                OutputRange {
+                    owner: cell_b_owner.clone(),
+                    count: 1,
+                },
+            );
+            assert_eq!(
+                book.output_owner_interactive_generation(&run_b_owner),
+                Some(Some(1))
+            );
+            let tok_b = Arc::new(());
+            book.outputs.insert(
+                run_b_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok_b.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run_b_owner,
+                &tok_b,
+                Ok(vec![PresentedOutput::prepare(checkbox_output("B"))]),
+                w,
+                cx,
+            );
+            assert_eq!(book.widgets.widget_generation("w_1"), Some(Some(1)));
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
+            book.widgets.test_dispatched_kernel_generations.clear();
+        });
+
+        // 4. Render BOTH Cell A and Cell B -> ONLY B is an interactive Checkbox; A is static!
+        w.render_frame(cx);
+        let cb_id = (
+            gpui_kit::ElementId::from("widget-checkbox"),
+            gpui_kit::SharedString::from("w_1"),
+        );
+        let cb = w.find(cb_id.clone());
+        assert_eq!(cb.role(), Some(gpui_kit::Role::CheckBox));
+        assert_eq!(
+            cb.label(),
+            Some("B"),
+            "retained pre-restart checkbox A must render statically so only current-gen checkbox B is interactive"
+        );
+
+        // 5. Triggering an update bound to pre-restart generation 0 MUST produce ZERO updates for B!
+        book.update(cx, |book, cx| {
+            book.send_widget_update_for_generation(
+                "w_1".into(),
+                serde_json::json!(true),
+                Some(0),
+                w,
+                cx,
+            );
+            book.schedule_widget_update_for_generation(
+                "w_1".into(),
+                serde_json::json!(true),
+                Some(0),
+                w,
+                cx,
+            );
+            assert!(
+                book.widgets.test_dispatched_requests.is_empty(),
+                "pre-restart gen-0 widget trigger must dispatch ZERO updates for gen-1 widget B"
+            );
+            assert!(!book.widgets.values.contains_key("w_1"));
+
+            // Clicking/triggering current-gen B sends producing generation Some(1)!
+            book.send_widget_update_for_generation(
+                "w_1".into(),
+                serde_json::json!(true),
+                Some(1),
+                w,
+                cx,
+            );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+            assert_eq!(
+                book.widgets.test_dispatched_kernel_generations,
+                vec![Some(1)]
+            );
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_1".to_owned(), serde_json::json!(true))][..])
+            );
+
+            // 6. previous_session == true cell output is ALWAYS static (non-interactive)!
+            book.state.as_mut().unwrap().cells[1].previous_session = true;
+            assert_eq!(
+                book.output_owner_interactive_generation(&OutputOwner::Cell {
+                    id: "row-1".into(),
+                    generation: 1
+                }),
+                None
+            );
+            assert!(matches!(
+                PresentedOutput::prepare_saved(checkbox_output("A")),
+                PresentedOutput::Text(_)
+            ));
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn sql_into_editor_preserves_input_and_blocks_start_during_destructive_drive_pull(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/sql-into-pull.tb");
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(path.clone()), cx);
+        book.test_connected_override = true;
+        let mut snap = many_cells(1);
+        snap.id = "sess-sql-pull".into();
+        snap.path = Some(path.clone());
+        snap.cells[0].kind = CellKind::Sql;
+        snap.cells[0].source = "SELECT 1".into();
+        snap.cells[0].revision = 2;
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Open `→ var` inline editor and type "my_df".
+            book.start_edit_sql_into("row-0", None, w, cx);
+            let edit_input = book.sql_into_edit.as_ref().unwrap().input.clone();
+            edit_input.update(cx, |input, cx| input.set_value("my_df", w, cx));
+
+            // Destructive Drive pull starts while the `→ var` editor is active.
+            let (pull_id, pre_pull) = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start destructive pull");
+            book.test_commands.clear();
+
+            // Pressing Enter / Blur (`commit_sql_into` & `plan_commit_sql_into`) during pull
+            // MUST preserve the active editor and typed value AND send ZERO SetSqlMeta RPCs!
+            assert!(book.plan_commit_sql_into("row-0", cx).is_none());
+            book.commit_sql_into("row-0", w, cx);
+            assert!(
+                book.sql_into_edit.is_some(),
+                "commit_sql_into during destructive Drive pull must NOT consume or drop the active editor"
+            );
+            assert_eq!(
+                book.sql_into_edit
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "my_df",
+                "user's typed SQL target variable must remain preserved during Drive pull"
+            );
+            assert!(
+                book.test_commands.is_empty(),
+                "zero SetSqlMeta requests may be dispatched during destructive Drive pull"
+            );
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Google Drive pull"))
+            );
+
+            // Starting a new `→ var` edit while pull is active is also blocked!
+            book.cancel_sql_into(cx);
+            assert!(book.sql_into_edit.is_none());
+            book.start_edit_sql_into("row-0", None, w, cx);
+            assert!(
+                book.sql_into_edit.is_none(),
+                "start_edit_sql_into must be blocked while destructive Drive pull is active"
+            );
+
+            // Once pull completes, editing and committing `→ var` succeeds cleanly!
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                Some("sess-sql-pull"),
+                None,
+                Some(pull_id),
+                &pre_pull,
+                Err(anyhow::anyhow!("pull finished")),
+                w,
+                cx,
+            );
+            book.start_edit_sql_into("row-0", None, w, cx);
+            let input2 = book.sql_into_edit.as_ref().unwrap().input.clone();
+            input2.update(cx, |input, cx| input.set_value("my_df", w, cx));
+            book.commit_sql_into("row-0", w, cx);
+            assert!(book.sql_into_edit.is_none());
+            assert_eq!(book.test_commands.len(), 1);
+            assert!(matches!(
+                &book.test_commands[0],
+                Request::SetSqlMeta {
+                    id,
+                    into: Some(var),
+                    ..
+                } if id == "row-0" && var == "my_df"
+            ));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn reconnect_full_snapshot_does_not_retry_widget_replaced_with_plain_text(cx: &mut TestAppContext) {
+    use turbobook::protocol::{CellState, Output, Projection};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.id = "sess-plain".into();
+        book.receive_with_kernel_generation(snap, 0, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Register w_replaced on row-0 (gen 1) and w_unchanged on row-1 (gen 1).
+            for (cell_id, widget_id) in [("row-0", "w_replaced"), ("row-1", "w_unchanged")] {
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "application/vnd.turbobook.widget+json".to_owned(),
+                    serde_json::json!({
+                        "widget_id": widget_id,
+                        "kind": "checkbox",
+                        "label": widget_id,
+                        "value": false
+                    })
+                    .to_string(),
+                );
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![PresentedOutput::prepare(Output {
+                        kind: "display_data".into(),
+                        data,
+                        ..Default::default()
+                    })]),
+                    w,
+                    cx,
+                );
+            }
+
+            // Exhaust both widgets with transport failures, then disconnect.
+            book.widgets.test_connected_sink = Some(Vec::new());
+            for _ in 0..6 {
+                book.widgets
+                    .test_next_dispatch_errors
+                    .push_back(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "disconnected",
+                    )));
+            }
+            book.send_widget_update("w_replaced".into(), serde_json::json!(true), w, cx);
+            book.send_widget_update("w_unchanged".into(), serde_json::json!(true), w, cx);
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.widgets.failed_error("w_replaced").is_some());
+            assert!(book.widgets.failed_error("w_unchanged").is_some());
+            book.widgets.test_next_dispatch_errors.clear();
+            book.widgets.test_dispatched_requests.clear();
+            book.widgets.test_connected_sink = Some(Vec::new());
+
+            // Another client replaced row-0's widget output with plain text (generation 1 -> 2,
+            // count 1) while leaving row-1 untouched (generation 1, count 1)!
+            let proj = Projection {
+                cursor: Cursor {
+                    session: "sess-plain".into(),
+                    sequence: 3,
+                },
+                state: test_projection_session_state(2, 1),
+                cells: vec![
+                    CellState {
+                        id: "row-0".into(),
+                        kind: CellKind::Code,
+                        source: "print('plain text')".into(),
+                        revision: 2,
+                        result_revision: Some(2),
+                        result_actor: None,
+                        previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
+                        collapsed: false,
+                        output_collapsed: false,
+                        sql_connection: None,
+                        sql_into: None,
+                        cell_view: None,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "row-0".into(),
+                                generation: 2,
+                            },
+                            count: 1,
+                        },
+                    },
+                    CellState {
+                        id: "row-1".into(),
+                        kind: CellKind::Code,
+                        source: "w_unchanged".into(),
+                        revision: 1,
+                        result_revision: Some(1),
+                        result_actor: None,
+                        previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
+                        collapsed: false,
+                        output_collapsed: false,
+                        sql_connection: None,
+                        sql_into: None,
+                        cell_view: None,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "row-1".into(),
+                                generation: 1,
+                            },
+                            count: 1,
+                        },
+                    },
+                ],
+                runs: Vec::new(),
+            };
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Projection(
+                    Box::new(proj),
+                ))),
+                w,
+                cx,
+            );
+
+            // Unchanged row-1 retries immediately once; changed row-0 MUST NOT retry yet!
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_unchanged".to_owned(), serde_json::json!(true))][..]),
+                "only unchanged widget may retry before changed row-0 finishes hydrating"
+            );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+
+            // Hydrate row-0 gen 2 with plain text -> w_replaced MUST be pruned with ZERO retries!
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "stream".into(),
+                    name: Some("stdout".into()),
+                    text: Some("plain text\n".into()),
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            assert!(
+                !book.widget_owners.contains_key("w_replaced"),
+                "widget replaced by plain text must be pruned after hydration"
+            );
+            assert!(book.widgets.failed_error("w_replaced").is_none());
+            assert!(!book.widgets.has_pending_update("w_replaced"));
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                1,
+                "widget replaced by plain text must NEVER be retried on reconnect"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn resumed_stream_defers_widget_retry_until_missed_changes_and_prunes_replaced_widget(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.id = "sess-resumed".into();
+        snap.event = 5;
+        book.receive_with_kernel_generation(snap, 0, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Register w_replaced on row-0 (gen 1) and w_survive on row-1 (gen 1).
+            for (cell_id, widget_id) in [("row-0", "w_replaced"), ("row-1", "w_survive")] {
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    cell_id.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "application/vnd.turbobook.widget+json".to_owned(),
+                    serde_json::json!({
+                        "widget_id": widget_id,
+                        "kind": "checkbox",
+                        "label": widget_id,
+                        "value": false
+                    })
+                    .to_string(),
+                );
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![PresentedOutput::prepare(Output {
+                        kind: "display_data".into(),
+                        data,
+                        ..Default::default()
+                    })]),
+                    w,
+                    cx,
+                );
+            }
+
+            // Disconnect with pending updates for both widgets.
+            book.widgets.test_connected_sink = None;
+            book.send_widget_update("w_replaced".into(), serde_json::json!(true), w, cx);
+            book.send_widget_update("w_survive".into(), serde_json::json!(true), w, cx);
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
+
+            // 1. StreamFrame::Resumed arrives BEFORE missed changes -> MUST NOT retry yet!
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
+                    session: "sess-resumed".into(),
+                    sequence: 5,
+                }))),
+                w,
+                cx,
+            );
+            assert!(
+                book.widgets.test_dispatched_requests.is_empty(),
+                "StreamFrame::Resumed must NOT retry widgets before missed replay changes arrive"
+            );
+
+            // 2. Missed SessionChange (seq 6) arrives replacing row-0 output with generation 2!
+            book.stream_frame(
+                Ok(ReceivedFrame::new(StreamFrame::Change(Box::new(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-resumed".into(),
+                            sequence: 6,
+                        },
+                        kind: "run_completed".into(),
+                        actor: None,
+                        state: None,
+                        cell: Some(CellChange::Upsert {
+                            index: 0,
+                            cell: CellState {
+                                id: "row-0".into(),
+                                kind: CellKind::Code,
+                                source: "print('plain')".into(),
+                                revision: 2,
+                                result_revision: Some(2),
+                                result_actor: None,
+                                previous_session: false,
+                                exec_count: None,
+                                exec_ms: None,
+                                collapsed: false,
+                                output_collapsed: false,
+                                sql_connection: None,
+                                sql_into: None,
+                                cell_view: None,
+                                outputs: OutputRange {
+                                    owner: OutputOwner::Cell {
+                                        id: "row-0".into(),
+                                        generation: 2,
+                                    },
+                                    count: 1,
+                                },
+                            },
+                        }),
+                        run: None,
+                        edit: None,
+                    },
+                )))),
+                w,
+                cx,
+            );
+            assert!(book.widgets.test_dispatched_requests.is_empty());
+        })
+        .unwrap();
+
+    // 3. Replay settles -> unchanged `w_survive` retries ONCE, while `w_replaced` waits for gen-2 hydration!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_survive".to_owned(), serde_json::json!(true))][..]),
+                "unchanged widget must retry once after resumed replay settles"
+            );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+
+            // 4. Hydrate row-0 gen 2 with plain text -> w_replaced is pruned with ZERO retries!
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "stream".into(),
+                    name: Some("stdout".into()),
+                    text: Some("plain\n".into()),
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            assert!(!book.widget_owners.contains_key("w_replaced"));
+            assert!(!book.widgets.has_pending_update("w_replaced"));
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                1,
+                "replaced widget must NEVER be retried after resumed replay + plain-text hydration"
+            );
         })
         .unwrap();
 }

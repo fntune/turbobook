@@ -269,9 +269,13 @@ impl Preferences {
         self.save(cx)
     }
 
-    pub(crate) fn forget_project(mut self, root: &Path, cx: &mut App) -> Result<()> {
+    pub(crate) fn remove_project_folders(mut self, roots: &[PathBuf], cx: &mut App) -> Result<()> {
+        if roots.is_empty() {
+            return Ok(());
+        }
         let before = self.project_folders.len();
-        self.project_folders.retain(|old| old != root);
+        self.project_folders
+            .retain(|old| !roots.iter().any(|target| target == old));
         if self.project_folders.len() == before {
             return Ok(());
         }

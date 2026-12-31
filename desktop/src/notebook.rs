@@ -45,6 +45,26 @@ fn snapshot_kernel_generation(snapshot: &Snapshot) -> u64 {
     snapshot.kernel_generation
 }
 
+fn state_drive_sync_in_flight(_state: &turbobook::protocol::SessionState) -> bool {
+    // INTEGRATOR_WIRE: _state.drive_sync_in_flight
+    false
+}
+
+fn snapshot_drive_sync_in_flight(_snapshot: &Snapshot) -> bool {
+    // INTEGRATOR_WIRE: _snapshot.drive_sync_in_flight
+    false
+}
+
+fn run_state_kernel_generation(_run: &RunState) -> Option<u64> {
+    // INTEGRATOR_WIRE: _run.kernel_generation
+    None
+}
+
+fn run_state_kernel_generation_wired() -> bool {
+    // INTEGRATOR_WIRE: true
+    false
+}
+
 mod agents;
 mod branches;
 pub(crate) use branches::BranchCommand;
@@ -94,6 +114,7 @@ const OUTPUT_OVERDRAW_ROW_MARGIN: usize = 3;
 const MAX_OUTPUT_OVERDRAW_ROW_MARGIN: usize = 8;
 const MAX_CACHED_OUTPUT_OWNERS: usize = 128;
 const MAX_CACHED_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+const WIDGET_RESUMED_REPLAY_SETTLE: Duration = Duration::from_millis(50);
 
 fn is_output_permanently_expired(error: &anyhow::Error) -> bool {
     use turbobook::protocol::{ErrorCause, SessionRefusal};
@@ -138,7 +159,18 @@ pub(crate) struct FieldSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingDestructiveDrivePull {
     pub(crate) id: u64,
+    pub(crate) session_id: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) disconnected: bool,
+    pub(crate) pre_pull_revision: Option<u64>,
+    pub(crate) pre_pull_draft_generation: Option<u64>,
     pub(crate) drafts: HashMap<String, FieldSnapshot>,
+}
+
+struct PendingResumedWidgetReplay {
+    session_id: String,
+    target_sequence: Option<u64>,
+    _settle_task: Option<Task<()>>,
 }
 
 impl Field {
@@ -214,6 +246,7 @@ struct LoadedOutput {
     error: Option<String>,
     estimated_bytes: usize,
     widget_ids: Vec<String>,
+    kernel_generation: Option<u64>,
 }
 
 impl LoadedOutput {
@@ -321,6 +354,7 @@ pub(crate) struct Notebook {
     branches: branches::Branches,
     pub state: Option<Snapshot>,
     pub runs: HashMap<String, RunView>,
+    run_kernel_generations: HashMap<String, Option<u64>>,
     pub scratch_count: usize,
     pub activity_rows: VecDeque<String>,
     pub activity_scroll: ListState,
@@ -358,6 +392,8 @@ pub(crate) struct Notebook {
     pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
     next_drive_sync_id: u64,
     pub(crate) active_drive_sync_id: Option<u64>,
+    pub(crate) active_local_drive_push_id: Option<u64>,
+    pub(crate) server_drive_sync_in_flight: bool,
     next_destructive_pull_id: u64,
     pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
     pub(crate) pending_local_drive_meta: Option<(PathBuf, turbobook::drive::DriveSyncMeta)>,
@@ -385,6 +421,9 @@ pub(crate) struct Notebook {
     output_lru: VecDeque<OutputOwner>,
     cached_output_bytes: usize,
     widget_owners: HashMap<String, HashSet<OutputOwner>>,
+    pending_reconnect_widget_owners: HashSet<OutputOwner>,
+    pending_reconnect_widget_flush: bool,
+    pending_resumed_widget_replay: Option<PendingResumedWidgetReplay>,
     expired_run_outputs: HashSet<String>,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
     stream_text: HashMap<OutputOwner, String>,
@@ -423,6 +462,8 @@ pub(crate) struct Notebook {
     pub(crate) test_drive_sync_requests: Vec<Request>,
     #[cfg(test)]
     pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
+    #[cfg(test)]
+    pub(crate) test_commands: Vec<Request>,
 }
 
 impl Notebook {
@@ -537,6 +578,7 @@ impl Notebook {
             branches: Default::default(),
             state: None,
             runs: HashMap::new(),
+            run_kernel_generations: HashMap::new(),
             scratch_count: 0,
             activity_rows: VecDeque::new(),
             activity_scroll: ListState::new(0, ListAlignment::Top, px(150.)),
@@ -574,6 +616,8 @@ impl Notebook {
             pending_drive_pull_confirm: None,
             next_drive_sync_id: 0,
             active_drive_sync_id: None,
+            active_local_drive_push_id: None,
+            server_drive_sync_in_flight: false,
             next_destructive_pull_id: 0,
             pending_destructive_pull: None,
             pending_local_drive_meta: None,
@@ -601,6 +645,9 @@ impl Notebook {
             output_lru: VecDeque::new(),
             cached_output_bytes: 0,
             widget_owners: HashMap::new(),
+            pending_reconnect_widget_owners: HashSet::new(),
+            pending_reconnect_widget_flush: false,
+            pending_resumed_widget_replay: None,
             expired_run_outputs: HashSet::new(),
             stream_lines: HashMap::new(),
             stream_text: HashMap::new(),
@@ -641,6 +688,8 @@ impl Notebook {
             test_drive_sync_requests: Vec::new(),
             #[cfg(test)]
             test_push_new_copy_paths: Vec::new(),
+            #[cfg(test)]
+            test_commands: Vec::new(),
         }
     }
 
@@ -725,11 +774,13 @@ impl Notebook {
         });
     }
 
-    fn disconnect_session(&mut self) {
+    pub(crate) fn disconnect_session(&mut self) {
         self.connection.take();
         self.branches.disconnected();
         self.generation += 1;
         self.widgets.requeue_in_flight_on_disconnect();
+        self.pending_reconnect_widget_flush = false;
+        self.pending_resumed_widget_replay = None;
         self.reset_experiment_history();
         self.sending_draft = false;
         self.close_after_draft = false;
@@ -738,7 +789,12 @@ impl Notebook {
         self.close_editor_in_flight = false;
         self.pending_drive_pull_confirm = None;
         self.active_drive_sync_id = None;
-        self.pending_destructive_pull = None;
+        self.server_drive_sync_in_flight = false;
+        // Retain `active_local_drive_push_id` (independent local upload task) and
+        // `pending_destructive_pull` (reconciled on reconnect via `drive_sync_in_flight`).
+        if let Some(pending) = &mut self.pending_destructive_pull {
+            pending.disconnected = true;
+        }
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
@@ -813,12 +869,12 @@ impl Notebook {
                 ..
             }) => Some(self.apply(*change, window, cx)),
             Ok(ReceivedFrame {
-                frame: StreamFrame::Resumed(_),
+                frame: StreamFrame::Resumed(cursor),
                 ..
             }) => {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
-                self.flush_pending_widget_updates(window, cx);
+                self.begin_resumed_replay(cursor, window, cx);
                 Some(false)
             }
             Err(error) => {
@@ -833,10 +889,223 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn is_resumed_widget_replay_pending(&self) -> bool {
+        self.pending_resumed_widget_replay.is_some()
+    }
+
+    pub(crate) fn is_widget_awaiting_reconnect_verification(&self, widget_id: &str) -> bool {
+        if self.pending_reconnect_widget_owners.is_empty() {
+            return false;
+        }
+        self.widget_owners.get(widget_id).is_some_and(|owners| {
+            owners
+                .iter()
+                .any(|owner| self.pending_reconnect_widget_owners.contains(owner))
+        })
+    }
+
+    fn unverified_reconnect_widget_ids(&self) -> HashSet<String> {
+        if self.pending_reconnect_widget_owners.is_empty() {
+            return HashSet::new();
+        }
+        self.widget_owners
+            .iter()
+            .filter(|(_, owners)| {
+                owners
+                    .iter()
+                    .any(|owner| self.pending_reconnect_widget_owners.contains(owner))
+            })
+            .map(|(widget_id, _)| widget_id.clone())
+            .collect()
+    }
+
+    fn try_flush_verified_reconnect_widgets(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.pending_resumed_widget_replay.is_some() || !self.pending_reconnect_widget_flush {
+            return;
+        }
+        let unverified = self.unverified_reconnect_widget_ids();
+        self.flush_verified_widget_updates(&unverified, window, cx);
+        if unverified.is_empty() && self.pending_reconnect_widget_owners.is_empty() {
+            self.pending_reconnect_widget_flush = false;
+        }
+    }
+
+    fn arm_resumed_replay_settle_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let timer = cx.background_executor().timer(WIDGET_RESUMED_REPLAY_SETTLE);
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this
+                    .pending_resumed_widget_replay
+                    .as_ref()
+                    .is_some_and(|replay| replay.target_sequence.is_none())
+                {
+                    this.pending_resumed_widget_replay = None;
+                    this.try_flush_verified_reconnect_widgets(window, cx);
+                }
+            });
+        });
+        if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
+            replay._settle_task = Some(task);
+        }
+    }
+
+    fn maybe_finish_resumed_widget_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let caught_up = self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .is_some_and(|replay| {
+                let Some(target) = replay.target_sequence else {
+                    return false;
+                };
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| state.id == replay.session_id && state.event >= target)
+            });
+        if caught_up {
+            self.pending_resumed_widget_replay = None;
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        }
+    }
+
+    fn on_stream_change_for_resumed_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(has_target) = self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .map(|replay| replay.target_sequence.is_some())
+        else {
+            return;
+        };
+        if has_target {
+            self.maybe_finish_resumed_widget_replay(window, cx);
+        } else {
+            self.arm_resumed_replay_settle_timer(window, cx);
+        }
+    }
+
+    fn begin_resumed_replay(
+        &mut self,
+        cursor: turbobook::protocol::Cursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_widget_work = self.widgets.has_reconnect_work();
+        let has_disconnected_pull = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.disconnected);
+        if has_widget_work {
+            self.pending_reconnect_widget_flush = true;
+            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
+                session_id: cursor.session.clone(),
+                target_sequence: None,
+                _settle_task: None,
+            });
+        }
+        if self.connection.is_some() && (has_widget_work || has_disconnected_pull) {
+            let expected_session = cursor.session;
+            self.request_remote(
+                |client| request(&client, Request::Snapshot),
+                move |this, result, window, cx| match result {
+                    Ok(Reply::Snapshot(snap)) => {
+                        let in_flight = snapshot_drive_sync_in_flight(&snap);
+                        let next_kernel_gen = snapshot_kernel_generation(&snap);
+                        let session_changed = snap.id != expected_session;
+                        let kernel_changed = this
+                            .kernel_generation
+                            .is_some_and(|prev| prev != next_kernel_gen);
+                        let disconnected_pull = this
+                            .pending_destructive_pull
+                            .as_ref()
+                            .is_some_and(|pending| pending.disconnected);
+                        let snap_id = snap.id.clone();
+                        let snap_path = snap.path.clone();
+                        let snap_event = snap.event;
+                        if session_changed || kernel_changed {
+                            this.pending_resumed_widget_replay = None;
+                            this.receive_with_state_flags(
+                                snap,
+                                next_kernel_gen,
+                                in_flight,
+                                window,
+                                cx,
+                            );
+                            this.reconcile_drive_sync_in_flight(
+                                &snap_id,
+                                snap_path.as_deref(),
+                                in_flight,
+                                None,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        if disconnected_pull && !in_flight {
+                            this.receive_with_state_flags(
+                                snap,
+                                next_kernel_gen,
+                                in_flight,
+                                window,
+                                cx,
+                            );
+                        }
+                        this.reconcile_drive_sync_in_flight(
+                            &snap_id,
+                            snap_path.as_deref(),
+                            in_flight,
+                            None,
+                            window,
+                            cx,
+                        );
+                        if let Some(replay) = this.pending_resumed_widget_replay.as_mut()
+                            && replay.session_id == snap_id
+                        {
+                            replay.target_sequence = Some(snap_event);
+                            replay._settle_task = None;
+                        }
+                        this.maybe_finish_resumed_widget_replay(window, cx);
+                    }
+                    Ok(_) | Err(_) => {
+                        if this.pending_resumed_widget_replay.is_some() {
+                            this.arm_resumed_replay_settle_timer(window, cx);
+                        }
+                    }
+                },
+                window,
+                cx,
+            );
+        } else if has_widget_work {
+            self.arm_resumed_replay_settle_timer(window, cx);
+        }
+    }
+
+    fn downgrade_all_cached_widgets(&mut self) {
+        for entry in self.outputs.values_mut() {
+            entry.widget_ids.clear();
+            for item in &mut entry.values {
+                if let OutputItem::Result(presented) = item
+                    && let PresentedOutput::Widget(spec) = presented.as_ref()
+                {
+                    let replacement = match spec.as_ref() {
+                        crate::widgets::WidgetSpec::Markdown { text } => {
+                            PresentedOutput::Markdown(text.clone().into())
+                        }
+                        other => PresentedOutput::Text(other.plain_summary().into()),
+                    };
+                    *presented = Arc::new(replacement);
+                }
+            }
+        }
+    }
+
     fn reset_kernel_widgets(&mut self) {
         self.widgets.clear();
         self.widget_owners.clear();
+        self.pending_reconnect_widget_owners.clear();
+        self.pending_reconnect_widget_flush = false;
+        self.pending_resumed_widget_replay = None;
         self.reset_widget_client_identity();
+        self.downgrade_all_cached_widgets();
     }
 
     fn sync_kernel_generation(&mut self, next_generation: u64) -> bool {
@@ -850,7 +1119,66 @@ impl Notebook {
         changed
     }
 
-    fn reconcile_local_drive_meta(&mut self, state: &mut Snapshot) {
+    pub(crate) fn reconcile_drive_sync_in_flight(
+        &mut self,
+        session_id: &str,
+        path: Option<&Path>,
+        in_flight: bool,
+        change_kind: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_drive_sync_in_flight = in_flight;
+        let Some(pending) = &self.pending_destructive_pull else {
+            return;
+        };
+        let same_session = pending
+            .session_id
+            .as_deref()
+            .is_none_or(|expected| expected == session_id);
+        let same_path = match (pending.path.as_deref(), path) {
+            (Some(expected), Some(actual)) => {
+                crate::workspace::same_notebook_path(Some(actual), expected)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_session || !same_path {
+            self.pending_destructive_pull = None;
+            self.note_draft_sync(window, cx);
+            self.drain_pending_replacements(window, cx);
+            return;
+        }
+        if in_flight {
+            return;
+        }
+        if pending.disconnected {
+            let pending = self.pending_destructive_pull.take().expect("pending pull");
+            let committed_pull = self.state.as_ref().is_some_and(|state| {
+                let rev_advanced = pending
+                    .pre_pull_revision
+                    .is_some_and(|prev| state.revision > prev);
+                let draft_gen_advanced = pending
+                    .pre_pull_draft_generation
+                    .is_some_and(|prev| state.draft_generation > prev);
+                let synced_event = matches!(change_kind, Some("drive_synced"));
+                let committed_error_event =
+                    matches!(change_kind, Some("drive_sync_failed")) && rev_advanced;
+                synced_event
+                    || committed_error_event
+                    || (rev_advanced && !state.dirty())
+                    || (draft_gen_advanced && !state.dirty() && state.drafts.is_empty())
+            });
+            if committed_pull {
+                self.discard_local_drafts_after_pull(&pending.drafts, window, cx);
+            } else {
+                self.note_draft_sync(window, cx);
+            }
+            self.drain_pending_replacements(window, cx);
+        }
+    }
+
+    fn reconcile_local_drive_meta(&mut self, state: &mut Snapshot, change_kind: Option<&str>) {
         if self.remote.is_some() {
             self.pending_local_drive_meta = None;
             return;
@@ -870,10 +1198,32 @@ impl Notebook {
             self.pending_local_drive_meta = None;
             return;
         }
+        let dirty = state.dirty() || self.has_draft();
+        if let Some(disk_meta) = turbobook::drive::status_for_path(pushed_path, dirty) {
+            if disk_meta.file_id != pushed_meta.file_id {
+                self.pending_local_drive_meta = None;
+                if state
+                    .drive
+                    .as_ref()
+                    .is_none_or(|drive| drive.file_id != disk_meta.file_id)
+                {
+                    state.drive = Some(disk_meta);
+                }
+                return;
+            }
+            let mut preserved = disk_meta;
+            if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
+                preserved.state = turbobook::drive::DriveSyncState::Dirty;
+            }
+            state.drive = Some(preserved);
+            return;
+        }
+        if matches!(change_kind, Some("drive_synced")) {
+            self.pending_local_drive_meta = None;
+            return;
+        }
         let mut preserved = pushed_meta.clone();
-        if preserved.state == turbobook::drive::DriveSyncState::Synced
-            && (state.dirty() || self.has_draft())
-        {
+        if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
             preserved.state = turbobook::drive::DriveSyncState::Dirty;
         }
         state.drive = Some(preserved);
@@ -892,19 +1242,42 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let next_kernel_generation = state_kernel_generation(&projection.state);
-        self.apply_projection_with_kernel_generation(
+        let next_drive_sync_in_flight = state_drive_sync_in_flight(&projection.state);
+        self.apply_projection_with_state_flags(
             projection,
             next_kernel_generation,
+            next_drive_sync_in_flight,
             reconnected,
             window,
             cx,
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_projection_with_kernel_generation(
         &mut self,
         projection: Projection,
         next_kernel_generation: u64,
+        reconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_drive_sync_in_flight = state_drive_sync_in_flight(&projection.state);
+        self.apply_projection_with_state_flags(
+            projection,
+            next_kernel_generation,
+            next_drive_sync_in_flight,
+            reconnected,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_projection_with_state_flags(
+        &mut self,
+        projection: Projection,
+        next_kernel_generation: u64,
+        next_drive_sync_in_flight: bool,
         reconnected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -915,27 +1288,64 @@ impl Notebook {
             .as_ref()
             .is_some_and(|old| old.id != projection.cursor.session);
         let new_session = first || switching_session;
+        if !new_session
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|old| projection.cursor.sequence < old.event)
+        {
+            return;
+        }
         let kernel_changed = !new_session
             && self
                 .kernel_generation
                 .is_some_and(|prev| prev != next_kernel_generation);
         self.kernel_generation = Some(next_kernel_generation);
         self.connecting = false;
+        self.pending_resumed_widget_replay = None;
         self.runs.clear();
+        self.run_kernel_generations.clear();
         self.scratch_count = 0;
         self.activity_rows.clear();
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
+        let live_cell_states: HashMap<&str, &turbobook::protocol::CellState> = projection
+            .cells
+            .iter()
+            .map(|cell| (cell.id.as_str(), cell))
+            .collect();
         let live_cell_owners: HashMap<&str, OutputOwner> = projection
             .cells
             .iter()
             .filter(|cell| cell.outputs.count > 0)
             .map(|cell| (cell.id.as_str(), cell.outputs.owner.clone()))
             .collect();
+        let active_run_id = projection.state.active.as_deref();
         let live_run_owners: HashSet<&OutputOwner> = projection
             .runs
             .iter()
-            .filter(|run| run.outputs.count > 0)
+            .filter(|run| {
+                if run.outputs.count == 0 {
+                    return false;
+                }
+                let Some(cell_id) = run.cell.as_deref() else {
+                    return true;
+                };
+                if active_run_id == Some(run.id.as_str()) {
+                    return true;
+                }
+                live_cell_states.get(cell_id).is_some_and(|cell| {
+                    !cell.previous_session
+                        && cell.outputs.count > 0
+                        && cell.result_revision.is_some()
+                        && cell.result_revision == run.revision
+                        && (cell.result_actor.is_none()
+                            || cell
+                                .result_actor
+                                .as_ref()
+                                .is_some_and(|actor| actor.id == run.actor.id))
+                })
+            })
             .map(|run| &run.outputs.owner)
             .collect();
         self.outputs.clear();
@@ -943,9 +1353,11 @@ impl Notebook {
         self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
+        let mut changed_cell_owners: HashSet<OutputOwner> = HashSet::new();
         if new_session {
             self.active_drive_sync_id = None;
             self.pending_destructive_pull = None;
+            self.server_drive_sync_in_flight = next_drive_sync_in_flight;
             self.pending_local_drive_meta = None;
             self.expired_run_outputs.clear();
             self.widgets.clear();
@@ -953,6 +1365,8 @@ impl Notebook {
                 self.reset_widget_client_identity();
             }
             self.widget_owners.clear();
+            self.pending_reconnect_widget_owners.clear();
+            self.pending_reconnect_widget_flush = false;
             self.colab_forms.clear_all();
             self.stdin_input = None;
             self.controls = keys::Controls::default();
@@ -962,14 +1376,18 @@ impl Notebook {
                 self.reset_kernel_widgets();
             } else {
                 // Reconcile surviving widgets across same-session snapshots/reloads even if a
-                // cell's OutputOwner generation changed (e.g. structural undo), updating stored
-                // cell owners to their new generation while pruning widgets whose owners vanished.
+                // cell's OutputOwner generation changed (e.g. structural undo or plain-text
+                // replacement), updating stored cell owners while tracking any changed owners
+                // so reconnect retries wait for output hydration to verify the widget still exists.
                 self.widget_owners.retain(|_, owners| {
                     let mut updated = HashSet::with_capacity(owners.len());
                     for owner in owners.iter() {
                         match owner {
                             OutputOwner::Cell { id, .. } => {
                                 if let Some(current_owner) = live_cell_owners.get(id.as_str()) {
+                                    if current_owner != owner {
+                                        changed_cell_owners.insert(current_owner.clone());
+                                    }
                                     updated.insert(current_owner.clone());
                                 }
                             }
@@ -985,6 +1403,15 @@ impl Notebook {
                 });
                 let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
                 self.widgets.retain_ids(&keep_widgets);
+                self.pending_reconnect_widget_owners
+                    .retain(|owner| match owner {
+                        OutputOwner::Cell { id, .. } => {
+                            live_cell_owners.get(id.as_str()) == Some(owner)
+                        }
+                        OutputOwner::Run { .. } => live_run_owners.contains(owner),
+                    });
+                self.pending_reconnect_widget_owners
+                    .extend(changed_cell_owners.iter().cloned());
             }
             let live_cells: HashSet<&str> =
                 projection.cells.iter().map(|c| c.id.as_str()).collect();
@@ -1012,19 +1439,53 @@ impl Notebook {
                 .insert(cell.id.clone(), cell.outputs.clone());
             cells.push(cell.into_cell(Vec::new()));
         }
-        self.receive_with_kernel_generation(
+        let projection_session = projection.cursor.session.clone();
+        let projection_path = projection.state.path.clone();
+        self.receive_with_state_flags(
             projection.state.into_snapshot(&projection.cursor, cells),
             next_kernel_generation,
+            next_drive_sync_in_flight,
             window,
             cx,
         );
+        if !new_session {
+            self.reconcile_drive_sync_in_flight(
+                &projection_session,
+                projection_path.as_deref(),
+                next_drive_sync_in_flight,
+                None,
+                window,
+                cx,
+            );
+        }
         let needs_reconnect_flush = self.widgets.take_needs_reconnect_flush();
         if !new_session && !kernel_changed && (reconnected || needs_reconnect_flush) {
             if reconnected {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
             }
-            self.flush_pending_widget_updates(window, cx);
+            self.pending_reconnect_widget_flush = true;
+            let owners_to_hydrate: Vec<OutputOwner> = self
+                .pending_reconnect_widget_owners
+                .iter()
+                .cloned()
+                .collect();
+            for owner in owners_to_hydrate {
+                if let OutputOwner::Cell { id, .. } = owner
+                    && let Some(range) = self.cell_outputs.get(&id).cloned()
+                {
+                    self.hydrate_output(&range, window, cx);
+                }
+            }
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        } else if !new_session && !kernel_changed && self.pending_reconnect_widget_flush {
+            for owner in &changed_cell_owners {
+                if let OutputOwner::Cell { id, .. } = owner
+                    && let Some(range) = self.cell_outputs.get(id).cloned()
+                {
+                    self.hydrate_output(&range, window, cx);
+                }
+            }
         }
         self.refresh_experiment_history(window, cx);
         self.note_draft_sync(window, cx);
@@ -1060,13 +1521,39 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> bool {
         let next_kernel_generation = change.state.as_ref().map(state_kernel_generation);
-        self.apply_change_with_kernel_generation(change, next_kernel_generation, window, cx)
+        let next_drive_sync_in_flight = change.state.as_ref().map(state_drive_sync_in_flight);
+        self.apply_change_with_state_flags(
+            change,
+            next_kernel_generation,
+            next_drive_sync_in_flight,
+            window,
+            cx,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_change_with_kernel_generation(
         &mut self,
         change: SessionChange,
         next_kernel_generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next_drive_sync_in_flight = change.state.as_ref().map(state_drive_sync_in_flight);
+        self.apply_change_with_state_flags(
+            change,
+            next_kernel_generation,
+            next_drive_sync_in_flight,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn apply_change_with_state_flags(
+        &mut self,
+        change: SessionChange,
+        next_kernel_generation: Option<u64>,
+        next_drive_sync_in_flight: Option<bool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1077,6 +1564,7 @@ impl Notebook {
             self.state = Some(state);
             return false;
         }
+        let change_kind = change.kind.clone();
         if matches!(
             change.kind.as_str(),
             "review_requested"
@@ -1107,6 +1595,7 @@ impl Notebook {
         let mut moved_active = false;
         let mut changed_rows = HashSet::new();
         let mut output_changed = None;
+        let mut reconnect_hydrate_ranges = Vec::new();
         if let Some(cell) = change.cell {
             match cell {
                 CellChange::Upsert { index, cell } => {
@@ -1115,7 +1604,29 @@ impl Notebook {
                     if let Some(old) = replaced
                         && old.owner != cell.outputs.owner
                     {
-                        self.remove_cached_output(&old.owner);
+                        let awaiting_reconnect = self.pending_reconnect_widget_flush
+                            || self.pending_resumed_widget_replay.is_some();
+                        let tracked_for_old = awaiting_reconnect
+                            && cell.outputs.count > 0
+                            && self
+                                .widget_owners
+                                .values()
+                                .any(|owners| owners.contains(&old.owner));
+                        if tracked_for_old {
+                            for owners in self.widget_owners.values_mut() {
+                                if owners.remove(&old.owner) {
+                                    owners.insert(cell.outputs.owner.clone());
+                                }
+                            }
+                            self.pending_reconnect_widget_owners.remove(&old.owner);
+                            self.pending_reconnect_widget_owners
+                                .insert(cell.outputs.owner.clone());
+                            self.evict_cached_output(&old.owner);
+                            reconnect_hydrate_ranges.push(cell.outputs.clone());
+                        } else {
+                            self.pending_reconnect_widget_owners.remove(&old.owner);
+                            self.remove_cached_output(&old.owner);
+                        }
                     }
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
@@ -1136,6 +1647,7 @@ impl Notebook {
                     self.collapsed_outputs.remove(&id);
                     self.colab_forms.clear_cell(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
+                        self.pending_reconnect_widget_owners.remove(&output.owner);
                         self.remove_cached_output(&output.owner);
                     }
                     if let Some(index) = self.positions.get(&id).copied()
@@ -1170,10 +1682,25 @@ impl Notebook {
                     let superseded = self.upsert_run(run, true);
                     if let Some(old_run_id) = superseded {
                         let old_owner = OutputOwner::Run { id: old_run_id };
+                        self.pending_reconnect_widget_owners.remove(&old_owner);
                         if self.outputs.contains_key(&old_owner)
                             && !self.output_owner_pinned(&old_owner, window)
                         {
-                            self.evict_cached_output(&old_owner);
+                            self.remove_cached_output(&old_owner);
+                        } else {
+                            let mut pruned_widgets = Vec::new();
+                            self.widget_owners.retain(|widget_id, owners| {
+                                owners.remove(&old_owner);
+                                if owners.is_empty() {
+                                    pruned_widgets.push(widget_id.clone());
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                            for widget_id in pruned_widgets {
+                                self.widgets.prune_id(&widget_id);
+                            }
                         }
                     }
                 }
@@ -1204,6 +1731,8 @@ impl Notebook {
                 || state.recovered_drafts.len() != meta.recovered_drafts.len()
                 || state.backend != meta.backend
                 || state.drive != meta.drive
+                || next_drive_sync_in_flight
+                    .is_some_and(|flag| flag != self.server_drive_sync_in_flight)
                 || stdin_changed
                 || telemetry_changed;
             if state.pause != meta.pause {
@@ -1232,14 +1761,12 @@ impl Notebook {
                 }
             }
             state = meta.into_snapshot(&change.cursor, state.cells);
-            if matches!(change.kind.as_str(), "drive_synced" | "notebook_saved") {
-                self.pending_local_drive_meta = None;
-            } else {
-                self.reconcile_local_drive_meta(&mut state);
-            }
+            self.reconcile_local_drive_meta(&mut state, Some(change_kind.as_str()));
         } else {
             state.event = change.cursor.sequence;
         }
+        let state_session_id = state.id.clone();
+        let state_path = state.path.clone();
         let path_changed = self.path != state.path;
         if path_changed {
             self.reset_experiment_history();
@@ -1250,6 +1777,19 @@ impl Notebook {
             self.refresh_experiment_history(window, cx);
         } else {
             self.state = Some(state);
+        }
+        if let Some(in_flight) = next_drive_sync_in_flight {
+            self.reconcile_drive_sync_in_flight(
+                &state_session_id,
+                state_path.as_deref(),
+                in_flight,
+                Some(change_kind.as_str()),
+                window,
+                cx,
+            );
+        }
+        for range in reconnect_hydrate_ranges {
+            self.hydrate_output(&range, window, cx);
         }
         if topology_changed {
             self.reconcile_rows();
@@ -1294,11 +1834,26 @@ impl Notebook {
         self.finish_agent_navigation(window, cx);
         self.finish_published(window, cx);
         self.finish_block(window, cx);
+        self.on_stream_change_for_resumed_replay(window, cx);
         redraw
     }
 
     fn upsert_run(&mut self, run: RunState, update_activity_scroll: bool) -> Option<String> {
+        let kernel_generation = run_state_kernel_generation(&run);
+        self.upsert_run_with_kernel_generation(run, update_activity_scroll, kernel_generation)
+    }
+
+    pub(crate) fn upsert_run_with_kernel_generation(
+        &mut self,
+        run: RunState,
+        update_activity_scroll: bool,
+        kernel_generation: Option<u64>,
+    ) -> Option<String> {
         let id = run.id.clone();
+        if kernel_generation.is_some() || !self.run_kernel_generations.contains_key(&id) {
+            self.run_kernel_generations
+                .insert(id.clone(), kernel_generation);
+        }
         let previous = self.runs.get(&id).map(|view| &view.run);
         let waiting = !run.started && run.outcome.is_none();
         let previously_waiting = previous.is_some_and(|run| !run.started && run.outcome.is_none());
@@ -1475,31 +2030,156 @@ impl Notebook {
         self.drop_cached_output(owner, false);
     }
 
+    pub(crate) fn output_owner_interactive_generation(
+        &self,
+        owner: &OutputOwner,
+    ) -> Option<Option<u64>> {
+        match owner {
+            OutputOwner::Run { id } => {
+                let view = self.runs.get(id)?;
+                if view
+                    .run
+                    .cell
+                    .as_deref()
+                    .and_then(|cell_id| self.cell(cell_id))
+                    .is_some_and(|cell| cell.previous_session)
+                {
+                    return None;
+                }
+                let run_gen = self.run_kernel_generations.get(id).copied().flatten();
+                match (run_gen, self.kernel_generation) {
+                    (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
+                    (Some(_), _) => None,
+                    (None, cur) => {
+                        if run_state_kernel_generation_wired()
+                            || self
+                                .outputs
+                                .get(owner)
+                                .and_then(|entry| entry.kernel_generation)
+                                .is_some_and(|loaded| Some(loaded) != cur)
+                        {
+                            None
+                        } else {
+                            Some(cur)
+                        }
+                    }
+                }
+            }
+            OutputOwner::Cell { id, .. } => {
+                let cell = self.cell(id)?;
+                if cell.previous_session {
+                    return None;
+                }
+                let matching_run_id = self
+                    .runs_by_cell
+                    .get(id)
+                    .and_then(|idx| idx.latest.as_deref())
+                    .filter(|run_id| {
+                        self.runs.get(*run_id).is_some_and(|view| {
+                            cell.result_revision.is_some()
+                                && view.run.revision == cell.result_revision
+                                && (cell.result_actor.is_none()
+                                    || cell
+                                        .result_actor
+                                        .as_ref()
+                                        .is_some_and(|actor| actor.id == view.run.actor))
+                        })
+                    })
+                    .or_else(|| {
+                        cell.result_revision?;
+                        self.activity_rows.iter().find_map(|run_id| {
+                            let view = self.runs.get(run_id)?;
+                            (view.run.cell.as_deref() == Some(id)
+                                && view.run.revision == cell.result_revision
+                                && (cell.result_actor.is_none()
+                                    || cell
+                                        .result_actor
+                                        .as_ref()
+                                        .is_some_and(|actor| actor.id == view.run.actor)))
+                            .then_some(run_id.as_str())
+                        })
+                    });
+                if let Some(latest_id) = matching_run_id {
+                    let run_gen = self
+                        .run_kernel_generations
+                        .get(latest_id)
+                        .copied()
+                        .flatten();
+                    return match (run_gen, self.kernel_generation) {
+                        (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
+                        (Some(_), _) => None,
+                        (None, cur) => {
+                            if run_state_kernel_generation_wired()
+                                || self
+                                    .outputs
+                                    .get(owner)
+                                    .and_then(|entry| entry.kernel_generation)
+                                    .is_some_and(|loaded| Some(loaded) != cur)
+                            {
+                                None
+                            } else {
+                                Some(cur)
+                            }
+                        }
+                    };
+                }
+                if self
+                    .outputs
+                    .get(owner)
+                    .and_then(|entry| entry.kernel_generation)
+                    .is_some_and(|loaded| self.kernel_generation.is_some_and(|cur| cur != loaded))
+                {
+                    return None;
+                }
+                Some(self.kernel_generation)
+            }
+        }
+    }
+
     fn drop_cached_output(&mut self, owner: &OutputOwner, prune_widgets: bool) {
         self.output_lru.retain(|existing| existing != owner);
         self.stream_lines.remove(owner);
         self.stream_text.remove(owner);
-        if let Some(removed) = self.outputs.remove(owner) {
+        let removed_widgets = if let Some(removed) = self.outputs.remove(owner) {
             self.cached_output_bytes = self
                 .cached_output_bytes
                 .saturating_sub(removed.estimated_bytes);
-            for widget_id in removed.widget_ids {
-                if prune_widgets && let Some(owners) = self.widget_owners.get_mut(&widget_id) {
-                    owners.remove(owner);
-                    if owners.is_empty() {
-                        self.widget_owners.remove(&widget_id);
-                    }
+            removed.widget_ids
+        } else {
+            Vec::new()
+        };
+        if prune_widgets {
+            let mut pruned_widgets = Vec::new();
+            self.widget_owners.retain(|widget_id, owners| {
+                owners.remove(owner);
+                if owners.is_empty() {
+                    pruned_widgets.push(widget_id.clone());
+                    false
+                } else {
+                    true
                 }
+            });
+            for widget_id in pruned_widgets {
+                self.widgets.prune_id(&widget_id);
+            }
+            for widget_id in removed_widgets {
+                if !self.widget_owners.contains_key(&widget_id)
+                    && !self
+                        .outputs
+                        .values()
+                        .any(|entry| entry.widget_ids.iter().any(|id| id == &widget_id))
+                {
+                    self.widgets.prune_id(&widget_id);
+                }
+            }
+        } else {
+            for widget_id in removed_widgets {
                 let still_referenced = self
                     .outputs
                     .values()
                     .any(|entry| entry.widget_ids.iter().any(|id| id == &widget_id));
                 if !still_referenced {
-                    if prune_widgets {
-                        self.widgets.prune_id(&widget_id);
-                    } else {
-                        self.widgets.evict_render_cache(&widget_id);
-                    }
+                    self.widgets.evict_render_cache(&widget_id);
                 }
             }
         }
@@ -1640,6 +2320,9 @@ impl Notebook {
         {
             return;
         }
+        let interactive = self
+            .output_owner_interactive_generation(&range.owner)
+            .is_some();
         let entry = self.outputs.entry(range.owner.clone()).or_default();
         if entry.pending.is_none()
             && range.count > entry.requested
@@ -1654,9 +2337,13 @@ impl Notebook {
             let task = cx.background_spawn(async move {
                 (start..output_range.count)
                     .map(|index| {
-                        client
-                            .fetch_output(&output_range, index)
-                            .map(PresentedOutput::prepare)
+                        client.fetch_output(&output_range, index).map(|output| {
+                            if interactive {
+                                PresentedOutput::prepare(output)
+                            } else {
+                                PresentedOutput::prepare_saved(output)
+                            }
+                        })
                     })
                     .collect::<Result<Vec<_>>>()
             });
@@ -1778,6 +2465,7 @@ impl Notebook {
             cx.notify();
             return;
         }
+        let interactive_gen = self.output_owner_interactive_generation(owner);
         let Some(entry) = self.outputs.get_mut(owner) else {
             return;
         };
@@ -1789,7 +2477,21 @@ impl Notebook {
         let mut gained_stream_text = false;
         let mut recorded_widgets = Vec::new();
         match result {
-            Ok(outputs) => {
+            Ok(mut outputs) => {
+                if interactive_gen.is_none() {
+                    for output in &mut outputs {
+                        if let PresentedOutput::Widget(spec) = output {
+                            *output = match spec.as_ref() {
+                                crate::widgets::WidgetSpec::Markdown { text } => {
+                                    PresentedOutput::Markdown(text.clone().into())
+                                }
+                                other => PresentedOutput::Text(other.plain_summary().into()),
+                            };
+                        }
+                    }
+                } else if let Some(producing_gen) = interactive_gen {
+                    entry.kernel_generation = producing_gen;
+                }
                 all_stream = !outputs.is_empty()
                     && outputs
                         .iter()
@@ -1829,7 +2531,8 @@ impl Notebook {
                 entry.error = Some(explain(NotebookAction::ReadOutput, &error));
             }
         }
-        let fully_loaded_cell_ok = entry.error.is_none()
+        let had_fetch_error = entry.error.is_some();
+        let fully_loaded_cell_ok = !had_fetch_error
             && match owner {
                 OutputOwner::Cell { id, .. } => self
                     .cell_outputs
@@ -1841,7 +2544,7 @@ impl Notebook {
             && !was_loading
             && !had_error
             && !gained_stream_text
-            && entry.error.is_none()
+            && !had_fetch_error
             && entry.values.len() == before_items;
         let recorded_set: HashSet<&str> = recorded_widgets.iter().map(String::as_str).collect();
         if fully_loaded_cell_ok {
@@ -1861,11 +2564,28 @@ impl Notebook {
                 self.widgets.prune_id(&widget_id);
             }
         }
-        for widget_id in recorded_widgets {
-            self.widget_owners
-                .entry(widget_id)
-                .or_default()
-                .insert(owner.clone());
+        if let Some(producing_gen) = interactive_gen {
+            for widget_id in recorded_widgets {
+                self.widget_owners
+                    .entry(widget_id.clone())
+                    .or_default()
+                    .insert(owner.clone());
+                self.widgets
+                    .bind_widget_generation(&widget_id, producing_gen);
+            }
+        }
+        if self.pending_reconnect_widget_owners.contains(owner) {
+            if fully_loaded_cell_ok {
+                self.pending_reconnect_widget_owners.remove(owner);
+                self.try_flush_verified_reconnect_widgets(window, cx);
+            } else if had_fetch_error {
+                self.pending_reconnect_widget_owners.remove(owner);
+                if self.pending_reconnect_widget_owners.is_empty()
+                    && self.pending_resumed_widget_replay.is_none()
+                {
+                    self.pending_reconnect_widget_flush = false;
+                }
+            }
         }
         let preview_changed = self.finish_output_preview(owner, window, cx);
         self.touch_output_lru(owner);
@@ -1956,7 +2676,30 @@ impl Notebook {
         .detach();
     }
 
+    pub(crate) fn keep_run_as_cell(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_if_destructive_drive_pull_active("keeping a run as a cell", cx) {
+            return;
+        }
+        self.command(Request::Keep { id }, window, cx);
+    }
+
     pub fn command(&mut self, command: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(command, Request::Keep { .. })
+            && self.block_if_destructive_drive_pull_active("keeping a run as a cell", cx)
+        {
+            return;
+        }
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_commands.push(command);
+            cx.notify();
+            return;
+        }
         let action = NotebookAction::for_request(&command);
         self.remote(
             move |client| request(&client, command),
@@ -2140,6 +2883,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
+            return;
+        }
         let initial_value = current
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -2174,6 +2920,9 @@ impl Notebook {
     }
 
     pub(crate) fn plan_commit_sql_into(&mut self, id: &str, cx: &App) -> Option<Request> {
+        if self.pending_destructive_pull.is_some() {
+            return None;
+        }
         let edit = self.sql_into_edit.take()?;
         if edit.cell_id != id {
             self.sql_into_edit = Some(edit);
@@ -2202,6 +2951,16 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .sql_into_edit
+            .as_ref()
+            .is_none_or(|edit| edit.cell_id != id)
+        {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
+            return;
+        }
         if let Some(Request::SetSqlMeta {
             id,
             connection,
@@ -2765,13 +3524,39 @@ impl Notebook {
 
     pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let next_kernel_generation = snapshot_kernel_generation(&state);
-        self.receive_with_kernel_generation(state, next_kernel_generation, window, cx);
+        let next_drive_sync_in_flight = snapshot_drive_sync_in_flight(&state);
+        self.receive_with_state_flags(
+            state,
+            next_kernel_generation,
+            next_drive_sync_in_flight,
+            window,
+            cx,
+        );
     }
 
+    #[cfg(test)]
     pub(crate) fn receive_with_kernel_generation(
+        &mut self,
+        state: Snapshot,
+        next_kernel_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_drive_sync_in_flight = snapshot_drive_sync_in_flight(&state);
+        self.receive_with_state_flags(
+            state,
+            next_kernel_generation,
+            next_drive_sync_in_flight,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn receive_with_state_flags(
         &mut self,
         mut state: Snapshot,
         next_kernel_generation: u64,
+        next_drive_sync_in_flight: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2790,7 +3575,8 @@ impl Notebook {
         } else {
             self.sync_kernel_generation(next_kernel_generation);
         }
-        self.reconcile_local_drive_meta(&mut state);
+        self.server_drive_sync_in_flight = next_drive_sync_in_flight;
+        self.reconcile_local_drive_meta(&mut state, None);
         let source_changed = self.state.as_ref().is_none_or(|old| {
             old.id != state.id
                 || old.path != state.path
@@ -4119,6 +4905,9 @@ impl Notebook {
         if id.is_empty() {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("changing cell collapse state", cx) {
+            return;
+        }
         let changed = if collapsed {
             if self.editing_markdown.as_deref() == Some(id) {
                 self.editing_markdown = None;
@@ -4143,6 +4932,15 @@ impl Notebook {
                     );
                 })
                 .detach();
+            } else {
+                #[cfg(test)]
+                if self.test_connected_override {
+                    self.test_commands.push(Request::SetCellCollapsed {
+                        id: id.to_owned(),
+                        collapsed: Some(collapsed),
+                        output_collapsed: None,
+                    });
+                }
             }
             self.remeasure(id);
             cx.notify();
@@ -4156,6 +4954,9 @@ impl Notebook {
 
     pub fn toggle_output_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
         if id.is_empty() {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("changing output collapse state", cx) {
             return;
         }
         self.keep_position(id);
@@ -4184,6 +4985,15 @@ impl Notebook {
                 );
             })
             .detach();
+        } else {
+            #[cfg(test)]
+            if self.test_connected_override {
+                self.test_commands.push(Request::SetCellCollapsed {
+                    id: id.to_owned(),
+                    collapsed: None,
+                    output_collapsed: Some(output_collapsed),
+                });
+            }
         }
         self.remeasure(id);
         cx.notify();
@@ -4960,24 +5770,13 @@ impl Notebook {
                 let has_existing_result = cell.result_revision.is_some() || has_outputs;
                 let (export_source_rev, export_result_rev) = if source_edited && has_existing_result
                 {
-                    match published_rev.checked_add(1) {
-                        Some(bumped) => {
-                            let res = cell.result_revision.map(|rev| {
-                                if rev == bumped {
-                                    rev.saturating_sub(1)
-                                } else {
-                                    rev
-                                }
-                            });
-                            (bumped, res)
-                        }
-                        None => {
-                            let res = cell
-                                .result_revision
-                                .map(|rev| if rev == u64::MAX { u64::MAX - 1 } else { rev });
-                            (u64::MAX, res)
-                        }
-                    }
+                    let preferred = published_rev.saturating_add(1);
+                    let export_source_rev = if cell.result_revision == Some(preferred) {
+                        preferred.checked_add(1).unwrap_or(preferred - 1)
+                    } else {
+                        preferred
+                    };
+                    (export_source_rev, cell.result_revision)
                 } else {
                     (cell.revision, cell.result_revision)
                 };
@@ -5842,7 +6641,7 @@ impl Notebook {
     }
 
     pub(crate) fn begin_drive_sync(&mut self) -> Option<u64> {
-        if self.active_drive_sync_id.is_some() || self.pending_destructive_pull.is_some() {
+        if self.drive_sync_in_flight() {
             return None;
         }
         self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
@@ -5863,6 +6662,28 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn begin_local_drive_push(&mut self) -> Option<u64> {
+        if self.drive_sync_in_flight() {
+            return None;
+        }
+        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
+        let push_id = self.next_drive_sync_id;
+        self.active_local_drive_push_id = Some(push_id);
+        Some(push_id)
+    }
+
+    pub(crate) fn clear_local_drive_push(&mut self, push_id: Option<u64>) -> bool {
+        let Some(push_id) = push_id else {
+            return false;
+        };
+        if self.active_local_drive_push_id == Some(push_id) {
+            self.active_local_drive_push_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_pending_destructive_drive_pull(
         &mut self,
         cx: &App,
@@ -5873,9 +6694,24 @@ impl Notebook {
         self.next_destructive_pull_id = self.next_destructive_pull_id.wrapping_add(1).max(1);
         let pull_id = self.next_destructive_pull_id;
         let drafts = self.snapshot_local_drafts_for_pull(cx);
+        let session_id = self
+            .connection_session_id()
+            .map(str::to_owned)
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        let path = self
+            .path
+            .clone()
+            .or_else(|| self.state.as_ref().and_then(|s| s.path.clone()));
+        let pre_pull_revision = self.state.as_ref().map(|s| s.revision);
+        let pre_pull_draft_generation = self.state.as_ref().map(|s| s.draft_generation);
         self.draft_timer.take();
         self.pending_destructive_pull = Some(PendingDestructiveDrivePull {
             id: pull_id,
+            session_id,
+            path,
+            disconnected: false,
+            pre_pull_revision,
+            pre_pull_draft_generation,
             drafts: drafts.clone(),
         });
         Some((pull_id, drafts))

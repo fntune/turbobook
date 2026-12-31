@@ -216,7 +216,20 @@ impl PreviewColumn {
 
 impl PresentedOutput {
     pub(crate) fn prepare_saved(mut output: Output) -> Self {
-        output.data.remove(WIDGET_MIME);
+        let widget_fallback = output
+            .data
+            .remove(WIDGET_MIME)
+            .and_then(|json| crate::widgets::WidgetSpec::parse(&json))
+            .map(|spec| spec.plain_summary());
+        if output.text.as_deref().is_none_or(str::is_empty)
+            && output
+                .data
+                .get("text/plain")
+                .is_none_or(|t| t.trim().is_empty())
+            && let Some(summary) = widget_fallback
+        {
+            output.text = Some(summary);
+        }
         Self::prepare(output)
     }
 

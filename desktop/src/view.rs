@@ -1216,6 +1216,22 @@ pub(crate) fn render_output_item(
     window: &mut Window,
     cx: &mut Context<Notebook>,
 ) -> AnyElement {
+    render_output_item_with_generation(
+        notebook, data, cell_id, item_index, None, colors, window, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_output_item_with_generation(
+    notebook: &mut Notebook,
+    data: Arc<PresentedOutput>,
+    cell_id: Option<&str>,
+    item_index: usize,
+    interactive_generation: Option<Option<u64>>,
+    colors: Colors,
+    window: &mut Window,
+    cx: &mut Context<Notebook>,
+) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     match data.as_ref() {
         PresentedOutput::Stream(StreamChannel::Stderr, text) => stderr_section(
@@ -1601,7 +1617,16 @@ pub(crate) fn render_output_item(
             value: value.clone(),
         }
         .into_any_element(),
-        PresentedOutput::Widget(spec) => notebook.render_widget_output(spec, colors, window, cx),
+        PresentedOutput::Widget(spec) => match interactive_generation {
+            Some(producing_generation) => notebook.render_widget_output_for_generation(
+                spec,
+                producing_generation,
+                colors,
+                window,
+                cx,
+            ),
+            None => Notebook::render_static_widget_output(spec, colors, cx),
+        },
     }
 }
 
@@ -1616,6 +1641,7 @@ fn output_list(
     window: &mut Window,
     cx: &mut Context<Notebook>,
 ) -> gpui_kit::Stateful<Div> {
+    let interactive_generation = notebook.output_owner_interactive_generation(&range.owner);
     let identity = match &range.owner {
         OutputOwner::Cell { id, generation } => format!("cell-{id}-{generation}"),
         OutputOwner::Run { id } => format!("run-{id}"),
@@ -1635,9 +1661,16 @@ fn output_list(
                 ),
             };
             let element = match data {
-                OutputItem::Result(value) => {
-                    render_output_item(notebook, value, cell_id, index, colors, window, cx)
-                }
+                OutputItem::Result(value) => render_output_item_with_generation(
+                    notebook,
+                    value,
+                    cell_id,
+                    index,
+                    interactive_generation,
+                    colors,
+                    window,
+                    cx,
+                ),
                 OutputItem::Stream(StreamChannel::Stderr, transcript) => stderr_section(
                     Transcript::pane(&transcript, pane, cx).into_any_element(),
                     colors,
@@ -2435,7 +2468,7 @@ impl Notebook {
                 ))
                 .dropdown_menu_with_anchor(
                     gpui_kit::Anchor::TopRight,
-                    move |menu, _, _| {
+                    move |menu, _, cx| {
                         let insert_above = target.clone();
                         let insert_below = target.clone();
                         let move_up = target.clone();
@@ -2541,11 +2574,18 @@ impl Notebook {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new(collapse_label).on_click(move |_, _, cx| {
-                                    let _ = w14.update(cx, |this, cx| {
-                                        this.toggle_cell_collapsed(&collapse_id, cx)
-                                    });
-                                }),
+                                PopupMenuItem::new(collapse_label)
+                                    .disabled(
+                                        weak.read_with(cx, |this, _| {
+                                            this.pending_destructive_pull.is_some()
+                                        })
+                                        .unwrap_or(false),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let _ = w14.update(cx, |this, cx| {
+                                            this.toggle_cell_collapsed(&collapse_id, cx)
+                                        });
+                                    }),
                             )
                             .separator();
                         if cell_kind != CellKind::Code {
@@ -2676,6 +2716,7 @@ impl Notebook {
                 format!("{total_lines} lines")
             };
             let expand_id = id.clone();
+            let pull_blocking = self.pending_destructive_pull.is_some();
             div()
                 .id((
                     ElementId::from("collapsed-cell-preview"),
@@ -2690,11 +2731,14 @@ impl Notebook {
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(colors.ink(0.04)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_cell_collapsed(&expand_id, false, cx);
-                }))
+                .when(pull_blocking, |el| el.opacity(0.6))
+                .when(!pull_blocking, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(colors.ink(0.04)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_cell_collapsed(&expand_id, false, cx);
+                        }))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -3169,6 +3213,7 @@ impl Notebook {
         let mono = cx.theme().mono_font_family.clone();
         let gutter_target = id.clone();
         let collapse_target = id.clone();
+        let pull_active = self.pending_destructive_pull.is_some();
         let mut header_left = row()
             .gap(px(5.))
             .min_w_0()
@@ -3186,7 +3231,9 @@ impl Notebook {
                             SharedString::from(id.clone()),
                         ))
                         .role(gpui_kit::Role::Button)
-                        .aria_label(if cell_collapsed {
+                        .aria_label(if pull_active {
+                            "Waiting for Google Drive pull to finish"
+                        } else if cell_collapsed {
                             "Expand cell source"
                         } else {
                             "Fold cell source"
@@ -3197,15 +3244,20 @@ impl Notebook {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .text_color(if cell_collapsed {
                             colors.accent
                         } else {
                             colors.muted
                         })
-                        .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                        .when(pull_active, |el| el.opacity(0.45))
+                        .when(!pull_active, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                        })
                         .tooltip(move |w, cx| {
-                            Tooltip::new(if cell_collapsed {
+                            Tooltip::new(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else if cell_collapsed {
                                 "Expand cell (zo)"
                             } else {
                                 "Collapse cell (zc)"
@@ -3213,10 +3265,12 @@ impl Notebook {
                             .build(w, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_cell_collapsed(&collapse_target, cx);
-                        }))
+                        .when(!pull_active, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_cell_collapsed(&collapse_target, cx);
+                            }))
+                        })
                         .child(
                             Icon::new(if cell_collapsed {
                                 IconName::ChevronRight
@@ -3224,7 +3278,8 @@ impl Notebook {
                                 IconName::ChevronDown
                             })
                             .xsmall(),
-                        ),
+                        )
+                        .test_support(),
                 )
             })
             .child(
@@ -3323,8 +3378,13 @@ impl Notebook {
                             .border_color(colors.stroke())
                             .bg(colors.ink(0.04))
                             .dropdown_caret(true)
+                            .disabled(pull_active)
                             .label(format!("@{active_conn}"))
-                            .tooltip("SQL connection")
+                            .tooltip(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else {
+                                "SQL connection"
+                            })
                             .dropdown_menu_with_anchor(
                                 gpui_kit::Anchor::TopLeft,
                                 move |menu, _, _| {
@@ -3405,7 +3465,6 @@ impl Notebook {
                         .border_1()
                         .border_color(colors.hairline())
                         .bg(colors.ink(0.04))
-                        .cursor_pointer()
                         .font_family(mono.clone())
                         .text_size(px(10.))
                         .text_color(if has_into {
@@ -3413,24 +3472,34 @@ impl Notebook {
                         } else {
                             colors.muted
                         })
-                        .hover(|s| {
-                            s.bg(colors.ink(0.09))
-                                .border_color(colors.stroke())
-                                .text_color(colors.foreground)
+                        .when(pull_active, |el| el.opacity(0.45))
+                        .when(!pull_active, |el| {
+                            el.cursor_pointer().hover(|s| {
+                                s.bg(colors.ink(0.09))
+                                    .border_color(colors.stroke())
+                                    .text_color(colors.foreground)
+                            })
                         })
-                        .tooltip(|w, cx| {
-                            Tooltip::new("Assign query result to Python variable").build(w, cx)
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else {
+                                "Assign query result to Python variable"
+                            })
+                            .build(w, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.start_edit_sql_into(
-                                &edit_cell_id,
-                                current_into.as_deref(),
-                                window,
-                                cx,
-                            );
-                        }))
+                        .when(!pull_active, |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.start_edit_sql_into(
+                                    &edit_cell_id,
+                                    current_into.as_deref(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        })
                         .child(chip_text),
                 );
             }
@@ -3646,7 +3715,11 @@ impl Notebook {
                                             ElementId::from("toggle-output-collapse"),
                                             SharedString::from(id.clone()),
                                         ),
-                                        "Expand output",
+                                        if pull_active {
+                                            "Waiting for Google Drive pull to finish"
+                                        } else {
+                                            "Expand output"
+                                        },
                                         colors,
                                     )
                                     .role(gpui_kit::Role::DisclosureTriangle)
@@ -3657,10 +3730,14 @@ impl Notebook {
                                     .items_center()
                                     .px_3()
                                     .gap(px(5.))
-                                    .hover(|s| s.bg(colors.ink(0.05)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_output_collapsed(&output_toggle_id, cx);
-                                    }))
+                                    .when(pull_active, |el| el.opacity(0.45).cursor_default())
+                                    .when(!pull_active, |el| {
+                                        el.hover(|s| s.bg(colors.ink(0.05))).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.toggle_output_collapsed(&output_toggle_id, cx);
+                                            },
+                                        ))
+                                    })
                                     .child(
                                         div()
                                             .text_color(colors.muted)
@@ -3672,7 +3749,8 @@ impl Notebook {
                                             .text_size(px(11.))
                                             .text_color(colors.muted)
                                             .child("Output hidden"),
-                                    ),
+                                    )
+                                    .test_support(),
                                 )
                                 .when(!id.is_empty(), |bar| {
                                     bar.child(
@@ -3778,7 +3856,11 @@ impl Notebook {
                                                     ElementId::from("toggle-output-collapse"),
                                                     SharedString::from(id.clone()),
                                                 ),
-                                                "Collapse output",
+                                                if pull_active {
+                                                    "Waiting for Google Drive pull to finish"
+                                                } else {
+                                                    "Collapse output"
+                                                },
                                                 colors,
                                             )
                                             .role(gpui_kit::Role::DisclosureTriangle)
@@ -3788,16 +3870,31 @@ impl Notebook {
                                             .items_center()
                                             .justify_center()
                                             .text_color(colors.muted)
-                                            .hover(|s| {
-                                                s.bg(colors.ink(0.09)).text_color(colors.foreground)
+                                            .when(pull_active, |el| {
+                                                el.opacity(0.45).cursor_default()
                                             })
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("Collapse output").build(w, cx)
+                                            .when(!pull_active, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(colors.ink(0.09))
+                                                        .text_color(colors.foreground)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_output_collapsed(
+                                                        &output_toggle_id,
+                                                        cx,
+                                                    );
+                                                }))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_output_collapsed(&output_toggle_id, cx);
-                                            }))
-                                            .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(if pull_active {
+                                                    "Waiting for Google Drive pull to finish"
+                                                } else {
+                                                    "Collapse output"
+                                                })
+                                                .build(w, cx)
+                                            })
+                                            .child(Icon::new(IconName::ChevronDown).xsmall())
+                                            .test_support(),
                                         )
                                         .when(!id.is_empty(), |bar| {
                                             bar.child(
@@ -4357,7 +4454,11 @@ impl Notebook {
                 }
             })
             .when(keep, |detail| {
-                detail.child(row_button_keep(id.to_owned(), cx))
+                detail.child(row_button_keep(
+                    id.to_owned(),
+                    self.pending_destructive_pull.is_some(),
+                    cx,
+                ))
             });
         self.run_detail_container(id, body, colors, window)
     }
@@ -4878,13 +4979,19 @@ impl Notebook {
     }
 }
 
-fn row_button_keep(id: String, cx: &mut Context<Notebook>) -> Div {
-    row().child(command_button(
-        "keep",
-        "Keep as Cell",
-        Request::Keep { id },
-        cx,
-    ))
+fn row_button_keep(id: String, pull_blocking: bool, cx: &mut Context<Notebook>) -> Div {
+    row().child(
+        make_button(
+            "keep",
+            "Keep as Cell",
+            move |this, window, cx| this.keep_run_as_cell(id.clone(), window, cx),
+            cx,
+        )
+        .disabled(pull_blocking)
+        .when(pull_blocking, |btn| {
+            btn.tooltip("Waiting for Google Drive pull to finish")
+        }),
+    )
 }
 
 pub(crate) struct NotebookContent {

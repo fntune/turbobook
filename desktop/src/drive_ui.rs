@@ -48,6 +48,17 @@ pub(crate) struct PendingDrivePullConfirm {
     pub revision: u64,
     pub server_draft_generation: u64,
     pub local_draft_generation: u64,
+    pub file_id: Option<String>,
+}
+
+pub(crate) fn planned_drive_sync_expected_file_id(
+    pull: bool,
+    confirm: Option<&PendingDrivePullConfirm>,
+    fallback_file_id: Option<&str>,
+) -> Option<String> {
+    confirm
+        .and_then(|c| c.file_id.clone())
+        .or_else(|| pull.then(|| fallback_file_id.map(str::to_owned)).flatten())
 }
 
 pub(crate) fn build_drive_sync_request(
@@ -57,15 +68,18 @@ pub(crate) fn build_drive_sync_request(
     confirm: Option<&PendingDrivePullConfirm>,
     fallback_path: Option<&std::path::Path>,
     fallback_session_id: Option<&str>,
+    fallback_file_id: Option<&str>,
 ) -> Request {
     let expected_revision = confirm.map(|c| c.revision);
     let expected_draft_generation = confirm.map(|c| c.server_draft_generation);
+    let _expected_file_id = planned_drive_sync_expected_file_id(pull, confirm, fallback_file_id);
     let sync = Request::DriveSync {
         force,
         pull,
         discard_local,
         expected_revision,
         expected_draft_generation,
+        // INTEGRATOR_WIRE: expected_file_id: _expected_file_id,
     };
     if let Some(confirm) = confirm {
         Request::AtNotebook {
@@ -309,7 +323,7 @@ impl Notebook {
             cx.notify();
             return;
         }
-        let Some(drive_sync_id) = self.begin_drive_sync() else {
+        let Some(local_push_id) = self.begin_local_drive_push() else {
             self.message = Some(
                 "A Google Drive sync is already in progress. Try again after it finishes.".into(),
             );
@@ -317,13 +331,13 @@ impl Notebook {
             return;
         };
         if self.is_dirty() {
-            // Release `drive_sync_id` automatically if publishing/saving aborts before reaching
+            // Release `local_push_id` automatically if publishing/saving aborts before reaching
             // the post-save continuation (e.g. conflict, IME composition, publish/save error).
             let (handoff_tx, handoff_rx) = async_channel::bounded::<()>(1);
             cx.spawn_in(window, async move |weak, cx| {
                 if handoff_rx.recv().await.is_err() {
                     let _ = weak.update(cx, |this, cx| {
-                        if this.clear_drive_sync(Some(drive_sync_id)) {
+                        if this.clear_local_drive_push(Some(local_push_id)) {
                             cx.notify();
                         }
                     });
@@ -335,7 +349,7 @@ impl Notebook {
                     let _ = handoff_tx.try_send(());
                     this.continue_push_local_notebook_after_save(
                         saved_path,
-                        drive_sync_id,
+                        local_push_id,
                         window,
                         cx,
                     );
@@ -345,18 +359,18 @@ impl Notebook {
             );
             return;
         }
-        self.run_push_local_notebook(path, drive_sync_id, window, cx);
+        self.run_push_local_notebook(path, local_push_id, window, cx);
     }
 
     pub(crate) fn continue_push_local_notebook_after_save(
         &mut self,
         saved_path: PathBuf,
-        drive_sync_id: u64,
+        local_push_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.remote.is_some() {
-            self.clear_drive_sync(Some(drive_sync_id));
+            self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
                 "Push as New Drive Copy is only available for local notebooks. Use Sync with Google Drive for remote notebooks."
                     .into(),
@@ -364,10 +378,10 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if self.active_drive_sync_id != Some(drive_sync_id)
+        if self.active_local_drive_push_id != Some(local_push_id)
             || self.pending_destructive_pull.is_some()
         {
-            self.clear_drive_sync(Some(drive_sync_id));
+            self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
                 "A Google Drive sync is already in progress. Try again after it finishes.".into(),
             );
@@ -375,7 +389,7 @@ impl Notebook {
             return;
         }
         if !crate::workspace::same_notebook_path(self.path.as_deref(), &saved_path) {
-            self.clear_drive_sync(Some(drive_sync_id));
+            self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
                 "Notebook path changed while saving before pushing to Google Drive. Try again."
                     .into(),
@@ -383,20 +397,20 @@ impl Notebook {
             cx.notify();
             return;
         }
-        self.run_push_local_notebook(saved_path, drive_sync_id, window, cx);
+        self.run_push_local_notebook(saved_path, local_push_id, window, cx);
     }
 
     fn run_push_local_notebook(
         &mut self,
         path: PathBuf,
-        drive_sync_id: u64,
+        local_push_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_drive_sync_id != Some(drive_sync_id)
+        if self.active_local_drive_push_id != Some(local_push_id)
             || self.pending_destructive_pull.is_some()
         {
-            self.clear_drive_sync(Some(drive_sync_id));
+            self.clear_local_drive_push(Some(local_push_id));
             self.message = Some(
                 "A Google Drive sync is already in progress. Try again after it finishes.".into(),
             );
@@ -421,7 +435,7 @@ impl Notebook {
         cx.spawn_in(window, async move |weak, cx| {
             let result = bg.await;
             let _ = weak.update_in(cx, |this, _, cx| {
-                this.finish_push_local_notebook_result_for_sync(result, Some(drive_sync_id), cx);
+                this.finish_push_local_notebook_result_for_sync(result, Some(local_push_id), cx);
             });
         })
         .detach();
@@ -439,11 +453,11 @@ impl Notebook {
     pub(crate) fn finish_push_local_notebook_result_for_sync(
         &mut self,
         result: anyhow::Result<turbobook::drive::DriveOpenReport>,
-        drive_sync_id: Option<u64>,
+        local_push_id: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(expected_id) = drive_sync_id
-            && self.active_drive_sync_id != Some(expected_id)
+        if let Some(expected_id) = local_push_id
+            && self.active_local_drive_push_id != Some(expected_id)
         {
             return;
         }
@@ -474,12 +488,15 @@ impl Notebook {
                 self.message = Some(format!("Push to Google Drive failed: {err:#}"));
             }
         }
-        self.clear_drive_sync(drive_sync_id);
+        self.clear_local_drive_push(local_push_id);
         cx.notify();
     }
 
     pub(crate) fn drive_sync_in_flight(&self) -> bool {
-        self.active_drive_sync_id.is_some() || self.pending_destructive_pull.is_some()
+        self.active_drive_sync_id.is_some()
+            || self.active_local_drive_push_id.is_some()
+            || self.pending_destructive_pull.is_some()
+            || self.server_drive_sync_in_flight
     }
 
     pub(crate) fn drive_sync_actions_disabled(&self) -> bool {
@@ -544,12 +561,14 @@ impl Notebook {
             .connection_session_id()
             .unwrap_or(state.id.as_str())
             .to_owned();
+        let file_id = state.drive.as_ref().map(|drive| drive.file_id.clone());
         Some(PendingDrivePullConfirm {
             path,
             session_id,
             revision: state.revision,
             server_draft_generation: state.draft_generation,
             local_draft_generation: self.local_draft_generation,
+            file_id,
         })
     }
 
@@ -574,6 +593,12 @@ impl Notebook {
         if !crate::workspace::same_notebook_path(current_path, &expected.path) {
             return Err(
                 "This notebook's path changed while confirming pull. Review the notebook and pull again.",
+            );
+        }
+        let current_file_id = state.drive.as_ref().map(|drive| drive.file_id.as_str());
+        if current_file_id != expected.file_id.as_deref() {
+            return Err(
+                "This notebook's Google Drive link changed while waiting for confirmation. Review the link and pull again.",
             );
         }
         if state.revision != expected.revision
@@ -692,6 +717,11 @@ impl Notebook {
             .connection_session_id()
             .map(str::to_owned)
             .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        let fallback_file_id = self
+            .state
+            .as_ref()
+            .and_then(|s| s.drive.as_ref())
+            .map(|drive| drive.file_id.clone());
         let expected_session_id = confirm
             .as_ref()
             .map(|c| c.session_id.clone())
@@ -703,6 +733,7 @@ impl Notebook {
             confirm.as_ref(),
             fallback_path.as_deref(),
             fallback_session_id.as_deref(),
+            fallback_file_id.as_deref(),
         );
         let Some(drive_sync_id) = self.begin_drive_sync() else {
             self.message = Some(
@@ -1877,6 +1908,7 @@ mod tests {
                     Some(&confirm),
                     Some(&path_a),
                     Some("sess-a"),
+                    None,
                 );
                 match req {
                     Request::AtNotebook {
@@ -1893,12 +1925,15 @@ mod tests {
                                 discard_local,
                                 expected_revision,
                                 expected_draft_generation,
+                                // INTEGRATOR_WIRE: expected_file_id,
+                                ..
                             } => {
                                 assert!(!force);
                                 assert!(pull);
                                 assert!(discard_local);
                                 assert_eq!(expected_revision, Some(5));
                                 assert_eq!(expected_draft_generation, Some(9));
+                                // INTEGRATOR_WIRE: assert_eq!(expected_file_id, confirm.file_id);
                             }
                             other => panic!("expected DriveSync inside AtNotebook, got {other:?}"),
                         }
@@ -2466,12 +2501,12 @@ mod tests {
                 assert!(!book.push_notebook_to_drive_disabled());
 
                 // 2. Start "Push as New Drive Copy" (clean local notebook) -> holds
-                //    `active_drive_sync_id` across upload so concurrent Sync/Pull/Push Copy
+                //    `active_local_drive_push_id` across upload so concurrent Sync/Pull/Push Copy
                 //    are ALL disabled and rejected!
                 book.push_notebook_to_drive(w, cx);
                 let copy_sync_id = book
-                    .active_drive_sync_id
-                    .expect("Push as New Drive Copy must hold active_drive_sync_id");
+                    .active_local_drive_push_id
+                    .expect("Push as New Drive Copy must hold active_local_drive_push_id");
                 assert_eq!(book.test_push_new_copy_paths, vec![path.clone()]);
                 assert!(book.drive_sync_in_flight());
                 assert!(book.drive_sync_actions_disabled());
@@ -2491,7 +2526,7 @@ mod tests {
                     "concurrent second Push as New Drive Copy must be blocked"
                 );
 
-                // Post-save continuation with mismatched sync_id or changed path MUST be rejected
+                // Post-save continuation with mismatched push_id or changed path MUST be rejected
                 // without disturbing the active copy upload's guard!
                 book.continue_push_local_notebook_after_save(
                     path.clone(),
@@ -2499,10 +2534,10 @@ mod tests {
                     w,
                     cx,
                 );
-                assert_eq!(book.active_drive_sync_id, Some(copy_sync_id));
+                assert_eq!(book.active_local_drive_push_id, Some(copy_sync_id));
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
 
-                // Stale completion from an old sync_id MUST NOT overwrite Drive metadata or clear
+                // Stale completion from an old push_id MUST NOT overwrite Drive metadata or clear
                 // the active guard!
                 let report_stale = DriveOpenReport {
                     file: DriveFileMeta {
@@ -2521,7 +2556,7 @@ mod tests {
                     Some(copy_sync_id + 99),
                     cx,
                 );
-                assert_eq!(book.active_drive_sync_id, Some(copy_sync_id));
+                assert_eq!(book.active_local_drive_push_id, Some(copy_sync_id));
                 assert_eq!(
                     book.state
                         .as_ref()
@@ -2533,7 +2568,7 @@ mod tests {
                 );
 
                 // 3. Matching completion updates authoritative Drive metadata to file B BEFORE
-                //    releasing `active_drive_sync_id`, and subsequent non-Drive stream updates
+                //    releasing `active_local_drive_push_id`, and subsequent non-Drive stream updates
                 //    with stale file A do NOT regress metadata back to file A!
                 let report_b = DriveOpenReport {
                     file: DriveFileMeta {
@@ -2549,7 +2584,7 @@ mod tests {
                     Some(copy_sync_id),
                     cx,
                 );
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.active_local_drive_push_id.is_none());
                 assert!(!book.drive_sync_in_flight());
                 assert_eq!(
                     book.state
@@ -2577,17 +2612,19 @@ mod tests {
                 );
 
                 // 4. Post-save path-change guard rejects continuing upload and clears its own guard.
-                let save_sync_id = book.begin_drive_sync().expect("acquire sync for save test");
+                let save_sync_id = book
+                    .begin_local_drive_push()
+                    .expect("acquire local push for save test");
                 book.continue_push_local_notebook_after_save(
                     other_path.clone(),
                     save_sync_id,
                     w,
                     cx,
                 );
-                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.active_local_drive_push_id.is_none());
                 assert_eq!(book.test_push_new_copy_paths.len(), 1);
 
-                // 5. Dirty notebook Push as New Drive Copy acquires `active_drive_sync_id` BEFORE
+                // 5. Dirty notebook Push as New Drive Copy acquires `active_local_drive_push_id` BEFORE
                 //    async save so concurrent Sync/Pull are blocked across the async save window,
                 //    and releases the guard automatically if save aborts!
                 book.test_hold_submitted_cells = true;
@@ -2600,8 +2637,8 @@ mod tests {
 
                 book.push_notebook_to_drive(w, cx);
                 let dirty_sync_id = book
-                    .active_drive_sync_id
-                    .expect("dirty Push as New Drive Copy must hold active_drive_sync_id across async save");
+                    .active_local_drive_push_id
+                    .expect("dirty Push as New Drive Copy must hold active_local_drive_push_id across async save");
                 assert!(book.drive_sync_in_flight());
                 assert!(book.push_notebook_to_drive_disabled());
                 book.sync_notebook_with_drive(false, false, w, cx);
@@ -2620,10 +2657,690 @@ mod tests {
         window
             .update(cx, |book, _, _| {
                 assert!(
-                    book.active_drive_sync_id.is_none(),
-                    "aborted async save during Push as New Drive Copy must release active_drive_sync_id"
+                    book.active_local_drive_push_id.is_none(),
+                    "aborted async save during Push as New Drive Copy must release active_local_drive_push_id"
                 );
                 assert!(!book.drive_sync_in_flight());
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn destructive_drive_pull_retained_across_disconnect_and_reconciled_via_drive_sync_in_flight(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::protocol::{
+            CellKind, CellState, Cursor, Lifetime, OutputOwner, OutputRange, Projection,
+            SessionChange, SessionState,
+        };
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slow-pull.tb");
+        let other_path = dir.path().join("other-pull.tb");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::write(&other_path, "{}").unwrap();
+
+        let drive_a = DriveSyncMeta {
+            file_id: "file-a".into(),
+            name: "slow_a.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Dirty,
+            message: None,
+        };
+        let drive_synced_a = DriveSyncMeta {
+            state: DriveSyncState::Synced,
+            ..drive_a.clone()
+        };
+        let drive_b = DriveSyncMeta {
+            file_id: "file-b".into(),
+            name: "slow_b.ipynb".into(),
+            ..drive_a.clone()
+        };
+
+        let make_state =
+            |p: &PathBuf, rev: u64, saved: u64, drive: Option<DriveSyncMeta>| SessionState {
+                path: Some(p.clone()),
+                lifetime: Lifetime::Editor,
+                python: PathBuf::from("python3"),
+                revision: rev,
+                saved_revision: saved,
+                active: None,
+                pending: Vec::new(),
+                pause: None,
+                drafts: Vec::new(),
+                editor_count: 1,
+                recovery_available: false,
+                recovered_drafts: Vec::new(),
+                unknown_runs: Vec::new(),
+                stdin_prompt: None,
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
+                backend: Default::default(),
+                drive,
+                draft_generation: 1,
+                kernel_generation: 0,
+            };
+
+        let make_proj =
+            |session: &str, seq: u64, p: &PathBuf, rev: u64, source: &str, drive| Projection {
+                cursor: Cursor {
+                    session: session.into(),
+                    sequence: seq,
+                },
+                state: make_state(p, rev, rev, drive),
+                cells: vec![CellState {
+                    id: "row-0".into(),
+                    kind: CellKind::Code,
+                    source: source.into(),
+                    revision: rev,
+                    outputs: OutputRange {
+                        owner: OutputOwner::Cell {
+                            id: "row-0".into(),
+                            generation: 1,
+                        },
+                        count: 0,
+                    },
+                    result_revision: None,
+                    result_actor: None,
+                    previous_session: false,
+                    exec_count: None,
+                    exec_ms: None,
+                    collapsed: false,
+                    output_collapsed: false,
+                    sql_connection: None,
+                    sql_into: None,
+                    cell_view: None,
+                }],
+                runs: Vec::new(),
+            };
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-slow-pull".into();
+            snap.path = Some(path.clone());
+            snap.revision = 3;
+            snap.saved_revision = 3;
+            snap.draft_generation = 1;
+            snap.drive = Some(drive_a.clone());
+            snap.cells[0].source = "x = 0".into();
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("local_edit = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // 1. Confirmation captures `file_id` and rejects Drive link change before pull!
+                let confirm = book.capture_drive_pull_confirm().unwrap();
+                assert_eq!(confirm.file_id.as_deref(), Some("file-a"));
+                assert_eq!(
+                    planned_drive_sync_expected_file_id(true, Some(&confirm), Some("file-a"))
+                        .as_deref(),
+                    Some("file-a")
+                );
+                book.pending_drive_pull_confirm = Some(confirm.clone());
+                book.state.as_mut().unwrap().drive = Some(drive_b.clone());
+                assert!(
+                    book.verify_and_consume_drive_pull_confirm(&confirm)
+                        .is_err(),
+                    "changing linked Drive file_id while confirm prompt is open must be rejected"
+                );
+                book.state.as_mut().unwrap().drive = Some(drive_a.clone());
+                let confirm = book.capture_drive_pull_confirm().unwrap();
+
+                // 2. Start destructive pull -> disconnect while server pull is still running!
+                book.test_submitted_cells.clear();
+                book.test_sent_drafts.clear();
+                book.test_drive_sync_requests.clear();
+                book.execute_drive_sync(false, true, true, Some(confirm), w, cx);
+                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.drive_sync_in_flight());
+
+                book.disconnect_session();
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "disconnect_session must retain pending_destructive_pull across disconnect"
+                );
+                assert!(book.pending_destructive_pull.as_ref().unwrap().disconnected);
+                assert!(book.drive_sync_in_flight());
+
+                // 3. Reconnect to SAME session & path while server STILL reports
+                //    `drive_sync_in_flight == true` -> pull guard, draft & Run suppression STAY active!
+                book.apply_projection_with_state_flags(
+                    make_proj(
+                        "sess-slow-pull",
+                        2,
+                        &path,
+                        3,
+                        "x = 0",
+                        Some(drive_a.clone()),
+                    ),
+                    0,
+                    true,
+                    true,
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "same-session reconnect while drive_sync_in_flight==true must retain pull guard"
+                );
+                assert!(book.drive_sync_in_flight());
+                assert!(book.drive_sync_actions_disabled());
+
+                book.run_cell("row-0", w, cx);
+                book.note_draft_public(w, cx);
+                book.sync_notebook_with_drive(false, true, w, cx);
+                assert!(
+                    book.test_submitted_cells.is_empty(),
+                    "Run must stay suppressed while server pull is still in flight"
+                );
+                assert!(
+                    book.test_sent_drafts.is_empty(),
+                    "Draft RPCs must stay suppressed while server pull is still in flight"
+                );
+                assert_eq!(
+                    book.test_drive_sync_requests.len(),
+                    1,
+                    "second pull must stay blocked while server pull is still in flight"
+                );
+            })
+            .unwrap();
+
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                assert!(book.test_sent_drafts.is_empty());
+
+                // 4. Server completes the pull and reports `drive_sync_in_flight == false` with
+                //    pulled cell revision & `drive_synced` -> guard clears & pre-pull draft discards!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-slow-pull".into(),
+                            sequence: 3,
+                        },
+                        kind: "drive_synced".into(),
+                        actor: None,
+                        state: Some(make_state(&path, 4, 4, Some(drive_synced_a.clone()))),
+                        cell: Some(turbobook::protocol::CellChange::Upsert {
+                            index: 0,
+                            cell: CellState {
+                                id: "row-0".into(),
+                                kind: CellKind::Code,
+                                source: "remote_pulled = 99".into(),
+                                revision: 4,
+                                outputs: OutputRange {
+                                    owner: OutputOwner::Cell {
+                                        id: "row-0".into(),
+                                        generation: 2,
+                                    },
+                                    count: 0,
+                                },
+                                result_revision: None,
+                                result_actor: None,
+                                previous_session: false,
+                                exec_count: None,
+                                exec_ms: None,
+                                collapsed: false,
+                                output_collapsed: false,
+                                sql_connection: None,
+                                sql_into: None,
+                                cell_view: None,
+                            },
+                        }),
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(false),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_none(),
+                    "pull guard must clear once server confirms drive_sync_in_flight == false"
+                );
+                assert!(!book.drive_sync_in_flight());
+                assert!(!book.drive_sync_actions_disabled());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "remote_pulled = 99"
+                );
+
+                // 5. Reconnecting to a DIFFERENT session or DIFFERENT path clears retained guard!
+                let confirm2 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
+                book.disconnect_session();
+                assert!(book.pending_destructive_pull.is_some());
+                book.apply_projection_with_state_flags(
+                    make_proj(
+                        "sess-slow-pull",
+                        4,
+                        &other_path,
+                        1,
+                        "other = 1",
+                        Some(drive_synced_a.clone()),
+                    ),
+                    0,
+                    true,
+                    true,
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_none(),
+                    "different path on reconnect must clear previous path's destructive pull guard"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn local_drive_new_copy_upload_reservation_persists_across_disconnect_and_reconnect(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::DriveOpenReport;
+        use turbobook::protocol::{
+            CellKind, CellState, Cursor, Lifetime, OutputOwner, OutputRange, Projection,
+            SessionState,
+        };
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slow-copy.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let drive_a = DriveSyncMeta {
+            file_id: "file-a".into(),
+            name: "copy_a.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Synced,
+            message: None,
+        };
+        let drive_b = DriveSyncMeta {
+            file_id: "file-b".into(),
+            name: "copy_b.ipynb".into(),
+            ..drive_a.clone()
+        };
+
+        let make_proj = |session: &str, seq: u64| Projection {
+            cursor: Cursor {
+                session: session.into(),
+                sequence: seq,
+            },
+            state: SessionState {
+                path: Some(path.clone()),
+                lifetime: Lifetime::Editor,
+                python: PathBuf::from("python3"),
+                revision: 1,
+                saved_revision: 1,
+                active: None,
+                pending: Vec::new(),
+                pause: None,
+                drafts: Vec::new(),
+                editor_count: 1,
+                recovery_available: false,
+                recovered_drafts: Vec::new(),
+                unknown_runs: Vec::new(),
+                stdin_prompt: None,
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
+                backend: Default::default(),
+                drive: Some(drive_a.clone()),
+                draft_generation: 0,
+                kernel_generation: 0,
+            },
+            cells: vec![CellState {
+                id: "cell".into(),
+                kind: CellKind::Code,
+                source: "x = 1".into(),
+                revision: 1,
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "cell".into(),
+                        generation: 1,
+                    },
+                    count: 0,
+                },
+                result_revision: None,
+                result_actor: None,
+                previous_session: false,
+                exec_count: None,
+                exec_ms: None,
+                collapsed: false,
+                output_collapsed: false,
+                sql_connection: None,
+                sql_into: None,
+                cell_view: None,
+            }],
+            runs: Vec::new(),
+        };
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::state(1, "x = 1");
+            snap.id = "sess-copy-1".into();
+            snap.path = Some(path.clone());
+            snap.saved_revision = 1;
+            snap.drive = Some(drive_a.clone());
+            book.receive(snap, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // 1. Start local Push as New Drive Copy -> acquires independent local reservation.
+                book.push_notebook_to_drive(w, cx);
+                let push_id = book
+                    .active_local_drive_push_id
+                    .expect("local new-copy push reservation must be acquired");
+                assert_eq!(book.test_push_new_copy_paths.len(), 1);
+                assert!(book.drive_sync_in_flight());
+
+                // 2. Disconnect AND reconnect (same session, then even a new session on same path!)
+                //    while the local upload is STILL running -> reservation MUST stay held and
+                //    block any second concurrent upload or DriveSync!
+                book.disconnect_session();
+                assert_eq!(
+                    book.active_local_drive_push_id,
+                    Some(push_id),
+                    "disconnect_session must NOT clear active_local_drive_push_id"
+                );
+                assert!(book.drive_sync_in_flight());
+
+                book.apply_projection_with_state_flags(
+                    make_proj("sess-copy-1", 2),
+                    0,
+                    false,
+                    true,
+                    w,
+                    cx,
+                );
+                assert_eq!(book.active_local_drive_push_id, Some(push_id));
+                assert!(book.push_notebook_to_drive_disabled());
+                book.push_notebook_to_drive(w, cx);
+                book.sync_notebook_with_drive(false, false, w, cx);
+                assert_eq!(
+                    book.test_push_new_copy_paths.len(),
+                    1,
+                    "reconnecting during slow new-copy upload must still block a second concurrent upload"
+                );
+                assert!(
+                    book.test_drive_sync_requests.is_empty(),
+                    "reconnecting during slow new-copy upload must still block DriveSync"
+                );
+
+                // Even reconnecting to a brand-new session for the same file keeps the local reservation!
+                book.apply_projection_with_state_flags(
+                    make_proj("sess-copy-2", 1),
+                    0,
+                    false,
+                    true,
+                    w,
+                    cx,
+                );
+                assert_eq!(book.active_local_drive_push_id, Some(push_id));
+                book.push_notebook_to_drive(w, cx);
+                assert_eq!(book.test_push_new_copy_paths.len(), 1);
+
+                // 3. First upload finishes -> reads resulting metadata (`file-b`) and releases guard!
+                let report_b = DriveOpenReport {
+                    file: DriveFileMeta {
+                        id: "file-b".into(),
+                        name: "copy_b.ipynb".into(),
+                        ..Default::default()
+                    },
+                    local_path: path.clone(),
+                    drive: drive_b.clone(),
+                };
+                book.finish_push_local_notebook_result_for_sync(Ok(report_b), Some(push_id), cx);
+                assert!(book.active_local_drive_push_id.is_none());
+                assert!(!book.drive_sync_in_flight());
+                assert_eq!(
+                    book.state
+                        .as_ref()
+                        .unwrap()
+                        .drive
+                        .as_ref()
+                        .map(|d| d.file_id.as_str()),
+                    Some("file-b"),
+                    "completing first upload after reconnect must update Drive metadata to file-b"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delayed_saved_event_does_not_revert_newly_pushed_drive_copy_link(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::{DriveOpenReport, DriveSyncManifest, save_manifest};
+        use turbobook::protocol::{Cursor, Lifetime, SessionChange, SessionState};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delayed-saved.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let make_meta = |file_id: &str, name: &str| DriveSyncMeta {
+            file_id: file_id.into(),
+            name: name.into(),
+            web_view_link: Some(format!("https://colab.research.google.com/drive/{file_id}")),
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Synced,
+            message: None,
+        };
+        let drive_a = make_meta("file-a", "old_a.ipynb");
+        let drive_b = make_meta("file-b", "new_b.ipynb");
+        let drive_c = make_meta("file-c", "external_c.ipynb");
+
+        let make_change = |seq: u64, kind: &str, drive: DriveSyncMeta| SessionChange {
+            cursor: Cursor {
+                session: "sess-saved".into(),
+                sequence: seq,
+            },
+            kind: kind.into(),
+            actor: None,
+            state: Some(SessionState {
+                path: Some(path.clone()),
+                lifetime: Lifetime::Editor,
+                python: PathBuf::from("python3"),
+                revision: 2,
+                saved_revision: 2,
+                active: None,
+                pending: Vec::new(),
+                pause: None,
+                drafts: Vec::new(),
+                editor_count: 1,
+                recovery_available: false,
+                recovered_drafts: Vec::new(),
+                unknown_runs: Vec::new(),
+                stdin_prompt: None,
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
+                backend: Default::default(),
+                drive: Some(drive),
+                draft_generation: 0,
+                kernel_generation: 0,
+            }),
+            cell: None,
+            run: None,
+            edit: None,
+        };
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::state(2, "x = 2");
+            snap.id = "sess-saved".into();
+            snap.path = Some(path.clone());
+            snap.saved_revision = 2;
+            snap.drive = Some(drive_a.clone());
+            book.receive(snap, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // Push edited notebook linked to A as new copy B, writing disk manifest for B.
+                save_manifest(
+                    &path,
+                    &DriveSyncManifest {
+                        file_id: "file-b".into(),
+                        name: "new_b.ipynb".into(),
+                        web_view_link: drive_b.web_view_link.clone(),
+                        head_revision_id: None,
+                        remote_modified_time: None,
+                        last_synced_at: None,
+                        last_synced_sha256: None,
+                        conflict: false,
+                        conflict_message: None,
+                    },
+                )
+                .unwrap();
+                let push_id = book.begin_local_drive_push().unwrap();
+                book.finish_push_local_notebook_result_for_sync(
+                    Ok(DriveOpenReport {
+                        file: DriveFileMeta {
+                            id: "file-b".into(),
+                            name: "new_b.ipynb".into(),
+                            ..Default::default()
+                        },
+                        local_path: path.clone(),
+                        drive: drive_b.clone(),
+                    }),
+                    Some(push_id),
+                    cx,
+                );
+                assert!(book.pending_local_drive_meta.is_some());
+                assert_eq!(
+                    book.state
+                        .as_ref()
+                        .unwrap()
+                        .drive
+                        .as_ref()
+                        .map(|d| d.file_id.as_str()),
+                    Some("file-b")
+                );
+
+                // 1. Delayed `"notebook_saved"` and `"saved"` events carrying stale file A MUST
+                //    NOT clear `pending_local_drive_meta` or revert the UI to A!
+                for (seq, kind) in [(2, "notebook_saved"), (3, "saved"), (4, "drive_synced")] {
+                    book.apply_change_with_kernel_generation(
+                        make_change(seq, kind, drive_a.clone()),
+                        Some(0),
+                        w,
+                        cx,
+                    );
+                    assert!(
+                        book.pending_local_drive_meta.is_some(),
+                        "delayed `{kind}` event with conflicting file A must NOT clear pending_local_drive_meta"
+                    );
+                    assert_eq!(
+                        book.state
+                            .as_ref()
+                            .unwrap()
+                            .drive
+                            .as_ref()
+                            .map(|d| d.file_id.as_str()),
+                        Some("file-b"),
+                        "delayed `{kind}` event must NOT revert Drive link to file A"
+                    );
+                }
+
+                // 2. Event matching expected `file-b` clears `pending_local_drive_meta` cleanly!
+                book.apply_change_with_kernel_generation(
+                    make_change(5, "notebook_saved", drive_b.clone()),
+                    Some(0),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_local_drive_meta.is_none(),
+                    "matching file-b event must clear pending_local_drive_meta"
+                );
+                assert_eq!(
+                    book.state
+                        .as_ref()
+                        .unwrap()
+                        .drive
+                        .as_ref()
+                        .map(|d| d.file_id.as_str()),
+                    Some("file-b")
+                );
+
+                // 3. Re-arm pending_local_drive_meta for B, then update disk manifest to C ->
+                //    disk manifest verification clears pending_local_drive_meta and accepts C!
+                book.pending_local_drive_meta = Some((path.clone(), drive_b.clone()));
+                save_manifest(
+                    &path,
+                    &DriveSyncManifest {
+                        file_id: "file-c".into(),
+                        name: "external_c.ipynb".into(),
+                        web_view_link: drive_c.web_view_link.clone(),
+                        head_revision_id: None,
+                        remote_modified_time: None,
+                        last_synced_at: None,
+                        last_synced_sha256: None,
+                        conflict: false,
+                        conflict_message: None,
+                    },
+                )
+                .unwrap();
+                book.apply_change_with_kernel_generation(
+                    make_change(6, "notebook_saved", drive_c.clone()),
+                    Some(0),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_local_drive_meta.is_none(),
+                    "disk manifest pointing to C must clear pending_local_drive_meta for B"
+                );
+                assert_eq!(
+                    book.state
+                        .as_ref()
+                        .unwrap()
+                        .drive
+                        .as_ref()
+                        .map(|d| d.file_id.as_str()),
+                    Some("file-c")
+                );
             })
             .unwrap();
     }

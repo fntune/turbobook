@@ -285,6 +285,7 @@ struct PendingWidgetUpdate {
     value: Value,
     seq: u64,
     attempts: u8,
+    kernel_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,6 +315,7 @@ fn is_widget_transport_error(error: &anyhow::Error) -> bool {
 struct CachedInputWidget {
     entity: gpui_kit::Entity<InputState>,
     last_spec_value: String,
+    kernel_generation: Option<u64>,
 }
 
 struct CachedSliderWidget {
@@ -323,20 +325,30 @@ struct CachedSliderWidget {
     step: f64,
     is_int: bool,
     last_spec_value: f64,
+    kernel_generation: Option<u64>,
 }
 
 impl CachedSliderWidget {
-    fn config_matches(&self, min: f64, max: f64, step: f64, is_int: bool) -> bool {
+    fn config_matches(
+        &self,
+        min: f64,
+        max: f64,
+        step: f64,
+        is_int: bool,
+        kernel_generation: Option<u64>,
+    ) -> bool {
         self.min.to_bits() == min.to_bits()
             && self.max.to_bits() == max.to_bits()
             && self.step.to_bits() == step.to_bits()
             && self.is_int == is_int
+            && self.kernel_generation == kernel_generation
     }
 }
 
 #[derive(Default)]
 pub(crate) struct WidgetHost {
     pub values: HashMap<String, Value>,
+    widget_generations: HashMap<String, Option<u64>>,
     inputs: HashMap<String, CachedInputWidget>,
     sliders: HashMap<String, CachedSliderWidget>,
     subscriptions: HashMap<String, Subscription>,
@@ -373,6 +385,7 @@ impl WidgetHost {
 
     pub(crate) fn clear(&mut self) {
         self.values.clear();
+        self.widget_generations.clear();
         self.inputs.clear();
         self.sliders.clear();
         self.subscriptions.clear();
@@ -387,6 +400,27 @@ impl WidgetHost {
         self.test_deferred_replies.clear();
     }
 
+    pub(crate) fn bind_widget_generation(
+        &mut self,
+        widget_id: &str,
+        kernel_generation: Option<u64>,
+    ) {
+        self.widget_generations
+            .insert(widget_id.to_owned(), kernel_generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn widget_generation(&self, widget_id: &str) -> Option<Option<u64>> {
+        self.widget_generations.get(widget_id).copied()
+    }
+
+    pub(crate) fn has_reconnect_work(&self) -> bool {
+        self.needs_reconnect_flush
+            || !self.pending_updates.is_empty()
+            || !self.failed_updates.is_empty()
+            || !self.in_flight_updates.is_empty()
+    }
+
     pub(crate) fn mark_reconnect_pending(&mut self) {
         self.needs_reconnect_flush = true;
     }
@@ -395,12 +429,17 @@ impl WidgetHost {
         std::mem::take(&mut self.needs_reconnect_flush)
     }
 
-    fn take_ready_pending_updates(&mut self) -> Vec<(String, PendingWidgetUpdate)> {
+    fn take_ready_pending_updates_excluding(
+        &mut self,
+        excluded: &HashSet<String>,
+    ) -> Vec<(String, PendingWidgetUpdate)> {
         let mut ready_ids: Vec<String> = self
             .pending_updates
             .keys()
             .filter(|id| {
-                !self.debounce_tasks.contains_key(*id) && !self.in_flight_updates.contains_key(*id)
+                !excluded.contains(id.as_str())
+                    && !self.debounce_tasks.contains_key(*id)
+                    && !self.in_flight_updates.contains_key(*id)
             })
             .cloned()
             .collect();
@@ -466,6 +505,7 @@ impl WidgetHost {
 
     pub(crate) fn prune_id(&mut self, widget_id: &str) {
         self.values.remove(widget_id);
+        self.widget_generations.remove(widget_id);
         self.inputs.remove(widget_id);
         self.sliders.remove(widget_id);
         self.subscriptions.remove(widget_id);
@@ -486,6 +526,7 @@ impl WidgetHost {
         for id in self
             .values
             .keys()
+            .chain(self.widget_generations.keys())
             .chain(self.inputs.keys())
             .chain(self.sliders.keys())
             .chain(self.pending_updates.keys())
@@ -592,12 +633,14 @@ impl WidgetHost {
         cx: &App,
     ) {
         let seq = self.next_seq();
+        let kernel_generation = self.widget_generations.get(&widget_id).copied().flatten();
         self.pending_updates.insert(
             widget_id.clone(),
             PendingWidgetUpdate {
                 value,
                 seq,
                 attempts: 0,
+                kernel_generation,
             },
         );
         let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
@@ -624,9 +667,12 @@ impl Notebook {
         &mut self,
         widget_id: String,
         mut update: PendingWidgetUpdate,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if update.kernel_generation != self.kernel_generation {
+            return;
+        }
         // Strict invariant: at most one WidgetUpdate RPC in flight per widget_id.
         if self.widgets.in_flight_updates.contains_key(&widget_id) {
             let supersede = self
@@ -643,7 +689,7 @@ impl Notebook {
         // WIDGET_RETRY_MAX_ATTEMPTS total transmissions (1 initial + 2 backoff retries).
         update.attempts = update.attempts.saturating_add(1);
         let client_id = self.widget_client_id.clone();
-        let kernel_generation = self.kernel_generation;
+        let kernel_generation = update.kernel_generation;
         #[cfg(test)]
         {
             self.widgets.test_dispatched_requests.push((
@@ -785,7 +831,7 @@ impl Notebook {
             update.value.clone(),
             Some(self.widget_client_id.clone()),
             Some(update.seq),
-            self.kernel_generation,
+            update.kernel_generation,
         ));
         self.finish_widget_update_with_action(
             widget_id,
@@ -816,7 +862,7 @@ impl Notebook {
     fn drain_ready_pending_widget_update(
         &mut self,
         widget_id: &str,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.widget_transport_connected()
@@ -834,7 +880,7 @@ impl Notebook {
         &mut self,
         widget_id: String,
         delay: Duration,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let id = widget_id.clone();
@@ -857,7 +903,7 @@ impl Notebook {
         dispatch_epoch: u64,
         action: turbobook::feedback::Action,
         result: anyhow::Result<turbobook::protocol::Reply>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(in_flight) = self
@@ -894,7 +940,15 @@ impl Notebook {
                     return;
                 }
                 if is_widget_transport_error(&error) {
-                    if self.widgets.resume_epoch > dispatch_epoch
+                    if self.is_resumed_widget_replay_pending()
+                        || self.is_widget_awaiting_reconnect_verification(&widget_id)
+                    {
+                        // Reconnect replay or output re-hydration is still verifying whether this
+                        // widget still exists; hold the update until verification finishes.
+                        update.attempts = 0;
+                        self.widgets.retry_tasks.remove(&widget_id);
+                        self.widgets.pending_updates.insert(widget_id, update);
+                    } else if self.widgets.resume_epoch > dispatch_epoch
                         && self.widget_transport_connected()
                         && !self.widgets.debounce_tasks.contains_key(&widget_id)
                     {
@@ -948,6 +1002,10 @@ impl Notebook {
         let Some((mut update, _)) = self.widgets.failed_updates.remove(widget_id) else {
             return;
         };
+        if update.kernel_generation != self.kernel_generation {
+            cx.notify();
+            return;
+        }
         update.attempts = 0;
         self.widgets.retry_tasks.remove(widget_id);
         self.message = None;
@@ -965,26 +1023,43 @@ impl Notebook {
         }
     }
 
-    pub(crate) fn flush_pending_widget_updates(
+    #[cfg(test)]
+    pub(crate) fn flush_pending_widget_updates(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let none = HashSet::new();
+        self.flush_verified_widget_updates(&none, window, cx);
+    }
+
+    pub(crate) fn flush_verified_widget_updates(
         &mut self,
-        window: &mut Window,
+        unverified_widgets: &HashSet<String>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.widgets.needs_reconnect_flush = false;
+        if unverified_widgets.is_empty() {
+            self.widgets.needs_reconnect_flush = false;
+        }
         self.widgets.resume_epoch = self.widgets.resume_epoch.wrapping_add(1);
         if !self.widget_transport_connected() {
             return;
         }
-        let failed: Vec<(String, PendingWidgetUpdate)> = self
+        let verified_failed_ids: Vec<String> = self
             .widgets
             .failed_updates
-            .drain()
-            .map(|(id, (mut update, _))| {
-                update.attempts = 0;
-                (id, update)
-            })
+            .keys()
+            .filter(|id| !unverified_widgets.contains(id.as_str()))
+            .cloned()
             .collect();
+        let mut failed = Vec::with_capacity(verified_failed_ids.len());
+        for id in verified_failed_ids {
+            if let Some((mut update, _)) = self.widgets.failed_updates.remove(&id) {
+                update.attempts = 0;
+                failed.push((id, update));
+            }
+        }
         for (id, update) in failed {
+            if update.kernel_generation != self.kernel_generation {
+                continue;
+            }
             let superseded = self
                 .widgets
                 .pending_updates
@@ -999,13 +1074,27 @@ impl Notebook {
                 self.widgets.pending_updates.insert(id, update);
             }
         }
-        for (widget_id, mut update) in self.widgets.take_ready_pending_updates() {
+        for (widget_id, mut update) in self
+            .widgets
+            .take_ready_pending_updates_excluding(unverified_widgets)
+        {
             self.widgets.retry_tasks.remove(&widget_id);
+            if update.kernel_generation != self.kernel_generation {
+                continue;
+            }
             update.attempts = 0;
             self.dispatch_widget_update(widget_id, update, window, cx);
         }
     }
 
+    #[cfg(test)]
+    fn effective_widget_generation(&self, widget_id: &str) -> Option<u64> {
+        self.widgets
+            .widget_generation(widget_id)
+            .unwrap_or(self.kernel_generation)
+    }
+
+    #[cfg(test)]
     pub(crate) fn schedule_widget_update(
         &mut self,
         widget_id: String,
@@ -1013,6 +1102,29 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let producing_generation = self.effective_widget_generation(&widget_id);
+        self.schedule_widget_update_for_generation(
+            widget_id,
+            value,
+            producing_generation,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn schedule_widget_update_for_generation(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        producing_generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if producing_generation != self.kernel_generation {
+            return;
+        }
+        self.widgets
+            .bind_widget_generation(&widget_id, producing_generation);
         let seq = self.widgets.next_seq();
         self.widgets.retry_tasks.remove(&widget_id);
         self.widgets.failed_updates.remove(&widget_id);
@@ -1023,6 +1135,7 @@ impl Notebook {
                 value,
                 seq,
                 attempts: 0,
+                kernel_generation: producing_generation,
             },
         );
         if !self.widget_transport_connected() {
@@ -1047,6 +1160,7 @@ impl Notebook {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn send_widget_update(
         &mut self,
         widget_id: String,
@@ -1054,11 +1168,29 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let producing_generation = self.effective_widget_generation(&widget_id);
+        self.send_widget_update_for_generation(widget_id, value, producing_generation, window, cx);
+    }
+
+    pub(crate) fn send_widget_update_for_generation(
+        &mut self,
+        widget_id: String,
+        value: Value,
+        producing_generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if producing_generation != self.kernel_generation {
+            return;
+        }
+        self.widgets
+            .bind_widget_generation(&widget_id, producing_generation);
         let seq = self.widgets.next_seq();
         let update = PendingWidgetUpdate {
             value: value.clone(),
             seq,
             attempts: 0,
+            kernel_generation: producing_generation,
         };
         self.widgets.debounce_tasks.remove(&widget_id);
         self.widgets.retry_tasks.remove(&widget_id);
@@ -1132,6 +1264,34 @@ impl Notebook {
             .into_any_element()
     }
 
+    pub(crate) fn render_static_widget_output(
+        spec: &WidgetSpec,
+        colors: Colors,
+        cx: &gpui_kit::App,
+    ) -> AnyElement {
+        match spec {
+            WidgetSpec::Markdown { text } => div()
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(colors.hairline())
+                .child(TextView::markdown("widget-markdown-static", text.clone()))
+                .into_any_element(),
+            other => div()
+                .px_3()
+                .py_2()
+                .border_1()
+                .border_color(colors.hairline())
+                .bg(colors.card_fill(false))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .text_color(colors.muted)
+                .child(other.plain_summary())
+                .into_any_element(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn render_widget_output(
         &mut self,
         spec: &WidgetSpec,
@@ -1139,12 +1299,37 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.render_widget_output_for_generation(spec, self.kernel_generation, colors, window, cx)
+    }
+
+    pub(crate) fn render_widget_output_for_generation(
+        &mut self,
+        spec: &WidgetSpec,
+        producing_generation: Option<u64>,
+        colors: Colors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if spec.widget_id().is_some() && producing_generation != self.kernel_generation {
+            return Self::render_static_widget_output(spec, colors, cx);
+        }
         match spec {
             WidgetSpec::Input {
                 widget_id,
                 label,
                 value,
             } => {
+                self.widgets
+                    .bind_widget_generation(widget_id, producing_generation);
+                let recreate_input = self
+                    .widgets
+                    .inputs
+                    .get(widget_id)
+                    .is_some_and(|cached| cached.kernel_generation != producing_generation);
+                if recreate_input {
+                    self.widgets.inputs.remove(widget_id);
+                    self.widgets.subscriptions.remove(widget_id);
+                }
                 let input_entity = if let Some(existing) = self.widgets.inputs.get_mut(widget_id) {
                     let entity = existing.entity.clone();
                     if existing.last_spec_value != *value {
@@ -1174,6 +1359,7 @@ impl Notebook {
                     let entity =
                         cx.new(|cx| InputState::new(window, cx).default_value(current_val));
                     let id_for_sub = widget_id.clone();
+                    let gen_for_sub = producing_generation;
                     let sub = cx.subscribe_in(
                         &entity,
                         window,
@@ -1187,9 +1373,10 @@ impl Notebook {
                                     if this.widgets.values.get(&id_for_sub).and_then(Value::as_str)
                                         != Some(next.as_str())
                                     {
-                                        this.schedule_widget_update(
+                                        this.schedule_widget_update_for_generation(
                                             id_for_sub.clone(),
                                             Value::String(next),
+                                            gen_for_sub,
                                             window,
                                             cx,
                                         );
@@ -1210,9 +1397,10 @@ impl Notebook {
                                             .and_then(Value::as_str)
                                             != Some(next.as_str())
                                     {
-                                        this.send_widget_update(
+                                        this.send_widget_update_for_generation(
                                             id_for_sub.clone(),
                                             Value::String(next),
+                                            gen_for_sub,
                                             window,
                                             cx,
                                         );
@@ -1227,6 +1415,7 @@ impl Notebook {
                         CachedInputWidget {
                             entity: entity.clone(),
                             last_spec_value: value.clone(),
+                            kernel_generation: producing_generation,
                         },
                     );
                     self.widgets.subscriptions.insert(widget_id.clone(), sub);
@@ -1272,6 +1461,8 @@ impl Notebook {
                 value,
                 options,
             } => {
+                self.widgets
+                    .bind_widget_generation(widget_id, producing_generation);
                 let current_val = self
                     .widgets
                     .values
@@ -1282,6 +1473,7 @@ impl Notebook {
                 let weak = cx.weak_entity();
                 let opts = options.clone();
                 let id_for_menu = widget_id.clone();
+                let gen_for_menu = producing_generation;
                 let element =
                     div()
                         .id((
@@ -1342,9 +1534,10 @@ impl Notebook {
                                             })
                                             .on_click(move |_, window, cx| {
                                                 let _ = wk.update(cx, |this, cx| {
-                                                    this.send_widget_update(
+                                                    this.send_widget_update_for_generation(
                                                         id_click.clone(),
                                                         opt_val.clone(),
+                                                        gen_for_menu,
                                                         window,
                                                         cx,
                                                     );
@@ -1367,11 +1560,11 @@ impl Notebook {
                 step,
                 is_int,
             } => {
-                let recreate_slider = self
-                    .widgets
-                    .sliders
-                    .get(widget_id)
-                    .is_some_and(|cached| !cached.config_matches(*min, *max, *step, *is_int));
+                self.widgets
+                    .bind_widget_generation(widget_id, producing_generation);
+                let recreate_slider = self.widgets.sliders.get(widget_id).is_some_and(|cached| {
+                    !cached.config_matches(*min, *max, *step, *is_int, producing_generation)
+                });
                 if recreate_slider {
                     let old_spec = self
                         .widgets
@@ -1431,6 +1624,7 @@ impl Notebook {
                     });
                     let id_for_sub = widget_id.clone();
                     let slider_is_int = *is_int;
+                    let gen_for_sub = producing_generation;
                     let sub = cx.subscribe_in(
                         &entity,
                         window,
@@ -1451,9 +1645,10 @@ impl Notebook {
                                     if !unchanged
                                         && this.widgets.values.get(&id_for_sub) != Some(&json_val)
                                     {
-                                        this.schedule_widget_update(
+                                        this.schedule_widget_update_for_generation(
                                             id_for_sub.clone(),
                                             json_val,
+                                            gen_for_sub,
                                             window,
                                             cx,
                                         );
@@ -1478,9 +1673,10 @@ impl Notebook {
                                             && this.widgets.values.get(&id_for_sub)
                                                 != Some(&json_val))
                                     {
-                                        this.send_widget_update(
+                                        this.send_widget_update_for_generation(
                                             id_for_sub.clone(),
                                             json_val,
+                                            gen_for_sub,
                                             window,
                                             cx,
                                         );
@@ -1498,6 +1694,7 @@ impl Notebook {
                             step: *step,
                             is_int: *is_int,
                             last_spec_value: *value,
+                            kernel_generation: producing_generation,
                         },
                     );
                     self.widgets
@@ -1577,9 +1774,10 @@ impl Notebook {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let next = (current - step_val).clamp(min_val, max_val);
-                                            this.send_widget_update(
+                                            this.send_widget_update_for_generation(
                                                 dec_id.clone(),
                                                 slider_json_value(next, is_int_flag),
+                                                producing_generation,
                                                 window,
                                                 cx,
                                             );
@@ -1625,9 +1823,10 @@ impl Notebook {
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let next = (current + step_val).clamp(min_val, max_val);
-                                            this.send_widget_update(
+                                            this.send_widget_update_for_generation(
                                                 inc_id.clone(),
                                                 slider_json_value(next, is_int_flag),
+                                                producing_generation,
                                                 window,
                                                 cx,
                                             );
@@ -1654,6 +1853,8 @@ impl Notebook {
                 label,
                 value,
             } => {
+                self.widgets
+                    .bind_widget_generation(widget_id, producing_generation);
                 let checked = self
                     .widgets
                     .values
@@ -1679,7 +1880,13 @@ impl Notebook {
                 })
                 .checked(checked)
                 .on_change(cx.listener(move |this, &next, window, cx| {
-                    this.send_widget_update(toggle_id.clone(), Value::Bool(next), window, cx);
+                    this.send_widget_update_for_generation(
+                        toggle_id.clone(),
+                        Value::Bool(next),
+                        producing_generation,
+                        window,
+                        cx,
+                    );
                 }))
                 .into_any_element();
                 self.wrap_widget_with_error(widget_id, element, colors, cx)
