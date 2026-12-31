@@ -164,12 +164,15 @@ pub(crate) fn parse_ipynb(document: &Value) -> Result<Notebook> {
             {
                 cell.set_source_revision(revision);
             }
-            if let (Some(revision), Some(actor)) = (
-                tb.get("result_revision").and_then(Value::as_u64),
-                tb.get("result_actor")
-                    .and_then(|actor| serde_json::from_value(actor.clone()).ok()),
-            ) {
-                cell.record_result(revision, &actor);
+            if let Some(revision) = tb.get("result_revision").and_then(Value::as_u64) {
+                if let Some(actor) = tb
+                    .get("result_actor")
+                    .and_then(|actor| serde_json::from_value(actor.clone()).ok())
+                {
+                    cell.record_result(revision, &actor);
+                } else {
+                    cell.set_result_revision(revision);
+                }
             }
             if let Some(conn) = tb.get("connection").and_then(Value::as_str) {
                 cell.set_sql_connection(Some(conn.to_owned()));
@@ -352,8 +355,10 @@ fn export_cell(cell: &StoredCell) -> Value {
             Value::from(cell.source_revision()),
         );
     }
-    if let (Some(revision), Some(actor)) = (cell.result_revision(), cell.result_actor()) {
+    if let Some(revision) = cell.result_revision() {
         tb_meta.insert("result_revision".into(), Value::from(revision));
+    }
+    if let Some(actor) = cell.result_actor() {
         tb_meta.insert("result_actor".into(), json!(actor));
     }
     if cell.kind == CellKind::Sql {
@@ -717,6 +722,83 @@ mod tests {
         assert_eq!(
             reexported["cells"][0]["metadata"]["colab"]["base_uri"],
             "https://localhost:8080/"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ipynb_round_trips_result_revision_without_result_actor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("authorless_stale.ipynb");
+
+        let mut authorless_zero = StoredCell::new("x = 2  # edited after import".into());
+        authorless_zero.id = "cell-authorless-zero".into();
+        authorless_zero.set_source_revision(1);
+        authorless_zero.set_result_revision(0);
+        authorless_zero.outputs.push(Output {
+            kind: "stream".into(),
+            name: Some("stdout".into()),
+            text: Some("1\n".into()),
+            ..Default::default()
+        });
+
+        let mut authorless_rev = StoredCell::new("y = 10".into());
+        authorless_rev.id = "cell-authorless-rev".into();
+        authorless_rev.set_source_revision(5);
+        authorless_rev.set_result_revision(3);
+
+        let mut with_actor = StoredCell::new("z = 99".into());
+        with_actor.id = "cell-with-actor".into();
+        with_actor.set_source_revision(4);
+        with_actor.record_result(
+            4,
+            &crate::protocol::Actor {
+                id: "editor-1".into(),
+                kind: crate::protocol::ActorKind::Mac,
+            },
+        );
+
+        let nb = Notebook {
+            cells: vec![authorless_zero, authorless_rev, with_actor],
+            ..Notebook::default()
+        };
+        let exported = build_ipynb_string(&nb)?;
+        let exported_json: Value = serde_json::from_str(&exported)?;
+        assert_eq!(
+            exported_json["cells"][0]["metadata"]["turbobook"]["result_revision"],
+            json!(0)
+        );
+        assert!(
+            exported_json["cells"][0]["metadata"]["turbobook"]
+                .get("result_actor")
+                .is_none()
+        );
+        assert_eq!(
+            exported_json["cells"][1]["metadata"]["turbobook"]["result_revision"],
+            json!(3)
+        );
+        assert_eq!(
+            exported_json["cells"][2]["metadata"]["turbobook"]["result_revision"],
+            json!(4)
+        );
+        assert_eq!(
+            exported_json["cells"][2]["metadata"]["turbobook"]["result_actor"]["id"],
+            json!("editor-1")
+        );
+
+        fs::write(&path, exported)?;
+        let (reopened, _) = storage::read_notebook(&path)?;
+        assert_eq!(reopened.cells[0].source_revision(), 1);
+        assert_eq!(reopened.cells[0].result_revision(), Some(0));
+        assert_eq!(reopened.cells[0].result_actor(), None);
+        assert_eq!(reopened.cells[1].source_revision(), 5);
+        assert_eq!(reopened.cells[1].result_revision(), Some(3));
+        assert_eq!(reopened.cells[1].result_actor(), None);
+        assert_eq!(reopened.cells[2].source_revision(), 4);
+        assert_eq!(reopened.cells[2].result_revision(), Some(4));
+        assert_eq!(
+            reopened.cells[2].result_actor().map(|a| a.id),
+            Some("editor-1".into())
         );
         Ok(())
     }

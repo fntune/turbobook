@@ -325,6 +325,8 @@ pub struct Snapshot {
     pub draft_generation: u64,
     #[serde(default)]
     pub kernel_generation: u64,
+    #[serde(default)]
+    pub drive_sync_in_flight: bool,
 }
 
 impl Snapshot {
@@ -482,6 +484,8 @@ pub struct RunState {
     pub outputs: OutputRange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -564,6 +568,8 @@ pub struct SessionState {
     pub draft_generation: u64,
     #[serde(default)]
     pub kernel_generation: u64,
+    #[serde(default)]
+    pub drive_sync_in_flight: bool,
 }
 
 impl SessionState {
@@ -594,6 +600,7 @@ impl SessionState {
             drive: self.drive,
             draft_generation: self.draft_generation,
             kernel_generation: self.kernel_generation,
+            drive_sync_in_flight: self.drive_sync_in_flight,
         }
     }
 }
@@ -908,6 +915,8 @@ pub enum Request {
         expected_revision: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_draft_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_file_id: Option<String>,
     },
     ClearOutputs {
         cell: Option<String>,

@@ -1348,6 +1348,7 @@ fn execute(
                     discard_local: false,
                     expected_revision: None,
                     expected_draft_generation: None,
+                    expected_file_id: None,
                 },
                 false,
             ),

@@ -177,16 +177,22 @@ enum Outgoing<'a> {
     },
     InspectVars {
         request_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Complete {
         request_id: &'a str,
         code: &'a str,
         line: usize,
         col: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     IntrospectSchema {
         request_id: &'a str,
         connection: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     StdinReply {
         run: &'a str,
@@ -312,7 +318,11 @@ pub(crate) trait NotebookRuntime: Sized {
         into: Option<&str>,
     ) -> Result<()>;
     fn interrupt(&self) -> Result<()>;
-    fn inspect_vars(&self, request_id: &str) -> Result<()>;
+    #[cfg(test)]
+    fn inspect_vars(&self, request_id: &str) -> Result<()> {
+        self.inspect_vars_with_timeout(request_id, None)
+    }
+    fn inspect_vars_with_timeout(&self, request_id: &str, timeout_ms: Option<u64>) -> Result<()>;
     fn checkpoint(
         &self,
         root: &Path,
@@ -401,8 +411,11 @@ impl NotebookRuntime for Worker {
         self.send(&Outgoing::Interrupt { run })
     }
 
-    fn inspect_vars(&self, request_id: &str) -> Result<()> {
-        self.send(&Outgoing::InspectVars { request_id })
+    fn inspect_vars_with_timeout(&self, request_id: &str, timeout_ms: Option<u64>) -> Result<()> {
+        self.send(&Outgoing::InspectVars {
+            request_id,
+            timeout_ms,
+        })
     }
 
     fn checkpoint_with_deadline(
@@ -859,19 +872,43 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn complete(&self, request_id: &str, code: &str, line: usize, col: usize) -> Result<()> {
+        self.complete_with_timeout(request_id, code, line, col, None)
+    }
+
+    pub fn complete_with_timeout(
+        &self,
+        request_id: &str,
+        code: &str,
+        line: usize,
+        col: usize,
+        timeout_ms: Option<u64>,
+    ) -> Result<()> {
         self.send(&Outgoing::Complete {
             request_id,
             code,
             line,
             col,
+            timeout_ms,
         })
     }
 
+    #[cfg(test)]
     pub fn introspect_schema(&self, request_id: &str, connection: Option<&Value>) -> Result<()> {
+        self.introspect_schema_with_timeout(request_id, connection, None)
+    }
+
+    pub fn introspect_schema_with_timeout(
+        &self,
+        request_id: &str,
+        connection: Option<&Value>,
+        timeout_ms: Option<u64>,
+    ) -> Result<()> {
         self.send(&Outgoing::IntrospectSchema {
             request_id,
             connection,
+            timeout_ms,
         })
     }
 
@@ -1331,6 +1368,82 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         .expect("expired deadline must reject local worker launch before spawn");
         assert!(format!("{err_local:#}").contains("timed out"));
         assert!(!marker.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_inspection_rpcs_serialize_timeout_ms() -> Result<()> {
+        let mock_script = r#"
+import json, os, socket, sys
+
+def send(sock, obj):
+    sock.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    send(sock, {"event": "ready", "version": 1, "pid": os.getpid(), "python_version": "3.12.9"})
+    with sock.makefile("rb") as ch:
+        while line := ch.readline():
+            msg = json.loads(line)
+            cmd = msg["command"]
+            t_ms = msg.get("timeout_ms")
+            if cmd == "inspect_vars":
+                send(sock, {
+                    "event": "variables",
+                    "request_id": msg["request_id"],
+                    "variables": [{"name": f"t={t_ms}", "type_name": "int", "preview": "1"}],
+                })
+            elif cmd == "complete":
+                send(sock, {
+                    "event": "completions",
+                    "request_id": msg["request_id"],
+                    "items": [{"label": f"t={t_ms}", "kind": "text", "source": "runtime"}],
+                })
+            elif cmd == "introspect_schema":
+                send(sock, {
+                    "event": "schema",
+                    "request_id": msg["request_id"],
+                    "tables": [{"name": f"t={t_ms}", "columns": []}],
+                })
+"#;
+        let cwd = tempfile::tempdir()?;
+        let python = crate::client::resolve_python(None, cwd.path())?;
+        let (sender, receiver) = mpsc::channel();
+        let worker = Worker::start_with_script(&python, cwd.path(), mock_script, sender)?;
+
+        worker.inspect_vars_with_timeout("v-t", Some(8000))?;
+        match receiver.recv_timeout(Duration::from_secs(5))? {
+            WorkerEvent::Variables {
+                request_id,
+                variables,
+            } => {
+                assert_eq!(request_id, "v-t");
+                assert_eq!(variables[0].name, "t=8000");
+            }
+            other => bail!("unexpected event: {other:?}"),
+        }
+
+        worker.complete_with_timeout("c-t", "x.", 0, 2, Some(8000))?;
+        match receiver.recv_timeout(Duration::from_secs(5))? {
+            WorkerEvent::Completions { request_id, items } => {
+                assert_eq!(request_id, "c-t");
+                assert_eq!(items[0].label, "t=8000");
+            }
+            other => bail!("unexpected event: {other:?}"),
+        }
+
+        worker.introspect_schema_with_timeout("s-t", None, Some(10000))?;
+        match receiver.recv_timeout(Duration::from_secs(5))? {
+            WorkerEvent::Schema {
+                request_id,
+                tables,
+                error,
+            } => {
+                assert_eq!(request_id, "s-t");
+                assert!(error.is_none());
+                assert_eq!(tables[0].name, "t=10000");
+            }
+            other => bail!("unexpected event: {other:?}"),
+        }
         Ok(())
     }
 }

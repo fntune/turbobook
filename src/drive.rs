@@ -291,7 +291,7 @@ pub fn load_manifest(local_path: &Path) -> Result<Option<DriveSyncManifest>> {
     Ok(Some(manifest))
 }
 
-pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<()> {
+fn lock_manifest(local_path: &Path) -> Result<(PathBuf, fs::File)> {
     let path = manifest_path_for(local_path).with_context(|| {
         format!(
             "cannot derive Drive manifest path for {}",
@@ -307,13 +307,61 @@ pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _lock = storage::lock(&lock_path)?;
+    let lock = storage::lock(&lock_path)?;
+    Ok((path, lock))
+}
+
+fn write_manifest_with_guard(
+    manifest_path: &Path,
+    manifest: &DriveSyncManifest,
+    _lock: &fs::File,
+) -> Result<()> {
     let mut sanitized = manifest.clone();
     sanitized.web_view_link = sanitized
         .web_view_link
         .as_deref()
         .and_then(sanitize_web_view_link);
-    storage::write_json(&path, &sanitized)
+    storage::write_json(manifest_path, &sanitized)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManifestIdentity {
+    file_id: String,
+    head_revision_id: Option<String>,
+    remote_modified_time: Option<String>,
+    last_synced_at: Option<String>,
+    last_synced_sha256: Option<String>,
+}
+
+impl ManifestIdentity {
+    fn from_manifest(manifest: &DriveSyncManifest) -> Self {
+        Self {
+            file_id: manifest.file_id.clone(),
+            head_revision_id: manifest.head_revision_id.clone(),
+            remote_modified_time: manifest.remote_modified_time.clone(),
+            last_synced_at: manifest.last_synced_at.clone(),
+            last_synced_sha256: manifest.last_synced_sha256.clone(),
+        }
+    }
+}
+
+fn read_manifest_identity_with_guard(
+    manifest_path: &Path,
+    _lock: &fs::File,
+) -> Result<Option<ManifestIdentity>> {
+    Ok(storage::read_optional::<DriveSyncManifest>(manifest_path)?
+        .as_ref()
+        .map(ManifestIdentity::from_manifest))
+}
+
+fn load_manifest_identity_locked(local_path: &Path) -> Result<Option<ManifestIdentity>> {
+    let (manifest_path, lock) = lock_manifest(local_path)?;
+    read_manifest_identity_with_guard(&manifest_path, &lock)
+}
+
+pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<()> {
+    let (path, lock) = lock_manifest(local_path)?;
+    write_manifest_with_guard(&path, manifest, &lock)
 }
 
 fn manifest_link_mismatch_error(
@@ -341,28 +389,54 @@ fn manifest_link_mismatch_error(
     .into()
 }
 
-fn verify_manifest_linked_locked(
+fn manifest_identity_conflict_error(
+    local_path: &Path,
+    expected: Option<&ManifestIdentity>,
+    current: Option<&ManifestIdentity>,
+    created: &DriveFileMeta,
+) -> anyhow::Error {
+    let prior_desc = match expected {
+        Some(id) => format!(
+            "file '{}' (revision {})",
+            id.file_id,
+            id.head_revision_id.as_deref().unwrap_or("unknown")
+        ),
+        None => "unlinked".into(),
+    };
+    let current_desc = match current {
+        Some(id) => format!(
+            "file '{}' (revision {})",
+            id.file_id,
+            id.head_revision_id.as_deref().unwrap_or("unknown")
+        ),
+        None => "unlinked".into(),
+    };
+    let copy_desc = match created.web_view_link.as_deref() {
+        Some(url) => format!("'{}' ({url})", created.id),
+        None => format!("'{}'", created.id),
+    };
+    crate::protocol::SessionRefusal {
+        cause: None,
+        code: "conflict".into(),
+        message: format!(
+            "Google Drive link for '{}' changed from {} to {} while uploading a new Drive copy; preserved the newer Drive link untouched. The newly created remote copy is still available in Google Drive as {}.",
+            local_path.display(),
+            prior_desc,
+            current_desc,
+            copy_desc
+        ),
+    }
+    .into()
+}
+
+fn verify_manifest_linked_with_guard(
+    manifest_path: &Path,
     local_path: &Path,
     expected_file_id: &str,
     allow_missing: bool,
+    _lock: &fs::File,
 ) -> Result<()> {
-    let path = manifest_path_for(local_path).with_context(|| {
-        format!(
-            "cannot derive Drive manifest path for {}",
-            local_path.display()
-        )
-    })?;
-    let lock_path = manifest_lock_path_for(local_path).with_context(|| {
-        format!(
-            "cannot derive Drive manifest lock path for {}",
-            local_path.display()
-        )
-    })?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _lock = storage::lock(&lock_path)?;
-    match storage::read_optional::<DriveSyncManifest>(&path) {
+    match storage::read_optional::<DriveSyncManifest>(manifest_path) {
         Ok(Some(current)) if current.file_id == expected_file_id => Ok(()),
         Ok(Some(current)) => Err(manifest_link_mismatch_error(
             local_path,
@@ -380,52 +454,21 @@ fn verify_manifest_linked_locked(
     }
 }
 
+pub(crate) fn verify_expected_file_id(local_path: &Path, expected_file_id: &str) -> Result<()> {
+    let abs_path = storage::absolute(local_path)?;
+    let (manifest_path, lock) = lock_manifest(&abs_path)?;
+    verify_manifest_linked_with_guard(&manifest_path, &abs_path, expected_file_id, false, &lock)
+}
+
 fn save_manifest_if_linked(
     local_path: &Path,
     expected_file_id: &str,
     allow_missing: bool,
     manifest: &DriveSyncManifest,
 ) -> Result<()> {
-    let path = manifest_path_for(local_path).with_context(|| {
-        format!(
-            "cannot derive Drive manifest path for {}",
-            local_path.display()
-        )
-    })?;
-    let lock_path = manifest_lock_path_for(local_path).with_context(|| {
-        format!(
-            "cannot derive Drive manifest lock path for {}",
-            local_path.display()
-        )
-    })?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _lock = storage::lock(&lock_path)?;
-    match storage::read_optional::<DriveSyncManifest>(&path)? {
-        Some(current) if current.file_id == expected_file_id => {}
-        Some(current) => {
-            return Err(manifest_link_mismatch_error(
-                local_path,
-                expected_file_id,
-                Some(&current.file_id),
-            ));
-        }
-        None if allow_missing => {}
-        None => {
-            return Err(manifest_link_mismatch_error(
-                local_path,
-                expected_file_id,
-                None,
-            ));
-        }
-    }
-    let mut sanitized = manifest.clone();
-    sanitized.web_view_link = sanitized
-        .web_view_link
-        .as_deref()
-        .and_then(sanitize_web_view_link);
-    storage::write_json(&path, &sanitized)
+    let (path, lock) = lock_manifest(local_path)?;
+    verify_manifest_linked_with_guard(&path, local_path, expected_file_id, allow_missing, &lock)?;
+    write_manifest_with_guard(&path, manifest, &lock)
 }
 
 pub(crate) fn status_for_manifest_with_hash(
@@ -750,6 +793,7 @@ pub fn push_local_notebook(
     folder_id: Option<&str>,
 ) -> Result<DriveOpenReport> {
     let abs_path = storage::absolute(local_path)?;
+    let expected_identity = load_manifest_identity_locked(&abs_path)?;
     let prepared = prepare_ipynb_for_upload(&abs_path)?;
     let upload_name = name.map(str::to_owned).unwrap_or_else(|| {
         let stem = abs_path
@@ -768,6 +812,15 @@ pub fn push_local_notebook(
             "folder_id": folder_id,
         }),
     )?;
+    finalize_push_local_notebook(abs_path, prepared.source_sha256, expected_identity, res)
+}
+
+fn finalize_push_local_notebook(
+    abs_path: PathBuf,
+    source_sha256: String,
+    expected_identity: Option<ManifestIdentity>,
+    res: Value,
+) -> Result<DriveOpenReport> {
     let created: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
         res.get("file")
             .cloned()
@@ -782,11 +835,23 @@ pub fn push_local_notebook(
         head_revision_id: created.head_revision_id.clone(),
         remote_modified_time: created.modified_time.clone(),
         last_synced_at: Some(now),
-        last_synced_sha256: Some(prepared.source_sha256),
+        last_synced_sha256: Some(source_sha256),
         conflict: false,
         conflict_message: None,
     };
-    save_manifest(&abs_path, &manifest)?;
+    {
+        let (manifest_path, lock) = lock_manifest(&abs_path)?;
+        let current_identity = read_manifest_identity_with_guard(&manifest_path, &lock)?;
+        if current_identity != expected_identity {
+            return Err(manifest_identity_conflict_error(
+                &abs_path,
+                expected_identity.as_ref(),
+                current_identity.as_ref(),
+                &created,
+            ));
+        }
+        write_manifest_with_guard(&manifest_path, &manifest, &lock)?;
+    }
     let drive = manifest_to_meta(&manifest, &abs_path, false);
     Ok(DriveOpenReport {
         file: created,
@@ -990,6 +1055,15 @@ pub(crate) fn stage_drive_pull(
     local_path: &Path,
     discard_local: bool,
 ) -> Result<StagedDrivePull> {
+    stage_drive_pull_with_expected_file_id(python, local_path, discard_local, None)
+}
+
+pub(crate) fn stage_drive_pull_with_expected_file_id(
+    python: Option<&Path>,
+    local_path: &Path,
+    discard_local: bool,
+    expected_file_id: Option<&str>,
+) -> Result<StagedDrivePull> {
     let abs_path = storage::absolute(local_path)?;
     let manifest = load_manifest(&abs_path)?.with_context(|| {
         format!(
@@ -997,6 +1071,15 @@ pub(crate) fn stage_drive_pull(
             abs_path.display()
         )
     })?;
+    if let Some(expected) = expected_file_id
+        && manifest.file_id != expected
+    {
+        return Err(manifest_link_mismatch_error(
+            &abs_path,
+            expected,
+            Some(&manifest.file_id),
+        ));
+    }
     if !discard_local {
         ensure_pull_safe_on_disk(&abs_path, &manifest)?;
     }
@@ -1085,14 +1168,6 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
     discard_local: bool,
     bumped_revisions: &HashMap<String, u64>,
 ) -> Result<CommittedDrivePull> {
-    verify_manifest_linked_locked(
-        &staged.abs_path,
-        &staged.manifest.file_id,
-        !staged.had_manifest,
-    )?;
-    if !discard_local {
-        ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
-    }
     let previous_manifest = staged.manifest.clone();
     let mut patches = Vec::with_capacity(staged.parsed_notebook.cells.len());
     for cell in &mut staged.parsed_notebook.cells {
@@ -1116,13 +1191,61 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             patches.push(None);
         }
     }
-    let (written_sha256, durability_error, external_write_conflict) =
-        apply_staged_pull_with_revisions(
-            &staged.staged_ipynb,
-            &mut staged.parsed_notebook,
+    // Prepare replacement bytes BEFORE acquiring the manifest lock so CPU/temp-file work stays
+    // off-lock and ONE lock covers final `file_id` verification -> local replace -> manifest write.
+    let (prepared_bytes, expected_sha) = prepare_staged_pull_bytes(
+        &staged.staged_ipynb,
+        &mut staged.parsed_notebook,
+        &staged.abs_path,
+        &patches,
+    )?;
+
+    let (written_sha256, durability_error, external_write_conflict, manifest_error) = {
+        let (manifest_path, manifest_lock) = lock_manifest(&staged.abs_path)?;
+        verify_manifest_linked_with_guard(
+            &manifest_path,
             &staged.abs_path,
-            &patches,
+            &staged.manifest.file_id,
+            !staged.had_manifest,
+            &manifest_lock,
         )?;
+        if !discard_local {
+            ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
+        }
+        #[cfg(test)]
+        run_post_verify_before_replace_hook(&staged.abs_path);
+        let (written_sha256, durability_error, external_write_conflict) =
+            replace_local_notebook_from_prepared(
+                &staged.abs_path,
+                &prepared_bytes,
+                &expected_sha,
+                &mut staged.parsed_notebook,
+            )?;
+        let manifest_error = if durability_error.is_none() {
+            staged.manifest.name = staged.remote.name.clone();
+            staged.manifest.web_view_link = staged
+                .remote
+                .web_view_link
+                .as_deref()
+                .and_then(sanitize_web_view_link);
+            staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
+            staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
+            staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
+            staged.manifest.last_synced_sha256 = Some(written_sha256.clone());
+            staged.manifest.conflict = false;
+            staged.manifest.conflict_message = None;
+            write_manifest_with_guard(&manifest_path, &staged.manifest, &manifest_lock).err()
+        } else {
+            None
+        };
+        (
+            written_sha256,
+            durability_error,
+            external_write_conflict,
+            manifest_error,
+        )
+    };
+
     if let Some(durability_err) = durability_error {
         let mut drive = unsynced_drive_meta(
             &staged.abs_path,
@@ -1154,25 +1277,6 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             manifest_error: None,
         });
     }
-    staged.manifest.name = staged.remote.name.clone();
-    staged.manifest.web_view_link = staged
-        .remote
-        .web_view_link
-        .as_deref()
-        .and_then(sanitize_web_view_link);
-    staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
-    staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
-    staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
-    staged.manifest.last_synced_sha256 = Some(written_sha256.clone());
-    staged.manifest.conflict = false;
-    staged.manifest.conflict_message = None;
-    let manifest_error = save_manifest_if_linked(
-        &staged.abs_path,
-        &staged.manifest.file_id,
-        !staged.had_manifest,
-        &staged.manifest,
-    )
-    .err();
     let drive = if let Some(ref err) = manifest_error {
         unsynced_drive_meta(
             &staged.abs_path,
@@ -1277,6 +1381,34 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
     static POST_REPLACE_EXTERNAL_WRITE: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
         const { std::cell::RefCell::new(None) };
+    #[allow(clippy::type_complexity)]
+    static POST_VERIFY_BEFORE_REPLACE_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_post_verify_before_replace_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
+    POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((path, Box::new(hook)));
+    });
+}
+
+#[cfg(test)]
+fn run_post_verify_before_replace_hook(path: &Path) {
+    let hook = POST_VERIFY_BEFORE_REPLACE_HOOK.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
+        if matches {
+            slot.borrow_mut().take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -1331,12 +1463,12 @@ fn read_post_replace_verification_bytes(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("verify replaced notebook {}", path.display()))
 }
 
-fn apply_staged_pull_with_revisions(
+fn prepare_staged_pull_bytes(
     staged_ipynb: &Path,
     parsed_notebook: &mut storage::Notebook,
     abs_path: &Path,
     patches: &[Option<DrivePullCellPatch>],
-) -> Result<(String, Option<anyhow::Error>, bool)> {
+) -> Result<(Vec<u8>, String)> {
     let bytes = if storage::is_ipynb_path(abs_path) {
         let raw = fs::read(staged_ipynb)
             .with_context(|| format!("read staged notebook {}", staged_ipynb.display()))?;
@@ -1348,8 +1480,17 @@ fn apply_staged_pull_with_revisions(
         storage::notebook_bytes_for_path(abs_path, parsed_notebook)?
     };
     let expected_sha = storage::digest(&bytes);
-    match storage::write_atomic_checked(abs_path, &bytes) {
-        Ok(()) => Ok((expected_sha, None, false)),
+    Ok((bytes, expected_sha))
+}
+
+fn replace_local_notebook_from_prepared(
+    abs_path: &Path,
+    bytes: &[u8],
+    expected_sha: &str,
+    parsed_notebook: &mut storage::Notebook,
+) -> Result<(String, Option<anyhow::Error>, bool)> {
+    match storage::write_atomic_checked(abs_path, bytes) {
+        Ok(()) => Ok((expected_sha.to_owned(), None, false)),
         Err(write_err) => {
             if !write_err.replaced {
                 return Err(write_err.source);
@@ -1362,7 +1503,7 @@ fn apply_staged_pull_with_revisions(
                 Ok(disk_bytes) => {
                     let actual_sha = storage::digest(&disk_bytes);
                     if actual_sha == expected_sha {
-                        Ok((expected_sha, Some(write_err.source), false))
+                        Ok((expected_sha.to_owned(), Some(write_err.source), false))
                     } else {
                         match storage::decode_notebook_bytes_for_path(abs_path, &disk_bytes) {
                             Ok(disk_notebook) => {
@@ -1380,7 +1521,7 @@ fn apply_staged_pull_with_revisions(
                                     write_err.source,
                                     abs_path.display()
                                 );
-                                Ok((expected_sha, Some(conflict_err), true))
+                                Ok((expected_sha.to_owned(), Some(conflict_err), true))
                             }
                         }
                     }
@@ -1390,7 +1531,7 @@ fn apply_staged_pull_with_revisions(
                         "{:#}; verification read after atomic replace also failed: {read_err:#}",
                         write_err.source
                     );
-                    Ok((expected_sha, Some(combined), false))
+                    Ok((expected_sha.to_owned(), Some(combined), false))
                 }
             }
         }
@@ -2575,6 +2716,239 @@ mod tests {
                 .head_revision_id
                 .as_deref(),
             Some("rev-b2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn commit_drive_pull_holds_single_manifest_lock_across_verify_replace_and_manifest_write()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("single_lock_pull.ipynb"))?;
+        let mut initial = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'local-a'".into())],
+            ..storage::Notebook::default()
+        };
+        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
+        let manifest_a = DriveSyncManifest {
+            file_id: "1FileAlphaLock01".into(),
+            name: "alpha.ipynb".into(),
+            web_view_link: None,
+            head_revision_id: Some("rev-a1".into()),
+            remote_modified_time: Some("2026-12-31T00:00:00Z".into()),
+            last_synced_at: Some("2026-12-31T00:00:00Z".into()),
+            last_synced_sha256: Some(initial_sha.clone()),
+            conflict: false,
+            conflict_message: None,
+        };
+        save_manifest(&nb_path, &manifest_a)?;
+
+        let remote_nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'remote-a-v2'".into())],
+            ..storage::Notebook::default()
+        };
+        let staging_dir = tempfile::Builder::new()
+            .prefix("turbobook-single-lock-pull-")
+            .tempdir()?;
+        let staged_ipynb = staging_dir.path().join("pulled.ipynb");
+        fs::write(&staged_ipynb, crate::ipynb::build_ipynb_bytes(&remote_nb)?)?;
+        let (parsed_notebook, _) = storage::read_notebook(&staged_ipynb)?;
+        let staged = StagedDrivePull {
+            abs_path: nb_path.clone(),
+            manifest: manifest_a,
+            had_manifest: true,
+            remote: DriveFileMeta {
+                id: "1FileAlphaLock01".into(),
+                name: "alpha.ipynb".into(),
+                head_revision_id: Some("rev-a2".into()),
+                ..DriveFileMeta::default()
+            },
+            _staging_dir: staging_dir,
+            staged_ipynb,
+            parsed_notebook,
+        };
+
+        // Attempt a concurrent relink A -> B RIGHT BETWEEN file_id verification and local file
+        // replacement. Because ONE manifest lock covers verify -> write_atomic_checked ->
+        // manifest publication, the concurrent relink MUST block until AFTER BOTH replace AND
+        // manifest A write finish!
+        let relink_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relink_finished_hook = relink_finished.clone();
+        let relink_handle_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let relink_handle_hook = relink_handle_slot.clone();
+        let nb_for_hook = nb_path.clone();
+        let sha_for_b = initial_sha;
+        set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            let nb_thread = nb_for_hook.clone();
+            let flag = relink_finished_hook.clone();
+            let handle = std::thread::spawn(move || {
+                let manifest_b = DriveSyncManifest {
+                    file_id: "1FileBravoLock02".into(),
+                    name: "bravo.ipynb".into(),
+                    web_view_link: None,
+                    head_revision_id: Some("rev-b1".into()),
+                    remote_modified_time: None,
+                    last_synced_at: None,
+                    last_synced_sha256: Some(sha_for_b),
+                    conflict: false,
+                    conflict_message: None,
+                };
+                save_manifest(&nb_thread, &manifest_b).unwrap();
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            assert!(
+                !relink_finished_hook.load(std::sync::atomic::Ordering::SeqCst),
+                "concurrent relink MUST remain blocked on manifest lock until pull replaces file and publishes manifest"
+            );
+            *relink_handle_hook.lock().unwrap() = Some(handle);
+        });
+
+        let committed = commit_drive_pull_checked(staged, true)?;
+        assert!(committed.durability_error.is_none());
+        assert!(committed.manifest_error.is_none());
+        assert_eq!(committed.outcome.drive.file_id, "1FileAlphaLock01");
+        assert_eq!(
+            committed.outcome.drive.head_revision_id.as_deref(),
+            Some("rev-a2")
+        );
+
+        let handle = relink_handle_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook ran and spawned relink thread");
+        handle.join().unwrap();
+        assert!(relink_finished.load(std::sync::atomic::Ordering::SeqCst));
+        let (on_disk, _) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk.cells[0].source, "x = 'remote-a-v2'");
+        // Relink completed cleanly strictly AFTER pull finished and released its single lock.
+        assert_eq!(
+            load_manifest(&nb_path)?.unwrap().file_id,
+            "1FileBravoLock02"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_local_notebook_cas_preserves_concurrent_manifest_and_reports_created_copy() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("cas_push.ipynb"))?;
+        let mut nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 1".into())],
+            ..storage::Notebook::default()
+        };
+        let sha = storage::write_notebook(&nb_path, &mut nb)?;
+
+        // 1. Unlinked -> concurrent CLI/Desktop `drive push` links to file B before our upload ends.
+        let expected_unlinked = load_manifest_identity_locked(&nb_path)?;
+        assert!(expected_unlinked.is_none());
+        let concurrent_b = DriveSyncManifest {
+            file_id: "1ConcurrentBravo01".into(),
+            name: "bravo.ipynb".into(),
+            web_view_link: Some("https://drive.google.com/file/d/1ConcurrentBravo01/view".into()),
+            head_revision_id: Some("rev-b1".into()),
+            remote_modified_time: Some("2026-12-31T01:00:00Z".into()),
+            last_synced_at: Some("2026-12-31T01:00:00Z".into()),
+            last_synced_sha256: Some(sha.clone()),
+            conflict: false,
+            conflict_message: None,
+        };
+        save_manifest(&nb_path, &concurrent_b)?;
+
+        let err_unlinked = finalize_push_local_notebook(
+            nb_path.clone(),
+            sha.clone(),
+            expected_unlinked,
+            json!({
+                "file": {
+                    "id": "1CreatedCopyC001",
+                    "name": "copy_c.ipynb",
+                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyC001/view",
+                    "headRevisionId": "rev-c1",
+                    "modifiedTime": "2026-12-31T01:01:00Z"
+                }
+            }),
+        )
+        .unwrap_err();
+        let refusal1 = err_unlinked
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected conflict refusal");
+        assert_eq!(refusal1.code, "conflict");
+        assert!(
+            refusal1.message.contains("1CreatedCopyC001"),
+            "conflict message must report created copy ID: {}",
+            refusal1.message
+        );
+        assert!(
+            refusal1
+                .message
+                .contains("https://drive.google.com/file/d/1CreatedCopyC001/view"),
+            "conflict message must report created copy URL: {}",
+            refusal1.message
+        );
+        let preserved_b = load_manifest(&nb_path)?.unwrap();
+        assert_eq!(preserved_b.file_id, "1ConcurrentBravo01");
+        assert_eq!(preserved_b.head_revision_id.as_deref(), Some("rev-b1"));
+
+        // 2. Linked to B@rev-b1 -> concurrent DriveSync push updates B to rev-b2 before our upload ends.
+        let expected_b1 = load_manifest_identity_locked(&nb_path)?;
+        assert!(expected_b1.is_some());
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                head_revision_id: Some("rev-b2".into()),
+                ..concurrent_b
+            },
+        )?;
+        let err_rev = finalize_push_local_notebook(
+            nb_path.clone(),
+            sha.clone(),
+            expected_b1,
+            json!({
+                "file": {
+                    "id": "1CreatedCopyD002",
+                    "name": "copy_d.ipynb",
+                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyD002/view",
+                    "headRevisionId": "rev-d1"
+                }
+            }),
+        )
+        .unwrap_err();
+        let refusal2 = err_rev
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected conflict refusal");
+        assert_eq!(refusal2.code, "conflict");
+        assert!(refusal2.message.contains("1CreatedCopyD002"));
+        assert!(
+            refusal2
+                .message
+                .contains("https://drive.google.com/file/d/1CreatedCopyD002/view")
+        );
+        let preserved_b2 = load_manifest(&nb_path)?.unwrap();
+        assert_eq!(preserved_b2.file_id, "1ConcurrentBravo01");
+        assert_eq!(preserved_b2.head_revision_id.as_deref(), Some("rev-b2"));
+
+        // 3. Matching manifest identity -> commits new link cleanly!
+        let expected_b2 = load_manifest_identity_locked(&nb_path)?;
+        let report = finalize_push_local_notebook(
+            nb_path.clone(),
+            sha,
+            expected_b2,
+            json!({
+                "file": {
+                    "id": "1CreatedCopyE003",
+                    "name": "copy_e.ipynb",
+                    "webViewLink": "https://drive.google.com/file/d/1CreatedCopyE003/view",
+                    "headRevisionId": "rev-e1"
+                }
+            }),
+        )?;
+        assert_eq!(report.file.id, "1CreatedCopyE003");
+        assert_eq!(
+            load_manifest(&nb_path)?.unwrap().file_id,
+            "1CreatedCopyE003"
         );
         Ok(())
     }

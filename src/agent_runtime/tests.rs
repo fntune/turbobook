@@ -1805,6 +1805,7 @@ fn live_turbo_uncertain_result_retrieval_rechecks_same_request_id_without_duplic
                             drive: None,
                             draft_generation: 0,
                             kernel_generation: 0,
+                            drive_sync_in_flight: false,
                         },
                         cells: vec![],
                         runs: vec![RunState {
@@ -1823,6 +1824,7 @@ fn live_turbo_uncertain_result_retrieval_rechecks_same_request_id_without_duplic
                                 count: 0,
                             },
                             duration_ms: Some(1),
+                            kernel_generation: None,
                         }],
                     }));
                     let _ = crate::client::send(&mut stream, &frame);
@@ -1866,6 +1868,7 @@ fn live_turbo_uncertain_result_retrieval_rechecks_same_request_id_without_duplic
                                     count: 0,
                                 },
                                 duration_ms: Some(1),
+                                kernel_generation: None,
                             },
                             pause: None,
                             outputs: vec![],

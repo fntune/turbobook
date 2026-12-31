@@ -800,6 +800,25 @@ impl Client {
         expected_revision: Option<u64>,
         expected_draft_generation: Option<u64>,
     ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_expected_file_id(
+            force,
+            pull,
+            discard_local,
+            expected_revision,
+            expected_draft_generation,
+            None,
+        )
+    }
+
+    pub fn drive_sync_with_expected_file_id(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+        expected_file_id: Option<String>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
         let Reply::DriveSynced(outcome) = self
             .call(Request::DriveSync {
                 force,
@@ -807,6 +826,7 @@ impl Client {
                 discard_local,
                 expected_revision,
                 expected_draft_generation,
+                expected_file_id,
             })?
             .checked()?
         else {
@@ -1989,6 +2009,7 @@ mod tests {
             drive: None,
             draft_generation: 0,
             kernel_generation: 0,
+            drive_sync_in_flight: false,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {
@@ -2013,6 +2034,7 @@ mod tests {
                     count: 0,
                 },
                 duration_ms: None,
+                kernel_generation: None,
             }],
         }));
         let replacement = SubscriptionFrame::Projection(Box::new(Projection {

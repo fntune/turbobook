@@ -542,6 +542,7 @@ impl Session {
             drive,
             draft_generation: self.draft_generation,
             kernel_generation: self.kernel_generation,
+            drive_sync_in_flight: self.drive_sync_in_flight,
         }
     }
 
@@ -597,6 +598,7 @@ impl Session {
             outcome: run.outcome,
             outputs: Self::run_output_range(run),
             duration_ms: run.duration_ms,
+            kernel_generation: self.run_kernel_generations.get(&run.id).copied(),
         }
     }
 
@@ -793,6 +795,7 @@ mod tests {
                 drive: None,
                 draft_generation: 0,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             },
             cells: vec![CellState {
                 id: "cell".into(),

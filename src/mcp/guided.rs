@@ -932,6 +932,7 @@ mod tests {
                                 drive: None,
                                 draft_generation: 0,
                                 kernel_generation: 0,
+                                drive_sync_in_flight: false,
                             },
                             cells: vec![],
                             runs: vec![],
@@ -1072,6 +1073,7 @@ mod tests {
                                 drive: None,
                                 draft_generation: 0,
                                 kernel_generation: 0,
+                                drive_sync_in_flight: false,
                             },
                             cells: vec![],
                             runs: vec![RunState {
@@ -1092,6 +1094,7 @@ mod tests {
                                     count: 0,
                                 },
                                 duration_ms: Some(1),
+                                kernel_generation: None,
                             }],
                         }));
                         let _ = crate::client::send(&mut stream, &frame);
@@ -1127,6 +1130,7 @@ mod tests {
                                             count: 0,
                                         },
                                         duration_ms: Some(1),
+                                        kernel_generation: None,
                                     },
                                     pause: None,
                                     outputs: vec![],

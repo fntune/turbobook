@@ -208,9 +208,12 @@ pub(super) struct Branch {
     changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
     lease: Option<File>,
+    queue_cleanup_pending: bool,
     active_point_ops: HashMap<String, PendingOpKind>,
     unresolved_deletes: HashSet<String>,
     deferred_download_clears: HashSet<String>,
+    deferred_download_cleanups: HashSet<String>,
+    deferred_delete_clears: HashSet<String>,
     deferred_restore_status: Option<bool>,
 }
 
@@ -322,9 +325,12 @@ impl Branch {
             changes: None,
             preview: None,
             lease: None,
+            queue_cleanup_pending: false,
             active_point_ops: HashMap::new(),
             unresolved_deletes: HashSet::new(),
             deferred_download_clears: HashSet::new(),
+            deferred_download_cleanups: HashSet::new(),
+            deferred_delete_clears: HashSet::new(),
             deferred_restore_status: None,
         };
         if !enabled && private.is_none() {
@@ -437,7 +443,7 @@ impl Branch {
     fn set_active_point_op(&mut self, id: &str, kind: PendingOpKind) {
         self.active_point_ops.insert(id.to_owned(), kind);
     }
-    fn clear_active_point_op(&mut self, id: &str) {
+    pub(super) fn clear_active_point_op(&mut self, id: &str) {
         self.active_point_ops.remove(id);
         self.unresolved_deletes.remove(id);
     }
@@ -446,10 +452,13 @@ impl Branch {
             self.active_point_ops.remove(id);
         }
     }
-    fn mark_unresolved_delete(&mut self, id: &str) {
+    pub(super) fn mark_unresolved_delete(&mut self, id: &str) {
         self.active_point_ops
             .insert(id.to_owned(), PendingOpKind::Deleting);
         self.unresolved_deletes.insert(id.to_owned());
+    }
+    pub(super) fn defer_download_clear(&mut self, id: &str) {
+        self.deferred_download_clears.insert(id.to_owned());
     }
     fn is_unresolved_delete(&self, id: &str) -> bool {
         self.unresolved_deletes.contains(id)
@@ -479,6 +488,13 @@ impl Branch {
         &self,
         entries: &[UnresolvedRemoteCaptureCleanup],
     ) -> Result<()> {
+        self.upsert_remote_capture_cleanups_with_deadline(entries, None)
+    }
+    pub(super) fn upsert_remote_capture_cleanups_with_deadline(
+        &self,
+        entries: &[UnresolvedRemoteCaptureCleanup],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -491,7 +507,11 @@ impl Branch {
         storage::private_dir(self.project())?;
         storage::private_dir(&self.dir)?;
         let path = self.remote_capture_cleanups_path();
-        let _lock = storage::lock(&self.remote_capture_cleanups_lock_path())?;
+        let lock_path = self.remote_capture_cleanups_lock_path();
+        let _lock = match deadline {
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
         let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
             storage::read_optional(&path)?.unwrap_or_default();
         for entry in entries {
@@ -544,12 +564,15 @@ impl Branch {
     /// deferred child availability updates to `family.json` as soon as catalog access succeeds.
     pub(super) fn reconcile_unresolved_deletes(
         &mut self,
+        session_root: &Path,
         session_id: &str,
         deadline: Option<Instant>,
     ) -> Result<()> {
         if !self.enabled
             || (self.unresolved_deletes.is_empty()
                 && self.deferred_download_clears.is_empty()
+                && self.deferred_download_cleanups.is_empty()
+                && self.deferred_delete_clears.is_empty()
                 && self.deferred_restore_status.is_none())
         {
             return Ok(());
@@ -608,6 +631,50 @@ impl Branch {
                 cleared_downloads.push(id.clone());
             }
         }
+        let mut cleared_deletes = Vec::new();
+        for id in &self.deferred_delete_clears {
+            if self.unresolved_deletes.contains(id) {
+                cleared_deletes.push(id.clone());
+                continue;
+            }
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.pending_op.as_ref().is_some_and(|op| {
+                    op.kind == PendingOpKind::Deleting && op.session == session_id && !op.unresolved
+                }) {
+                    point.pending_op = None;
+                    changed = true;
+                }
+                cleared_deletes.push(id.clone());
+            } else {
+                cleared_deletes.push(id.clone());
+            }
+        }
+        let mut cleaned_downloads = Vec::new();
+        for id in &self.deferred_download_cleanups {
+            let should_remove = match family.points.iter().find(|p| p.info.id == *id) {
+                None => true,
+                Some(point) => {
+                    !point.info.downloaded
+                        && point.active_pending_op(
+                            session_root,
+                            Some(session_id),
+                            &self.active_point_ops,
+                        ) != Some(PendingOpKind::Downloading)
+                }
+            };
+            if should_remove {
+                let path = self.data().join(id);
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => cleaned_downloads.push(id.clone()),
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        cleaned_downloads.push(id.clone());
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                cleaned_downloads.push(id.clone());
+            }
+        }
         let mut applied_restore_status = false;
         if let Some(available) = self.deferred_restore_status {
             if self.child() {
@@ -630,6 +697,13 @@ impl Branch {
                 for id in cleared_downloads {
                     self.deferred_download_clears.remove(&id);
                 }
+                for id in cleared_deletes {
+                    self.deferred_delete_clears.remove(&id);
+                    self.clear_active_point_op_if_not_unresolved(&id);
+                }
+                for id in cleaned_downloads {
+                    self.deferred_download_cleanups.remove(&id);
+                }
                 if applied_restore_status {
                     self.deferred_restore_status = None;
                 }
@@ -640,6 +714,13 @@ impl Branch {
             }
             for id in cleared_downloads {
                 self.deferred_download_clears.remove(&id);
+            }
+            for id in cleared_deletes {
+                self.deferred_delete_clears.remove(&id);
+                self.clear_active_point_op_if_not_unresolved(&id);
+            }
+            for id in cleaned_downloads {
+                self.deferred_download_cleanups.remove(&id);
             }
             if applied_restore_status {
                 self.deferred_restore_status = None;
@@ -746,17 +827,27 @@ impl Branch {
     }
 
     pub(super) fn restore(&self, worker: &Worker) -> Result<()> {
+        self.restore_with_deadline(worker, None)
+    }
+
+    pub(super) fn restore_with_deadline(
+        &self,
+        worker: &Worker,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if !self.child() {
             return Ok(());
         }
         let family = self.read()?;
         let point = family.inputs(&self.id)?;
-        worker.checkpoint(
-            &self.data(),
-            &point.info.id,
-            CheckpointCommand::Restore { manifest_sha256: &point.manifest },
-        )
-            .context("Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.")?;
+        let command = CheckpointCommand::Restore {
+            manifest_sha256: &point.manifest,
+        };
+        let result = match deadline {
+            Some(d) => worker.checkpoint_with_deadline(&self.data(), &point.info.id, command, d),
+            None => worker.checkpoint(&self.data(), &point.info.id, command),
+        };
+        result.context("Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.")?;
         Ok(())
     }
     pub(super) fn report(&mut self, error: impl std::fmt::Display) {
@@ -971,7 +1062,7 @@ impl Session {
         use BranchRequest::*;
         let _ = self
             .branch
-            .reconcile_unresolved_deletes(&self.config.id, None);
+            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
         let managed = actor.starts_with("agent:");
         if matches!(action, ListCheckpoints | ListBranches) {
             return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
@@ -1155,7 +1246,7 @@ impl Session {
     fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
         let _ = self
             .branch
-            .reconcile_unresolved_deletes(&self.config.id, None);
+            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),
