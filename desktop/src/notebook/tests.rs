@@ -93,6 +93,8 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         draft_generation: 0,
         kernel_generation: 0,
         drive_sync_in_flight: false,
+        drive_sync_operation_id: None,
+        last_drive_pull_outcome: None,
     }
 }
 
@@ -985,6 +987,8 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             draft_generation: 0,
                             kernel_generation: 0,
                             drive_sync_in_flight: false,
+                            drive_sync_operation_id: None,
+                            last_drive_pull_outcome: None,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -1496,6 +1500,8 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 draft_generation: 0,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -4843,6 +4849,8 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
                     draft_generation: 0,
                     kernel_generation: 0,
                     drive_sync_in_flight: false,
+                    drive_sync_operation_id: None,
+                    last_drive_pull_outcome: None,
                 },
                 cells,
                 runs: Vec::new(),
@@ -5581,6 +5589,8 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7379,6 +7389,8 @@ fn widget_client_id_survives_same_session_reconnect_and_resets_on_new_session_or
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7633,6 +7645,8 @@ fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_ret
                 draft_generation: 0,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             },
             cells,
             runs: vec![completed_cell_run_state("run-split", "row-0", 1, Some(0))],
@@ -7862,6 +7876,8 @@ fn test_projection_session_state(
         draft_generation: 0,
         kernel_generation: 0,
         drive_sync_in_flight: false,
+        drive_sync_operation_id: None,
+        last_drive_pull_outcome: None,
     }
 }
 

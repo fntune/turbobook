@@ -75,8 +75,6 @@ pub(crate) fn build_drive_sync_request(
     let expected_revision = confirm.map(|c| c.revision);
     let expected_draft_generation = confirm.map(|c| c.server_draft_generation);
     let expected_file_id = planned_drive_sync_expected_file_id(pull, confirm, fallback_file_id);
-    // INTEGRATOR_WIRE: pass `operation_id` on `Request::DriveSync` once `w11-core` adds `Request::DriveSync.operation_id: Option<String>`.
-    let _ = &operation_id;
     let sync = Request::DriveSync {
         force,
         pull,
@@ -84,6 +82,7 @@ pub(crate) fn build_drive_sync_request(
         expected_revision,
         expected_draft_generation,
         expected_file_id,
+        operation_id,
     };
     if let Some(confirm) = confirm {
         Request::AtNotebook {
@@ -1979,7 +1978,6 @@ mod tests {
                         assert_eq!(path, path_a);
                         assert_eq!(expected_session.as_deref(), Some("sess-a"));
                         match *inner {
-                            // INTEGRATOR_WIRE: destructure `operation_id` and assert `assert_eq!(operation_id.as_deref(), Some("op-confirm-1"));` once `w11-core` adds `Request::DriveSync.operation_id`.
                             Request::DriveSync {
                                 force,
                                 pull,
@@ -1987,6 +1985,7 @@ mod tests {
                                 expected_revision,
                                 expected_draft_generation,
                                 expected_file_id,
+                                operation_id,
                             } => {
                                 assert!(!force);
                                 assert!(pull);
@@ -1994,6 +1993,7 @@ mod tests {
                                 assert_eq!(expected_revision, Some(5));
                                 assert_eq!(expected_draft_generation, Some(9));
                                 assert_eq!(expected_file_id, confirm.file_id);
+                                assert_eq!(operation_id.as_deref(), Some("op-confirm-1"));
                             }
                             other => panic!("expected DriveSync inside AtNotebook, got {other:?}"),
                         }
@@ -2786,6 +2786,8 @@ mod tests {
                 draft_generation: 1,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             };
 
         let make_proj =
@@ -3099,6 +3101,8 @@ mod tests {
                 draft_generation: 0,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             },
             cells: vec![CellState {
                 id: "cell".into(),
@@ -3279,6 +3283,8 @@ mod tests {
                 draft_generation: 0,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             }),
             cell: None,
             run: None,
@@ -3474,6 +3480,8 @@ mod tests {
             draft_generation: 2,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
@@ -3752,6 +3760,8 @@ mod tests {
             draft_generation: 1,
             kernel_generation: 0,
             drive_sync_in_flight: in_flight,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {

@@ -53,28 +53,30 @@ fn snapshot_drive_sync_in_flight(snapshot: &Snapshot) -> bool {
     snapshot.drive_sync_in_flight
 }
 
-// INTEGRATOR_WIRE: return `state.drive_sync_operation_id.as_deref()` once `w11-core` adds `SessionState.drive_sync_operation_id`.
 pub(crate) fn state_drive_sync_operation_id(
-    _state: &turbobook::protocol::SessionState,
+    state: &turbobook::protocol::SessionState,
 ) -> Option<&str> {
-    None
+    state.drive_sync_operation_id.as_deref()
 }
 
-// INTEGRATOR_WIRE: return `snapshot.drive_sync_operation_id.as_deref()` once `w11-core` adds `Snapshot.drive_sync_operation_id`.
-pub(crate) fn snapshot_drive_sync_operation_id(_snapshot: &Snapshot) -> Option<&str> {
-    None
+pub(crate) fn snapshot_drive_sync_operation_id(snapshot: &Snapshot) -> Option<&str> {
+    snapshot.drive_sync_operation_id.as_deref()
 }
 
-// INTEGRATOR_WIRE: return `state.last_drive_pull_outcome.as_ref().map(|o| (o.operation_id.as_str(), o.committed))` once `w11-core` adds `SessionState.last_drive_pull_outcome`.
 pub(crate) fn state_last_drive_pull_outcome(
-    _state: &turbobook::protocol::SessionState,
+    state: &turbobook::protocol::SessionState,
 ) -> Option<(&str, bool)> {
-    None
+    state
+        .last_drive_pull_outcome
+        .as_ref()
+        .map(|o| (o.operation_id.as_str(), o.committed))
 }
 
-// INTEGRATOR_WIRE: return `snapshot.last_drive_pull_outcome.as_ref().map(|o| (o.operation_id.as_str(), o.committed))` once `w11-core` adds `Snapshot.last_drive_pull_outcome`.
-pub(crate) fn snapshot_last_drive_pull_outcome(_snapshot: &Snapshot) -> Option<(&str, bool)> {
-    None
+pub(crate) fn snapshot_last_drive_pull_outcome(snapshot: &Snapshot) -> Option<(&str, bool)> {
+    snapshot
+        .last_drive_pull_outcome
+        .as_ref()
+        .map(|o| (o.operation_id.as_str(), o.committed))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
