@@ -2984,3 +2984,55 @@ fn failed_cancel_sidecar_retains_tombstone_and_stopped_session_prunes_cancel_mar
     );
     Ok(())
 }
+
+#[test]
+fn list_readonly_errors_on_unreadable_thread_file_instead_of_omitting_it() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let intact = f.store.create("Intact", f.adapter.clone())?;
+    let unreadable = f.store.create("Unreadable", f.adapter.clone())?;
+    let deleted = f.store.create("Deleted", f.adapter.clone())?;
+    let tombstoned = f.store.create("Tombstoned", f.adapter.clone())?;
+
+    // Confirmed deletion and deletion tombstones are legitimately omitted.
+    f.store.delete(&deleted.id)?;
+    let tomb_bytes = fs::read(f.store.dir.join(format!("{}.json", tombstoned.id)))?;
+    fs::write(
+        f.store.dir.join(format!("{}.deleted", tombstoned.id)),
+        &tomb_bytes,
+    )?;
+
+    let unreadable_path = f.store.dir.join(format!("{}.json", unreadable.id));
+    let original_bytes = fs::read(&unreadable_path)?;
+
+    // Case 1: Temporarily corrupted/truncated thread history fails list_readonly cleanly
+    // instead of returning a partial list that looks like a confirmed deletion.
+    fs::write(&unreadable_path, b"{")?;
+    assert!(
+        f.store.list_readonly().is_err(),
+        "list_readonly must fail when a non-tombstoned thread file cannot be read"
+    );
+
+    // Case 2: PermissionDenied on a non-tombstoned thread file also fails list_readonly
+    // cleanly (restore permissions before checking/cleanup).
+    fs::write(&unreadable_path, &original_bytes)?;
+    fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o000))?;
+    let perm_result = f.store.list_readonly();
+    fs::set_permissions(&unreadable_path, fs::Permissions::from_mode(0o600))?;
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            perm_result.is_err(),
+            "list_readonly must fail on PermissionDenied instead of dropping the thread"
+        );
+    }
+
+    // Once the thread file is readable again, list_readonly returns both intact threads
+    // while continuing to omit genuinely deleted/tombstoned threads.
+    let rows = f.store.list_readonly()?;
+    let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&intact.id.as_str()));
+    assert!(ids.contains(&unreadable.id.as_str()));
+    assert!(!ids.contains(&deleted.id.as_str()));
+    assert!(!ids.contains(&tombstoned.id.as_str()));
+    Ok(())
+}

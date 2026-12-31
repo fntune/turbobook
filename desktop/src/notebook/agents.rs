@@ -698,10 +698,9 @@ impl Notebook {
                         Ok((Some(threads), persisted)) => {
                             if notebook.agents.project.as_ref() == Some(&project_entity) {
                                 project_entity.update(cx, |project, cx| {
-                                    if !persisted.is_empty() {
-                                        project.reconcile_recovered_threads(persisted, cx);
-                                    }
-                                    project.reconcile_saved_threads_with_token(threads, &token, cx);
+                                    project.reconcile_refresh_with_token(
+                                        persisted, threads, &token, cx,
+                                    );
                                 });
                             }
                         }
@@ -710,7 +709,9 @@ impl Notebook {
                                 && notebook.agents.project.as_ref() == Some(&project_entity)
                             {
                                 project_entity.update(cx, |project, cx| {
-                                    project.reconcile_recovered_threads(recovered, cx);
+                                    project.reconcile_recovered_threads_with_token(
+                                        recovered, &token, cx,
+                                    );
                                 });
                             }
                         }
@@ -719,7 +720,9 @@ impl Notebook {
                                 && notebook.agents.project.as_ref() == Some(&project_entity)
                             {
                                 project_entity.update(cx, |project, cx| {
-                                    project.reconcile_recovered_threads(recovered, cx);
+                                    project.reconcile_recovered_threads_with_token(
+                                        recovered, &token, cx,
+                                    );
                                 });
                             }
                             eprintln!(
@@ -4173,5 +4176,174 @@ sys.stdout.flush()
         cx.run_until_parked();
         assert!(cx.update(|cx| cx.windows()).is_empty());
         assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
+    }
+
+    #[gpui_kit::test]
+    fn close_recovery_stale_response_does_not_restore_deleted_or_renamed_thread(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let count_file = root.join("list_count.txt");
+        let thread_a = uuid::Uuid::new_v4().to_string();
+        let turn_a = uuid::Uuid::new_v4().to_string();
+        let thread_b = uuid::Uuid::new_v4().to_string();
+        let turn_b = uuid::Uuid::new_v4().to_string();
+
+        let make_row =
+            |tid: &str, uid: &str, title: &str, custom: bool, status: &str, resp: &str| {
+                serde_json::json!({
+                    "id": tid,
+                    "title": title,
+                    "title_custom": custom,
+                    "agent": { "executable": "codex", "arguments": [] },
+                    "updated": 2,
+                    "turns": [{
+                        "id": uid,
+                        "actor": "agent",
+                        "prompt": "Explore",
+                        "response": resp,
+                        "activity": [],
+                        "links": [],
+                        "context": { "attachments": [] },
+                        "status": status
+                    }]
+                })
+            };
+        let running_a = make_row(&thread_a, &turn_a, "Old Title A", false, "Running", "");
+        let recovered_a = make_row(
+            &thread_a,
+            &turn_a,
+            "Old Title A",
+            false,
+            "Complete",
+            "Recovered A",
+        );
+        let renamed_a = make_row(
+            &thread_a,
+            &turn_a,
+            "Renamed During Close",
+            true,
+            "Complete",
+            "Recovered A",
+        );
+        let running_b = make_row(
+            &thread_b,
+            &turn_b,
+            "Deleted During Close",
+            false,
+            "Running",
+            "",
+        );
+        let recovered_b = make_row(
+            &thread_b,
+            &turn_b,
+            "Deleted During Close",
+            false,
+            "Complete",
+            "Recovered B",
+        );
+
+        let helper = root.join("fake-close-stale-helper");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+
+if op == "RecoverReply":
+    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
+    row = json.loads({recovered_a:?}) if tid == {thread_a:?} else json.loads({recovered_b:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+elif op == "ListReadOnly":
+    counter = Path({count:?})
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    if n == 0:
+        sys.stdout.write(json.dumps({{"error": {{"message": "delayed list failed"}}}}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({renamed_a:?})]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                count = count_file.display().to_string(),
+                thread_a = thread_a,
+                recovered_a = recovered_a.to_string(),
+                recovered_b = recovered_b.to_string(),
+                renamed_a = renamed_a.to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target_a = ThreadId(thread_a.clone());
+        let target_b = ThreadId(thread_b.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(
+                root.clone(),
+                vec![
+                    serde_json::from_value(running_a).unwrap(),
+                    serde_json::from_value(running_b).unwrap(),
+                ],
+            );
+            for (target, uid, text) in [
+                (&target_a, &turn_a, "Recovered A"),
+                (&target_b, &turn_b, "Recovered B"),
+            ] {
+                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
+                live.status = TurnStatus::Complete;
+                live.text = text.into();
+                live.unsaved = true;
+                p.live.insert(target.clone(), live);
+            }
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.set_test_store(store);
+            p
+        });
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // Start close recovery (captures token at pre-mutation generation and queues
+        // RecoverReply(A, B) + failing ListReadOnly).
+        let _ = window.update(cx, |book, window, cx| {
+            book.check_agent_before_leaving(window, cx, Box::new(|_, _, _| {}));
+        });
+        // Before the close-recovery callback finishes, Thread A is renamed and Thread B is deleted!
+        project.update(cx, |p, cx| {
+            p.apply_test_rename(&thread_a, "Renamed During Close", cx);
+            p.apply_test_delete(&thread_b, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                p.thread(&thread_b).is_none(),
+                "stale close recovery must NOT resurrect deleted Thread B"
+            );
+            assert_eq!(
+                p.thread(&thread_a).unwrap().title,
+                "Renamed During Close",
+                "stale close recovery must NOT revert Thread A's renamed title"
+            );
+            assert!(!p.has_unsaved_hosted_replies());
+            assert!(p.error.is_none());
+        });
+        // Verify that rejecting the stale close recovery triggered a fresh ListReadOnly refresh!
+        assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
     }
 }

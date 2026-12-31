@@ -248,29 +248,21 @@ impl ThreadStore {
             .collect();
         let mut ids = recovered.clone();
         let mut tombstoned = BTreeSet::new();
-        match fs::read_dir(&self.dir) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry?.path();
-                    match path.extension().and_then(|ext| ext.to_str()) {
-                        Some("json") => {
-                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                                ids.insert(id.to_owned());
-                            }
-                        }
-                        Some("deleted") => {
-                            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
-                                tombstoned.insert(id.to_owned());
-                            }
-                        }
-                        _ => {}
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("json") => {
+                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                        ids.insert(id.to_owned());
                     }
                 }
+                Some("deleted") => {
+                    if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                        tombstoned.insert(id.to_owned());
+                    }
+                }
+                _ => {}
             }
-            Err(error) if !recovered.is_empty() => {
-                eprintln!("Turbobook cannot list ordinary thread history: {error}");
-            }
-            Err(error) => return Err(error.into()),
         }
         for id in &tombstoned {
             ids.remove(id);
@@ -280,7 +272,9 @@ impl ThreadStore {
             match self.read_latest_with_recovery(&id, recovered.contains(&id)) {
                 Ok(row) => rows.push(row),
                 Err(error) if is_missing(&error) => {}
-                Err(error) => eprintln!("Turbobook thread history {id}: {error:#}"),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read thread history {id}"));
+                }
             }
         }
         rows.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));

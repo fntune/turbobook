@@ -496,6 +496,10 @@ impl AgentRuntime {
         }
     }
 
+    pub fn store(&self) -> &ThreadStore {
+        &self.store
+    }
+
     pub fn delete(&self, id: &str) -> Result<AgentThread> {
         let row = self.store.delete(id)?;
         let adapter = self.idle.lock().expect("idle agents").take(id);
