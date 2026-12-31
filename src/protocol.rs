@@ -289,6 +289,12 @@ pub struct StdinPrompt {
     pub sequence: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DrivePullCompletion {
+    pub operation_id: String,
+    pub committed: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Snapshot {
     pub id: String,
@@ -327,6 +333,10 @@ pub struct Snapshot {
     pub kernel_generation: u64,
     #[serde(default)]
     pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 impl Snapshot {
@@ -570,6 +580,10 @@ pub struct SessionState {
     pub kernel_generation: u64,
     #[serde(default)]
     pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 impl SessionState {
@@ -601,6 +615,8 @@ impl SessionState {
             draft_generation: self.draft_generation,
             kernel_generation: self.kernel_generation,
             drive_sync_in_flight: self.drive_sync_in_flight,
+            drive_sync_operation_id: self.drive_sync_operation_id,
+            last_drive_pull_outcome: self.last_drive_pull_outcome,
         }
     }
 }
@@ -917,6 +933,8 @@ pub enum Request {
         expected_draft_generation: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_file_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     ClearOutputs {
         cell: Option<String>,
@@ -1382,5 +1400,53 @@ mod tests {
         assert_eq!(refusal.code, "drive_sync_incomplete");
         assert_eq!(refusal.cause, None);
         assert!(refusal.message.contains("manifest write failed"));
+    }
+
+    #[test]
+    fn drive_sync_operation_id_and_pull_completion_are_backwards_compatible() {
+        let legacy_req: Request = serde_json::from_value(json!({
+            "command": "drive_sync",
+            "pull": true,
+            "discard_local": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_req,
+            Request::DriveSync {
+                force: false,
+                pull: true,
+                discard_local: true,
+                expected_revision: None,
+                expected_draft_generation: None,
+                expected_file_id: None,
+                operation_id: None,
+            }
+        );
+
+        let with_op = Request::DriveSync {
+            force: false,
+            pull: true,
+            discard_local: true,
+            expected_revision: Some(3),
+            expected_draft_generation: Some(1),
+            expected_file_id: Some("file-1".into()),
+            operation_id: Some("op-uuid-1".into()),
+        };
+        let encoded_req = serde_json::to_value(&with_op).unwrap();
+        assert_eq!(encoded_req["operation_id"], "op-uuid-1");
+        let decoded_req: Request = serde_json::from_value(encoded_req).unwrap();
+        assert_eq!(decoded_req, with_op);
+
+        let completion = DrivePullCompletion {
+            operation_id: "op-uuid-1".into(),
+            committed: true,
+        };
+        let encoded_comp = serde_json::to_value(&completion).unwrap();
+        assert_eq!(
+            encoded_comp,
+            json!({"operation_id": "op-uuid-1", "committed": true})
+        );
+        let decoded_comp: DrivePullCompletion = serde_json::from_value(encoded_comp).unwrap();
+        assert_eq!(decoded_comp, completion);
     }
 }

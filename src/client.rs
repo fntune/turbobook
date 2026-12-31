@@ -819,6 +819,28 @@ impl Client {
         expected_draft_generation: Option<u64>,
         expected_file_id: Option<String>,
     ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_operation_id(
+            force,
+            pull,
+            discard_local,
+            expected_revision,
+            expected_draft_generation,
+            expected_file_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_sync_with_operation_id(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+        expected_file_id: Option<String>,
+        operation_id: Option<String>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
         let Reply::DriveSynced(outcome) = self
             .call(Request::DriveSync {
                 force,
@@ -827,6 +849,7 @@ impl Client {
                 expected_revision,
                 expected_draft_generation,
                 expected_file_id,
+                operation_id,
             })?
             .checked()?
         else {
@@ -2010,6 +2033,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {

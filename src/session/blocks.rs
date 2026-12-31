@@ -98,10 +98,17 @@ impl Session {
                     || live.contains_key(cell.id.as_str())
                 {
                     // Cell content/kind/SQL metadata changed OR previously known cell ID is being
-                    // restored after deletion/removal: strictly advance past session high-water mark.
+                    // restored after deletion/removal: strictly advance past session high-water
+                    // mark AND any retained stale result_revision so new source_revision never
+                    // collides with a stale result_revision!
+                    let retained_stale = cell
+                        .result_revision()
+                        .filter(|&res_rev| res_rev != target_rev)
+                        .unwrap_or(0);
                     let next = highest
                         .unwrap_or(0)
                         .max(target_rev)
+                        .max(retained_stale)
                         .checked_add(1)
                         .ok_or_else(|| {
                             Fault::conflict(format!("cell '{}' revision reached u64::MAX", cell.id))
@@ -119,7 +126,9 @@ impl Session {
         // journal checkpoint restores the exact pre-bump snapshot (keeping prior undo guards valid).
         let original_target = target.clone();
         let mut current = self.capture_structure();
-        if target.worker_generation != self.worker_generation {
+        if target.worker_generation != self.worker_generation
+            || target.kernel_generation != self.kernel_generation
+        {
             target.results.clear();
         }
         let pre_bump_key: Vec<(String, u64)> = target

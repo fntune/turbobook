@@ -324,39 +324,24 @@ fn write_manifest_with_guard(
     storage::write_json(manifest_path, &sanitized)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ManifestIdentity {
-    file_id: String,
-    head_revision_id: Option<String>,
-    remote_modified_time: Option<String>,
-    last_synced_at: Option<String>,
-    last_synced_sha256: Option<String>,
-}
-
-impl ManifestIdentity {
-    fn from_manifest(manifest: &DriveSyncManifest) -> Self {
-        Self {
-            file_id: manifest.file_id.clone(),
-            head_revision_id: manifest.head_revision_id.clone(),
-            remote_modified_time: manifest.remote_modified_time.clone(),
-            last_synced_at: manifest.last_synced_at.clone(),
-            last_synced_sha256: manifest.last_synced_sha256.clone(),
-        }
-    }
-}
-
-fn read_manifest_identity_with_guard(
+fn read_manifest_with_guard(
     manifest_path: &Path,
     _lock: &fs::File,
-) -> Result<Option<ManifestIdentity>> {
-    Ok(storage::read_optional::<DriveSyncManifest>(manifest_path)?
-        .as_ref()
-        .map(ManifestIdentity::from_manifest))
+) -> Result<Option<DriveSyncManifest>> {
+    let Some(mut manifest): Option<DriveSyncManifest> = storage::read_optional(manifest_path)?
+    else {
+        return Ok(None);
+    };
+    manifest.web_view_link = manifest
+        .web_view_link
+        .as_deref()
+        .and_then(sanitize_web_view_link);
+    Ok(Some(manifest))
 }
 
-fn load_manifest_identity_locked(local_path: &Path) -> Result<Option<ManifestIdentity>> {
+fn load_manifest_locked(local_path: &Path) -> Result<Option<DriveSyncManifest>> {
     let (manifest_path, lock) = lock_manifest(local_path)?;
-    read_manifest_identity_with_guard(&manifest_path, &lock)
+    read_manifest_with_guard(&manifest_path, &lock)
 }
 
 pub fn save_manifest(local_path: &Path, manifest: &DriveSyncManifest) -> Result<()> {
@@ -389,28 +374,28 @@ fn manifest_link_mismatch_error(
     .into()
 }
 
-fn manifest_identity_conflict_error(
+fn describe_manifest(manifest: Option<&DriveSyncManifest>) -> String {
+    match manifest {
+        Some(m) => {
+            let rev = m.head_revision_id.as_deref().unwrap_or("unknown");
+            if m.conflict {
+                format!("file '{}' (revision {rev}, conflict)", m.file_id)
+            } else {
+                format!("file '{}' (revision {rev})", m.file_id)
+            }
+        }
+        None => "unlinked".into(),
+    }
+}
+
+fn manifest_conflict_error(
     local_path: &Path,
-    expected: Option<&ManifestIdentity>,
-    current: Option<&ManifestIdentity>,
+    expected: Option<&DriveSyncManifest>,
+    current: Option<&DriveSyncManifest>,
     created: &DriveFileMeta,
 ) -> anyhow::Error {
-    let prior_desc = match expected {
-        Some(id) => format!(
-            "file '{}' (revision {})",
-            id.file_id,
-            id.head_revision_id.as_deref().unwrap_or("unknown")
-        ),
-        None => "unlinked".into(),
-    };
-    let current_desc = match current {
-        Some(id) => format!(
-            "file '{}' (revision {})",
-            id.file_id,
-            id.head_revision_id.as_deref().unwrap_or("unknown")
-        ),
-        None => "unlinked".into(),
-    };
+    let prior_desc = describe_manifest(expected);
+    let current_desc = describe_manifest(current);
     let copy_desc = match created.web_view_link.as_deref() {
         Some(url) => format!("'{}' ({url})", created.id),
         None => format!("'{}'", created.id),
@@ -598,12 +583,15 @@ fn open_destination_recovery_error(local_path: &Path) -> anyhow::Error {
 /// for `expected_file_id` with zero local edits (and no active session or pending recovery),
 /// `Ok(false)` if `abs_path` does not exist yet (and has no active session or pending recovery),
 /// or an explicit `SessionRefusal` (`DestinationOpen`, `DestinationRecovery`, or `FileChanged`).
-/// Caller must hold `crate::client::registry_lock(runtime_root)`.
+/// Caller must hold `crate::client::registry_lock(runtime_root)` AND `manifest_lock` (acquired
+/// in that order) continuously across verification, replacement, and manifest write.
 fn ensure_open_destination_safe_locked(
     runtime_root: &Path,
     recovery_root: &Path,
     abs_path: &Path,
+    manifest_path: &Path,
     expected_file_id: &str,
+    manifest_lock: &fs::File,
 ) -> Result<bool> {
     if crate::client::lookup(runtime_root, abs_path)?.is_some() {
         return Err(open_destination_open_error(abs_path));
@@ -626,7 +614,7 @@ fn ensure_open_destination_safe_locked(
     let disk_bytes = fs::read(abs_path)
         .with_context(|| format!("read existing local notebook {}", abs_path.display()))?;
     let disk_sha = storage::digest(&disk_bytes);
-    let Some(manifest) = load_manifest(abs_path)? else {
+    let Some(manifest) = read_manifest_with_guard(manifest_path, manifest_lock)? else {
         return Err(open_destination_file_changed_error(abs_path));
     };
     if manifest.file_id != expected_file_id
@@ -645,7 +633,7 @@ fn finalize_open_drive_download_in(
     file_id: &str,
     downloaded_meta: DriveFileMeta,
 ) -> Result<DriveOpenReport> {
-    // Prepare replacement bytes BEFORE acquiring the lock or inspecting destination state.
+    // Prepare replacement bytes BEFORE acquiring locks or inspecting destination state.
     let downloaded_bytes = fs::read(staged_path).with_context(|| {
         format!(
             "read downloaded Drive notebook from {}",
@@ -655,9 +643,20 @@ fn finalize_open_drive_download_in(
     let sha = storage::digest(&downloaded_bytes);
     let abs_path = storage::absolute(local_path)?;
 
+    // Consistent lock order: session registry lock FIRST, then Drive manifest lock.
+    // Hold BOTH locks continuously through final verification, replacement, and manifest write.
     let _registry = crate::client::registry_lock(runtime_root)?;
-    let existed =
-        ensure_open_destination_safe_locked(runtime_root, recovery_root, &abs_path, file_id)?;
+    let (manifest_path, manifest_lock) = lock_manifest(&abs_path)?;
+    let existed = ensure_open_destination_safe_locked(
+        runtime_root,
+        recovery_root,
+        &abs_path,
+        &manifest_path,
+        file_id,
+        &manifest_lock,
+    )?;
+    #[cfg(test)]
+    run_post_verify_before_replace_hook(&abs_path);
     if existed {
         storage::write_atomic(&abs_path, &downloaded_bytes)?;
     } else {
@@ -691,7 +690,7 @@ fn finalize_open_drive_download_in(
         conflict: false,
         conflict_message: None,
     };
-    save_manifest(&abs_path, &manifest)?;
+    write_manifest_with_guard(&manifest_path, &manifest, &manifest_lock)?;
     let drive = manifest_to_meta(&manifest, &abs_path, false);
     Ok(DriveOpenReport {
         file: downloaded_meta,
@@ -748,10 +747,18 @@ pub fn open_drive_notebook(
     let runtime_root = crate::client::root()?;
     let recovery_root = storage::recovery_dir()?;
     // Fail fast if an active session, pending recovery journal, or unsynced file already owns
-    // this destination; re-verified under the same lock immediately before replacement.
+    // this destination; re-verified under the same lock pair immediately before replacement.
     {
         let _registry = crate::client::registry_lock(&runtime_root)?;
-        ensure_open_destination_safe_locked(&runtime_root, &recovery_root, &abs_local, &file_id)?;
+        let (manifest_path, manifest_lock) = lock_manifest(&abs_local)?;
+        ensure_open_destination_safe_locked(
+            &runtime_root,
+            &recovery_root,
+            &abs_local,
+            &manifest_path,
+            &file_id,
+            &manifest_lock,
+        )?;
     }
 
     // Always download into a temporary staging directory first so failed downloads or
@@ -793,7 +800,7 @@ pub fn push_local_notebook(
     folder_id: Option<&str>,
 ) -> Result<DriveOpenReport> {
     let abs_path = storage::absolute(local_path)?;
-    let expected_identity = load_manifest_identity_locked(&abs_path)?;
+    let expected_manifest = load_manifest_locked(&abs_path)?;
     let prepared = prepare_ipynb_for_upload(&abs_path)?;
     let upload_name = name.map(str::to_owned).unwrap_or_else(|| {
         let stem = abs_path
@@ -812,13 +819,13 @@ pub fn push_local_notebook(
             "folder_id": folder_id,
         }),
     )?;
-    finalize_push_local_notebook(abs_path, prepared.source_sha256, expected_identity, res)
+    finalize_push_local_notebook(abs_path, prepared.source_sha256, expected_manifest, res)
 }
 
 fn finalize_push_local_notebook(
     abs_path: PathBuf,
     source_sha256: String,
-    expected_identity: Option<ManifestIdentity>,
+    expected_manifest: Option<DriveSyncManifest>,
     res: Value,
 ) -> Result<DriveOpenReport> {
     let created: DriveFileMeta = serde_json::from_value::<DriveFileMeta>(
@@ -841,12 +848,12 @@ fn finalize_push_local_notebook(
     };
     {
         let (manifest_path, lock) = lock_manifest(&abs_path)?;
-        let current_identity = read_manifest_identity_with_guard(&manifest_path, &lock)?;
-        if current_identity != expected_identity {
-            return Err(manifest_identity_conflict_error(
+        let current_manifest = read_manifest_with_guard(&manifest_path, &lock)?;
+        if current_manifest != expected_manifest {
+            return Err(manifest_conflict_error(
                 &abs_path,
-                expected_identity.as_ref(),
-                current_identity.as_ref(),
+                expected_manifest.as_ref(),
+                current_manifest.as_ref(),
                 &created,
             ));
         }
@@ -879,13 +886,37 @@ impl StagedDrivePush {
 }
 
 pub(crate) fn stage_drive_push(local_path: &Path) -> Result<StagedDrivePush> {
+    stage_drive_push_with_expected_file_id(local_path, None)
+}
+
+pub(crate) fn stage_drive_push_with_expected_file_id(
+    local_path: &Path,
+    expected_file_id: Option<&str>,
+) -> Result<StagedDrivePush> {
     let abs_path = storage::absolute(local_path)?;
-    let manifest = load_manifest(&abs_path)?.with_context(|| {
-        format!(
-            "{} is not linked to Google Drive (use `turbobook drive push` first)",
-            abs_path.display()
-        )
-    })?;
+    let manifest = {
+        let (manifest_path, lock) = lock_manifest(&abs_path)?;
+        let current = read_manifest_with_guard(&manifest_path, &lock)?;
+        match (current, expected_file_id) {
+            (Some(manifest), Some(expected)) if manifest.file_id != expected => {
+                return Err(manifest_link_mismatch_error(
+                    &abs_path,
+                    expected,
+                    Some(&manifest.file_id),
+                ));
+            }
+            (None, Some(expected)) => {
+                return Err(manifest_link_mismatch_error(&abs_path, expected, None));
+            }
+            (Some(manifest), _) => manifest,
+            (None, None) => {
+                bail!(
+                    "{} is not linked to Google Drive (use `turbobook drive push` first)",
+                    abs_path.display()
+                );
+            }
+        }
+    };
     let prepared = prepare_ipynb_for_upload(&abs_path)?;
     Ok(StagedDrivePush {
         abs_path,
@@ -1160,13 +1191,14 @@ pub(crate) fn commit_drive_pull_checked(
     staged: StagedDrivePull,
     discard_local: bool,
 ) -> Result<CommittedDrivePull> {
-    commit_drive_pull_checked_with_revisions(staged, discard_local, &HashMap::new())
+    commit_drive_pull_checked_with_revisions(staged, discard_local, &HashMap::new(), None)
 }
 
 pub(crate) fn commit_drive_pull_checked_with_revisions(
     mut staged: StagedDrivePull,
     discard_local: bool,
     bumped_revisions: &HashMap<String, u64>,
+    expected_local_hash: Option<&str>,
 ) -> Result<CommittedDrivePull> {
     let previous_manifest = staged.manifest.clone();
     let mut patches = Vec::with_capacity(staged.parsed_notebook.cells.len());
@@ -1192,7 +1224,7 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
         }
     }
     // Prepare replacement bytes BEFORE acquiring the manifest lock so CPU/temp-file work stays
-    // off-lock and ONE lock covers final `file_id` verification -> local replace -> manifest write.
+    // off-lock and ONE lock covers final `file_id` + disk-digest verification -> local replace -> manifest write.
     let (prepared_bytes, expected_sha) = prepare_staged_pull_bytes(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
@@ -1209,6 +1241,22 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             !staged.had_manifest,
             &manifest_lock,
         )?;
+        // Verify the on-disk notebook STILL matches the pre-preparation digest under the manifest
+        // lock immediately before replacement — INCLUDING for confirmed destructive pulls
+        // (`discard_local = true`), because discard only authorizes changes already observed at
+        // confirmation time, never a newer external local save!
+        if let Some(expected_hash) = expected_local_hash {
+            let disk_bytes = fs::read(&staged.abs_path)
+                .context("read local notebook before pulling from Google Drive")?;
+            if storage::digest(&disk_bytes) != expected_hash {
+                return Err(crate::protocol::SessionRefusal {
+                    cause: Some(crate::protocol::ErrorCause::FileChanged),
+                    code: "changed".into(),
+                    message: "local notebook changed on disk; save a copy or reopen before pulling from Google Drive".into(),
+                }
+                .into());
+            }
+        }
         if !discard_local {
             ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
         }
@@ -2291,7 +2339,7 @@ mod tests {
             };
             let staged = test_stage_drive_pull(&path, &remote_nb, "rev-2")?;
             let bumped = HashMap::from([("cell-sw-1".to_owned(), 7u64)]);
-            let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped)?;
+            let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped, None)?;
             assert!(committed.manifest_error.is_none());
 
             let disk_bytes = fs::read(&path)?;
@@ -2557,7 +2605,7 @@ mod tests {
             parsed_notebook,
         };
         let bumped = HashMap::from([("dup-id-1".to_owned(), 3u64)]);
-        let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped)?;
+        let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped, None)?;
         assert!(committed.durability_error.is_none());
         assert!(committed.manifest_error.is_none());
 
@@ -2842,7 +2890,7 @@ mod tests {
         let sha = storage::write_notebook(&nb_path, &mut nb)?;
 
         // 1. Unlinked -> concurrent CLI/Desktop `drive push` links to file B before our upload ends.
-        let expected_unlinked = load_manifest_identity_locked(&nb_path)?;
+        let expected_unlinked = load_manifest_locked(&nb_path)?;
         assert!(expected_unlinked.is_none());
         let concurrent_b = DriveSyncManifest {
             file_id: "1ConcurrentBravo01".into(),
@@ -2893,7 +2941,7 @@ mod tests {
         assert_eq!(preserved_b.head_revision_id.as_deref(), Some("rev-b1"));
 
         // 2. Linked to B@rev-b1 -> concurrent DriveSync push updates B to rev-b2 before our upload ends.
-        let expected_b1 = load_manifest_identity_locked(&nb_path)?;
+        let expected_b1 = load_manifest_locked(&nb_path)?;
         assert!(expected_b1.is_some());
         save_manifest(
             &nb_path,
@@ -2930,8 +2978,8 @@ mod tests {
         assert_eq!(preserved_b2.file_id, "1ConcurrentBravo01");
         assert_eq!(preserved_b2.head_revision_id.as_deref(), Some("rev-b2"));
 
-        // 3. Matching manifest identity -> commits new link cleanly!
-        let expected_b2 = load_manifest_identity_locked(&nb_path)?;
+        // 3. Matching manifest -> commits new link cleanly!
+        let expected_b2 = load_manifest_locked(&nb_path)?;
         let report = finalize_push_local_notebook(
             nb_path.clone(),
             sha,
@@ -2949,6 +2997,339 @@ mod tests {
         assert_eq!(
             load_manifest(&nb_path)?.unwrap().file_id,
             "1CreatedCopyE003"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn push_local_notebook_cas_detects_concurrent_conflict_flag_and_message() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("cas_conflict_flag.ipynb"))?;
+        let mut nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 1".into())],
+            ..storage::Notebook::default()
+        };
+        let sha = storage::write_notebook(&nb_path, &mut nb)?;
+
+        let initial_manifest = DriveSyncManifest {
+            file_id: "1FileOriginal0001".into(),
+            name: "orig.ipynb".into(),
+            web_view_link: Some("https://drive.google.com/file/d/1FileOriginal0001/view".into()),
+            head_revision_id: Some("rev-1".into()),
+            remote_modified_time: Some("2026-12-31T01:00:00Z".into()),
+            last_synced_at: Some("2026-12-31T01:00:00Z".into()),
+            last_synced_sha256: Some(sha.clone()),
+            conflict: false,
+            conflict_message: None,
+        };
+        save_manifest(&nb_path, &initial_manifest)?;
+
+        // Capture full manifest before new-copy upload starts.
+        let expected_before = load_manifest_locked(&nb_path)?;
+        assert_eq!(expected_before.as_ref(), Some(&initial_manifest));
+
+        // Concurrently, an ordinary sync records a remote conflict on the SAME file_id & rev-1!
+        let staged_sync = stage_drive_push(&nb_path)?;
+        let sync_conflict = finalize_drive_push(
+            staged_sync,
+            json!({
+                "conflict": true,
+                "remote": {
+                    "id": "1FileOriginal0001",
+                    "name": "orig.ipynb",
+                    "headRevisionId": "rev-2"
+                }
+            }),
+        )?;
+        assert!(sync_conflict.conflict);
+        let on_disk_conflict = load_manifest(&nb_path)?.unwrap();
+        assert!(on_disk_conflict.conflict);
+        assert!(on_disk_conflict.conflict_message.is_some());
+        assert_eq!(on_disk_conflict.head_revision_id.as_deref(), Some("rev-1"));
+
+        // New-copy CAS MUST refuse to overwrite the newly recorded conflict manifest and MUST
+        // report the created copy ID and URL!
+        let err = finalize_push_local_notebook(
+            nb_path.clone(),
+            sha,
+            expected_before,
+            json!({
+                "file": {
+                    "id": "1NewCopyConflict99",
+                    "name": "new_copy.ipynb",
+                    "webViewLink": "https://colab.research.google.com/drive/1NewCopyConflict99",
+                    "headRevisionId": "rev-new-1"
+                }
+            }),
+        )
+        .unwrap_err();
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected conflict SessionRefusal");
+        assert_eq!(refusal.code, "conflict");
+        assert!(
+            refusal.message.contains("1NewCopyConflict99"),
+            "missing created copy ID: {}",
+            refusal.message
+        );
+        assert!(
+            refusal
+                .message
+                .contains("https://colab.research.google.com/drive/1NewCopyConflict99"),
+            "missing created copy URL: {}",
+            refusal.message
+        );
+        let preserved = load_manifest(&nb_path)?.unwrap();
+        assert_eq!(preserved, on_disk_conflict);
+        assert!(preserved.conflict);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_destructive_drive_pull_refuses_external_disk_write_under_manifest_lock()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("external_save_race.ipynb"))?;
+        let mut initial = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'initial'".into())],
+            ..storage::Notebook::default()
+        };
+        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1TestFileId12345".into(),
+                name: "external_save_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(initial_sha.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        let remote_nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'remote-overwrite'".into())],
+            ..storage::Notebook::default()
+        };
+        let staged = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
+
+        // Hold manifest lock, spawn confirmed destructive pull (`discard_local = true`) expecting
+        // `initial_sha`, write an external local edit while lock is held, then release lock.
+        let (_, manifest_lock) = lock_manifest(&nb_path)?;
+        let expected_hash = initial_sha.clone();
+        let pull_thread = std::thread::spawn(move || {
+            commit_drive_pull_checked_with_revisions(
+                staged,
+                true,
+                &HashMap::new(),
+                Some(&expected_hash),
+            )
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut external_nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new(
+                "x = 'external-save-after-confirm'".into(),
+            )],
+            ..storage::Notebook::default()
+        };
+        let external_sha = storage::write_notebook(&nb_path, &mut external_nb)?;
+        assert_ne!(external_sha, initial_sha);
+        drop(manifest_lock);
+
+        let Err(err) = pull_thread.join().expect("pull thread panicked") else {
+            panic!("destructive pull must refuse after external disk write");
+        };
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(refusal.code, "changed");
+
+        // External local edit MUST remain completely intact on disk!
+        let (on_disk, on_disk_sha) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_sha, external_sha);
+        assert_eq!(on_disk.cells[0].source, "x = 'external-save-after-confirm'");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_drive_push_validates_expected_file_id_before_upload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("push_expected_id.ipynb"))?;
+        let mut nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 1".into())],
+            ..storage::Notebook::default()
+        };
+        let sha = storage::write_notebook(&nb_path, &mut nb)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1FileAuthoritativeB".into(),
+                name: "b.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-b1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(sha),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        let Err(err) = stage_drive_push_with_expected_file_id(&nb_path, Some("1FileStaleA0000001"))
+        else {
+            panic!("expected mismatch refusal");
+        };
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(refusal.code, "conflict");
+        assert!(refusal.message.contains("1FileStaleA0000001"));
+        assert!(refusal.message.contains("1FileAuthoritativeB"));
+
+        let staged_ok =
+            stage_drive_push_with_expected_file_id(&nb_path, Some("1FileAuthoritativeB"))?;
+        assert_eq!(staged_ok.manifest.file_id, "1FileAuthoritativeB");
+        Ok(())
+    }
+
+    #[test]
+    fn drive_open_holds_registry_and_manifest_locks_preventing_concurrent_link_overwrite()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime_root = dir.path().join("runtime");
+        let recovery_root = dir.path().join("recovery");
+        fs::create_dir_all(&runtime_root)?;
+        fs::create_dir_all(&recovery_root)?;
+
+        let nb_path = storage::absolute(&dir.path().join("open_race.ipynb"))?;
+        let mut initial = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'v1'".into())],
+            ..storage::Notebook::default()
+        };
+        let sha_v1 = storage::write_notebook(&nb_path, &mut initial)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1OpenFileOld00001".into(),
+                name: "open_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(sha_v1.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        let staged_path = dir.path().join("staged_open.ipynb");
+        let mut remote = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'from-old-file'".into())],
+            ..storage::Notebook::default()
+        };
+        storage::write_notebook(&staged_path, &mut remote)?;
+
+        // Part A: A concurrent publisher holds `manifest_lock`, publishes a new Drive link
+        // (`1OpenFileNew00002`), and releases `manifest_lock` while `finalize_open_drive_download_in`
+        // for `1OpenFileOld00001` is waiting -> Drive Open MUST observe the new link under lock
+        // and REFUSE to overwrite!
+        let (manifest_path, manifest_lock) = lock_manifest(&nb_path)?;
+        let rt_a = runtime_root.clone();
+        let rec_a = recovery_root.clone();
+        let nb_a = nb_path.clone();
+        let staged_a = staged_path.clone();
+        let open_thread = std::thread::spawn(move || {
+            finalize_open_drive_download_in(
+                &rt_a,
+                &rec_a,
+                &nb_a,
+                &staged_a,
+                "1OpenFileOld00001",
+                DriveFileMeta {
+                    id: "1OpenFileOld00001".into(),
+                    name: "open_race.ipynb".into(),
+                    head_revision_id: Some("rev-2".into()),
+                    ..DriveFileMeta::default()
+                },
+            )
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let new_manifest = DriveSyncManifest {
+            file_id: "1OpenFileNew00002".into(),
+            name: "open_race.ipynb".into(),
+            web_view_link: Some("https://drive.google.com/file/d/1OpenFileNew00002/view".into()),
+            head_revision_id: Some("rev-new-1".into()),
+            remote_modified_time: None,
+            last_synced_at: None,
+            last_synced_sha256: Some(sha_v1.clone()),
+            conflict: false,
+            conflict_message: None,
+        };
+        write_manifest_with_guard(&manifest_path, &new_manifest, &manifest_lock)?;
+        drop(manifest_lock);
+
+        let err = open_thread
+            .join()
+            .expect("open thread panicked")
+            .expect_err("Drive Open must refuse after concurrent new link publish");
+        let refusal = err
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        assert_eq!(
+            load_manifest(&nb_path)?.unwrap().file_id,
+            "1OpenFileNew00002"
+        );
+        let (on_disk, _) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk.cells[0].source, "x = 'v1'");
+
+        // Part B: Verify `finalize_open_drive_download_in` STILL holds `manifest_lock` between
+        // destination verification and replacement/manifest write (so `try_lock` returns WouldBlock!).
+        let lock_path = manifest_lock_path_for(&nb_path).unwrap();
+        let lock_path_hook = lock_path.clone();
+        set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            let probe = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path_hook)
+                .unwrap();
+            assert!(
+                matches!(probe.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                "manifest_lock MUST remain continuously held across verification, replacement, and manifest write"
+            );
+        });
+        let report = finalize_open_drive_download_in(
+            &runtime_root,
+            &recovery_root,
+            &nb_path,
+            &staged_path,
+            "1OpenFileNew00002",
+            DriveFileMeta {
+                id: "1OpenFileNew00002".into(),
+                name: "open_race.ipynb".into(),
+                head_revision_id: Some("rev-new-2".into()),
+                ..DriveFileMeta::default()
+            },
+        )?;
+        assert_eq!(report.drive.file_id, "1OpenFileNew00002");
+        assert_eq!(
+            load_manifest(&nb_path)?
+                .unwrap()
+                .head_revision_id
+                .as_deref(),
+            Some("rev-new-2")
         );
         Ok(())
     }

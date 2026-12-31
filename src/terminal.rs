@@ -766,6 +766,47 @@ impl Notebook {
         }
     }
 
+    /// Authoritatively verify via `Request::GetCell` before discarding a pending SQL connection
+    /// when a stream `CellChange::Delete` or mid-session `Projection` omits the cell, so a
+    /// delayed delete/projection for a deleted-then-undone cell NEVER drops the pending
+    /// connection needed by `:ours`.
+    fn verify_and_prune_missing_pending_sql_connection(&mut self, cell_id: &str) {
+        let Some(pending) = self.pending_sql_connections.get(cell_id).cloned() else {
+            return;
+        };
+        match self.request_raw(Request::GetCell {
+            id: cell_id.to_owned(),
+        }) {
+            Ok(Reply::Cell(current)) => {
+                if current.kind != CellKind::Sql {
+                    self.pending_sql_connections.remove(cell_id);
+                    return;
+                }
+                let server_conn = current
+                    .sql_connection
+                    .as_deref()
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or("local");
+                if current.revision >= pending.min_revision && pending.connection == server_conn {
+                    self.pending_sql_connections.remove(cell_id);
+                } else if let Some(entry) = self.pending_sql_connections.get_mut(cell_id) {
+                    entry.min_revision = entry.min_revision.max(current.revision);
+                }
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<SessionRefusal>()
+                    .is_some_and(|r| r.code == "not_found") =>
+            {
+                self.pending_sql_connections.remove(cell_id);
+            }
+            _ => {
+                // Fail safe: preserve the pending SQL connection if authoritative absence
+                // could not be confirmed.
+            }
+        }
+    }
+
     fn configure_sql_cell_connection(
         &mut self,
         cell: Cell,
@@ -1091,8 +1132,20 @@ impl Notebook {
         self.cell_previews
             .retain(|id, _| valid_cells.contains(id.as_str()));
         let live_cell_ids: HashSet<String> = self.cells.iter().map(|c| c.id.clone()).collect();
-        self.pending_sql_connections
-            .retain(|id, _| live_cell_ids.contains(id));
+        if new_session {
+            self.pending_sql_connections
+                .retain(|id, _| live_cell_ids.contains(id));
+        } else {
+            let missing_pending: Vec<String> = self
+                .pending_sql_connections
+                .keys()
+                .filter(|id| !live_cell_ids.contains(*id))
+                .cloned()
+                .collect();
+            for id in missing_pending {
+                self.verify_and_prune_missing_pending_sql_connection(&id);
+            }
+        }
         let cells_snapshot = self.cells.clone();
         for cell in &cells_snapshot {
             self.sync_pending_sql_connection_for_cell(cell);
@@ -1199,7 +1252,9 @@ impl Notebook {
                 CellChange::Delete { id } => {
                     self.cells.retain(|cell| cell.id != id);
                     self.cell_previews.remove(&id);
-                    self.pending_sql_connections.remove(&id);
+                    if self.pending_sql_connections.contains_key(&id) {
+                        self.verify_and_prune_missing_pending_sql_connection(&id);
+                    }
                 }
                 CellChange::Move { id, index } => {
                     if let Some(pos) = self.cells.iter().position(|cell| cell.id == id) {
@@ -3065,6 +3120,7 @@ impl Notebook {
             expected_revision: None,
             expected_draft_generation: None,
             expected_file_id: None,
+            operation_id: None,
         })?
         else {
             bail!("Could not sync with Google Drive.");
@@ -4086,16 +4142,24 @@ fn analyze_focus(notebook: &mut Notebook) {
     }
 
     if let Focus::Cells { id, .. } = &notebook.focus {
-        let current = id
-            .as_ref()
-            .and_then(|id| notebook.cells.iter().find(|cell| cell.id == *id));
-        if current.is_none_or(|cell| {
-            notebook
-                .target
+        let active_conflict = notebook.conflict.as_ref().is_some_and(|conflict| {
+            id.as_deref() == Some(conflict.id.as_str())
+                || notebook
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.id == conflict.id)
+        });
+        if !active_conflict {
+            let current = id
                 .as_ref()
-                .is_none_or(|target| target.revision != cell.revision || target.kind != cell.kind)
-        }) {
-            notebook.navigate(current.map(|cell| cell.id.clone()));
+                .and_then(|id| notebook.cells.iter().find(|cell| cell.id == *id));
+            if current.is_none_or(|cell| {
+                notebook.target.as_ref().is_none_or(|target| {
+                    target.revision != cell.revision || target.kind != cell.kind
+                })
+            }) {
+                notebook.navigate(current.map(|cell| cell.id.clone()));
+            }
         }
     }
 }
@@ -5592,6 +5656,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: Vec::new(),
                                 runs: Vec::new(),
@@ -5964,6 +6030,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: Vec::new(),
                                 runs: Vec::new(),
@@ -6321,6 +6389,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: cells_clone,
                                 runs: Vec::new(),
@@ -6540,6 +6610,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: Vec::new(),
                                 runs: Vec::new(),
@@ -6804,6 +6876,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: Vec::new(),
                                 runs: Vec::new(),
@@ -7099,6 +7173,8 @@ mod tests {
                                     draft_generation: 0,
                                     kernel_generation: 0,
                                     drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
                                 },
                                 cells: Vec::new(),
                                 runs: Vec::new(),
@@ -7425,6 +7501,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let make_sql_state = |id: &str, rev: u64, source: &str, conn: Option<&str>| CellState {
@@ -7722,6 +7800,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let make_code_state = |id: &str, rev: u64, source: &str| CellState {
@@ -8077,6 +8157,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let make_cell_state =
@@ -8460,6 +8542,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let make_code_state = |id: &str, rev: u64, source: &str| CellState {
@@ -8775,6 +8859,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let server = thread::spawn(move || {
@@ -9166,6 +9252,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let server = thread::spawn(move || {
@@ -9514,6 +9602,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let server = thread::spawn(move || {
@@ -9770,6 +9860,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let make_cell_state = |rev: u64, conn: Option<&str>| CellState {
@@ -9905,26 +9997,37 @@ mod tests {
                             }
                         }
                         Request::GetCell { id } => {
-                            send_json(
-                                reader.get_mut(),
-                                &Reply::Cell(Cell {
-                                    id,
-                                    kind: CellKind::Sql,
-                                    source: "SELECT 1;".into(),
-                                    revision: 3,
-                                    outputs: Vec::new(),
-                                    result_revision: None,
-                                    result_actor: None,
-                                    previous_session: false,
-                                    exec_count: None,
-                                    exec_ms: None,
-                                    collapsed: false,
-                                    output_collapsed: false,
-                                    sql_connection: Some("reporting".into()),
-                                    sql_into: None,
-                                    cell_view: None,
-                                }),
-                            );
+                            if id == "sql-truly-deleted" {
+                                send_json(
+                                    reader.get_mut(),
+                                    &Reply::Error {
+                                        code: "not_found".into(),
+                                        message: "cell not found".into(),
+                                        cause: Some(ErrorCause::NotFound),
+                                    },
+                                );
+                            } else {
+                                send_json(
+                                    reader.get_mut(),
+                                    &Reply::Cell(Cell {
+                                        id,
+                                        kind: CellKind::Sql,
+                                        source: "SELECT 1;".into(),
+                                        revision: 3,
+                                        outputs: Vec::new(),
+                                        result_revision: None,
+                                        result_actor: None,
+                                        previous_session: false,
+                                        exec_count: None,
+                                        exec_ms: None,
+                                        collapsed: false,
+                                        output_collapsed: false,
+                                        sql_connection: Some("reporting".into()),
+                                        sql_into: None,
+                                        cell_view: None,
+                                    }),
+                                );
+                            }
                         }
                         other => {
                             rec_c.lock().unwrap().push(other);
@@ -10038,6 +10141,87 @@ mod tests {
             "delayed rev 2 full Projection must NOT clear pending SQL connection validated at rev 3"
         );
 
+        // 3b. Delayed `CellChange::Delete` (cell deleted then undone on server, where GetCell
+        //     still returns rev 3) MUST NOT discard pending SQL connection!
+        notebook.apply_change(
+            SessionChange {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 4,
+                },
+                kind: "cell_deleted".into(),
+                actor: None,
+                state: None,
+                cell: Some(CellChange::Delete {
+                    id: "sql-delayed".into(),
+                }),
+                run: None,
+                edit: None,
+            },
+            &mut lines,
+        );
+        assert_eq!(
+            notebook
+                .pending_sql_connections
+                .get("sql-delayed")
+                .map(PendingSqlConnection::as_str),
+            Some("warehouse"),
+            "delayed CellChange::Delete for a deleted-then-undone cell must NOT discard pending SQL connection"
+        );
+
+        // 3c. Delayed mid-session Projection omitting the deleted-then-undone cell MUST NOT
+        //     discard pending SQL connection either!
+        notebook.apply_projection(
+            Projection {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 5,
+                },
+                state: make_state(),
+                cells: Vec::new(),
+                runs: Vec::new(),
+            },
+            false,
+            &mut lines,
+        );
+        assert_eq!(
+            notebook
+                .pending_sql_connections
+                .get("sql-delayed")
+                .map(PendingSqlConnection::as_str),
+            Some("warehouse"),
+            "delayed Projection omitting a deleted-then-undone cell must NOT discard pending SQL connection"
+        );
+
+        // 3d. A truly deleted cell (server GetCell confirms not_found) IS pruned cleanly.
+        notebook.pending_sql_connections.insert(
+            "sql-truly-deleted".into(),
+            PendingSqlConnection::new("warehouse", 1),
+        );
+        notebook.apply_change(
+            SessionChange {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 6,
+                },
+                kind: "cell_deleted".into(),
+                actor: None,
+                state: None,
+                cell: Some(CellChange::Delete {
+                    id: "sql-truly-deleted".into(),
+                }),
+                run: None,
+                edit: None,
+            },
+            &mut lines,
+        );
+        assert!(
+            !notebook
+                .pending_sql_connections
+                .contains_key("sql-truly-deleted"),
+            "confirmed server deletion must prune pending SQL connection"
+        );
+
         // 4. Choosing `:ours` applies `warehouse` cleanly on top of rev 3 -> rev 4!
         notebook.resolve_conflict_with_screen(false, None).unwrap();
         assert!(notebook.conflict.is_none());
@@ -10105,6 +10289,8 @@ mod tests {
             draft_generation: 0,
             kernel_generation: 0,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
 
         let received = Arc::new(Mutex::new(Vec::<Request>::new()));
@@ -10339,13 +10525,70 @@ mod tests {
                 .any(|r| matches!(r, Request::GetCell { id } if id == "md-nav-1"))
         );
 
+        // 1b. Incoming stream update for rev 2 + `analyze_focus` BEFORE `:theirs` MUST NOT
+        //     auto-reselect, wipe `self.conflict`, or clobber the editor buffer!
+        let mut lines = Vec::new();
+        notebook.editor = Editor::new("# unsaved local draft", false);
+        notebook.apply_change(
+            SessionChange {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 2,
+                },
+                kind: "cell_edited".into(),
+                actor: None,
+                state: Some(make_state()),
+                cell: Some(CellChange::Upsert {
+                    index: 0,
+                    cell: CellState {
+                        id: "md-nav-1".into(),
+                        kind: CellKind::Markdown,
+                        source: "# remote heading".into(),
+                        revision: 2,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "md-nav-1".into(),
+                                generation: 0,
+                            },
+                            count: 0,
+                        },
+                        result_revision: None,
+                        result_actor: None,
+                        previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
+                        collapsed: false,
+                        output_collapsed: false,
+                        sql_connection: None,
+                        sql_into: None,
+                        cell_view: None,
+                    },
+                }),
+                run: None,
+                edit: None,
+            },
+            &mut lines,
+        );
+        analyze_focus(&mut notebook);
+        assert_eq!(
+            notebook.conflict.as_ref().map(|c| c.revision),
+            Some(2),
+            "stream update + analyze_focus must NOT clear unresolved cell-type conflict"
+        );
+        assert_eq!(
+            notebook.editor.source(),
+            "# unsaved local draft",
+            "stream update + analyze_focus must NOT clobber editor buffer while conflict is unresolved"
+        );
+
         // 2. `:theirs` resolves cleanly (adopts rev 2)!
         notebook.resolve_conflict_with_screen(true, None).unwrap();
         assert!(notebook.conflict.is_none());
         assert_eq!(notebook.target.as_ref().unwrap().revision, 2);
         assert_eq!(notebook.editor.source(), "# remote heading");
 
-        // 3. Re-trigger server CellChanged rejection and verify `:ours` ALSO resolves cleanly!
+        // 3. Re-trigger server CellChanged rejection, process another stream update + analyze_focus,
+        //    and verify `:ours` ALSO resolves cleanly with local edits preserved!
         notebook.target = Some(Target::from(&projection.cells[0]));
         notebook.editor = Editor::new("# local ours heading", false);
         notebook.focus = Focus::Cells {
@@ -10356,6 +10599,49 @@ mod tests {
             .set_cell_kind_with_screen(CellKind::Code, None)
             .unwrap_err();
         assert_eq!(notebook.conflict.as_ref().unwrap().revision, 2);
+        notebook.apply_change(
+            SessionChange {
+                cursor: Cursor {
+                    session: session_id.into(),
+                    sequence: 3,
+                },
+                kind: "cell_edited".into(),
+                actor: None,
+                state: Some(make_state()),
+                cell: Some(CellChange::Upsert {
+                    index: 0,
+                    cell: CellState {
+                        id: "md-nav-1".into(),
+                        kind: CellKind::Markdown,
+                        source: "# remote heading".into(),
+                        revision: 2,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Cell {
+                                id: "md-nav-1".into(),
+                                generation: 0,
+                            },
+                            count: 0,
+                        },
+                        result_revision: None,
+                        result_actor: None,
+                        previous_session: false,
+                        exec_count: None,
+                        exec_ms: None,
+                        collapsed: false,
+                        output_collapsed: false,
+                        sql_connection: None,
+                        sql_into: None,
+                        cell_view: None,
+                    },
+                }),
+                run: None,
+                edit: None,
+            },
+            &mut lines,
+        );
+        analyze_focus(&mut notebook);
+        assert_eq!(notebook.conflict.as_ref().unwrap().revision, 2);
+        assert_eq!(notebook.editor.source(), "# local ours heading");
         notebook.resolve_conflict_with_screen(false, None).unwrap();
         assert!(notebook.conflict.is_none());
         assert_eq!(notebook.target.as_ref().unwrap().revision, 3);

@@ -933,6 +933,8 @@ mod tests {
                                 draft_generation: 0,
                                 kernel_generation: 0,
                                 drive_sync_in_flight: false,
+                                drive_sync_operation_id: None,
+                                last_drive_pull_outcome: None,
                             },
                             cells: vec![],
                             runs: vec![],
@@ -1074,6 +1076,8 @@ mod tests {
                                 draft_generation: 0,
                                 kernel_generation: 0,
                                 drive_sync_in_flight: false,
+                                drive_sync_operation_id: None,
+                                last_drive_pull_outcome: None,
                             },
                             cells: vec![],
                             runs: vec![RunState {

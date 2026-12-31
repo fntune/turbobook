@@ -916,6 +916,7 @@ impl Tool {
                 expected_revision: None,
                 expected_draft_generation: None,
                 expected_file_id: None,
+                operation_id: None,
             },
         })
     }

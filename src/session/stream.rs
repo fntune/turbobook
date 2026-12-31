@@ -543,6 +543,8 @@ impl Session {
             draft_generation: self.draft_generation,
             kernel_generation: self.kernel_generation,
             drive_sync_in_flight: self.drive_sync_in_flight,
+            drive_sync_operation_id: self.drive_sync_operation_id.clone(),
+            last_drive_pull_outcome: self.last_drive_pull_outcome.clone(),
         }
     }
 
@@ -796,6 +798,8 @@ mod tests {
                 draft_generation: 0,
                 kernel_generation: 0,
                 drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             },
             cells: vec![CellState {
                 id: "cell".into(),

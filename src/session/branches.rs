@@ -34,6 +34,8 @@ struct PendingPointOp {
     session: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    op_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -214,6 +216,7 @@ pub(super) struct Branch {
     deferred_download_clears: HashSet<String>,
     deferred_download_cleanups: HashSet<String>,
     deferred_delete_clears: HashSet<String>,
+    deferred_unsent_delete_clears: Vec<(String, String)>,
     deferred_restore_status: Option<bool>,
 }
 
@@ -331,6 +334,7 @@ impl Branch {
             deferred_download_clears: HashSet::new(),
             deferred_download_cleanups: HashSet::new(),
             deferred_delete_clears: HashSet::new(),
+            deferred_unsent_delete_clears: Vec::new(),
             deferred_restore_status: None,
         };
         if !enabled && private.is_none() {
@@ -472,11 +476,21 @@ impl Branch {
     pub(super) fn load_remote_capture_cleanups(
         &self,
     ) -> Result<Vec<UnresolvedRemoteCaptureCleanup>> {
+        self.load_remote_capture_cleanups_with_deadline(None)
+    }
+    pub(super) fn load_remote_capture_cleanups_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<UnresolvedRemoteCaptureCleanup>> {
         let path = self.remote_capture_cleanups_path();
         if !path.try_exists()? {
             return Ok(Vec::new());
         }
-        let _lock = storage::lock(&self.remote_capture_cleanups_lock_path())?;
+        let lock_path = self.remote_capture_cleanups_lock_path();
+        let _lock = match deadline {
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
         let mut entries: Vec<UnresolvedRemoteCaptureCleanup> =
             storage::read_optional(&path)?.unwrap_or_default();
         for entry in &mut entries {
@@ -573,6 +587,7 @@ impl Branch {
                 && self.deferred_download_clears.is_empty()
                 && self.deferred_download_cleanups.is_empty()
                 && self.deferred_delete_clears.is_empty()
+                && self.deferred_unsent_delete_clears.is_empty()
                 && self.deferred_restore_status.is_none())
         {
             return Ok(());
@@ -603,10 +618,12 @@ impl Branch {
         for id in &self.unresolved_deletes {
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
                 if !point.is_unresolved_delete() {
+                    let existing_op_id = point.pending_op.as_ref().and_then(|op| op.op_id.clone());
                     point.pending_op = Some(PendingPointOp {
                         kind: PendingOpKind::Deleting,
                         session: session_id.to_owned(),
                         unresolved: true,
+                        op_id: existing_op_id,
                     });
                     changed = true;
                 }
@@ -649,6 +666,26 @@ impl Branch {
                 cleared_deletes.push(id.clone());
             }
         }
+        let mut cleared_unsent_deletes = Vec::new();
+        for (id, op_id) in &self.deferred_unsent_delete_clears {
+            if self.unresolved_deletes.contains(id) {
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+                continue;
+            }
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.pending_op.as_ref().is_some_and(|op| {
+                    op.kind == PendingOpKind::Deleting
+                        && op.session == session_id
+                        && op.op_id.as_deref() == Some(op_id.as_str())
+                }) {
+                    point.pending_op = None;
+                    changed = true;
+                }
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+            } else {
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+            }
+        }
         let mut cleaned_downloads = Vec::new();
         for id in &self.deferred_download_cleanups {
             let should_remove = match family.points.iter().find(|p| p.info.id == *id) {
@@ -689,26 +726,7 @@ impl Branch {
                 applied_restore_status = true;
             }
         }
-        if changed {
-            if self.write(&family).is_ok() {
-                for id in removed_ids {
-                    self.clear_active_point_op(&id);
-                }
-                for id in cleared_downloads {
-                    self.deferred_download_clears.remove(&id);
-                }
-                for id in cleared_deletes {
-                    self.deferred_delete_clears.remove(&id);
-                    self.clear_active_point_op_if_not_unresolved(&id);
-                }
-                for id in cleaned_downloads {
-                    self.deferred_download_cleanups.remove(&id);
-                }
-                if applied_restore_status {
-                    self.deferred_restore_status = None;
-                }
-            }
-        } else {
+        if !changed || self.write(&family).is_ok() {
             for id in removed_ids {
                 self.clear_active_point_op(&id);
             }
@@ -717,6 +735,11 @@ impl Branch {
             }
             for id in cleared_deletes {
                 self.deferred_delete_clears.remove(&id);
+                self.clear_active_point_op_if_not_unresolved(&id);
+            }
+            for (id, op_id) in cleared_unsent_deletes {
+                self.deferred_unsent_delete_clears
+                    .retain(|(cp, oid)| !(cp == &id && oid == &op_id));
                 self.clear_active_point_op_if_not_unresolved(&id);
             }
             for id in cleaned_downloads {
@@ -789,10 +812,6 @@ impl Branch {
         path.starts_with(self.project().parent().expect("branch root"))
     }
 
-    pub(super) fn restore_status(&mut self, available: bool) -> Result<()> {
-        self.restore_status_with_deadline(available, None)
-    }
-
     pub(super) fn restore_status_with_deadline(
         &mut self,
         available: bool,
@@ -824,10 +843,6 @@ impl Branch {
             self.deferred_restore_status = None;
         }
         Ok(())
-    }
-
-    pub(super) fn restore(&self, worker: &Worker) -> Result<()> {
-        self.restore_with_deadline(worker, None)
     }
 
     pub(super) fn restore_with_deadline(

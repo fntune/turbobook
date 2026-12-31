@@ -755,3 +755,119 @@ fn cli_drive_sync_exits_2_on_committed_with_error_and_0_on_synced() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn cli_drive_push_new_copy_cas_conflict_exits_2_preserving_copy_id_and_url() {
+    let temp = tempfile::Builder::new()
+        .prefix("tb-drive-push-cas-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("work");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let nb_path = work_dir.join("cas_cli.ipynb");
+    let ipynb = serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {},
+        "cells": [{
+            "id": "cell-cli-cas-1",
+            "cell_type": "code",
+            "metadata": {},
+            "source": ["x = 1\n"],
+            "execution_count": null,
+            "outputs": []
+        }]
+    });
+    fs::write(&nb_path, serde_json::to_vec_pretty(&ipynb).unwrap()).unwrap();
+
+    let initial_manifest = turbobook::drive::DriveSyncManifest {
+        file_id: "1OrigCliFile00001".into(),
+        name: "cas_cli.ipynb".into(),
+        web_view_link: Some("https://drive.google.com/file/d/1OrigCliFile00001/view".into()),
+        head_revision_id: Some("rev-1".into()),
+        remote_modified_time: Some("2026-12-31T01:00:00Z".into()),
+        last_synced_at: Some("2026-12-31T01:00:00Z".into()),
+        last_synced_sha256: None,
+        conflict: false,
+        conflict_message: None,
+    };
+    turbobook::drive::save_manifest(&nb_path, &initial_manifest).unwrap();
+    let manifest_path = turbobook::drive::manifest_path_for(&nb_path).unwrap();
+
+    // Fake Python bridge: passes interpreter version checks, and during `drive_create` mutates
+    // the on-disk Drive manifest to record a concurrent conflict before returning the new copy!
+    let concurrent_manifest = turbobook::drive::DriveSyncManifest {
+        conflict: true,
+        conflict_message: Some("Remote Google Drive notebook changed since last sync.".into()),
+        ..initial_manifest
+    };
+    let concurrent_manifest_path = temp.path().join("concurrent_manifest.json");
+    fs::write(
+        &concurrent_manifest_path,
+        serde_json::to_vec_pretty(&concurrent_manifest).unwrap(),
+    )
+    .unwrap();
+
+    let fake_python = temp.path().join("fake_drive_python.sh");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then
+    echo "Python 3.11.0"
+    exit 0
+fi
+if [ "$1" = "-c" ]; then
+    echo "3.11.0"
+    exit 0
+fi
+cp "{}" "{}"
+printf '%s\n' '{{"ok":true,"data":{{"file":{{"id":"1CreatedCliCopy99","name":"cas_cli.ipynb","webViewLink":"https://colab.research.google.com/drive/1CreatedCliCopy99","headRevisionId":"rev-copy-1"}}}}}}'
+"#,
+        concurrent_manifest_path.display(),
+        manifest_path.display(),
+    );
+    fs::write(&fake_python, script).unwrap();
+    fs::set_permissions(&fake_python, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &[
+            "--python",
+            fake_python.to_str().unwrap(),
+            "drive",
+            "push",
+            nb_path.to_str().unwrap(),
+        ],
+        &[("TURBOBOOK_COLAB_API_BASE", "https://example.invalid")],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "new-copy CAS conflict MUST exit 2 (structured refusal), not 4: {}",
+        combined_output(&out)
+    );
+    let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["version"], 1);
+    assert_eq!(json["type"], "error");
+    assert_eq!(json["data"]["code"], "conflict");
+    let message = json["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("1CreatedCliCopy99"),
+        "conflict refusal must preserve created copy ID: {message}"
+    );
+    assert!(
+        message.contains("https://colab.research.google.com/drive/1CreatedCliCopy99"),
+        "conflict refusal must preserve created copy URL: {message}"
+    );
+    // On-disk concurrent conflict manifest MUST be preserved untouched!
+    let preserved = turbobook::drive::load_manifest(&nb_path).unwrap().unwrap();
+    assert_eq!(preserved.file_id, "1OrigCliFile00001");
+    assert!(preserved.conflict);
+}

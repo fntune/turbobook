@@ -1324,21 +1324,31 @@ fn execute(
                 print("drive_files", json!(files))
             }
             DriveCommand::Open { target, dir } => {
-                let report = turbobook::drive::open_drive_notebook(
+                match turbobook::drive::open_drive_notebook(
                     python.as_deref(),
                     &target,
                     dir.as_deref(),
-                )?;
-                print("drive_opened", json!(report))
+                ) {
+                    Ok(report) => print("drive_opened", json!(report)),
+                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                        Some(refusal) => refusal_error(refusal),
+                        None => Err(error),
+                    },
+                }
             }
             DriveCommand::Push { file, name, folder } => {
-                let report = turbobook::drive::push_local_notebook(
+                match turbobook::drive::push_local_notebook(
                     python.as_deref(),
                     &file,
                     name.as_deref(),
                     folder.as_deref(),
-                )?;
-                print("drive_pushed", json!(report))
+                ) {
+                    Ok(report) => print("drive_pushed", json!(report)),
+                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                        Some(refusal) => refusal_error(refusal),
+                        None => Err(error),
+                    },
+                }
             }
             DriveCommand::Sync { force, pull } => request(
                 &connect()?,
@@ -1349,6 +1359,7 @@ fn execute(
                     expected_revision: None,
                     expected_draft_generation: None,
                     expected_file_id: None,
+                    operation_id: None,
                 },
                 false,
             ),

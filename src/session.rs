@@ -63,6 +63,7 @@ fn should_defer_colab_cleanup(deadline: Instant, now: Instant) -> bool {
 struct StructureSnapshot {
     content_bytes: usize,
     worker_generation: u64,
+    kernel_generation: u64,
     undo: Option<UndoGuard>,
     cells: Vec<StoredCell>,
     revisions: HashMap<String, u64>,
@@ -493,6 +494,7 @@ struct Session {
     reopen_required: Option<String>,
     retiring_workers: HashMap<u64, RetiringWorkerState>,
     active_worker_forwarders: HashSet<u64>,
+    worker_forwarder_handles: HashMap<u64, JoinHandle<()>>,
     checkpoint_probe_in_flight: bool,
     checkpoint_reconnect_in_flight: bool,
     checkpoint_reconnect_cancel: Option<Arc<AtomicBool>>,
@@ -505,6 +507,8 @@ struct Session {
     background_release_tasks: Vec<JoinHandle<()>>,
     last_colab_cleanup: Option<String>,
     drive_sync_in_flight: bool,
+    drive_sync_operation_id: Option<String>,
+    last_drive_pull_outcome: Option<DrivePullCompletion>,
     guided: AgentState,
     review_outcomes: ReviewOutcomeStore,
     #[cfg(test)]
@@ -564,6 +568,8 @@ pub(crate) fn serve(config: Config, listener: UnixListener) -> Result<()> {
 struct ConnectionTimeoutOverrides {
     colab_switch: Option<Duration>,
     checkpoint: Option<Duration>,
+    inspect: Option<Duration>,
+    schema: Option<Duration>,
 }
 
 fn handle_connection(stream: UnixStream, incoming: &Sender<Message>) -> Result<()> {
@@ -640,7 +646,31 @@ fn handle_connection_with_timeouts(
                 Some(Instant::now() + CHECKPOINT_OP_TIMEOUT),
             ),
         },
-        Request::Ping | Request::Variables => (CHECKPOINT_TIMEOUT, None),
+        Request::Ping => (CHECKPOINT_TIMEOUT, None),
+        Request::Variables => {
+            let op_timeout = overrides.inspect.unwrap_or(WORKER_RPC_TIMEOUT);
+            let recv_timeout = overrides
+                .inspect
+                .map(|d| d + Duration::from_secs(2))
+                .unwrap_or(Duration::from_secs(20));
+            (recv_timeout, Some(Instant::now() + op_timeout))
+        }
+        Request::Complete { .. } => {
+            let op_timeout = overrides.inspect.unwrap_or(WORKER_RPC_TIMEOUT);
+            let recv_timeout = overrides
+                .inspect
+                .map(|d| d + Duration::from_secs(2))
+                .unwrap_or(Duration::from_secs(20));
+            (recv_timeout, Some(Instant::now() + op_timeout))
+        }
+        Request::IntrospectSchema { .. } => {
+            let op_timeout = overrides.schema.unwrap_or(SCHEMA_RPC_TIMEOUT);
+            let recv_timeout = overrides
+                .schema
+                .map(|d| d + Duration::from_secs(2))
+                .unwrap_or(Duration::from_secs(20));
+            (recv_timeout, Some(Instant::now() + op_timeout))
+        }
         Request::Explore { .. } => (reviews::EXPLORE_REQUEST_TIMEOUT, None),
         // Colab may still be returning the kernel ID needed for worker shutdown.
         Request::Stop { .. }
@@ -704,7 +734,17 @@ impl Session {
             .iter()
             .map(|cell| (cell.id.clone(), cell.source_revision()))
             .collect();
-        let highest_cell_revisions = revisions.clone();
+        let highest_cell_revisions: HashMap<String, u64> = notebook
+            .cells
+            .iter()
+            .map(|cell| {
+                (
+                    cell.id.clone(),
+                    cell.source_revision()
+                        .max(cell.result_revision().unwrap_or(0)),
+                )
+            })
+            .collect();
         let recovery_path = recovery_path(&config, config.path.as_deref())?;
         let edits = history::read(config.path.as_deref(), file_hash.as_deref())?;
         let mut recovery = journal::read(&recovery_path, &notebook, file_hash.as_deref(), &edits)?;
@@ -822,6 +862,7 @@ impl Session {
             reopen_required: None,
             retiring_workers: HashMap::new(),
             active_worker_forwarders: HashSet::new(),
+            worker_forwarder_handles: HashMap::new(),
             checkpoint_probe_in_flight: false,
             checkpoint_reconnect_in_flight: false,
             checkpoint_reconnect_cancel: None,
@@ -834,6 +875,8 @@ impl Session {
             background_release_tasks: Vec::new(),
             last_colab_cleanup: None,
             drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
             guided: AgentState::default(),
             review_outcomes: ReviewOutcomeStore::default(),
             #[cfg(test)]
@@ -1009,6 +1052,17 @@ impl Session {
         // are processed before final reconciliation and persistence!
         self.drain_shutdown_messages(&commands, idle_timeout);
         self.join_background_tasks();
+        // Now that the active worker AND all retiring workers have exited (closing every worker
+        // event sender), explicitly join ALL retained worker event-forwarding threads and drain
+        // every remaining message from `commands` BEFORE final cleanup reconciliation/persistence
+        // so delayed deletion receipts arriving after `idle_timeout` are never discarded!
+        for (_, handle) in std::mem::take(&mut self.worker_forwarder_handles) {
+            let _ = handle.join();
+        }
+        while let Ok(msg) = commands.try_recv() {
+            self.handle_shutdown_message(msg);
+        }
+        self.join_background_tasks();
         while let Ok(msg) = commands.try_recv() {
             self.handle_shutdown_message(msg);
         }
@@ -1074,15 +1128,34 @@ impl Session {
                 *entry = rev;
             }
         }
+        for cell in &self.notebook.cells {
+            if let Some(res_rev) = cell.result_revision() {
+                let entry = self
+                    .highest_cell_revisions
+                    .entry(cell.id.clone())
+                    .or_insert(res_rev);
+                if res_rev > *entry {
+                    *entry = res_rev;
+                }
+            }
+        }
     }
 
     fn bump_revision_value(&self, id: &str, current: u64) -> Result<u64, Fault> {
+        let retained_result = self
+            .notebook
+            .cells
+            .iter()
+            .find(|cell| cell.id == id)
+            .and_then(StoredCell::result_revision)
+            .unwrap_or(0);
         let floor = self
             .highest_cell_revisions
             .get(id)
             .copied()
             .unwrap_or(0)
-            .max(current);
+            .max(current)
+            .max(retained_result);
         floor
             .checked_add(1)
             .ok_or_else(|| Fault::conflict(format!("cell '{id}' revision reached u64::MAX")))
@@ -1187,7 +1260,10 @@ impl Session {
                         PendingWorkerRpc {
                             kind,
                             recipient: WorkerRpcRecipient::Client(response),
-                            deadline: Instant::now() + timeout,
+                            deadline: request_deadline.map_or_else(
+                                || Instant::now() + timeout,
+                                |d| d.min(Instant::now() + timeout),
+                            ),
                         },
                     );
                     return;
@@ -1350,8 +1426,13 @@ impl Session {
                         "Wait for the runtime reconnection or backend switch to finish.",
                     )));
                 }
+                if request_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Some(Ok(DeferredWorkerRpc::Immediate(Box::new(
+                        Reply::Variables(Vec::new()),
+                    ))));
+                }
                 if self.branch.child()
-                    && let Err(error) = self.ensure_worker()
+                    && let Err(error) = self.ensure_worker_with_deadline(request_deadline)
                 {
                     self.branch.report(&error);
                     return Some(Err(error.into()));
@@ -1445,7 +1526,32 @@ impl Session {
                     Ok(spec) => spec,
                     Err(err) => return Some(Err(Fault::invalid(format!("{err:#}")))),
                 };
-                if let Err(err) = self.ensure_worker() {
+                if request_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Some(Err(Fault {
+                        cause: Some(ErrorCause::Disconnected),
+                        code: "unavailable",
+                        message: format!(
+                            "schema introspection for '{}' timed out before dispatch",
+                            config.name
+                        ),
+                    }));
+                }
+                if let Err(err) = self.ensure_worker_with_deadline(request_deadline) {
+                    let timed_out = err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::TimedOut)
+                        || request_deadline.is_some_and(|d| Instant::now() >= d)
+                        || format!("{err:#}").contains("timed out");
+                    if timed_out {
+                        return Some(Err(Fault {
+                            cause: Some(ErrorCause::Disconnected),
+                            code: "unavailable",
+                            message: format!(
+                                "schema introspection for '{}' timed out during worker startup: {err:#}",
+                                config.name
+                            ),
+                        }));
+                    }
                     return Some(Err(Fault::invalid(format!("{err:#}"))));
                 }
                 let Some(worker) = self.worker.as_ref().filter(|w| w.info().extended) else {
@@ -1705,8 +1811,25 @@ impl Session {
                 expected_revision,
                 expected_draft_generation,
                 expected_file_id,
+                operation_id,
             } => {
+                let op_id = operation_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let record_rejected_pull = |session: &mut Self, op_id: &Option<String>| {
+                    if *pull
+                        && !session.drive_sync_in_flight
+                        && let Some(id) = op_id
+                    {
+                        session.last_drive_pull_outcome = Some(DrivePullCompletion {
+                            operation_id: id.clone(),
+                            committed: false,
+                        });
+                    }
+                };
                 if self.recovery.is_some() {
+                    record_rejected_pull(self, &op_id);
                     send_fault(
                         response,
                         Fault::conflict("resolve pending notebook recovery before making changes"),
@@ -1714,10 +1837,12 @@ impl Session {
                     return None;
                 }
                 if let Err(fault) = self.require_not_reopen_required() {
+                    record_rejected_pull(self, &op_id);
                     send_fault(response, fault);
                     return None;
                 }
                 if let Err(fault) = self.guard_inherited(inner) {
+                    record_rejected_pull(self, &op_id);
                     send_fault(response, fault);
                     return None;
                 }
@@ -1725,6 +1850,7 @@ impl Session {
                     || self.switch_backend_in_flight
                     || self.has_checkpoint_in_flight()
                 {
+                    record_rejected_pull(self, &op_id);
                     send_fault(
                         response,
                         Fault::conflict(
@@ -1734,6 +1860,7 @@ impl Session {
                     return None;
                 }
                 let Some(path) = self.config.path.clone() else {
+                    record_rejected_pull(self, &op_id);
                     send_fault(
                         response,
                         Fault::conflict("save the notebook before syncing with Google Drive"),
@@ -1750,6 +1877,7 @@ impl Session {
                         *expected_revision,
                         *expected_draft_generation,
                     ) {
+                        record_rejected_pull(self, &op_id);
                         send_fault(response, fault);
                         return None;
                     }
@@ -1757,12 +1885,14 @@ impl Session {
                         && let Err(error) =
                             crate::drive::verify_expected_file_id(&path, expected_id)
                     {
+                        record_rejected_pull(self, &op_id);
                         let fault = Fault::from(error);
                         self.refresh_drive_link_after_failure(&path, actor, &fault.message, false);
                         send_fault(response, fault);
                         return None;
                     }
                     if let Err(fault) = self.ensure_drive_pull_safe(&path, discard_local, actor) {
+                        record_rejected_pull(self, &op_id);
                         send_fault(response, fault);
                         return None;
                     }
@@ -1772,6 +1902,8 @@ impl Session {
                         expected_draft_generation.unwrap_or(self.draft_generation);
                     let expected_file_id = expected_file_id.clone();
                     self.drive_sync_in_flight = true;
+                    self.drive_sync_operation_id = op_id;
+                    self.emit("drive_sync_started", None, Some(actor), None);
                     thread::spawn(move || {
                         let result = crate::drive::stage_drive_pull_with_expected_file_id(
                             py_hint.as_deref(),
@@ -1791,23 +1923,45 @@ impl Session {
                         })));
                     });
                 } else {
+                    if let Some(expected_id) = expected_file_id.as_deref()
+                        && let Err(error) =
+                            crate::drive::verify_expected_file_id(&path, expected_id)
+                    {
+                        let fault = Fault::from(error);
+                        self.refresh_drive_link_after_failure(&path, actor, &fault.message, false);
+                        send_fault(response, fault);
+                        return None;
+                    }
                     if self.revision != self.saved
                         && let Err(fault) = self.save(self.revision, None, false, false, actor)
                     {
                         send_fault(response, fault);
                         return None;
                     }
-                    // Snapshot file bytes & SHA-256 synchronously BEFORE spawning upload so later
-                    // local saves (B) or Save As never race with upload or get falsely marked synced.
-                    let staged = match crate::drive::stage_drive_push(&path) {
+                    // Snapshot file bytes & SHA-256 synchronously BEFORE spawning upload, verifying
+                    // `expected_file_id` against the captured manifest BEFORE contacting Drive
+                    // (for BOTH `force = true` and `force = false`)!
+                    let staged = match crate::drive::stage_drive_push_with_expected_file_id(
+                        &path,
+                        expected_file_id.as_deref(),
+                    ) {
                         Ok(staged) => staged,
                         Err(error) => {
-                            send_fault(response, Fault::from(error));
+                            let fault = Fault::from(error);
+                            self.refresh_drive_link_after_failure(
+                                &path,
+                                actor,
+                                &fault.message,
+                                false,
+                            );
+                            send_fault(response, fault);
                             return None;
                         }
                     };
                     let force = *force;
                     self.drive_sync_in_flight = true;
+                    self.drive_sync_operation_id = op_id;
+                    self.emit("drive_sync_started", None, Some(actor), None);
                     thread::spawn(move || {
                         let result =
                             crate::drive::execute_drive_push(py_hint.as_deref(), staged, force);
@@ -2329,6 +2483,7 @@ impl Session {
                 respond,
             } => {
                 self.drive_sync_in_flight = false;
+                let op_id = self.drive_sync_operation_id.take();
                 let outcome = (|| -> Response {
                     let staged = result?;
                     if self.stop {
@@ -2356,12 +2511,25 @@ impl Session {
                         staged,
                         discard_local,
                         &bumped_revisions,
+                        self.file_hash.as_deref(),
                     )?;
+                    if let Some(id) = op_id.clone() {
+                        self.last_drive_pull_outcome = Some(DrivePullCompletion {
+                            operation_id: id,
+                            committed: true,
+                        });
+                    }
                     self.finish_committed_drive_pull(committed, &actor)
                 })();
                 let reply = match outcome {
                     Ok(reply) => reply,
                     Err(fault) => {
+                        if let Some(id) = op_id {
+                            self.last_drive_pull_outcome = Some(DrivePullCompletion {
+                                operation_id: id,
+                                committed: false,
+                            });
+                        }
                         self.refresh_drive_link_after_failure(&path, &actor, &fault.message, true);
                         Reply::Error {
                             cause: fault.cause,
@@ -2379,6 +2547,7 @@ impl Session {
                 respond,
             } => {
                 self.drive_sync_in_flight = false;
+                self.drive_sync_operation_id = None;
                 let reply = match result {
                     Ok(mut outcome) => {
                         if self.config.path.as_ref() == Some(&path) {
@@ -2389,6 +2558,12 @@ impl Session {
                             self.drive = Some(refreshed);
                             self.emit("drive_synced", None, Some(&actor), None);
                             self.replay.invalidate();
+                        } else {
+                            // Save As changed path from A to B while A's push was in flight:
+                            // do NOT attach A's Drive metadata to B, but ALWAYS emit a
+                            // state-change event so subscribers observe `drive_sync_in_flight: false`
+                            // and `drive_sync_operation_id: None` for B!
+                            self.emit("drive_sync_finished", None, Some(&actor), None);
                         }
                         Reply::DriveSynced(outcome)
                     }
@@ -2486,10 +2661,11 @@ impl Session {
                                 self.python_verified = true;
                                 let _ = self.persist_config();
                             }
-                            let reply = self.finish_backend_switch(
+                            let reply = self.finish_backend_switch_with_deadline(
                                 prepared.backend,
                                 Some((prepared.worker, Some(prepared.rx))),
                                 &actor,
+                                Some(deadline),
                             );
                             if let Some(mut alloc) = prepared.allocation.take() {
                                 alloc.disarm();
@@ -2638,6 +2814,11 @@ impl Session {
             }
             AsyncResult::WorkerForwarderClosed { generation } => {
                 self.active_worker_forwarders.remove(&generation);
+                if let Some(handle) = self.worker_forwarder_handles.remove(&generation) {
+                    self.background_release_tasks
+                        .retain(|task| !task.is_finished());
+                    self.background_release_tasks.push(handle);
+                }
                 let ready = if let Some(state) = self.retiring_workers.get_mut(&generation) {
                     state.forwarder_closed = true;
                     state.process_exited && state.forwarder_closed
@@ -3808,6 +3989,7 @@ impl Session {
                 expected_revision,
                 expected_draft_generation,
                 expected_file_id,
+                operation_id,
             } => self.drive_sync(
                 force,
                 pull,
@@ -3815,6 +3997,7 @@ impl Session {
                 expected_revision,
                 expected_draft_generation,
                 expected_file_id,
+                operation_id,
                 actor,
             )?,
             Request::ClearOutputs { cell } => self.clear_outputs(cell, actor)?,
@@ -4242,6 +4425,16 @@ impl Session {
         next_worker: Option<(Worker, Option<Receiver<WorkerEvent>>)>,
         actor: &str,
     ) -> Reply {
+        self.finish_backend_switch_with_deadline(next_backend, next_worker, actor, None)
+    }
+
+    fn finish_backend_switch_with_deadline(
+        &mut self,
+        next_backend: crate::colab::KernelBackend,
+        next_worker: Option<(Worker, Option<Receiver<WorkerEvent>>)>,
+        actor: &str,
+        op_deadline: Option<Instant>,
+    ) -> Reply {
         self.branch.last = None;
         // Keep session-level `self.review_outcomes` across backend switches!
         self.guided = AgentState::default();
@@ -4257,7 +4450,7 @@ impl Session {
         self.pending_colab_restart = false;
         self.backend = next_backend;
         if let Some((worker, rx)) = next_worker {
-            self.install_worker(worker);
+            self.install_worker_with_deadline(worker, op_deadline);
             if let Some(rx) = rx {
                 self.spawn_worker_forwarder(self.worker_generation, rx);
             }
@@ -4497,14 +4690,22 @@ impl Session {
             let incoming_rev = cell.source_revision();
             let highest_seen = self.highest_cell_revisions.get(&cell.id).copied();
             if let Some(&(old_cell, old_rev)) = old_cells.get(cell.id.as_str()) {
-                let floor = highest_seen.unwrap_or(0).max(old_rev);
+                let floor = highest_seen
+                    .unwrap_or(0)
+                    .max(old_rev)
+                    .max(old_cell.result_revision().unwrap_or(0));
                 let source_or_meta_changed = cell.source != old_cell.source
                     || cell.kind != old_cell.kind
                     || cell.sql_connection() != old_cell.sql_connection()
                     || cell.sql_into() != old_cell.sql_into();
                 if source_or_meta_changed {
-                    if incoming_rev <= floor {
-                        let bumped = floor.checked_add(1).ok_or_else(|| {
+                    let incoming_stale = cell
+                        .result_revision()
+                        .filter(|&r| r != incoming_rev)
+                        .unwrap_or(0);
+                    let bump_floor = floor.max(incoming_stale);
+                    if incoming_rev <= bump_floor {
+                        let bumped = bump_floor.checked_add(1).ok_or_else(|| {
                             Fault::conflict(format!(
                                 "cell '{}' source revision reached u64::MAX and cannot be bumped during Google Drive pull",
                                 cell.id
@@ -4520,8 +4721,13 @@ impl Session {
             } else if let Some(prev_highest) = highest_seen {
                 // Cell ID previously existed in this session and was deleted (ABA remove+restore):
                 // strictly advance beyond its highest historical revision!
-                if incoming_rev <= prev_highest {
-                    let bumped = prev_highest.checked_add(1).ok_or_else(|| {
+                let incoming_stale = cell
+                    .result_revision()
+                    .filter(|&r| r != incoming_rev)
+                    .unwrap_or(0);
+                let bump_floor = prev_highest.max(incoming_stale);
+                if incoming_rev <= bump_floor {
+                    let bumped = bump_floor.checked_add(1).ok_or_else(|| {
                         Fault::conflict(format!(
                             "cell '{}' source revision reached u64::MAX and cannot be bumped during Google Drive pull",
                             cell.id
@@ -4718,12 +4924,24 @@ impl Session {
         expected_revision: Option<u64>,
         expected_draft_generation: Option<u64>,
         expected_file_id: Option<String>,
+        operation_id: Option<String>,
         actor: &str,
     ) -> Response {
-        let path =
-            self.config.path.clone().ok_or_else(|| {
-                Fault::conflict("save the notebook before syncing with Google Drive")
-            })?;
+        let op_id = operation_id.filter(|id| !id.is_empty());
+        let path = match self.config.path.clone() {
+            Some(path) => path,
+            None => {
+                if pull && let Some(id) = op_id {
+                    self.last_drive_pull_outcome = Some(DrivePullCompletion {
+                        operation_id: id,
+                        committed: false,
+                    });
+                }
+                return Err(Fault::conflict(
+                    "save the notebook before syncing with Google Drive",
+                ));
+            }
+        };
         let py_hint =
             (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.clone());
         if pull {
@@ -4746,18 +4964,48 @@ impl Session {
                     staged,
                     discard_local,
                     &bumped_revisions,
+                    self.file_hash.as_deref(),
                 )?;
+                if let Some(id) = op_id.clone() {
+                    self.last_drive_pull_outcome = Some(DrivePullCompletion {
+                        operation_id: id,
+                        committed: true,
+                    });
+                }
                 self.finish_committed_drive_pull(committed, actor)
             })();
             if let Err(ref fault) = result {
+                if let Some(id) = op_id {
+                    self.last_drive_pull_outcome = Some(DrivePullCompletion {
+                        operation_id: id,
+                        committed: false,
+                    });
+                }
                 self.refresh_drive_link_after_failure(&path, actor, &fault.message, false);
             }
             return result;
         }
+        if let Some(expected_id) = expected_file_id.as_deref()
+            && let Err(error) = crate::drive::verify_expected_file_id(&path, expected_id)
+        {
+            let fault = Fault::from(error);
+            self.refresh_drive_link_after_failure(&path, actor, &fault.message, false);
+            return Err(fault);
+        }
         if self.revision != self.saved {
             self.save(self.revision, None, false, false, actor)?;
         }
-        let staged = crate::drive::stage_drive_push(&path)?;
+        let staged = match crate::drive::stage_drive_push_with_expected_file_id(
+            &path,
+            expected_file_id.as_deref(),
+        ) {
+            Ok(staged) => staged,
+            Err(error) => {
+                let fault = Fault::from(error);
+                self.refresh_drive_link_after_failure(&path, actor, &fault.message, false);
+                return Err(fault);
+            }
+        };
         let outcome = match crate::drive::execute_drive_push(py_hint.as_deref(), staged, force) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -4972,6 +5220,7 @@ impl Session {
         StructureSnapshot {
             content_bytes,
             worker_generation: self.worker_generation,
+            kernel_generation: self.kernel_generation,
             undo: None,
             cells: self.notebook.cells.clone(),
             revisions: self.revisions.clone(),
@@ -5905,30 +6154,46 @@ impl Session {
     }
 
     fn ensure_worker(&mut self) -> Result<()> {
+        self.ensure_worker_with_deadline(None)
+    }
+
+    fn ensure_worker_with_deadline(&mut self, deadline: Option<Instant>) -> Result<()> {
         if self.worker.is_none() {
             ensure!(
                 !self.worker_init_in_flight(),
                 "wait for the in-flight runtime reconnection or backend switch to finish"
             );
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "runtime startup timed out before launching worker",
+                )
+                .into());
+            }
             let launched = self
-                .launch_worker(&self.backend.clone(), self.pending_colab_restart)
+                .launch_worker_with_deadline(
+                    &self.backend.clone(),
+                    self.pending_colab_restart,
+                    deadline,
+                )
                 .and_then(|(worker, rx)| {
-                    self.branch.restore(&worker)?;
+                    self.branch.restore_with_deadline(&worker, deadline)?;
                     Ok((worker, rx))
                 });
-            self.branch.restore_status(launched.is_ok())?;
+            if let Err(status_err) = self
+                .branch
+                .restore_status_with_deadline(launched.is_ok(), deadline)
+            {
+                self.branch.report(status_err);
+            }
             let (worker, rx) = launched?;
             self.branch.last = None;
             self.worker_generation += 1;
             self.pending_colab_restart = false;
-            self.install_worker(worker);
+            self.install_worker_with_deadline(worker, deadline);
             self.spawn_worker_forwarder(self.worker_generation, rx);
         }
         Ok(())
-    }
-
-    fn ensure_python_verified(&mut self) -> Result<()> {
-        self.ensure_python_verified_with_deadline(None)
     }
 
     fn ensure_python_verified_with_deadline(&mut self, deadline: Option<Instant>) -> Result<()> {
@@ -5955,7 +6220,7 @@ impl Session {
     fn spawn_worker_forwarder(&mut self, generation: u64, rx: Receiver<WorkerEvent>) {
         self.active_worker_forwarders.insert(generation);
         let commands = self.commands.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             for event in rx {
                 if commands.send(Message::Worker(generation, event)).is_err() {
                     return;
@@ -5965,6 +6230,11 @@ impl Session {
                 AsyncResult::WorkerForwarderClosed { generation },
             )));
         });
+        if let Some(prev) = self.worker_forwarder_handles.insert(generation, handle) {
+            self.background_release_tasks
+                .retain(|task| !task.is_finished());
+            self.background_release_tasks.push(prev);
+        }
     }
 
     fn launch_worker(
@@ -5972,16 +6242,36 @@ impl Session {
         backend: &crate::colab::KernelBackend,
         restart: bool,
     ) -> Result<(Worker, Receiver<WorkerEvent>)> {
-        self.ensure_python_verified()?;
+        self.launch_worker_with_deadline(backend, restart, None)
+    }
+
+    fn launch_worker_with_deadline(
+        &mut self,
+        backend: &crate::colab::KernelBackend,
+        restart: bool,
+        deadline: Option<Instant>,
+    ) -> Result<(Worker, Receiver<WorkerEvent>)> {
+        self.ensure_python_verified_with_deadline(deadline)?;
         let (tx, rx) = mpsc::channel();
-        let worker = Worker::launch(
-            &self.config.python,
-            &self.config.cwd,
-            backend,
-            restart,
-            self.branch.child(),
-            tx,
-        )?;
+        let worker = match deadline {
+            Some(deadline) => Worker::launch_with_deadline(
+                &self.config.python,
+                &self.config.cwd,
+                backend,
+                restart,
+                self.branch.child(),
+                deadline,
+                tx,
+            )?,
+            None => Worker::launch(
+                &self.config.python,
+                &self.config.cwd,
+                backend,
+                restart,
+                self.branch.child(),
+                tx,
+            )?,
+        };
         Ok((worker, rx))
     }
 
@@ -6163,12 +6453,26 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn reconcile_loaded_remote_capture_cleanups(&mut self) {
+        let _ = self.reconcile_loaded_remote_capture_cleanups_with_deadline(None);
+    }
+
+    fn reconcile_loaded_remote_capture_cleanups_with_deadline(
+        &mut self,
+        op_deadline: Option<Instant>,
+    ) -> bool {
         if self.loaded_remote_capture_cleanups.is_empty() {
-            return;
+            return true;
         }
-        let Ok(on_disk) = self.branch.load_remote_capture_cleanups() else {
-            return;
+        if op_deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        let Ok(on_disk) = self
+            .branch
+            .load_remote_capture_cleanups_with_deadline(op_deadline)
+        else {
+            return false;
         };
         let disk_keys: HashSet<(String, String, String)> = on_disk
             .into_iter()
@@ -6220,26 +6524,50 @@ impl Session {
             self.loaded_remote_capture_cleanups
                 .remove(&entry.checkpoint_id);
         }
+        true
     }
 
+    #[cfg(test)]
     pub(in crate::session) fn dispatch_remote_capture_cleanup(
         &mut self,
         checkpoint_id: &str,
         runtime_name: &str,
         manifest_sha256: &str,
     ) -> bool {
+        self.dispatch_remote_capture_cleanup_with_deadline(
+            checkpoint_id,
+            runtime_name,
+            manifest_sha256,
+            None,
+        )
+    }
+
+    pub(in crate::session) fn dispatch_remote_capture_cleanup_with_deadline(
+        &mut self,
+        checkpoint_id: &str,
+        runtime_name: &str,
+        manifest_sha256: &str,
+        op_deadline: Option<Instant>,
+    ) -> bool {
         let target_rt = crate::colab::normalize_runtime_name(runtime_name);
         if self.is_remote_capture_cleanup_completed(checkpoint_id, &target_rt, manifest_sha256) {
             return true;
         }
         if self.loaded_remote_capture_cleanups.contains(checkpoint_id) {
-            self.reconcile_loaded_remote_capture_cleanups();
+            if !self.reconcile_loaded_remote_capture_cleanups_with_deadline(op_deadline) {
+                // Could not acquire `remote_capture_cleanups.lock` before `op_deadline`: retain
+                // for later retry without blocking past `op_deadline`!
+                return false;
+            }
             if !self
                 .unresolved_remote_capture_cleanups
                 .contains_key(checkpoint_id)
             {
                 return true;
             }
+        }
+        if op_deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
         }
         let active_rt = self
             .backend
@@ -6328,7 +6656,16 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     fn install_worker(&mut self, worker: Worker) {
+        self.install_worker_with_deadline(worker, None);
+    }
+
+    pub(in crate::session) fn install_worker_with_deadline(
+        &mut self,
+        worker: Worker,
+        op_deadline: Option<Instant>,
+    ) {
         let info = worker.info();
         self.kernel_pid = Some(info.pid);
         self.kernel_rss_bytes = info.rss_bytes;
@@ -6342,8 +6679,12 @@ impl Session {
         }
         self.worker = Some(worker);
         // Reconcile previously loaded shared cleanup records against disk BEFORE dispatching
-        // retries so records already completed by another session are dropped cleanly.
-        self.reconcile_loaded_remote_capture_cleanups();
+        // retries so records already completed by another session are dropped cleanly. Bound
+        // lock acquisition by `op_deadline` so checkpoint reconnect never blocks past its deadline!
+        let reconciled = self.reconcile_loaded_remote_capture_cleanups_with_deadline(op_deadline);
+        if !reconciled {
+            return;
+        }
         // Dispatch any deferred remote capture cleanups that belong to THIS exact Colab runtime,
         // retaining each record in `unresolved_remote_capture_cleanups` until a matching
         // successful checkpoint-delete receipt arrives!
@@ -6365,8 +6706,15 @@ impl Session {
                 })
                 .collect();
             for (cp_id, runtime_name, manifest_sha256) in matching {
-                let _ =
-                    self.dispatch_remote_capture_cleanup(&cp_id, &runtime_name, &manifest_sha256);
+                if op_deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                let _ = self.dispatch_remote_capture_cleanup_with_deadline(
+                    &cp_id,
+                    &runtime_name,
+                    &manifest_sha256,
+                    op_deadline,
+                );
             }
         }
     }
@@ -10083,8 +10431,12 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         );
         assert!(crate::drive::ensure_pull_safe_on_disk(&path_a, &manifest_after).is_err());
 
-        // 2. Stage push on path_a, then Save As to unlinked path_b mid-upload.
+        // 2. Stage push on path_a, mark sync in-flight with an operation_id, then Save As to
+        //    unlinked path_b mid-upload while a subscriber is following stream events.
         let staged_for_save_as = crate::drive::stage_drive_push(&path_a).unwrap();
+        session.drive_sync_in_flight = true;
+        session.drive_sync_operation_id = Some("op-save-as-push-1".into());
+        session.emit("drive_sync_started", None, Some("cli"), None);
         session
             .request(
                 Request::Save {
@@ -10098,6 +10450,16 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             .unwrap();
         assert_eq!(session.config.path.as_ref(), Some(&path_b));
         assert!(session.drive.is_none());
+        // Subscriber catches up right after `notebook_saved`: observes path_b + in-flight sync.
+        let seq_after_save_as = session.sequence;
+        let state_after_save_as = session.state();
+        assert_eq!(state_after_save_as.path.as_ref(), Some(&path_b));
+        assert!(state_after_save_as.drive.is_none());
+        assert!(state_after_save_as.drive_sync_in_flight);
+        assert_eq!(
+            state_after_save_as.drive_sync_operation_id.as_deref(),
+            Some("op-save-as-push-1")
+        );
 
         let outcome_old_path = crate::drive::finalize_drive_push(
             staged_for_save_as,
@@ -10112,7 +10474,6 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         )
         .unwrap();
         let (resp_tx2, resp_rx2) = mpsc::sync_channel(1);
-        session.drive_sync_in_flight = true;
         session.on_async(AsyncResult::DrivePush {
             actor: "cli".into(),
             path: path_a,
@@ -10120,9 +10481,41 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             respond: resp_tx2,
         });
         assert!(matches!(resp_rx2.recv().unwrap(), Reply::DriveSynced(_)));
-        // Save As destination path_b must NOT be contaminated with path_a's Drive state!
+        // Save As destination path_b must NOT be contaminated with path_a's Drive state, AND
+        // the subscriber that received `notebook_saved` MUST receive a finish state-change event
+        // clearing `drive_sync_in_flight` and `drive_sync_operation_id` for path_b!
         assert!(session.drive.is_none());
         assert_eq!(session.config.path.as_ref(), Some(&path_b));
+        assert!(
+            session.sequence > seq_after_save_as,
+            "DrivePush completion after Save As MUST emit a state-change event"
+        );
+        match session.read_stream(seq_after_save_as) {
+            stream::Batch::Frames { frames, .. } => {
+                let last_bytes = frames.last().expect("expected finish change frame");
+                let frame: SubscriptionFrame = serde_json::from_slice(last_bytes).unwrap();
+                let SubscriptionFrame::Change(change) = frame else {
+                    panic!("expected SubscriptionFrame::Change");
+                };
+                let st = change
+                    .state
+                    .as_ref()
+                    .expect("expected updated SessionState");
+                assert_eq!(st.path.as_ref(), Some(&path_b));
+                assert!(st.drive.is_none());
+                assert!(!st.drive_sync_in_flight);
+                assert_eq!(st.drive_sync_operation_id, None);
+            }
+            stream::Batch::Projection(proj) => {
+                assert_eq!(proj.state.path.as_ref(), Some(&path_b));
+                assert!(proj.state.drive.is_none());
+                assert!(!proj.state.drive_sync_in_flight);
+                assert_eq!(proj.state.drive_sync_operation_id, None);
+            }
+            stream::Batch::Resumed(_) => {
+                panic!("expected finish state event for subscriber, got Resumed")
+            }
+        }
     }
 
     #[test]
@@ -11477,6 +11870,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 manifest: "f".repeat(64),
                 py_hint: None,
                 was_unresolved: false,
+                op_id: None,
             },
             expected_gen,
             expected_backend.clone(),
@@ -11517,6 +11911,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 manifest: "f".repeat(64),
                 py_hint: None,
                 was_unresolved: false,
+                op_id: None,
             },
             expected_gen,
             expected_backend,
@@ -12821,6 +13216,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                         expected_revision: Some(snap_before.revision),
                         expected_draft_generation: Some(snap_before.draft_generation),
                         expected_file_id: None,
+                        operation_id: None,
                     },
                     "ed-a",
                     resp_tx,
@@ -12851,6 +13247,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                         expected_revision: Some(snap_after.revision + 99),
                         expected_draft_generation: Some(snap_after.draft_generation),
                         expected_file_id: None,
+                        operation_id: None,
                     },
                     "ed-a",
                     resp_tx2,
@@ -12881,6 +13278,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                         expected_revision: Some(snap_after.revision),
                         expected_draft_generation: Some(snap_after.draft_generation),
                         expected_file_id: None,
+                        operation_id: None,
                     },
                     "ed-a",
                     resp_tx3,
@@ -13869,7 +14267,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 &conn_tx,
                 ConnectionTimeoutOverrides {
                     colab_switch: Some(Duration::from_millis(50)),
-                    checkpoint: None,
+                    ..ConnectionTimeoutOverrides::default()
                 },
             )
         });
@@ -14413,6 +14811,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 manifest: "a".repeat(64),
                 py_hint: None,
                 was_unresolved: true,
+                op_id: None,
             },
             s2.worker_generation,
             s2.backend.clone(),
@@ -15034,7 +15433,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 &conn_tx,
                 ConnectionTimeoutOverrides {
                     colab_switch: Some(Duration::from_secs(37)),
-                    checkpoint: None,
+                    ..ConnectionTimeoutOverrides::default()
                 },
             )
         });
@@ -15668,8 +16067,8 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 server_sock,
                 &conn_tx,
                 ConnectionTimeoutOverrides {
-                    colab_switch: None,
                     checkpoint: Some(Duration::from_secs(10)),
+                    ..ConnectionTimeoutOverrides::default()
                 },
             )
         });
@@ -15705,6 +16104,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 manifest: "c".repeat(64),
                 py_hint: None,
                 was_unresolved: false,
+                op_id: None,
             },
             session.worker_generation,
             session.backend.clone(),
@@ -15766,6 +16166,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                 manifest: "c".repeat(64),
                 py_hint: None,
                 was_unresolved: false,
+                op_id: None,
             },
             session.worker_generation,
             session.backend.clone(),
@@ -16702,6 +17103,7 @@ time.sleep(1.5)
                 manifest: "4".repeat(64),
                 py_hint: None,
                 was_unresolved: false,
+                op_id: None,
             },
             session.worker_generation,
             colab_backend,
@@ -17423,7 +17825,7 @@ print(json.dumps({{"ok": True, "data": {{"file": {{"id": "test-drive-file", "nam
         crate::drive::inject_post_replace_external_write(abs_sync, ext_sync_bytes);
 
         let sync_reply = sync_session
-            .drive_sync(false, true, true, None, None, None, "cli")
+            .drive_sync(false, true, true, None, None, None, None, "cli")
             .unwrap();
         let Reply::DriveSyncCommittedWithError {
             outcome: sync_outcome,
@@ -19863,6 +20265,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                         expected_revision: None,
                         expected_draft_generation: None,
                         expected_file_id: None,
+                        operation_id: None,
                     },
                     "desktop",
                     ds_tx,
@@ -20826,6 +21229,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                         expected_revision: Some(session.revision),
                         expected_draft_generation: Some(session.draft_generation),
                         expected_file_id: Some("1FileAlphaConfirmed".into()),
+                        operation_id: None,
                     },
                     "desktop",
                     resp_tx,
@@ -21450,5 +21854,1450 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         run_val.as_object_mut().unwrap().remove("kernel_generation");
         let decoded_run: RunState = serde_json::from_value(run_val).unwrap();
         assert_eq!(decoded_run.kernel_generation, None);
+    }
+
+    #[test]
+    fn checkpoint_reconnect_bounds_remote_capture_cleanups_lock_by_op_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("reconnect_cleanup_lock.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+
+        let rt = "runtimes/reconnect-lock-rt";
+        let cp_cleanup = "c9111111111111111111111111111111";
+        let cp_dl = "c9222222222222222222222222222222";
+        let manifest_sha = "e".repeat(64);
+        session.backend = crate::colab::KernelBackend::Colab {
+            runtime_name: rt.into(),
+            variant: "GPU".into(),
+            accelerator: "T4".into(),
+            shape: String::new(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        // Persist a shared remote capture cleanup record and load it into session memory.
+        let cleanup_entry = UnresolvedRemoteCaptureCleanup {
+            checkpoint_id: cp_cleanup.into(),
+            runtime_name: rt.into(),
+            manifest_sha256: manifest_sha.clone(),
+        };
+        session
+            .branch
+            .upsert_remote_capture_cleanups(std::slice::from_ref(&cleanup_entry))
+            .unwrap();
+        session
+            .unresolved_remote_capture_cleanups
+            .insert(cp_cleanup.into(), cleanup_entry);
+        session
+            .loaded_remote_capture_cleanups
+            .insert(cp_cleanup.into());
+
+        // Hold `remote_capture_cleanups.lock` externally while checkpoint reconnect installs worker.
+        let lock_path = session
+            .branch
+            .dir_for_test()
+            .join("remote_capture_cleanups.lock");
+        let held_lock = storage::lock(&lock_path).unwrap();
+
+        let silent_worker_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        while ch.readline():
+            pass
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let worker =
+            Worker::start_with_script(&real_py, dir.path(), silent_worker_script, wtx).unwrap();
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(150);
+        session.finish_checkpoint_worker_reconnect(
+            branches::PendingReconnectCheckpoint::Download {
+                checkpoint_id: cp_dl.into(),
+                manifest: manifest_sha.clone(),
+            },
+            session.worker_generation,
+            session.backend.clone(),
+            deadline,
+            branches::ReconnectWorkerOutcome::Ready {
+                worker: Box::new(worker),
+                rx: wrx,
+                restored: false,
+            },
+            None,
+            resp_tx,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "checkpoint reconnect must NOT block unboundedly on remote_capture_cleanups.lock (took {elapsed:?})"
+        );
+        let Reply::Error { code, .. } = resp_rx.recv().unwrap() else {
+            panic!("expected timeout error after deadline");
+        };
+        assert_eq!(code, "unavailable");
+        // Cleanup record MUST remain retained for later retry (neither dispatched nor dropped)!
+        assert!(
+            session
+                .unresolved_remote_capture_cleanups
+                .contains_key(cp_cleanup),
+            "unresolved remote capture cleanup must be retained when lock times out"
+        );
+        assert!(
+            session.in_flight_remote_capture_cleanups.is_empty(),
+            "must not dispatch unverified loaded cleanup before lock can be reconciled"
+        );
+
+        // Once lock is released, subsequent dispatch reconciles & dispatches cleanly!
+        drop(held_lock);
+        assert!(session.dispatch_remote_capture_cleanup(cp_cleanup, rt, &manifest_sha));
+        assert_eq!(session.in_flight_remote_capture_cleanups.len(), 1);
+    }
+
+    #[test]
+    fn unsent_pre_transmit_delete_rolls_back_via_op_id_allowing_pin_while_preserving_earlier_unresolved()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("unsent_delete_rollback.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+        let rt = "runtimes/unsent-del-rt";
+        session.backend = crate::colab::KernelBackend::Colab {
+            runtime_name: rt.into(),
+            variant: "GPU".into(),
+            accelerator: "T4".into(),
+            shape: String::new(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+
+        let cp_fresh = "d2111111111111111111111111111111";
+        let cp_prior_unresolved = "d2222222222222222222222222222222";
+        let family_dir = session.branch.dir_for_test().to_path_buf();
+        let mut frozen = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let hash1 =
+            storage::write_notebook(&family_dir.join(format!("{cp_fresh}.tb")), &mut frozen)
+                .unwrap();
+        let hash2 = storage::write_notebook(
+            &family_dir.join(format!("{cp_prior_unresolved}.tb")),
+            &mut frozen,
+        )
+        .unwrap();
+
+        let family_path = family_dir.join("family.json");
+        let mut fam: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        let branch_id = fam["nodes"][0]["info"]["id"].as_str().unwrap().to_owned();
+        fam["points"] = serde_json::json!([
+            {
+                "info": {
+                    "id": cp_fresh,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 10,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "a".repeat(64),
+                "context_hash": hash1,
+                "parent_hash": "b".repeat(64),
+                "backend": session.backend,
+                "python": real_py
+            },
+            {
+                "info": {
+                    "id": cp_prior_unresolved,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 2,
+                    "names": ["x"],
+                    "size_bytes": 10,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "c".repeat(64),
+                "context_hash": hash2,
+                "parent_hash": "b".repeat(64),
+                "backend": session.backend,
+                "python": real_py,
+                "pending_op": {
+                    "kind": "deleting",
+                    "session": session.config.id,
+                    "unresolved": true,
+                    "op_id": "earlier-unresolved-op-1"
+                }
+            }
+        ]);
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam).unwrap()).unwrap();
+
+        // Start delete on `cp_fresh` while disconnected -> prepares ReconnectColabWorker with fresh `op_id`.
+        let op = session
+            .start_deferred_branch_op(
+                &crate::branches::BranchRequest::DeleteCheckpoint {
+                    checkpoint: cp_fresh.into(),
+                },
+                "cli",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("expected ReconnectWorker");
+        let branches::DeferredBranchOp::ReconnectWorker(reconnect) = op else {
+            panic!("expected ReconnectWorker");
+        };
+        let branches::PendingReconnectCheckpoint::Delete {
+            op_id: Some(ref captured_op_id),
+            ..
+        } = reconnect.action
+        else {
+            panic!("expected Delete reconnect with op_id");
+        };
+        let op_id_str = captured_op_id.clone();
+
+        // Simulate `persist_unresolved_delete_before_transmit` succeeded (writing `unresolved: true`
+        // + matching `op_id` to `family.json`), then `family.lock` is held past `deadline` BEFORE
+        // transmission when reconnect finishes!
+        let mut fam_disk: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        fam_disk["points"][0]["pending_op"] = serde_json::json!({
+            "kind": "deleting",
+            "session": session.config.id,
+            "unresolved": true,
+            "op_id": op_id_str,
+        });
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam_disk).unwrap()).unwrap();
+        session.branch.mark_unresolved_delete(cp_fresh);
+
+        let silent_worker_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        while ch.readline():
+            pass
+"#;
+        let (wtx, wrx) = mpsc::channel();
+        let worker =
+            Worker::start_with_script(&real_py, dir.path(), silent_worker_script, wtx).unwrap();
+
+        // Hold `family.lock` past the short deadline so pre-transmit rollback cannot acquire lock!
+        let family_lock = storage::lock(&family_dir.join("family.lock")).unwrap();
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.finish_checkpoint_worker_reconnect(
+            reconnect.action,
+            reconnect.expected_generation,
+            reconnect.backend,
+            Instant::now() + Duration::from_millis(80),
+            branches::ReconnectWorkerOutcome::Ready {
+                worker: Box::new(worker),
+                rx: wrx,
+                restored: false,
+            },
+            None,
+            resp_tx,
+        );
+        let Reply::Error { code, .. } = resp_rx.recv().unwrap() else {
+            panic!("expected timeout error before transmit");
+        };
+        assert_eq!(code, "unavailable");
+
+        // Release `family.lock` -> `PinCheckpoint` reconciles `deferred_unsent_delete_clears`
+        // under `family.lock`, clears `cp_fresh`'s unsent marker (matching `op_id`), and SUCCEEDS!
+        drop(family_lock);
+        let Reply::Branch(state) = session
+            .request(
+                Request::Branch {
+                    action: crate::branches::BranchRequest::PinCheckpoint {
+                        checkpoint: cp_fresh.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .expect("pin on unsent rolled-back delete MUST succeed after reconciliation")
+        else {
+            panic!("expected Branch reply");
+        };
+        let pinned_cp = state
+            .checkpoints
+            .iter()
+            .find(|c| c.id == cp_fresh)
+            .expect("cp_fresh present");
+        assert!(pinned_cp.pinned);
+        assert!(pinned_cp.available);
+
+        // Meanwhile, an earlier unresolved marker with a DIFFERENT `op_id` MUST remain blocked
+        // even if a non-matching `(checkpoint_id, wrong_op_id)` is present in rollback list!
+        session
+            .branch
+            .reconcile_unresolved_deletes(&session.config.root, &session.config.id, None)
+            .unwrap();
+        let err_prior = session
+            .request(
+                Request::Branch {
+                    action: crate::branches::BranchRequest::PinCheckpoint {
+                        checkpoint: cp_prior_unresolved.into(),
+                        pinned: true,
+                    },
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert_eq!(err_prior.code, "conflict");
+        assert!(
+            err_prior.message.contains("being deleted"),
+            "{}",
+            err_prior.message
+        );
+
+        // Also verify `deferred_unsent_delete_clears` directly with a non-matching `op_id`
+        // preserves `cp_prior_unresolved`'s earlier unresolved marker!
+        let fam_prior: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        assert_eq!(
+            fam_prior["points"][1]["pending_op"]["op_id"].as_str(),
+            Some("earlier-unresolved-op-1")
+        );
+        assert_eq!(fam_prior["points"][1]["pending_op"]["unresolved"], true);
+    }
+
+    #[test]
+    fn canceled_reconnect_and_expired_download_cleanup_never_delete_other_sessions_completed_download()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("two_session_dl.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx_a, rx_a) = mpsc::channel();
+        let mut session_a = dummy_session_with(dir.path(), Some(nb_path.clone()), tx_a);
+        session_a.init_family().unwrap();
+        let rt = "runtimes/two-sess-dl-rt";
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: rt.into(),
+            variant: "GPU".into(),
+            accelerator: "T4".into(),
+            shape: String::new(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+        session_a.backend = colab_backend.clone();
+
+        let cp_id = "e3111111111111111111111111111111";
+        let family_dir = session_a.branch.dir_for_test().to_path_buf();
+        let mut frozen = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let context_hash =
+            storage::write_notebook(&family_dir.join(format!("{cp_id}.tb")), &mut frozen).unwrap();
+        let family_path = family_dir.join("family.json");
+        let mut fam: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        let branch_id = fam["nodes"][0]["info"]["id"].as_str().unwrap().to_owned();
+        fam["points"] = serde_json::json!([
+            {
+                "info": {
+                    "id": cp_id,
+                    "branch": branch_id,
+                    "cell": session_a.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 10,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "d".repeat(64),
+                "context_hash": context_hash,
+                "parent_hash": "b".repeat(64),
+                "backend": colab_backend,
+                "python": real_py
+            }
+        ]);
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam).unwrap()).unwrap();
+
+        // 1. Session A reserves download (needs reconnect — never dispatches download to worker).
+        let op = session_a
+            .start_deferred_branch_op(
+                &crate::branches::BranchRequest::DownloadCheckpoint {
+                    checkpoint: cp_id.into(),
+                },
+                "cli",
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .expect("expected ReconnectWorker");
+        let branches::DeferredBranchOp::ReconnectWorker(reconnect) = op else {
+            panic!("expected ReconnectWorker");
+        };
+
+        // 2. Session A enters shutdown (removing Session A's socket so Session B sees A is gone).
+        session_a.stop = true;
+        session_a.close_admission_and_stop_worker_for_shutdown();
+
+        // 3. Session B opens the same family, acquires the download, writes checkpoint data,
+        //    and commits `downloaded: true`!
+        let (tx_b, _rx_b) = mpsc::channel();
+        let mut session_b = dummy_session_with(dir.path(), Some(nb_path), tx_b);
+        session_b.backend = colab_backend;
+        let dl_dir = family_dir.join("data").join(cp_id);
+        fs::create_dir_all(&dl_dir).unwrap();
+        let payload_file = dl_dir.join("manifest.json");
+        fs::write(&payload_file, b"{\"completed_by\":\"session_b\"}").unwrap();
+        let mut fam_b: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        fam_b["points"][0]["info"]["downloaded"] = serde_json::json!(true);
+        fam_b["points"][0]["pending_op"] = serde_json::Value::Null;
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam_b).unwrap()).unwrap();
+
+        // 4. Session A's canceled reconnect finishes AND Session A completes `finish_shutdown`!
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session_a.finish_checkpoint_worker_reconnect(
+            reconnect.action,
+            reconnect.expected_generation,
+            reconnect.backend,
+            Instant::now() + Duration::from_secs(5),
+            branches::ReconnectWorkerOutcome::LaunchFailed(anyhow::anyhow!("session is closing")),
+            None,
+            resp_tx,
+        );
+        assert!(matches!(resp_rx.recv().unwrap(), Reply::Error { .. }));
+        session_a.finish_shutdown(rx_a, Duration::from_millis(50));
+
+        // Session B's completed download data AND `downloaded: true` MUST remain intact!
+        assert!(
+            payload_file.exists(),
+            "canceled reconnect in Session A MUST NOT delete Session B's completed download!"
+        );
+        let fam_after: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        assert_eq!(fam_after["points"][0]["info"]["downloaded"], true);
+
+        // 5. Part B: Dispatched download cleanup (`cleanup_expired_download_with_deadline`) holds
+        //    `family.lock` continuously from check through directory removal — verify that while
+        //    Session B holds `family.lock`, completes download, and releases lock, Session A's
+        //    late cleanup observes `downloaded: true` under lock and preserves `payload_file`!
+        let cp_id_2 = "e3222222222222222222222222222222";
+        let dl_dir_2 = family_dir.join("data").join(cp_id_2);
+        fs::create_dir_all(&dl_dir_2).unwrap();
+        let payload_2 = dl_dir_2.join("manifest.json");
+        fs::write(&payload_2, b"{\"completed_by\":\"session_b_locked\"}").unwrap();
+        let mut fam_2: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        let mut pt2 = fam_2["points"][0].clone();
+        pt2["info"]["id"] = serde_json::json!(cp_id_2);
+        pt2["info"]["downloaded"] = serde_json::json!(false);
+        fam_2["points"].as_array_mut().unwrap().push(pt2);
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam_2).unwrap()).unwrap();
+
+        let lock_b = storage::lock(&family_dir.join("family.lock")).unwrap();
+        let family_path_t = family_path.clone();
+        let updater = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let mut f: Value =
+                serde_json::from_str(&fs::read_to_string(&family_path_t).unwrap()).unwrap();
+            f["points"][1]["info"]["downloaded"] = serde_json::json!(true);
+            fs::write(&family_path_t, serde_json::to_vec_pretty(&f).unwrap()).unwrap();
+            drop(lock_b);
+        });
+        session_b.cleanup_expired_download_with_deadline(
+            cp_id_2,
+            Some(Instant::now() + Duration::from_secs(2)),
+        );
+        updater.join().unwrap();
+        assert!(
+            payload_2.exists(),
+            "cleanup_expired_download_with_deadline must preserve download completed under family.lock"
+        );
+    }
+
+    #[test]
+    fn session_confirmed_destructive_drive_pull_refuses_external_disk_write_under_manifest_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = storage::absolute(&dir.path().join("session_ext_write.ipynb")).unwrap();
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 'initial'".into())],
+            ..Notebook::default()
+        };
+        let initial_sha = storage::write_notebook(&nb_path, &mut initial).unwrap();
+        crate::drive::save_manifest(
+            &nb_path,
+            &crate::drive::DriveSyncManifest {
+                file_id: "1TestFileId12345".into(),
+                name: "session_ext_write.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(initial_sha.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+        session.file_hash = Some(initial_sha.clone());
+        let remote_nb = Notebook {
+            cells: vec![StoredCell::new("x = 'remote-v2'".into())],
+            ..Notebook::default()
+        };
+        let staged = crate::drive::test_stage_drive_pull(&nb_path, &remote_nb, "rev-2").unwrap();
+
+        // Hold manifest lock, modify disk file externally while `AsyncResult::DrivePull` with
+        // `discard_local: true` is waiting for manifest lock, then release lock.
+        let lock_path = crate::drive::manifest_lock_path_for(&nb_path).unwrap();
+        let held_lock = storage::lock(&lock_path).unwrap();
+        let nb_writer_path = nb_path.clone();
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            let mut external = Notebook {
+                cells: vec![StoredCell::new("x = 'external-save'".into())],
+                ..Notebook::default()
+            };
+            storage::write_notebook(&nb_writer_path, &mut external).unwrap();
+            drop(held_lock);
+        });
+
+        let (resp_tx, resp_rx) = mpsc::sync_channel(1);
+        session.drive_sync_in_flight = true;
+        session.drive_sync_operation_id = Some("op-ext-race-1".into());
+        session.on_async(AsyncResult::DrivePull {
+            actor: "desktop".into(),
+            path: nb_path.clone(),
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: Some(initial_sha),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged),
+            respond: resp_tx,
+        });
+        writer.join().unwrap();
+
+        let Reply::Error { cause, code, .. } = resp_rx.recv().unwrap() else {
+            panic!("expected FileChanged refusal on external write under manifest lock");
+        };
+        assert_eq!(cause, Some(ErrorCause::FileChanged));
+        assert_eq!(code, "changed");
+        assert_eq!(
+            session.last_drive_pull_outcome,
+            Some(DrivePullCompletion {
+                operation_id: "op-ext-race-1".into(),
+                committed: false,
+            })
+        );
+        let (on_disk, _) = storage::read_notebook(&nb_path).unwrap();
+        assert_eq!(on_disk.cells[0].source, "x = 'external-save'");
+    }
+
+    #[test]
+    fn drive_push_validates_expected_file_id_before_contacting_drive_for_force_and_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = storage::absolute(&dir.path().join("force_push_expected_id.ipynb")).unwrap();
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let sha = storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let write_link = |file_id: &str| {
+            crate::drive::save_manifest(
+                &nb_path,
+                &crate::drive::DriveSyncManifest {
+                    file_id: file_id.into(),
+                    name: "nb.ipynb".into(),
+                    web_view_link: None,
+                    head_revision_id: Some("rev-1".into()),
+                    remote_modified_time: None,
+                    last_synced_at: None,
+                    last_synced_sha256: Some(sha.clone()),
+                    conflict: false,
+                    conflict_message: None,
+                },
+            )
+            .unwrap();
+        };
+        write_link("1FileOriginalPushA");
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+        // Point python at a nonexistent executable to prove Drive/Python is NEVER contacted!
+        session.config.python = dir.path().join("nonexistent-python");
+        assert_eq!(
+            session.drive.as_ref().map(|d| d.file_id.as_str()),
+            Some("1FileOriginalPushA")
+        );
+
+        // Relink notebook on disk from A -> B.
+        write_link("1FileRelinkedPushB");
+        let seq_before = session.sequence;
+
+        // 1. Async forced push (`force: true`) with stale `expected_file_id` -> conflict refusal
+        //    BEFORE contacting Drive, AND refreshes/publishes authoritative link B!
+        let (tx_force, rx_force) = mpsc::sync_channel(1);
+        assert!(
+            session
+                .try_defer_async_request(
+                    &Request::DriveSync {
+                        force: true,
+                        pull: false,
+                        discard_local: false,
+                        expected_revision: None,
+                        expected_draft_generation: None,
+                        expected_file_id: Some("1FileOriginalPushA".into()),
+                        operation_id: None,
+                    },
+                    "desktop",
+                    tx_force,
+                    None,
+                )
+                .is_none()
+        );
+        let Reply::Error { code, message, .. } = rx_force.recv().unwrap() else {
+            panic!("expected conflict refusal on forced push with mismatched expected_file_id");
+        };
+        assert_eq!(code, "conflict");
+        assert!(message.contains("1FileOriginalPushA"), "{message}");
+        assert!(message.contains("1FileRelinkedPushB"), "{message}");
+        assert!(!session.drive_sync_in_flight);
+        assert_eq!(
+            session.drive.as_ref().map(|d| d.file_id.as_str()),
+            Some("1FileRelinkedPushB")
+        );
+        assert!(session.sequence > seq_before);
+        match session.read_stream(seq_before) {
+            stream::Batch::Projection(proj) => {
+                assert_eq!(
+                    proj.state.drive.as_ref().map(|d| d.file_id.as_str()),
+                    Some("1FileRelinkedPushB")
+                );
+            }
+            _ => panic!("expected replay invalidation Projection with link B"),
+        }
+
+        // 2. Async normal push (`force: false`) with stale `expected_file_id` -> also refused!
+        let (tx_norm, rx_norm) = mpsc::sync_channel(1);
+        assert!(
+            session
+                .try_defer_async_request(
+                    &Request::DriveSync {
+                        force: false,
+                        pull: false,
+                        discard_local: false,
+                        expected_revision: None,
+                        expected_draft_generation: None,
+                        expected_file_id: Some("1FileOriginalPushA".into()),
+                        operation_id: None,
+                    },
+                    "desktop",
+                    tx_norm,
+                    None,
+                )
+                .is_none()
+        );
+        assert!(matches!(
+            rx_norm.recv().unwrap(),
+            Reply::Error { code, .. } if code == "conflict"
+        ));
+
+        // 3. Sync `drive_sync` path (`force: true` & `force: false`) -> also refuses & refreshes!
+        write_link("1FileRelinkedPushC");
+        let sync_err = session
+            .request(
+                Request::DriveSync {
+                    force: true,
+                    pull: false,
+                    discard_local: false,
+                    expected_revision: None,
+                    expected_draft_generation: None,
+                    expected_file_id: Some("1FileRelinkedPushB".into()),
+                    operation_id: None,
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert_eq!(sync_err.code, "conflict");
+        assert_eq!(
+            session.drive.as_ref().map(|d| d.file_id.as_str()),
+            Some("1FileRelinkedPushC")
+        );
+    }
+
+    #[test]
+    fn structural_undo_and_redo_after_idle_worker_disconnect_mark_restored_results_previous_session()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx);
+
+        let silent_worker_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        while ch.readline():
+            pass
+"#;
+        let (wtx, _wrx) = mpsc::channel();
+        let worker =
+            Worker::start_with_script(&real_py, dir.path(), silent_worker_script, wtx).unwrap();
+        session.worker_generation = 1;
+        session.install_worker(worker);
+
+        // 1. Add cell A (checkbox widget output) and simulate a succeeded current-kernel run.
+        let Reply::Cell(cell_a) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "tb.checkbox('flag')".into(),
+                    index: None,
+                    run: None,
+                },
+                "ed-1",
+            )
+            .unwrap()
+        else {
+            panic!("expected Cell");
+        };
+        let checkbox_output = Output {
+            kind: "display_data".into(),
+            name: None,
+            text: None,
+            data: BTreeMap::from([(
+                "application/vnd.turbobook.widget+json".into(),
+                r#"{"id":"w-chk-1","kind":"checkbox","value":false}"#.into(),
+            )]),
+            ename: None,
+            evalue: None,
+            traceback: Vec::new(),
+        };
+        session.notebook.cells[0]
+            .outputs
+            .push(checkbox_output.clone());
+        session.notebook.cells[0].set_result_revision(cell_a.revision);
+        session.results.insert(cell_a.id.clone(), cell_a.revision);
+        assert!(
+            !session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session,
+            "result in live kernel must start with previous_session == false"
+        );
+
+        // 2. Delete cell A (records kernel_generation = 0 in undo snapshot).
+        session
+            .request(
+                Request::Delete {
+                    cell: cell_a.id.clone(),
+                    revision: cell_a.revision,
+                },
+                "ed-1",
+            )
+            .unwrap();
+        assert!(session.notebook.cells.is_empty());
+
+        // 3. Disconnect idle worker: `kernel_generation` increments 0 -> 1 while `worker_generation`
+        //    stays 1 (no replacement worker launched yet)!
+        let gen_before_disconnect = session.worker_generation;
+        session.on_worker(
+            gen_before_disconnect,
+            WorkerEvent::Disconnected("idle worker exited".into()),
+        );
+        assert_eq!(session.worker_generation, gen_before_disconnect);
+        assert_eq!(session.kernel_generation, 1);
+        assert!(session.results.is_empty());
+
+        // 4. Undo delete -> cell A returns with historical output & result_revision retained,
+        //    while `self.results` stays cleared so `previous_session == true`!
+        let Reply::Snapshot(snap_undo) = session.request(Request::UndoStructure, "ed-1").unwrap()
+        else {
+            panic!("expected Snapshot from UndoStructure");
+        };
+        assert_eq!(snap_undo.cells.len(), 1);
+        let restored = &snap_undo.cells[0];
+        assert_eq!(restored.id, cell_a.id);
+        assert_eq!(restored.outputs, vec![checkbox_output.clone()]);
+        assert_eq!(restored.result_revision, Some(restored.revision));
+        assert!(
+            restored.previous_session,
+            "undo after idle worker disconnect MUST mark restored results as previous_session == true"
+        );
+        assert!(
+            !session.results.contains_key(&cell_a.id),
+            "self.results must not re-associate disconnected kernel result as current"
+        );
+        assert!(
+            session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session
+        );
+
+        // 5. Also verify Redo direction across a worker disconnect:
+        //    Start a fresh live worker, record a live result on cell A, add cell B, undo adding B
+        //    (pushing snapshot with live result for A onto redo_stack), disconnect worker, then Redo!
+        let (wtx2, _wrx2) = mpsc::channel();
+        let worker2 =
+            Worker::start_with_script(&real_py, dir.path(), silent_worker_script, wtx2).unwrap();
+        session.worker_generation += 1;
+        session.install_worker(worker2);
+        let rev_a = session.revisions[&cell_a.id];
+        session.results.insert(cell_a.id.clone(), rev_a);
+        assert!(
+            !session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session
+        );
+
+        let _ = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "y = 2".into(),
+                    index: None,
+                    run: None,
+                },
+                "ed-1",
+            )
+            .unwrap();
+        let _ = session.request(Request::UndoStructure, "ed-1").unwrap();
+        let gen2 = session.worker_generation;
+        session.on_worker(
+            gen2,
+            WorkerEvent::Disconnected("idle worker exited again".into()),
+        );
+        assert_eq!(session.worker_generation, gen2);
+        assert_eq!(session.kernel_generation, 2);
+
+        let Reply::Snapshot(snap_redo) = session.request(Request::RedoStructure, "ed-1").unwrap()
+        else {
+            panic!("expected Snapshot from RedoStructure");
+        };
+        assert_eq!(snap_redo.cells.len(), 2);
+        assert!(
+            snap_redo.cells[0].previous_session,
+            "redo after idle worker disconnect MUST mark restored results as previous_session == true"
+        );
+        assert!(!session.results.contains_key(&cell_a.id));
+    }
+
+    #[test]
+    fn finish_shutdown_joins_delayed_worker_forwarder_and_commits_late_deletion_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("shutdown_delayed_forwarder.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx.clone());
+        session.init_family().unwrap();
+        let rt = "runtimes/shutdown-forwarder-rt";
+        session.backend = crate::colab::KernelBackend::Colab {
+            runtime_name: rt.into(),
+            variant: "GPU".into(),
+            accelerator: "T4".into(),
+            shape: String::new(),
+            label: "Colab · T4".into(),
+            kernel_id: None,
+        };
+
+        let cp_del = "f4111111111111111111111111111111";
+        let family_dir = session.branch.dir_for_test().to_path_buf();
+        let mut frozen = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        let context_hash =
+            storage::write_notebook(&family_dir.join(format!("{cp_del}.tb")), &mut frozen).unwrap();
+        let family_path = family_dir.join("family.json");
+        let mut fam: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        let branch_id = fam["nodes"][0]["info"]["id"].as_str().unwrap().to_owned();
+        fam["points"] = serde_json::json!([
+            {
+                "info": {
+                    "id": cp_del,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 10,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "f".repeat(64),
+                "context_hash": context_hash,
+                "parent_hash": "b".repeat(64),
+                "backend": session.backend,
+                "python": real_py,
+                "pending_op": {
+                    "kind": "deleting",
+                    "session": session.config.id,
+                    "unresolved": true
+                }
+            }
+        ]);
+        fs::write(&family_path, serde_json::to_vec_pretty(&fam).unwrap()).unwrap();
+
+        let req_id = "req-delayed-forwarder-del".to_owned();
+        session.worker_generation = 1;
+        session.expired_checkpoints.insert(
+            req_id.clone(),
+            ExpiredCheckpointOp::Delete {
+                checkpoint_id: cp_del.into(),
+                worker_generation: 1,
+                deadline: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        session.branch.mark_unresolved_delete(cp_del);
+
+        // Spawn a delayed forwarder thread registered in `worker_forwarder_handles` that sleeps
+        // LONGER than `finish_shutdown`'s `idle_timeout` (50ms) before delivering the confirmed
+        // remote deletion receipt!
+        session.active_worker_forwarders.insert(1);
+        session.retiring_workers.insert(
+            1,
+            RetiringWorkerState {
+                process_exited: true,
+                forwarder_closed: false,
+            },
+        );
+        let cmd_tx = tx.clone();
+        let delayed_handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let _ = cmd_tx.send(Message::Worker(
+                1,
+                WorkerEvent::Checkpoint {
+                    request_id: req_id,
+                    result: serde_json::json!({ "checkpoint_id": cp_del }),
+                    error: None,
+                },
+            ));
+            let _ = cmd_tx.send(Message::Async(Box::new(
+                AsyncResult::WorkerForwarderClosed { generation: 1 },
+            )));
+        });
+        session.worker_forwarder_handles.insert(1, delayed_handle);
+        drop(tx);
+
+        // Even with `idle_timeout = 40ms` (< 200ms forwarder delay), `finish_shutdown` MUST join
+        // the forwarder thread, drain the late deletion receipt, and remove `cp_del` from catalog!
+        session.finish_shutdown(rx, Duration::from_millis(40));
+
+        let fam_after: Value =
+            serde_json::from_str(&fs::read_to_string(&family_path).unwrap()).unwrap();
+        assert!(
+            fam_after["points"].as_array().unwrap().is_empty(),
+            "delayed deletion receipt after idle_timeout MUST be joined, drained, and committed before shutdown finishes: {fam_after}"
+        );
+    }
+
+    #[test]
+    fn drive_sync_operation_id_emits_start_and_finish_events_and_records_exact_pull_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = storage::absolute(&dir.path().join("op_id_a.ipynb")).unwrap();
+        let path_b = storage::absolute(&dir.path().join("op_id_b.ipynb")).unwrap();
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 'v1'".into())],
+            ..Notebook::default()
+        };
+        let sha_v1 = storage::write_notebook(&path_a, &mut initial).unwrap();
+        crate::drive::save_manifest(
+            &path_a,
+            &crate::drive::DriveSyncManifest {
+                file_id: "1TestFileId12345".into(),
+                name: "op_id_a.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(sha_v1.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )
+        .unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(path_a.clone()), tx);
+        session.file_hash = Some(sha_v1.clone());
+
+        // 1. Committed pull records `last_drive_pull_outcome { op_id, committed: true }` in
+        //    BOTH `SessionState` and `Snapshot` and emits start/finish events!
+        let seq0 = session.sequence;
+        session.drive_sync_in_flight = true;
+        session.drive_sync_operation_id = Some("op-pull-ok".into());
+        session.emit("drive_sync_started", None, Some("desktop"), None);
+        assert!(session.sequence > seq0);
+        let start_state = session.state();
+        let start_snap = session.snapshot();
+        assert!(start_state.drive_sync_in_flight);
+        assert_eq!(
+            start_state.drive_sync_operation_id.as_deref(),
+            Some("op-pull-ok")
+        );
+        assert!(start_snap.drive_sync_in_flight);
+        assert_eq!(
+            start_snap.drive_sync_operation_id.as_deref(),
+            Some("op-pull-ok")
+        );
+
+        let remote_v2 = Notebook {
+            cells: vec![StoredCell::new("x = 'v2'".into())],
+            ..Notebook::default()
+        };
+        let staged_v2 = crate::drive::test_stage_drive_pull(&path_a, &remote_v2, "rev-2").unwrap();
+        let (tx1, rx1) = mpsc::sync_channel(1);
+        session.on_async(AsyncResult::DrivePull {
+            actor: "desktop".into(),
+            path: path_a.clone(),
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged_v2),
+            respond: tx1,
+        });
+        assert!(matches!(rx1.recv().unwrap(), Reply::DriveSynced(_)));
+        let after_ok_state = session.state();
+        let after_ok_snap = session.snapshot();
+        assert!(!after_ok_state.drive_sync_in_flight);
+        assert_eq!(after_ok_state.drive_sync_operation_id, None);
+        assert_eq!(
+            after_ok_state.last_drive_pull_outcome,
+            Some(DrivePullCompletion {
+                operation_id: "op-pull-ok".into(),
+                committed: true,
+            })
+        );
+        assert_eq!(
+            after_ok_snap.last_drive_pull_outcome,
+            after_ok_state.last_drive_pull_outcome
+        );
+
+        // 2. Committed pull WITH post-commit error (`DriveSyncCommittedWithError`) ALSO records
+        //    `committed: true`!
+        let remote_v3 = Notebook {
+            cells: vec![StoredCell::new("x = 'v3'".into())],
+            ..Notebook::default()
+        };
+        let staged_v3 = crate::drive::test_stage_drive_pull(&path_a, &remote_v3, "rev-3").unwrap();
+        storage::inject_post_persist_sync_fault(path_a.clone());
+        let (tx2, rx2) = mpsc::sync_channel(1);
+        session.drive_sync_in_flight = true;
+        session.drive_sync_operation_id = Some("op-pull-warn".into());
+        session.on_async(AsyncResult::DrivePull {
+            actor: "desktop".into(),
+            path: path_a.clone(),
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Ok(staged_v3),
+            respond: tx2,
+        });
+        assert!(matches!(
+            rx2.recv().unwrap(),
+            Reply::DriveSyncCommittedWithError { .. }
+        ));
+        assert_eq!(
+            session.state().last_drive_pull_outcome,
+            Some(DrivePullCompletion {
+                operation_id: "op-pull-warn".into(),
+                committed: true,
+            })
+        );
+
+        // 3. Pre-commit failure (including Save As changing path A -> B mid-pull!) records
+        //    `committed: false` and ALWAYS emits finish state-change event for path B without
+        //    attaching A's Drive metadata to B!
+        session.drive_sync_in_flight = true;
+        session.drive_sync_operation_id = Some("op-pull-save-as".into());
+        session.emit("drive_sync_started", None, Some("desktop"), None);
+        session
+            .request(
+                Request::Save {
+                    revision: session.revision,
+                    path: Some(path_b.clone()),
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "desktop",
+            )
+            .unwrap();
+        let seq_after_save = session.sequence;
+        let (tx3, rx3) = mpsc::sync_channel(1);
+        session.on_async(AsyncResult::DrivePull {
+            actor: "desktop".into(),
+            path: path_a,
+            discard_local: true,
+            expected_revision: session.revision,
+            expected_file_hash: session.file_hash.clone(),
+            expected_draft_generation: session.draft_generation,
+            result: Err(anyhow::anyhow!("canceled")),
+            respond: tx3,
+        });
+        assert!(matches!(rx3.recv().unwrap(), Reply::Error { .. }));
+        assert!(session.sequence > seq_after_save);
+        let after_fail = session.state();
+        assert_eq!(after_fail.path.as_ref(), Some(&path_b));
+        assert!(after_fail.drive.is_none());
+        assert!(!after_fail.drive_sync_in_flight);
+        assert_eq!(after_fail.drive_sync_operation_id, None);
+        assert_eq!(
+            after_fail.last_drive_pull_outcome,
+            Some(DrivePullCompletion {
+                operation_id: "op-pull-save-as".into(),
+                committed: false,
+            })
+        );
+    }
+
+    #[test]
+    fn connection_establishes_inspection_deadlines_and_aborts_cold_worker_before_dispatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+
+        // 1. Verify production `handle_connection` sets absolute `operation_deadline` on accept
+        //    (~8s for Variables/Complete, ~10s for IntrospectSchema)!
+        let check_prod_deadline = |req: Request, expected_secs: u64| {
+            let (tx, rx) = mpsc::channel();
+            let (client_sock, server_sock) = UnixStream::pair().unwrap();
+            let conn = thread::spawn(move || handle_connection(server_sock, &tx));
+            let mut client_writer = client_sock.try_clone().unwrap();
+            let accepted_at = Instant::now();
+            client::send(
+                &mut client_writer,
+                &Envelope {
+                    version: 1,
+                    actor: "cli".into(),
+                    request: req,
+                },
+            )
+            .unwrap();
+            let Message::Request(_, respond, _, deadline) =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected Message::Request");
+            };
+            let deadline =
+                deadline.expect("production connection MUST establish operation_deadline");
+            let budget = deadline.saturating_duration_since(accepted_at);
+            assert!(
+                budget >= Duration::from_secs(expected_secs - 1)
+                    && budget <= Duration::from_secs(expected_secs + 1),
+                "expected ~{expected_secs}s deadline, got {budget:?}"
+            );
+            let _ = respond.send(Reply::Ok);
+            let mut reader = BufReader::new(client_sock);
+            let _: Option<Reply> = client::receive(&mut reader).unwrap();
+            conn.join().unwrap().unwrap();
+        };
+        check_prod_deadline(Request::Variables, 8);
+        check_prod_deadline(
+            Request::Complete {
+                cell: "c1".into(),
+                line: 0,
+                col: 0,
+                source: None,
+            },
+            8,
+        );
+        check_prod_deadline(
+            Request::IntrospectSchema {
+                connection: "local".into(),
+                refresh: true,
+            },
+            10,
+        );
+
+        // 2. Connection-level regression test delaying cold worker startup past the caller's
+        //    deadline -> MUST time out cleanly with 0 inspection commands dispatched!
+        let cmd_log = dir.path().join("slow_startup_cmds.log");
+        let slow_py = dir.path().join("slow_worker_python.sh");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-V\" ]; then echo 'Python 3.11.0'; exit 0; fi\nif [ \"$1\" = \"-c\" ] && printf '%s' \"$2\" | grep -q 'sys.version_info'; then echo '3.11.0'; exit 0; fi\nfor arg in \"$@\"; do last=\"$arg\"; done\nsleep 0.45\nexec \"{}\" -c 'import json, os, socket, sys\nwith socket.socket(fileno=int(sys.argv[1])) as sock:\n    sock.sendall((json.dumps({{\"event\":\"ready\",\"version\":2,\"pid\":os.getpid(),\"python_version\":\"3.12.0\",\"rss_bytes\":1024}}) + \"\\n\").encode(\"utf-8\"))\n    with sock.makefile(\"rb\") as ch:\n        for line in ch:\n            with open(r\"{}\", \"ab\") as f:\n                f.write(line)\n' \"$last\"\n",
+            real_py.display(),
+            cmd_log.display()
+        );
+        fs::write(&slow_py, script).unwrap();
+        fs::set_permissions(&slow_py, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), None, tx.clone());
+        session.config.explicit_python = Some(slow_py.clone());
+        session.config.python = slow_py;
+        session.python_verified = true;
+        assert!(session.worker.is_none());
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        let conn_tx = tx.clone();
+        let conn_thread = thread::spawn(move || {
+            handle_connection_with_timeouts(
+                server_sock,
+                &conn_tx,
+                ConnectionTimeoutOverrides {
+                    schema: Some(Duration::from_millis(180)),
+                    ..ConnectionTimeoutOverrides::default()
+                },
+            )
+        });
+        let mut client_writer = client_sock.try_clone().unwrap();
+        client::send(
+            &mut client_writer,
+            &Envelope {
+                version: 1,
+                actor: "cli".into(),
+                request: Request::IntrospectSchema {
+                    connection: "local".into(),
+                    refresh: true,
+                },
+            },
+        )
+        .unwrap();
+        let Message::Request(env, respond, sent, deadline) =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected IntrospectSchema request");
+        };
+        assert!(deadline.is_some());
+        session.handle_request_message_with_deadline(env, respond, sent, deadline);
+
+        let mut reader = BufReader::new(client_sock);
+        let reply: Reply = client::receive(&mut reader).unwrap().unwrap();
+        assert!(
+            matches!(
+                reply,
+                Reply::Error {
+                    ref code,
+                    cause: Some(ErrorCause::Disconnected),
+                    ..
+                } if code == "unavailable"
+            ),
+            "expected unavailable timeout reply, got: {reply:?}"
+        );
+        conn_thread.join().unwrap().unwrap();
+        let dispatched = fs::read_to_string(&cmd_log).unwrap_or_default();
+        assert!(
+            dispatched.trim().is_empty(),
+            "0 inspection commands must be dispatched when cold worker startup exceeds caller deadline, saw: {dispatched}"
+        );
+
+        // 3. Also verify queue wait exceeding deadline for `Variables` and `Complete` on a LIVE
+        //    worker dispatches 0 inspection commands!
+        let live_cmd_log = dir.path().join("live_expired_cmds.log");
+        let logging_script = format!(
+            r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({{"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        for line in ch:
+            with open(r"{}", "ab") as f:
+                f.write(line)
+"#,
+            live_cmd_log.display()
+        );
+        let (wtx, _wrx) = mpsc::channel();
+        let live_worker =
+            Worker::start_with_script(&real_py, dir.path(), &logging_script, wtx).unwrap();
+        session.install_worker(live_worker);
+        let Reply::Cell(cell) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "x = 1".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Cell");
+        };
+        for req in [
+            Request::Variables,
+            Request::Complete {
+                cell: cell.id.clone(),
+                line: 0,
+                col: 1,
+                source: None,
+            },
+        ] {
+            let (c_sock, s_sock) = UnixStream::pair().unwrap();
+            let c_tx = tx.clone();
+            let handle = thread::spawn(move || {
+                handle_connection_with_timeouts(
+                    s_sock,
+                    &c_tx,
+                    ConnectionTimeoutOverrides {
+                        inspect: Some(Duration::from_millis(40)),
+                        ..ConnectionTimeoutOverrides::default()
+                    },
+                )
+            });
+            let mut cw = c_sock.try_clone().unwrap();
+            client::send(
+                &mut cw,
+                &Envelope {
+                    version: 1,
+                    actor: "cli".into(),
+                    request: req,
+                },
+            )
+            .unwrap();
+            let Message::Request(env, respond, sent, dl) =
+                rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected inspection request");
+            };
+            // Simulate queue wait exceeding the connection's accepted deadline!
+            thread::sleep(Duration::from_millis(60));
+            session.handle_request_message_with_deadline(env, respond, sent, dl);
+            let mut rd = BufReader::new(c_sock);
+            let reply: Reply = client::receive(&mut rd).unwrap().unwrap();
+            assert!(
+                matches!(reply, Reply::Variables(ref v) if v.is_empty())
+                    || matches!(reply, Reply::Completions(ref c) if c.is_empty()),
+                "expired queued inspection must return empty immediately: {reply:?}"
+            );
+            handle.join().unwrap().unwrap();
+        }
+        let live_dispatched = fs::read_to_string(&live_cmd_log).unwrap_or_default();
+        assert!(
+            live_dispatched.trim().is_empty(),
+            "0 inspection commands must be dispatched when queue wait exceeds deadline, saw: {live_dispatched}"
+        );
+    }
+
+    #[test]
+    fn reopened_cell_reserves_retained_result_revision_and_rejects_u64_max_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("reserved_result_rev.ipynb");
+
+        let mut cell_max = StoredCell::new("x = 'near-max'".into());
+        cell_max.id = "cell-max-res".into();
+        cell_max.set_source_revision(u64::MAX - 1);
+        cell_max.set_result_revision(u64::MAX);
+        cell_max.outputs.push(Output {
+            kind: "stream".into(),
+            name: Some("stdout".into()),
+            text: Some("old-output\n".into()),
+            data: BTreeMap::new(),
+            ename: None,
+            evalue: None,
+            traceback: Vec::new(),
+        });
+
+        let mut cell_skip = StoredCell::new("y = 'five'".into());
+        cell_skip.id = "cell-skip-res".into();
+        cell_skip.set_source_revision(5);
+        cell_skip.set_result_revision(6);
+        cell_skip.outputs.push(Output {
+            kind: "stream".into(),
+            name: Some("stdout".into()),
+            text: Some("stale-six\n".into()),
+            data: BTreeMap::new(),
+            ename: None,
+            evalue: None,
+            traceback: Vec::new(),
+        });
+
+        let mut nb = Notebook {
+            cells: vec![cell_max, cell_skip],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut nb).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        assert_eq!(session.revisions["cell-max-res"], u64::MAX - 1);
+        assert_eq!(session.highest_cell_revisions["cell-max-res"], u64::MAX);
+        assert_eq!(session.revisions["cell-skip-res"], 5);
+        assert_eq!(session.highest_cell_revisions["cell-skip-res"], 6);
+
+        // Editing the `u64::MAX - 1` cell whose retained `result_revision == Some(u64::MAX)`
+        // MUST reject cleanly on `u64::MAX` exhaustion and NEVER advance source revision to u64::MAX!
+        let err = session
+            .request(
+                Request::Edit {
+                    cell: "cell-max-res".into(),
+                    revision: u64::MAX - 1,
+                    source: "x = 'edited'".into(),
+                    run: None,
+                },
+                "ed-1",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert!(err.message.contains("u64::MAX"), "{}", err.message);
+        assert_eq!(session.revisions["cell-max-res"], u64::MAX - 1);
+
+        // Editing cell with `source_revision = 5` and retained `result_revision = Some(6)`
+        // MUST skip 6 and allocate revision 7 so stale result_revision != source_revision!
+        let Reply::Cell(edited) = session
+            .request(
+                Request::Edit {
+                    cell: "cell-skip-res".into(),
+                    revision: 5,
+                    source: "y = 'seven'".into(),
+                    run: None,
+                },
+                "ed-1",
+            )
+            .unwrap()
+        else {
+            panic!("expected Cell reply");
+        };
+        assert_eq!(edited.revision, 7);
+        assert_eq!(edited.result_revision, Some(6));
     }
 }
