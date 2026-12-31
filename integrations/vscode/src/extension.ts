@@ -363,8 +363,15 @@ export async function executeCell(
   let runTerminated = false;
   let latestState: RunStateResult | undefined;
   let executionEnded = false;
+  interface ObserveAttempt {
+    promise: Promise<RunStateResult>;
+    refreshAttached: boolean;
+    executeAttached: boolean;
+    errorReported: boolean;
+  }
+
   let stopInFlight: Promise<StopRunResult | undefined> | undefined;
-  let observeInFlight: Promise<RunStateResult> | undefined;
+  let observeInFlight: ObserveAttempt | undefined;
   const cli = client();
 
   const latchedOutcome = (): RunStateResult | undefined => confirmedOutcome;
@@ -453,16 +460,16 @@ export async function executeCell(
     return confirmedOutcome ?? state;
   };
 
-  const observeOnce = (): Promise<RunStateResult> => {
-    if (confirmedOutcome) {
-      return Promise.resolve(confirmedOutcome);
-    }
-    if (!activeRun) {
-      return Promise.reject(new CliError("No active run to observe.", "other"));
-    }
+  const startObserve = (caller: "execute" | "refresh" | "stop"): ObserveAttempt => {
     if (!observeInFlight) {
-      const target = activeRun;
-      const attempt = Promise.resolve(cli.wait(session, target.id))
+      const target = activeRun!;
+      const attempt: ObserveAttempt = {
+        promise: undefined as unknown as Promise<RunStateResult>,
+        refreshAttached: caller === "refresh",
+        executeAttached: caller === "execute",
+        errorReported: false,
+      };
+      const promise = Promise.resolve(cli.wait(session, target.id))
         .then((state) => {
           if (confirmedOutcome) {
             return confirmedOutcome;
@@ -477,8 +484,12 @@ export async function executeCell(
             return confirmedOutcome;
           }
           if (error instanceof CliError && error.kind === "run_not_found") {
+            const alreadyExpired = runExpired;
             runExpired = true;
             untrack();
+            if (alreadyExpired && latestState) {
+              return latestState;
+            }
           } else if (
             error instanceof CliError
             && error.kind === "source_changed"
@@ -494,9 +505,24 @@ export async function executeCell(
             observeInFlight = undefined;
           }
         });
+      attempt.promise = promise;
       observeInFlight = attempt;
+    } else if (caller === "refresh") {
+      observeInFlight.refreshAttached = true;
+    } else if (caller === "execute") {
+      observeInFlight.executeAttached = true;
     }
     return observeInFlight;
+  };
+
+  const observeOnce = (caller: "execute" | "refresh" | "stop"): Promise<RunStateResult> => {
+    if (confirmedOutcome) {
+      return Promise.resolve(confirmedOutcome);
+    }
+    if (!activeRun) {
+      return Promise.reject(new CliError("No active run to observe.", "other"));
+    }
+    return startObserve(caller).promise;
   };
 
   const runStopAttempt = (): Promise<StopRunResult | undefined> => {
@@ -506,13 +532,30 @@ export async function executeCell(
     }
     if (!stopInFlight) {
       const target = activeRun;
-      const attempt = Promise.resolve(cli.stopRun(session, target.id, target.started))
-        .then(async (rawResult) => {
-          const result = normalizeStopResult(rawResult);
-          if (latchedOutcome() || runExpired || runTerminated) {
-            return result;
+      const attempt = (async (): Promise<StopRunResult | undefined> => {
+        let rawResult: StopRunResult | RunStateResult | void;
+        try {
+          rawResult = await cli.stopRun(session, target.id, target.started);
+        } catch (error) {
+          const alreadySettled = Boolean(latchedOutcome() || runExpired || runTerminated);
+          if (error instanceof CliError && error.kind === "run_not_found") {
+            runExpired = true;
+            untrack();
           }
-          if (result.kind === "canceled") {
+          // Keep observing and keep the run tracked on transient stop failure so the
+          // user can retry Stop without fabricating interruption. Suppress delayed
+          // Stop rejections once completion, termination, or expiry was already handled.
+          if (!alreadySettled) {
+            onStopError?.(error);
+          }
+          return undefined;
+        }
+        const result = normalizeStopResult(rawResult);
+        if (latchedOutcome() || runExpired || runTerminated) {
+          return result;
+        }
+        if (result.kind === "canceled") {
+          try {
             const confirmed = recordState(result.state);
             if (executionEnded) {
               const label = confirmed.run.outcome
@@ -520,38 +563,43 @@ export async function executeCell(
                 : outcomeLabel.canceled;
               vscode.window.setStatusBarMessage(`Turbobook: ${label}`, 6500);
             }
-          } else if (executionEnded && !latchedOutcome() && !runExpired && !runTerminated) {
-            // Non-terminal interrupt_acknowledged or already_settled: NEVER drop
-            // tracking until cli.wait confirms the actual terminal outcome.
-            try {
-              const state = await observeOnce();
+          } catch (recordError) {
+            onStopError?.(recordError);
+            return undefined;
+          }
+        } else if (executionEnded && !latchedOutcome() && !runExpired && !runTerminated) {
+          // Non-terminal interrupt_acknowledged or already_settled: NEVER drop
+          // tracking until cli.wait confirms the actual terminal outcome.
+          const observation = startObserve("stop");
+          try {
+            const state = await observation.promise;
+            if (!runExpired && !observation.refreshAttached && !observation.executeAttached) {
               const status = state.pause
                 ? pauseLabel(state.pause.reason)
                 : state.run.outcome
                   ? outcomeLabel[state.run.outcome]
                   : "Run queued.";
               vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
-            } catch (waitError) {
+            }
+          } catch (waitError) {
+            // Single-caller error reporting: if Refresh or executeCell is already
+            // awaiting this shared observation, that caller owns reporting the error.
+            if (
+              !observation.refreshAttached
+              && !observation.executeAttached
+              && !observation.errorReported
+            ) {
+              observation.errorReported = true;
               onStopError?.(waitError);
             }
           }
-          return result;
-        })
-        .catch((error) => {
-          if (error instanceof CliError && error.kind === "run_not_found") {
-            runExpired = true;
-            untrack();
-          }
-          // Keep observing and keep the run tracked on transient stop failure so the
-          // user can retry Stop without fabricating interruption.
-          onStopError?.(error);
-          return undefined;
-        })
-        .finally(() => {
-          if (stopInFlight === attempt) {
-            stopInFlight = undefined;
-          }
-        });
+        }
+        return result;
+      })().finally(() => {
+        if (stopInFlight === attempt) {
+          stopInFlight = undefined;
+        }
+      });
       stopInFlight = attempt;
     }
     return stopInFlight;
@@ -566,13 +614,15 @@ export async function executeCell(
     if (!activeRun || runExpired || runTerminated) {
       return latestState;
     }
-    const state = await observeOnce();
-    const status = state.pause
-      ? pauseLabel(state.pause.reason)
-      : state.run.outcome
-        ? outcomeLabel[state.run.outcome]
-        : "Run queued.";
-    vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    const state = await observeOnce("refresh");
+    if (!runExpired) {
+      const status = state.pause
+        ? pauseLabel(state.pause.reason)
+        : state.run.outcome
+          ? outcomeLabel[state.run.outcome]
+          : "Run queued.";
+      vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    }
     return state;
   };
 
@@ -606,7 +656,7 @@ export async function executeCell(
       }
       if (!submitted.pause) {
         try {
-          finalState = await observeOnce();
+          finalState = await observeOnce("execute");
         } catch (observeError) {
           if (stopInFlight) {
             await stopInFlight;
@@ -633,7 +683,7 @@ export async function executeCell(
       ) {
         // Queue resumed or run transitioned out of waiting before Stop arrived:
         // resume observation via cli.wait and keep tracking until terminal outcome.
-        finalState = await observeOnce();
+        finalState = await observeOnce("execute");
       }
     } else if (stopInFlight) {
       const stopResult = await stopInFlight;
@@ -646,14 +696,16 @@ export async function executeCell(
         && stopResult
         && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
       ) {
-        finalState = await observeOnce();
+        finalState = await observeOnce("execute");
       }
     }
     finalState = latchedOutcome() ?? recordState(finalState);
     const { run, pause } = finalState;
     succeeded = outcomeSucceeded(run.outcome);
-    const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
-    vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    if (!runExpired) {
+      const status = pause ? pauseLabel(pause.reason) : run.outcome ? outcomeLabel[run.outcome] : "Run queued.";
+      vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
+    }
     if (run.outcome !== null) {
       const preview = run.outputs.count > 0 ? await cli.preview(session, run.id) : { count: 0, outputs: [] };
       const outputs = renderPreview(preview.outputs, preview.count);

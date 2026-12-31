@@ -589,7 +589,7 @@ impl ThreadStore {
     }
 
     fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
-        self.open_thread_with_hooks(id, check_recovery, || Ok(()), || Ok(()))
+        self.open_thread_with_hooks(id, check_recovery, || Ok(()), || Ok(()), || Ok(()))
     }
 
     fn open_thread_with_hooks(
@@ -597,6 +597,7 @@ impl ThreadStore {
         id: &str,
         check_recovery: bool,
         after_recovery_load: impl FnOnce() -> Result<()>,
+        on_event_log_error: impl FnOnce() -> Result<()>,
         before_repair: impl FnOnce() -> Result<()>,
     ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
@@ -616,6 +617,8 @@ impl ThreadStore {
                 // Transient I/O read errors must retain the Running record so
                 // recovery retries later without cancelling or failing the turn.
                 eprintln!("Turbobook agent event recovery: {error}");
+                on_event_log_error()?;
+                self.ensure_not_deleted_for_display(id, copy.is_some())?;
                 return Ok(row);
             }
         };
@@ -653,29 +656,46 @@ impl ThreadStore {
         } else {
             self.prune_finished_events(&row, EVENT_LOG_GRACE);
         }
-        if self.is_tombstoned(id)? {
-            return Err(thread_deleted_error());
-        }
-        if copy.is_some()
-            && matches!(self.recovery.is_present(id), Ok(false))
-            && matches!(
-                self.read_primary(id),
-                Ok(PrimaryRead::Deleted | PrimaryRead::Missing)
-            )
-        {
-            return Err(thread_deleted_error());
-        }
+        self.ensure_not_deleted_for_display(id, copy.is_some())?;
         Ok(row)
     }
 
+    fn ensure_not_deleted_for_display(&self, id: &str, had_copy: bool) -> Result<()> {
+        if self.is_tombstoned(id)? {
+            return Err(thread_deleted_error());
+        }
+        let primary_missing = match fs::symlink_metadata(self.dir.join(format!("{id}.json"))) {
+            Ok(_) => false,
+            Err(error) if error.kind() == ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if primary_missing && (!had_copy || matches!(self.recovery.is_present(id), Ok(false))) {
+            return Err(thread_deleted_error());
+        }
+        if self.is_tombstoned(id)? {
+            return Err(thread_deleted_error());
+        }
+        Ok(())
+    }
+
     fn available_copy(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
+        self.available_copy_inner(id, true)
+    }
+
+    fn available_copy_for_mutation(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
+        self.available_copy_inner(id, false)
+    }
+
+    fn available_copy_inner(
+        &self,
+        id: &str,
+        allow_permission_denied: bool,
+    ) -> Result<Option<std::sync::Arc<AgentThread>>> {
         match self.recovery.get(id) {
             Err(error)
                 if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::NotADirectory
-                    )
+                    e.kind() == ErrorKind::NotADirectory
+                        || (allow_permission_denied && e.kind() == ErrorKind::PermissionDenied)
                 }) =>
             {
                 match self.read_primary(id) {
@@ -782,7 +802,7 @@ impl ThreadStore {
             }
             return Err(thread_deleted_error());
         }
-        let copy = self.available_copy(id)?;
+        let copy = self.available_copy_for_mutation(id)?;
         let mut row = self.with_copy(id, copy.as_deref())?;
         if copy.is_some() {
             self.save(&row).context(UserError(
@@ -1144,7 +1164,25 @@ impl ThreadStore {
         after_recovery_load: impl FnOnce() -> Result<()>,
         before_repair: impl FnOnce() -> Result<()>,
     ) -> Result<AgentThread> {
-        self.open_thread_with_hooks(id, true, after_recovery_load, before_repair)
+        self.open_thread_with_hooks(id, true, after_recovery_load, || Ok(()), before_repair)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_thread_with_all_test_hooks(
+        &self,
+        id: &str,
+        check_recovery: bool,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+        on_event_log_error: impl FnOnce() -> Result<()>,
+        before_repair: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
+        self.open_thread_with_hooks(
+            id,
+            check_recovery,
+            after_recovery_load,
+            on_event_log_error,
+            before_repair,
+        )
     }
 
     fn read_latest_with_recovery_hook(

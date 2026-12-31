@@ -646,6 +646,76 @@ process.exit(4);
       `delayed Stop (${delayedStopResult.kind}) must not trigger a 2nd source_changed error`,
     );
   }
+
+  // Case 5 (P3.2a): Stop ack arrives during an active Refresh and joins the SAME in-flight
+  // observation wait (and vice versa: Refresh joins Stop's active wait) -> shared rejection
+  // MUST be reported ONLY ONCE across both callers (never 2 errors)!
+  for (const order of ["refresh_first", "stop_first"]) {
+    for (const stopAck of [{ kind: "interrupt_acknowledged" }, { kind: "already_settled" }]) {
+      let sharedWaitCalls = 0;
+      let reportedErrors = 0;
+      let resolveSharedWait;
+      await executeCell(
+        makeCell(uri, { revision: 3 }),
+        controller,
+        files,
+        activeRuns,
+        () => ({
+          submit: async () => ({
+            run: { id: "run-shared-wait", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+            pause: { id: "pause-shared-wait", reason: "run_failed" },
+          }),
+          wait: () => {
+            sharedWaitCalls += 1;
+            return new Promise((resolve) => {
+              resolveSharedWait = resolve;
+            });
+          },
+          stopRun: async () => stopAck,
+          preview: async () => ({ count: 0, outputs: [] }),
+        }),
+        () => {
+          reportedErrors += 1;
+        },
+      );
+      const [tracked] = [...activeRuns.get(uri.toString())];
+
+      let refreshPromise;
+      let stopPromise;
+      if (order === "refresh_first") {
+        refreshPromise = tracked.refresh().catch((err) => {
+          assert.ok(err instanceof CliError && err.kind === "source_changed");
+          reportedErrors += 1;
+        });
+        await new Promise((r) => setTimeout(r, 10));
+        stopPromise = tracked.cancel();
+        await new Promise((r) => setTimeout(r, 10));
+      } else {
+        stopPromise = tracked.cancel();
+        await new Promise((r) => setTimeout(r, 10));
+        refreshPromise = tracked.refresh().catch((err) => {
+          assert.ok(err instanceof CliError && err.kind === "source_changed");
+          reportedErrors += 1;
+        });
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(sharedWaitCalls, 1, `shared wait must deduplicate (${order}/${stopAck.kind})`);
+
+      // Complete shared wait at rev 4 -> rejects with source_changed and untracks.
+      resolveSharedWait({
+        run: { id: "run-shared-wait", cell: "cell-1", revision: 4, started: true, outcome: "succeeded", outputs: { count: 1 } },
+        pause: null,
+      });
+      await Promise.all([refreshPromise, stopPromise]);
+      assert.equal(activeRuns.size, 0);
+      assert.equal(sharedWaitCalls, 1);
+      assert.equal(
+        reportedErrors,
+        1,
+        `overlapping Refresh + Stop (${order}/${stopAck.kind}) must report shared observation error ONCE`,
+      );
+    }
+  }
   files.dispose();
 }
 
@@ -1301,6 +1371,79 @@ async function testExpiredRunNotFoundUntrackedAcrossRefreshWhileTransientRetaine
   assert.equal(activeRuns.size, 0);
   assert.equal(expWaitCalls, 1, "delayed Stop after run_not_found must not call wait again");
   assert.equal(expStopErrors, 0, "delayed Stop after run_not_found must not emit a duplicate error");
+
+  // Case (P3.2b): Overlapping Refresh + delayed Stop rejecting with expiry (run_not_found) or
+  // error after completion/expiry MUST report expiry ONLY ONCE in BOTH completion orders!
+  for (const order of ["refresh_expires_first", "stop_expires_first", "refresh_completes_first"]) {
+    let overlapWaitCalls = 0;
+    let totalErrors = 0;
+    let resolveOverlapWait;
+    let rejectOverlapWait;
+    let rejectOverlapStop;
+    await executeCell(
+      makeCell(uri),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: { id: `run-overlap-${order}`, cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+          pause: { id: `p-overlap-${order}`, reason: "run_failed" },
+        }),
+        wait: () => {
+          overlapWaitCalls += 1;
+          return new Promise((resolve, reject) => {
+            resolveOverlapWait = resolve;
+            rejectOverlapWait = reject;
+          });
+        },
+        stopRun: () => new Promise((_, reject) => {
+          rejectOverlapStop = reject;
+        }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      () => {
+        totalErrors += 1;
+      },
+    );
+    const [trackedOverlap] = [...activeRuns.get(uri.toString())];
+    const stopPromise = trackedOverlap.cancel();
+    const refreshPromise = trackedOverlap.refresh().catch(() => {
+      totalErrors += 1;
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    if (order === "refresh_expires_first") {
+      rejectOverlapWait(new CliError("Run expired", "run_not_found"));
+      await refreshPromise;
+      assert.equal(totalErrors, 1);
+      assert.equal(activeRuns.size, 0);
+      rejectOverlapStop(new CliError("Run expired", "run_not_found"));
+      await stopPromise;
+      assert.equal(totalErrors, 1, "delayed Stop expiry after Refresh expiry must not emit 2nd error");
+    } else if (order === "stop_expires_first") {
+      rejectOverlapStop(new CliError("Run expired", "run_not_found"));
+      await stopPromise;
+      assert.equal(totalErrors, 1);
+      assert.equal(activeRuns.size, 0);
+      rejectOverlapWait(new CliError("Run expired", "run_not_found"));
+      await refreshPromise;
+      assert.equal(totalErrors, 1, "delayed Refresh expiry after Stop expiry must not emit 2nd error");
+    } else {
+      resolveOverlapWait({
+        run: { id: `run-overlap-${order}`, cell: "cell-1", revision: 3, started: true, outcome: "succeeded", outputs: { count: 0 } },
+        pause: null,
+      });
+      await refreshPromise;
+      assert.equal(totalErrors, 0);
+      assert.equal(activeRuns.size, 0);
+      rejectOverlapStop(new CliError("Run expired", "run_not_found"));
+      await stopPromise;
+      assert.equal(totalErrors, 0, "delayed Stop rejection after confirmed completion must be suppressed");
+    }
+    assert.equal(overlapWaitCalls, 1);
+    assert.equal(activeRuns.size, 0);
+  }
   files.dispose();
 }
 

@@ -3714,6 +3714,86 @@ fn deleted_thread_never_reappears_on_display_or_startup_after_complete_deletion_
         );
     assert!(storage::is_deleted(&held_lock_err));
     drop(held_lock);
+    // Case 5 (P2.1): Primary-only completed thread (no recovery copy) deleted completely
+    // after startup reads the row and before final checks (removing primary and tombstone)
+    // MUST return Err(is_deleted) instead of reappearing on startup.
+    let primary_only = f.store.create("Primary Only", f.adapter.clone())?;
+    let primary_only_turn = f.start(&rt, Some(&primary_only.id), "primary only reply", false)?;
+    assert_eq!(finish(&primary_only_turn)?.0, TurnStatus::Complete);
+    let primary_only_file = f.store.dir.join(format!("{}.json", primary_only.id));
+    let primary_only_bytes = fs::read(&primary_only_file)?;
+    assert!(
+        !sidecar_dir
+            .join(format!("{}.json", primary_only.id))
+            .exists()
+    );
+
+    for check_recovery in [false, true] {
+        fs::write(&primary_only_file, &primary_only_bytes)?;
+        let store_for_primary_delete = f.store.clone();
+        let id_for_primary_delete = primary_only.id.clone();
+        let err = f
+            .store
+            .open_thread_with_all_test_hooks(
+                &primary_only.id,
+                check_recovery,
+                || Ok(()),
+                || Ok(()),
+                move || {
+                    store_for_primary_delete.delete(&id_for_primary_delete)?;
+                    Ok(())
+                },
+            )
+            .expect_err("startup open_thread must not return deleted primary-only thread");
+        assert!(storage::is_deleted(&err));
+        assert!(!primary_only_file.exists());
+        assert!(
+            !f.store
+                .dir
+                .join(format!("{}.deleted", primary_only.id))
+                .exists()
+        );
+    }
+
+    // Case 6 (P2.1): Early event-log read error return path in startup `open_thread` MUST
+    // apply the exact same primary/tombstone deletion check when concurrent deletion finishes!
+    if unsafe { libc::geteuid() } != 0 {
+        let mut running_primary_only: AgentThread = serde_json::from_slice(&primary_only_bytes)?;
+        let running_turn_id = running_primary_only.turns[0].id.clone();
+        running_primary_only.turns[0].status = TurnStatus::Running;
+        f.store.save(&running_primary_only)?;
+        let events_dir = f._temp.path().join("state/agent-events");
+        let log_path = write_event_log(
+            &events_dir,
+            &running_turn_id,
+            &[
+                TurnEvent::Text("in progress".into()),
+                TurnEvent::Finished(TurnStatus::Complete),
+            ],
+        )?;
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+        let store_for_event_err_delete = f.store.clone();
+        let id_for_event_err_delete = primary_only.id.clone();
+        let log_for_cleanup = log_path.clone();
+        let early_err_res = f.store.open_thread_with_all_test_hooks(
+            &primary_only.id,
+            false,
+            || Ok(()),
+            move || {
+                let _ = fs::set_permissions(&log_for_cleanup, fs::Permissions::from_mode(0o600));
+                store_for_event_err_delete.delete(&id_for_event_err_delete)?;
+                Ok(())
+            },
+            || Ok(()),
+        );
+        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+        let early_err = early_err_res.expect_err(
+            "startup open_thread early event-log error path must not return deleted primary-only thread",
+        );
+        assert!(storage::is_deleted(&early_err));
+        assert!(!primary_only_file.exists());
+    }
+
     assert!(f.store.list()?.is_empty());
     Ok(())
 }
@@ -4007,5 +4087,77 @@ fn list_readonly_and_read_latest_propagate_permission_denied_on_recovery_file() 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].turns.len(), 2);
     assert_eq!(f.store.read_latest(&turn_a.id)?.turns.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn locked_mutation_reader_propagates_permission_denied_on_recovery_file_blocking_rename_and_followup()
+-> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Complete primary history while keeping the recovery file on disk.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let turn_b = f.start(&rt, Some(&turn_a.id), "completed primary", false)?;
+    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
+    assert!(primary_file.exists());
+    assert!(recovery_file.exists());
+    let original_title = f.store.read_saved(&turn_a.id)?.title;
+    let prompt_count_before = f.packets("session/prompt")?.len();
+
+    // Directory (`0o700`) and completed primary (`0o600`) remain readable; set recovery file to `0o000`.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o000))?;
+    let rename_res = f.store.rename(&turn_a.id, "Blocked Rename");
+    let followup_res = f.start(&rt, Some(&turn_a.id), "blocked follow-up", false);
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+
+    if unsafe { libc::geteuid() } != 0 {
+        let rename_err = rename_res
+            .expect_err("rename must propagate PermissionDenied on unreadable recovery file");
+        assert!(
+            rename_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            }),
+            "expected PermissionDenied from rename, got: {rename_err:#}"
+        );
+        let followup_err = followup_res
+            .err()
+            .expect("follow-up start must propagate PermissionDenied on unreadable recovery file");
+        assert!(
+            followup_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            }),
+            "expected PermissionDenied from follow-up start, got: {followup_err:#}"
+        );
+        let saved = f.store.read_saved(&turn_a.id)?;
+        assert_eq!(saved.title, original_title);
+        assert_eq!(saved.turns.len(), 2);
+        assert_eq!(f.packets("session/prompt")?.len(), prompt_count_before);
+    }
+
+    // Once recovery file is readable again, both rename and follow-up succeed cleanly.
+    let renamed = f.store.rename(&turn_a.id, "Recovered Rename")?;
+    assert_eq!(renamed.title, "Recovered Rename");
+    let turn_c = f.start(&rt, Some(&turn_a.id), "follow-up after restore", false)?;
+    assert_eq!(finish(&turn_c)?.0, TurnStatus::Complete);
+    let final_row = f.store.read_latest(&turn_a.id)?;
+    assert_eq!(final_row.title, "Recovered Rename");
+    assert_eq!(final_row.turns.len(), 3);
     Ok(())
 }
