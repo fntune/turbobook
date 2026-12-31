@@ -1172,11 +1172,14 @@ impl Session {
         };
         let reply = self.request(request.request, &request.actor);
         if self.stop {
-            // Immediately close admission and signal cancellation of active/background jobs
-            // BEFORE replying so `Request::Stop` never blocks behind long-running Colab
-            // allocations; `Session::run()` immediately proceeds into `finish_shutdown()` to
-            // drain late receipts, join background jobs, and persist cleanups before exit.
-            self.close_admission_for_shutdown();
+            // Close admission, signal cancellation of active/background jobs, release the branch
+            // slot, and reap the active worker (bounded by worker `shutdown_timeout` <= 40s so
+            // in-flight Colab exploration kernels are released cleanly before Stop returns) BEFORE
+            // replying, while NEVER blocking `Request::Stop` behind long-running background Colab
+            // allocations (`switch_backend_task`), catalog locks, or `drain_shutdown_messages` —
+            // `Session::run()` immediately proceeds into `finish_shutdown()` to drain late
+            // receipts, join background jobs, and persist cleanups before exit.
+            self.close_admission_and_stop_worker_for_shutdown();
         }
         let reply = reply.unwrap_or_else(|fault| Reply::Error {
             cause: fault.cause,
@@ -2832,7 +2835,7 @@ impl Session {
         }
     }
 
-    fn close_admission_for_shutdown(&mut self) {
+    fn close_admission_and_stop_worker_for_shutdown(&mut self) {
         if let Some(cancel) = &self.switch_backend_cancel {
             cancel.store(true, Ordering::SeqCst);
         }
@@ -2853,20 +2856,15 @@ impl Session {
         }
         let socket = client::session_socket(&self.config.root, &self.config.id);
         let _ = storage::remove(&socket);
-    }
-
-    fn shutdown(&mut self) {
-        self.close_admission_for_shutdown();
-        let _ = self
-            .branch
-            .reconcile_unresolved_deletes(&self.config.id, None);
         if let Err(error) = self.branch.slot(&self.config, false) {
             self.branch.report(error);
         }
-        // Terminate and reap the worker FIRST so it cannot write late checkpoint files AFTER
-        // expired-checkpoint cleanup runs! If its forwarding thread is still active, keep its
-        // generation in `retiring_workers` until `WorkerForwarderClosed` so queued late capture
-        // receipts are drained before final reconciliation.
+        // Terminate and reap the worker BEFORE replying to Stop or running expired-checkpoint
+        // cleanup so in-flight Colab exploration kernels are cleanly released (within Stop's 50s
+        // timeout) and the worker cannot write late checkpoint files afterwards. If its forwarding
+        // thread is still active, keep its generation in `retiring_workers` until
+        // `WorkerForwarderClosed` so `finish_shutdown()` drains queued late capture receipts
+        // before final reconciliation.
         let had_worker = self.worker.take().is_some();
         let active_gen = self.worker_generation;
         self.fail_pending_worker_rpcs();
@@ -2879,11 +2877,18 @@ impl Session {
                 },
             );
         }
-        self.reconcile_expired_checkpoints(None);
-        self.persist_unresolved_remote_capture_cleanups();
         self.kernel_pid = None;
         self.kernel_rss_bytes = None;
         self.stdin_prompt = None;
+    }
+
+    fn shutdown(&mut self) {
+        self.close_admission_and_stop_worker_for_shutdown();
+        let _ = self
+            .branch
+            .reconcile_unresolved_deletes(&self.config.id, None);
+        self.reconcile_expired_checkpoints(None);
+        self.persist_unresolved_remote_capture_cleanups();
     }
 
     pub(super) fn require_not_reopen_required(&self) -> Result<(), Fault> {
