@@ -383,6 +383,20 @@ pub struct AtomicWriteError {
     pub source: anyhow::Error,
 }
 
+#[derive(Debug)]
+pub(crate) struct ExternalConflictRestoreError {
+    pub(crate) backup_path: PathBuf,
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for ExternalConflictRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExternalConflictRestoreError {}
+
 impl std::fmt::Display for AtomicWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:#}", self.source)
@@ -611,45 +625,6 @@ impl PreparedAtomicWrite {
         Ok(Self::TempFile { parent, file })
     }
 
-    pub(crate) fn commit_unchecked(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
-        let pre_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: false,
-            external_conflict: false,
-            source,
-        };
-        let post_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: true,
-            external_conflict: false,
-            source,
-        };
-        #[cfg(test)]
-        if let Some(err) = take_pre_persist_write_fault(path) {
-            return Err(pre_err(err));
-        }
-        match self {
-            Self::TempFile { parent, file } => {
-                if let Ok(metadata) = fs::metadata(path) {
-                    let _ = file.as_file().set_permissions(metadata.permissions());
-                }
-                file.persist(path)
-                    .with_context(|| format!("replace {}", path.display()))
-                    .map_err(pre_err)?;
-                #[cfg(test)]
-                if let Some(err) = take_post_persist_sync_fault(path) {
-                    return Err(post_err(err));
-                }
-                File::open(&parent)
-                    .and_then(|dir| dir.sync_all())
-                    .map_err(|err| post_err(err.into()))?;
-                Ok(())
-            }
-            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
-            Self::SelectedFileFallback { bytes } => {
-                replace_selected_file(path, &bytes).map_err(pre_err)
-            }
-        }
-    }
-
     /// Commit exclusively to a destination that MUST still be absent, failing with `FileChanged`
     /// (never overwriting) if another process created `path` concurrently.
     pub(crate) fn commit_exclusive(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
@@ -849,13 +824,18 @@ impl PreparedAtomicWrite {
                                     let backup_path =
                                         preserve_conflict_backup(staged, path, &parent);
                                     let _ = File::open(&parent).and_then(|dir| dir.sync_all());
+                                    let message = format!(
+                                        "local notebook changed concurrently during Google Drive replacement and restoring displaced file failed ({restore_err}); external bytes preserved at {}",
+                                        backup_path.display()
+                                    );
                                     return Err(AtomicWriteError {
                                         replaced: true,
                                         external_conflict: true,
-                                        source: anyhow::anyhow!(
-                                            "local notebook changed concurrently during Google Drive replacement and restoring displaced file failed ({restore_err}); external bytes preserved at {}",
-                                            backup_path.display()
-                                        ),
+                                        source: ExternalConflictRestoreError {
+                                            backup_path,
+                                            message,
+                                        }
+                                        .into(),
                                     });
                                 }
                             }
@@ -877,13 +857,18 @@ impl PreparedAtomicWrite {
                             // and preserve the displaced bytes at a unique conflict-backup path!
                             let backup_path = preserve_conflict_backup(staged, path, &parent);
                             let _ = File::open(&parent).and_then(|dir| dir.sync_all());
+                            let message = format!(
+                                "local notebook changed concurrently during Google Drive replacement and reading destination before restore failed ({read_err}); external bytes preserved at {}",
+                                backup_path.display()
+                            );
                             return Err(AtomicWriteError {
                                 replaced: true,
                                 external_conflict: true,
-                                source: anyhow::anyhow!(
-                                    "local notebook changed concurrently during Google Drive replacement and reading destination before restore failed ({read_err}); external bytes preserved at {}",
-                                    backup_path.display()
-                                ),
+                                source: ExternalConflictRestoreError {
+                                    backup_path,
+                                    message,
+                                }
+                                .into(),
                             });
                         }
                     }

@@ -1350,20 +1350,22 @@ fn execute(
                     },
                 }
             }
-            DriveCommand::Sync { force, pull } => request(
-                &connect()?,
-                Request::DriveSync {
-                    force,
-                    pull,
-                    discard_local: false,
-                    expected_revision: None,
-                    expected_draft_generation: None,
-                    expected_file_id: None,
-                    operation_id: None,
-                },
-                false,
-            ),
+            DriveCommand::Sync { force, pull } => {
+                request(&connect()?, build_drive_sync_request(force, pull), false)
+            }
         },
+    }
+}
+
+fn build_drive_sync_request(force: bool, pull: bool) -> Request {
+    Request::DriveSync {
+        force,
+        pull,
+        discard_local: false,
+        expected_revision: None,
+        expected_draft_generation: None,
+        expected_file_id: None,
+        operation_id: Some(uuid::Uuid::new_v4().simple().to_string()),
     }
 }
 
@@ -1793,5 +1795,34 @@ mod tests {
         assert_eq!(ok_value["version"], 1);
         assert_eq!(ok_value["type"], "drive_synced");
         assert_eq!(ok_value["data"]["action"], "pulled");
+    }
+
+    #[test]
+    fn cli_drive_sync_request_populates_unique_bounded_operation_id() {
+        let req1 = build_drive_sync_request(false, true);
+        let req2 = build_drive_sync_request(true, false);
+        let Request::DriveSync {
+            operation_id: Some(op1),
+            pull: pull1,
+            force: force1,
+            ..
+        } = req1
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        let Request::DriveSync {
+            operation_id: Some(op2),
+            pull: pull2,
+            force: force2,
+            ..
+        } = req2
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        assert!(pull1 && !force1);
+        assert!(!pull2 && force2);
+        assert!(!op1.is_empty() && op1.len() <= 128);
+        assert!(!op2.is_empty() && op2.len() <= 128);
+        assert_ne!(op1, op2);
     }
 }

@@ -64,6 +64,23 @@ impl Branch {
     }
 
     pub(in crate::session) fn slot(&mut self, config: &Config, reserve: bool) -> Result<bool> {
+        self.slot_with_deadline(config, reserve, None)
+    }
+
+    pub(in crate::session) fn slot_release_with_deadline(
+        &mut self,
+        config: &Config,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        self.slot_with_deadline(config, false, deadline).map(|_| ())
+    }
+
+    fn slot_with_deadline(
+        &mut self,
+        config: &Config,
+        reserve: bool,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
         if !self.enabled || (!reserve && self.lease.is_none()) {
             return Ok(true);
         }
@@ -73,7 +90,23 @@ impl Branch {
             // Release on every exit, including queue I/O errors.
             drop(self.lease.take());
         }
-        let _lock = storage::lock(&self.dir.join("queue.lock"))?;
+        let lock_path = self.dir.join("queue.lock");
+        let _lock = match deadline {
+            Some(d) if !reserve => match storage::lock_with_deadline(&lock_path, d) {
+                Ok(lock) => lock,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == ErrorKind::TimedOut) =>
+                {
+                    self.queue_cleanup_pending = true;
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            },
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
         let mut queue = self.queue()?;
         let ticket = Ticket {
             session: config.id.clone(),

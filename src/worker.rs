@@ -856,12 +856,13 @@ impl Worker {
         worker
             .socket
             .set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut event_reader = EventReader::from_startup_reader(reader);
         worker.reader = Some(
             thread::Builder::new()
                 .name("turbobook-python-events".into())
                 .spawn(move || {
                     loop {
-                        let event = match read_message(&mut reader) {
+                        let event = match event_reader.read_message() {
                             Ok(Incoming::Output { run, output }) => {
                                 WorkerEvent::Output { run, output }
                             }
@@ -1355,16 +1356,70 @@ fn read_message_with_deadline(
     serde_json::from_slice(&frame).context("decode Python event")
 }
 
-fn read_message(reader: &mut impl BufRead) -> Result<Incoming> {
-    let mut frame = Vec::new();
-    let length = reader.take(MAX_FRAME + 1).read_until(b'\n', &mut frame)?;
-    if length == 0 {
-        bail!("Python worker disconnected");
+struct EventReader {
+    stream: UnixStream,
+    buf: Vec<u8>,
+}
+
+impl EventReader {
+    fn from_startup_reader(reader: BufReader<UnixStream>) -> Self {
+        let buf = reader.buffer().to_vec();
+        let stream = reader.into_inner();
+        Self { stream, buf }
     }
-    if length as u64 > MAX_FRAME || frame.last() != Some(&b'\n') {
-        bail!("invalid Python event frame");
+
+    fn read_message(&mut self) -> Result<Incoming> {
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line_len = pos + 1;
+                if line_len as u64 > MAX_FRAME {
+                    bail!("invalid Python event frame");
+                }
+                let parsed =
+                    serde_json::from_slice(&self.buf[..line_len]).context("decode Python event");
+                self.buf.drain(..line_len);
+                return parsed;
+            }
+            if self.buf.len() as u64 >= MAX_FRAME {
+                bail!("invalid Python event frame");
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        bail!("Python worker disconnected");
+                    }
+                    bail!("invalid Python event frame");
+                }
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    // The writer shares this Unix socket's open file description and temporarily
+                    // enables `O_NONBLOCK` during bounded inspection writes. Preserve any partial
+                    // frame bytes in `self.buf` and wait for readability/EOF via `poll(POLLIN)`.
+                    let mut pfd = libc::pollfd {
+                        fd: self.stream.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` references the valid open socket owned by `self.stream`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                    if rc < 0 {
+                        let poll_err = std::io::Error::last_os_error();
+                        if poll_err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(anyhow::Error::from(poll_err)
+                            .context("poll Python worker socket for events"));
+                    }
+                    if pfd.revents & libc::POLLNVAL != 0 {
+                        bail!("Python worker socket became invalid");
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
-    serde_json::from_slice(&frame).context("decode Python event")
 }
 
 impl Drop for Worker {
@@ -2056,6 +2111,131 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert!(
             (-85.0..=-70.0).contains(&neg),
             "expected negative offset near -75ms, got {neg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nonblocking_stalled_inspection_write_does_not_disconnect_event_reader_or_lose_partial_frames()
+    -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let python = crate::client::resolve_python(None, cwd.path())?;
+        // 16 KiB socket buffer + 65 KiB completion frame so the writer stays in nonblocking mode
+        // (`O_NONBLOCK` shared with the event reader fd!) across multiple `WouldBlock`/`poll` cycles.
+        // While the writer is actively stalled in nonblocking mode, the worker emits a valid event
+        // in TWO split chunks (exercising partial-frame preservation across `WouldBlock`) and then
+        // drains the 65 KiB completion frame and answers a follow-up `inspect_vars` RPC!
+        let mock_script = r#"
+import json, os, socket, sys, time
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024)
+    except OSError:
+        pass
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.9"}) + "\n").encode("utf-8"))
+    # Wait briefly so Rust fills the 16 KiB send buffer and stalls inside nonblocking write_json_with_deadline.
+    time.sleep(0.05)
+    split_event = (json.dumps({
+        "event": "output",
+        "run": "run-live-during-nonblock",
+        "output": {"type": "stdout", "name": "stdout", "text": "intact-across-wouldblock"},
+    }) + "\n").encode("utf-8")
+    mid = len(split_event) // 2
+    sock.sendall(split_event[:mid])
+    time.sleep(0.05)
+    sock.sendall(split_event[mid:])
+
+    buf = bytearray()
+    while b"\n" not in buf:
+        time.sleep(0.04)
+        chunk = sock.recv(16 * 1024)
+        if not chunk:
+            sys.exit(0)
+        buf.extend(chunk)
+    line, _, rest = buf.partition(b"\n")
+    msg = json.loads(line)
+    assert msg["command"] == "complete"
+    sock.sendall((json.dumps({
+        "event": "completions",
+        "request_id": msg["request_id"],
+        "items": [{"label": "still_alive", "kind": "text", "source": "runtime"}],
+    }) + "\n").encode("utf-8"))
+
+    buf = bytearray(rest)
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sys.exit(0)
+        buf.extend(chunk)
+    line2, _, _ = buf.partition(b"\n")
+    msg2 = json.loads(line2)
+    assert msg2["command"] == "inspect_vars"
+    sock.sendall((json.dumps({
+        "event": "variables",
+        "request_id": msg2["request_id"],
+        "variables": [{"name": "healthy", "type_name": "int", "preview": "1"}],
+    }) + "\n").encode("utf-8"))
+    # Hold socket open until Rust initiates clean shutdown.
+    sock.recv(16)
+"#;
+        let (sender, receiver) = mpsc::channel();
+        let worker = Worker::start_with_script(&python, cwd.path(), mock_script, sender)?;
+        worker.set_send_buf_size_for_test(16 * 1024)?;
+
+        let frame_code = "x".repeat(65 * 1024);
+        worker
+            .complete_with_deadline(
+                "c-nonblock-reader",
+                &frame_code,
+                0,
+                1,
+                Duration::from_secs(8),
+                Some(Instant::now() + Duration::from_secs(4)),
+            )
+            .expect("stalled nonblocking inspection write should finish cleanly as socket drains");
+
+        let first = receiver.recv_timeout(Duration::from_secs(5))?;
+        match first {
+            WorkerEvent::Output { run, output } => {
+                assert_eq!(run, "run-live-during-nonblock");
+                assert_eq!(output.text.as_deref(), Some("intact-across-wouldblock"));
+            }
+            other => bail!("expected Output event intact across WouldBlock, got: {other:?}"),
+        }
+
+        let second = receiver.recv_timeout(Duration::from_secs(5))?;
+        match second {
+            WorkerEvent::Completions { request_id, items } => {
+                assert_eq!(request_id, "c-nonblock-reader");
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].label, "still_alive");
+            }
+            other => bail!("expected Completions event, got: {other:?}"),
+        }
+
+        // Worker MUST remain connected and healthy for follow-up RPCs (NO Disconnected event!).
+        worker.inspect_vars("v-after-nonblock")?;
+        let third = receiver.recv_timeout(Duration::from_secs(5))?;
+        match third {
+            WorkerEvent::Variables {
+                request_id,
+                variables,
+            } => {
+                assert_eq!(request_id, "v-after-nonblock");
+                assert_eq!(variables.len(), 1);
+                assert_eq!(variables[0].name, "healthy");
+            }
+            other => bail!("expected follow-up Variables event on healthy worker, got: {other:?}"),
+        }
+
+        // Clean shutdown must wake `poll(POLLIN)` and join the reader thread promptly.
+        let stop_started = Instant::now();
+        worker.shutdown_socket();
+        drop(worker);
+        assert!(
+            stop_started.elapsed() < Duration::from_secs(2),
+            "clean worker shutdown hung in event reader"
         );
         Ok(())
     }

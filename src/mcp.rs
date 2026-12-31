@@ -916,7 +916,7 @@ impl Tool {
                 expected_revision: None,
                 expected_draft_generation: None,
                 expected_file_id: None,
-                operation_id: None,
+                operation_id: Some(uuid::Uuid::new_v4().simple().to_string()),
             },
         })
     }
@@ -1210,5 +1210,55 @@ mod tests {
                 && description.contains("sql"),
             "unexpected add_cell description: {description}"
         );
+    }
+
+    #[test]
+    fn mcp_drive_sync_request_populates_unique_bounded_operation_id() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let scope = Scope {
+            policy: None,
+            actor: "agent:test".into(),
+            turn_id: None,
+            notebook: None,
+            session: None,
+            cell: None,
+            revision: None,
+        };
+        let req1 = Tool::DriveSync {
+            notebook: "demo.ipynb".into(),
+            force: false,
+            pull: true,
+        }
+        .request(&scope, project.path())?;
+        let req2 = Tool::DriveSync {
+            notebook: "demo.ipynb".into(),
+            force: true,
+            pull: false,
+        }
+        .request(&scope, project.path())?;
+        let Request::DriveSync {
+            operation_id: Some(op1),
+            pull: pull1,
+            force: force1,
+            ..
+        } = req1
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        let Request::DriveSync {
+            operation_id: Some(op2),
+            pull: pull2,
+            force: force2,
+            ..
+        } = req2
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        assert!(pull1 && !force1);
+        assert!(!pull2 && force2);
+        assert!(!op1.is_empty() && op1.len() <= 128);
+        assert!(!op2.is_empty() && op2.len() <= 128);
+        assert_ne!(op1, op2);
+        Ok(())
     }
 }

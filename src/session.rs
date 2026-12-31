@@ -524,6 +524,7 @@ struct Session {
     in_flight_remote_capture_cleanups: HashMap<String, InFlightRemoteCaptureCleanup>,
     expired_remote_capture_cleanups: HashMap<String, InFlightRemoteCaptureCleanup>,
     completed_remote_capture_cleanups: BoundedSet<(String, String, String)>,
+    pending_remote_capture_cleanup_removals: HashSet<(String, String, String)>,
     widget_update_sequences: HashMap<(String, String), u64>,
     reopen_required: Option<String>,
     retiring_workers: HashMap<u64, RetiringWorkerState>,
@@ -917,6 +918,7 @@ impl Session {
             completed_remote_capture_cleanups: BoundedSet::new(
                 MAX_COMPLETED_REMOTE_CAPTURE_CLEANUPS,
             ),
+            pending_remote_capture_cleanup_removals: HashSet::new(),
             widget_update_sequences: HashMap::new(),
             reopen_required: None,
             retiring_workers: HashMap::new(),
@@ -965,7 +967,7 @@ impl Session {
                     None => cleanup.deadline,
                 });
             }
-            if self.branch.waiting {
+            if self.branch.waiting || self.has_pending_deferred_local_work() {
                 let retry = Instant::now() + Duration::from_millis(50);
                 next_deadline = Some(next_deadline.map_or(retry, |d| d.min(retry)));
             }
@@ -1031,6 +1033,7 @@ impl Session {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             if !self.stop {
+                self.flush_deferred_local_work_nonblocking();
                 self.publish_branch_changes();
                 if self.expire_worker_rpcs() {
                     self.advance();
@@ -1272,7 +1275,15 @@ impl Session {
         if let Some(id) = self.active.clone() {
             self.add_output(&id, error_output(message));
             self.unknown_runs.push(id.clone());
-            self.finish(&id, Outcome::Unknown, PauseReason::WorkerLost);
+            // Use immediate/zero lock deadline for branch finish during worker retirement so an
+            // inspection timeout reply NEVER blocks on `family.lock`!
+            self.finish_run_with_branch_deadline(
+                &id,
+                Outcome::Unknown,
+                PauseReason::WorkerLost,
+                true,
+                Some(Instant::now()),
+            );
             self.results.clear();
             self.emit("worker_lost", Some(&id), None, Some(error_output(message)));
         } else if let Some(id) = self.order.last().cloned() {
@@ -3365,7 +3376,8 @@ impl Session {
                     self.branch.clear_active_point_op(&checkpoint_id);
                     self.branch
                         .defer_download_clear(&checkpoint_id, op_id.as_deref());
-                    self.branch.defer_download_cleanup(&checkpoint_id);
+                    self.branch
+                        .defer_download_cleanup(&checkpoint_id, op_id.as_deref());
                     Reply::Error {
                         code: "unavailable".into(),
                         cause: Some(ErrorCause::Disconnected),
@@ -3585,6 +3597,7 @@ impl Session {
             &self.config.id,
             reconcile_deadline,
         );
+        self.flush_pending_remote_capture_cleanup_removals_with_deadline(reconcile_deadline);
         // Drop `Delete` tracking keys from exited generations (no late reply can arrive from an
         // exited worker), while intentionally preserving `PendingOpKind::Deleting` /
         // `branch.unresolved_deletes` so pin & branch remain blocked until reconciled or pruned!
@@ -5187,6 +5200,9 @@ impl Session {
         actor: &str,
     ) -> Response {
         let post_commit_error = match (committed.durability_error, committed.manifest_error) {
+            (Some(err), _) if committed.restore_failed_backup_path.is_some() => Some(err.context(
+                "notebook was replaced by Google Drive pull during a concurrent external write, and restoring the displaced external file failed",
+            )),
             (Some(err), _) if committed.outcome.conflict => Some(err.context(
                 "notebook was replaced by Google Drive pull before directory durability sync failed, and an external concurrent write modified the file",
             )),
@@ -6202,7 +6218,7 @@ impl Session {
         cell.view(
             self.revisions[&cell.id],
             result,
-            result.is_none() && !cell.outputs.is_empty(),
+            result.is_none() && (!cell.outputs.is_empty() || cell.result_revision().is_some()),
         )
     }
 
@@ -6872,15 +6888,88 @@ impl Session {
         self.record_unresolved_remote_capture_cleanup_with_deadline(entry, deadline);
     }
 
+    fn has_pending_deferred_local_work(&self) -> bool {
+        !self.pending_remote_capture_cleanup_removals.is_empty()
+            || !self.dirty_remote_capture_cleanups.is_empty()
+            || self.branch.has_pending_deferred_reconciliation()
+    }
+
+    fn flush_deferred_local_work_nonblocking(&mut self) {
+        if !self.pending_remote_capture_cleanup_removals.is_empty() {
+            self.flush_pending_remote_capture_cleanup_removals_with_deadline(Some(Instant::now()));
+        }
+        if !self.dirty_remote_capture_cleanups.is_empty() {
+            self.persist_unresolved_remote_capture_cleanups_with_deadline(Some(Instant::now()));
+        }
+        if self.branch.has_pending_deferred_reconciliation() {
+            let _ = self.branch.reconcile_unresolved_deletes(
+                &self.config.root,
+                &self.config.id,
+                Some(Instant::now()),
+            );
+        }
+    }
+
+    pub(in crate::session) fn flush_pending_remote_capture_cleanup_removals_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) {
+        if self.pending_remote_capture_cleanup_removals.is_empty() {
+            return;
+        }
+        let removals: Vec<(String, String, String)> = self
+            .pending_remote_capture_cleanup_removals
+            .iter()
+            .cloned()
+            .collect();
+        match self
+            .branch
+            .remove_remote_capture_cleanups_with_deadline(&removals, deadline)
+        {
+            Ok(()) => {
+                self.pending_remote_capture_cleanup_removals.clear();
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::TimedOut) =>
+            {
+                self.branch.report(format!(
+                    "Deferred clearing persisted remote capture cleanup records because cleanup lock was busy: {error:#}"
+                ));
+            }
+            Err(error) => {
+                self.branch.report(format!(
+                    "Could not clear persisted remote capture cleanup records: {error:#}"
+                ));
+            }
+        }
+    }
+
     pub(in crate::session) fn complete_remote_capture_cleanup(
         &mut self,
         checkpoint_id: &str,
         runtime_name: &str,
         manifest_sha256: &str,
     ) {
+        self.complete_remote_capture_cleanup_with_deadline(
+            checkpoint_id,
+            runtime_name,
+            manifest_sha256,
+            Some(Instant::now()),
+        );
+    }
+
+    pub(in crate::session) fn complete_remote_capture_cleanup_with_deadline(
+        &mut self,
+        checkpoint_id: &str,
+        runtime_name: &str,
+        manifest_sha256: &str,
+        deadline: Option<Instant>,
+    ) {
         let key = Self::remote_capture_cleanup_key(checkpoint_id, runtime_name, manifest_sha256);
         let target_rt = key.1.clone();
-        self.completed_remote_capture_cleanups.insert(key);
+        self.completed_remote_capture_cleanups.insert(key.clone());
         self.in_flight_remote_capture_cleanups.retain(|_, other| {
             !(other.checkpoint_id == checkpoint_id
                 && other.runtime_name == target_rt
@@ -6903,17 +6992,19 @@ impl Session {
             self.dirty_remote_capture_cleanups.remove(checkpoint_id);
             self.loaded_remote_capture_cleanups.remove(checkpoint_id);
         }
-        if let Err(error) =
-            self.branch
-                .remove_remote_capture_cleanup(checkpoint_id, &target_rt, manifest_sha256)
-        {
-            self.branch.report(format!(
-                "Could not clear persisted remote capture cleanup record for {checkpoint_id}: {error:#}"
-            ));
-        }
+        self.pending_remote_capture_cleanup_removals.insert(key);
+        self.flush_pending_remote_capture_cleanup_removals_with_deadline(deadline);
     }
 
     fn persist_unresolved_remote_capture_cleanups(&mut self) {
+        self.flush_pending_remote_capture_cleanup_removals_with_deadline(None);
+        self.persist_unresolved_remote_capture_cleanups_with_deadline(None);
+    }
+
+    fn persist_unresolved_remote_capture_cleanups_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) {
         // Persist ONLY locally created records whose earlier disk write failed (dirty). Never
         // re-persist untouched records loaded from shared disk, which another session (e.g.
         // parent/child branch) may already have completed and removed!
@@ -6937,7 +7028,10 @@ impl Session {
             self.dirty_remote_capture_cleanups.clear();
             return;
         }
-        match self.branch.upsert_remote_capture_cleanups(&entries) {
+        match self
+            .branch
+            .upsert_remote_capture_cleanups_with_deadline(&entries, deadline)
+        {
             Ok(()) => {
                 for entry in entries {
                     self.dirty_remote_capture_cleanups
@@ -6948,7 +7042,7 @@ impl Session {
             }
             Err(error) => {
                 self.branch.report(format!(
-                    "Could not persist unresolved remote capture cleanups on shutdown: {error:#}"
+                    "Could not persist unresolved remote capture cleanups: {error:#}"
                 ));
             }
         }
@@ -7665,6 +7759,17 @@ impl Session {
     }
 
     fn finish_run(&mut self, id: &str, outcome: Outcome, reason: PauseReason, allow_pause: bool) {
+        self.finish_run_with_branch_deadline(id, outcome, reason, allow_pause, None);
+    }
+
+    fn finish_run_with_branch_deadline(
+        &mut self,
+        id: &str,
+        outcome: Outcome,
+        reason: PauseReason,
+        allow_pause: bool,
+        branch_deadline: Option<Instant>,
+    ) {
         let duration_ms = self
             .run_started_at
             .remove(id)
@@ -7750,7 +7855,7 @@ impl Session {
         if let Some(error) = experiment_error {
             self.add_output(id, error_output(&format!("experiment history: {error:#}")));
         }
-        if let Err(error) = self.branch_finished(id, outcome) {
+        if let Err(error) = self.branch_finished_with_deadline(id, outcome, branch_deadline) {
             self.branch.report(&error.message);
             self.emit(
                 "checkpoint_failed",
@@ -7759,7 +7864,10 @@ impl Session {
                 Some(error_output(&error.message)),
             );
         }
-        if let Err(error) = self.branch.slot(&self.config, false) {
+        if let Err(error) = self
+            .branch
+            .slot_release_with_deadline(&self.config, branch_deadline)
+        {
             self.branch.report(error);
         }
         let should_pause =
@@ -21011,7 +21119,10 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             cp_dl,
             serde_json::json!({"kind": "downloading", "session": session.config.id, "unresolved": false}),
         );
-        add_point(cp_late, Value::Null);
+        add_point(
+            cp_late,
+            serde_json::json!({"kind": "downloading", "session": session.config.id, "unresolved": false}),
+        );
         add_point(
             cp_del,
             serde_json::json!({"kind": "deleting", "session": session.config.id, "unresolved": true}),
@@ -25614,7 +25725,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             respond: rtx,
         });
 
-        let Reply::DriveSyncCommittedWithError { outcome, .. } = rrx.recv().unwrap() else {
+        let Reply::DriveSyncCommittedWithError { outcome, message } = rrx.recv().unwrap() else {
             panic!("expected DriveSyncCommittedWithError when restore fails after external edit");
         };
         assert!(
@@ -25650,6 +25761,20 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             })
             .collect();
         assert_eq!(backup_files.len(), 1);
+        let backup_str = backup_files[0].display().to_string();
+        let drive_msg = outcome.drive.message.as_deref().unwrap_or("");
+        for surfaced in [message.as_str(), drive_msg] {
+            assert!(
+                !surfaced.contains("directory durability sync")
+                    && !surfaced.contains("directory sync")
+                    && !surfaced.contains("directory synchronization"),
+                "failed atomic swap-back must NOT be mislabeled as a directory sync failure: {surfaced}"
+            );
+            assert!(
+                surfaced.contains("restoring") && surfaced.contains(&backup_str),
+                "failed atomic swap-back must preserve restore failure category and backup path ({backup_str}): {surfaced}"
+            );
+        }
         let preserved =
             storage::decode_notebook_bytes_for_path(&nb_path, &fs::read(&backup_files[0]).unwrap())
                 .unwrap();
@@ -25925,6 +26050,30 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         let mut frozen = session.notebook.clone();
         let ctx_hash = storage::write_notebook(&frozen_path, &mut frozen).unwrap();
 
+        let dl_dir = session.branch.data().join(cp_id);
+        fs::create_dir_all(&dl_dir).unwrap();
+        let item_bytes = br#"{"kind":"python","value":42}"#;
+        fs::write(dl_dir.join("0.json"), item_bytes).unwrap();
+        let item_sha = storage::digest(item_bytes);
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "checkpoint_id": cp_id,
+            "environment": {"runtime": "colab", "python": "3.12.0", "packages": {}},
+            "items": [{
+                "name": "x",
+                "kind": "python",
+                "format": "json",
+                "file": "0.json",
+                "size_bytes": item_bytes.len(),
+                "sha256": item_sha,
+                "layout_sha256": "a".repeat(64)
+            }],
+            "size_bytes": item_bytes.len()
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let manifest_sha = storage::digest(&manifest_bytes);
+        fs::write(dl_dir.join("manifest.json"), &manifest_bytes).unwrap();
+
         let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
         let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
         raw_family["points"]
@@ -25938,14 +26087,14 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
                     "run": "run-1",
                     "created_ms": 1,
                     "names": ["x"],
-                    "size_bytes": 64,
+                    "size_bytes": item_bytes.len(),
                     "pinned": false,
                     "available": true,
                     "location": "Colab · T4",
                     "downloaded": false,
                     "colab": true
                 },
-                "manifest": "e".repeat(64),
+                "manifest": manifest_sha,
                 "context_hash": ctx_hash,
                 "parent_hash": "f".repeat(64),
                 "backend": colab_backend,
@@ -25959,24 +26108,23 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             }));
         storage::write_json(&family_path, &raw_family).unwrap();
 
-        let dl_dir = session.branch.data().join(cp_id);
-        fs::create_dir_all(&dl_dir).unwrap();
-        fs::write(dl_dir.join("payload.bin"), b"downloaded-data").unwrap();
-
         // Spawn a helper thread that waits until `write_checked` triggers post-persist sync fault
         // (while `commit_download` still holds `family.lock`), queues on `family.lock` in the OS,
         // and immediately acquires and holds `family.lock` as soon as the inner closure releases it!
         let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let lock_for_thread = lock_path.clone();
         let holder = thread::spawn(move || {
             trigger_rx.recv().unwrap();
+            let _ = entered_tx.send(());
             let _held = storage::lock(&lock_for_thread).unwrap();
             let _ = release_rx.recv();
         });
         storage::inject_post_persist_sync_fault_with_hook(family_path.clone(), move || {
             let _ = trigger_tx.send(());
-            thread::sleep(Duration::from_millis(25));
+            let _ = entered_rx.recv();
+            thread::sleep(Duration::from_millis(60));
         });
 
         let reply = session.finish_async_download(
@@ -25984,7 +26132,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             Some(op_id),
             serde_json::json!({"checkpoint_id": cp_id}),
             None,
-            Some(Instant::now() + Duration::from_millis(80)),
+            Some(Instant::now() + Duration::from_millis(180)),
         );
         assert!(
             matches!(reply, Reply::Error { .. }),
@@ -26011,7 +26159,7 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
         assert!(!session.branch.has_deferred_download_clear(cp_id));
         assert!(!session.branch.has_deferred_download_cleanup(cp_id));
         assert!(
-            dl_dir.join("payload.bin").is_file(),
+            dl_dir.join("0.json").is_file() && dl_dir.join("manifest.json").is_file(),
             "committed downloaded data MUST be preserved by ownership-checked reconciliation"
         );
     }
@@ -26393,5 +26541,1288 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             "SessionStatus with 4096-byte path & max fields MUST stay <= 1024 bytes, got {} bytes",
             encoded.len()
         );
+    }
+
+    /// Helper that creates a valid verified checkpoint directory (`manifest.json` + `0.json`)
+    /// matching `checkpoints.py` format and returns `(manifest_sha256, size_bytes)`.
+    fn write_verified_checkpoint_dir(
+        dir: &Path,
+        checkpoint_id: &str,
+        payload: &[u8],
+    ) -> (String, u64) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("0.json"), payload).unwrap();
+        let item_sha = storage::digest(payload);
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "checkpoint_id": checkpoint_id,
+            "environment": {"runtime": "colab", "python": "3.12.0", "packages": {}},
+            "items": [{
+                "name": "x",
+                "kind": "python",
+                "format": "json",
+                "file": "0.json",
+                "size_bytes": payload.len(),
+                "sha256": item_sha,
+                "layout_sha256": "a".repeat(64)
+            }],
+            "size_bytes": payload.len()
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let manifest_sha = storage::digest(&manifest_bytes);
+        fs::write(dir.join("manifest.json"), &manifest_bytes).unwrap();
+        (manifest_sha, payload.len() as u64)
+    }
+
+    #[test]
+    fn stale_download_cleanup_across_separate_runtime_dirs_preserves_verified_checkpoint() {
+        use crate::branches::BranchRequest;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("tb-dl-race-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let shared_root = dir.path().join("shared");
+        let rt_a = dir.path().join("rt_a");
+        let rt_b = dir.path().join("rt_b");
+        storage::private_dir(&shared_root).unwrap();
+        storage::private_dir(&rt_a).unwrap();
+        storage::private_dir(&rt_b).unwrap();
+
+        let nb_path = dir.path().join("shared_dl.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/dl-sep-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-dl-sep".into()),
+        };
+
+        let (tx_a, _rx_a) = mpsc::channel();
+        let mut session_a = dummy_session_with(&shared_root, Some(nb_path.clone()), tx_a);
+        session_a.backend = colab_backend.clone();
+        session_a.init_family().unwrap();
+
+        let (tx_b, _rx_b) = mpsc::channel();
+        let mut session_b = dummy_session_with(&shared_root, Some(nb_path), tx_b);
+        session_b.backend = colab_backend.clone();
+
+        // Give Session A and Session B SEPARATE runtime directories so Session A cannot see
+        // Session B's live Unix socket, while both share the same checkpoint family storage!
+        session_a.config.root = rt_a;
+        session_b.config.root = rt_b.clone();
+        let _listener_b =
+            UnixListener::bind(client::session_socket(&rt_b, &session_b.config.id)).unwrap();
+
+        let family_dir = session_a.branch.dir_for_test().to_path_buf();
+        let family_path = family_dir.join("family.json");
+        let cp_staged = "c1000000000000000000000000000001";
+        let cp_published = "c1000000000000000000000000000002";
+        let cp_missing = "c1000000000000000000000000000003";
+
+        let payload_staged = br#"{"kind":"python","value":"session_b_staged"}"#;
+        let payload_published = br#"{"kind":"python","value":"session_b_published"}"#;
+        let tmp_verify = dir.path().join("tmp_verify");
+        let (sha_staged, sz_staged) =
+            write_verified_checkpoint_dir(&tmp_verify.join(cp_staged), cp_staged, payload_staged);
+        let (sha_published, sz_published) = write_verified_checkpoint_dir(
+            &tmp_verify.join(cp_published),
+            cp_published,
+            payload_published,
+        );
+        let sha_missing = "d".repeat(64);
+
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        for (cp_id, manifest_sha, size_bytes) in [
+            (cp_staged, sha_staged.clone(), sz_staged),
+            (cp_published, sha_published.clone(), sz_published),
+            (cp_missing, sha_missing, 32u64),
+        ] {
+            let mut frozen = session_a.notebook.clone();
+            let ctx_hash =
+                storage::write_notebook(&family_dir.join(format!("{cp_id}.tb")), &mut frozen)
+                    .unwrap();
+            raw_family["points"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "info": {
+                        "id": cp_id,
+                        "branch": branch_id,
+                        "cell": session_a.notebook.cells[0].id,
+                        "run": "run-1",
+                        "created_ms": 1,
+                        "names": ["x"],
+                        "size_bytes": size_bytes,
+                        "pinned": false,
+                        "available": true,
+                        "location": "Colab · T4",
+                        "downloaded": false,
+                        "colab": true
+                    },
+                    "manifest": manifest_sha,
+                    "context_hash": ctx_hash,
+                    "parent_hash": "e".repeat(64),
+                    "backend": colab_backend,
+                    "python": real_py,
+                    "pending_op": Value::Null
+                }));
+        }
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        let silent_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0"}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        for _ in ch:
+            pass
+"#;
+        let (wa_tx, _wa_rx) = mpsc::channel();
+        session_a.install_worker(
+            Worker::start_with_script(&real_py, dir.path(), silent_script, wa_tx).unwrap(),
+        );
+        let (wb_tx, _wb_rx) = mpsc::channel();
+        session_b.install_worker(
+            Worker::start_with_script(&real_py, dir.path(), silent_script, wb_tx).unwrap(),
+        );
+
+        // Step 1: Session A reserves download on `cp_staged` & `cp_published`, writes its own
+        // operation-specific staging dir, and its downloads expire!
+        let reserve_dl = |sess: &mut Session, cp: &str| -> String {
+            let op = sess
+                .start_deferred_branch_op(
+                    &BranchRequest::DownloadCheckpoint {
+                        checkpoint: cp.into(),
+                    },
+                    "cli",
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap()
+                .expect("expected WorkerRpc");
+            let branches::DeferredBranchOp::WorkerRpc {
+                kind:
+                    WorkerRpcKind::CheckpointDownload {
+                        op_id: Some(oid), ..
+                    },
+                ..
+            } = op
+            else {
+                panic!("expected CheckpointDownload with op_id");
+            };
+            oid
+        };
+        let op_a1 = reserve_dl(&mut session_a, cp_staged);
+        let op_a2 = reserve_dl(&mut session_a, cp_published);
+        let staging_a1 = session_a
+            .branch
+            .download_staging_root(cp_staged, &op_a1)
+            .unwrap();
+        let staging_a2 = session_a
+            .branch
+            .download_staging_root(cp_published, &op_a2)
+            .unwrap();
+        fs::create_dir_all(staging_a1.join(cp_staged)).unwrap();
+        fs::write(staging_a1.join(cp_staged).join("stale.bin"), b"stale-a1").unwrap();
+        fs::create_dir_all(staging_a2.join(cp_published)).unwrap();
+        fs::write(staging_a2.join(cp_published).join("stale.bin"), b"stale-a2").unwrap();
+
+        // Step 2: Session B (separate runtime dir!) reserves BOTH downloads and stages/publishes
+        // verified checkpoint directories BEFORE committing the catalog!
+        let op_b1 = reserve_dl(&mut session_b, cp_staged);
+        let op_b2 = reserve_dl(&mut session_b, cp_published);
+        let staging_b1 = session_b
+            .branch
+            .download_staging_root(cp_staged, &op_b1)
+            .unwrap();
+        write_verified_checkpoint_dir(&staging_b1.join(cp_staged), cp_staged, payload_staged);
+        // On `cp_published`, simulate the directory already published to `data/<cp>` BEFORE catalog commit!
+        write_verified_checkpoint_dir(
+            &session_b.branch.data().join(cp_published),
+            cp_published,
+            payload_published,
+        );
+
+        // Step 3: BEFORE Session B commits the catalog (`downloaded` is still false!), Session A
+        // runs stale download cleanup (Session A cannot see Session B's socket in `rt_b`!).
+        session_a.cleanup_expired_download_with_deadline(
+            cp_staged,
+            Some(&op_a1),
+            Some(Instant::now() + Duration::from_secs(2)),
+        );
+        session_a.cleanup_expired_download_with_deadline(
+            cp_published,
+            Some(&op_a2),
+            Some(Instant::now() + Duration::from_secs(2)),
+        );
+
+        // A cleaned ONLY A's own staging directories and MUST NOT have touched B's staged dir,
+        // B's published dir, or B's catalog reservation!
+        assert!(!staging_a1.exists(), "A must clean up its own staging dir");
+        assert!(!staging_a2.exists(), "A must clean up its own staging dir");
+        assert!(
+            staging_b1.join(cp_staged).join("manifest.json").is_file(),
+            "A MUST NOT delete B's staging dir"
+        );
+        assert!(
+            session_b
+                .branch
+                .data()
+                .join(cp_published)
+                .join("manifest.json")
+                .is_file(),
+            "A MUST NOT delete B's published checkpoint directory before B commits catalog!"
+        );
+
+        // Step 4: Session B commits BOTH downloads -> verifies ownership & checkpoint data under
+        // `family.lock`, publishes staged dir cleanly, and records `downloaded: true`!
+        let reply_b1 = session_b.finish_async_download(
+            cp_staged,
+            Some(&op_b1),
+            serde_json::json!({"checkpoint_id": cp_staged}),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(
+            matches!(reply_b1, Reply::Branch(_)),
+            "B staged download commit must succeed: {reply_b1:?}"
+        );
+        let reply_b2 = session_b.finish_async_download(
+            cp_published,
+            Some(&op_b2),
+            serde_json::json!({"checkpoint_id": cp_published}),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(
+            matches!(reply_b2, Reply::Branch(_)),
+            "B published download commit must succeed: {reply_b2:?}"
+        );
+        assert!(
+            !staging_b1.exists(),
+            "B's staging root must be removed after atomic publish"
+        );
+        assert_eq!(
+            fs::read(session_b.branch.data().join(cp_staged).join("0.json")).unwrap(),
+            payload_staged
+        );
+        assert_eq!(
+            fs::read(session_b.branch.data().join(cp_published).join("0.json")).unwrap(),
+            payload_published
+        );
+        let fam_final: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_final["points"][0]["info"]["downloaded"], true);
+        assert!(fam_final["points"][0]["pending_op"].is_null());
+        assert_eq!(fam_final["points"][1]["info"]["downloaded"], true);
+        assert!(fam_final["points"][1]["pending_op"].is_null());
+
+        // Step 5: `commit_download` MUST refuse to record `downloaded: true` if the checkpoint
+        // directory is missing or fails verification!
+        let op_b3 = reserve_dl(&mut session_b, cp_missing);
+        let reply_missing = session_b.finish_async_download(
+            cp_missing,
+            Some(&op_b3),
+            serde_json::json!({"checkpoint_id": cp_missing}),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(
+            matches!(reply_missing, Reply::Error { .. }),
+            "commit_download MUST fail when checkpoint directory is missing: {reply_missing:?}"
+        );
+        let fam_missing: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_missing["points"][2]["info"]["downloaded"], false);
+        assert!(fam_missing["points"][2]["pending_op"].is_null());
+    }
+
+    #[test]
+    fn delayed_confirmed_delete_receipt_reconciles_idempotently_without_corrupting_newer_reservation()
+     {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("delayed_del_idempotent.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/del-idem-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-del-idem".into()),
+        };
+
+        let (tx_a, _rx_a) = mpsc::channel();
+        let mut session_a = dummy_session_with(dir.path(), Some(nb_path.clone()), tx_a);
+        session_a.backend = colab_backend.clone();
+        session_a.init_family().unwrap();
+
+        let (tx_b, _rx_b) = mpsc::channel();
+        let mut session_b = dummy_session_with(dir.path(), Some(nb_path), tx_b);
+        session_b.backend = colab_backend.clone();
+
+        let silent_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0"}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        for _ in ch:
+            pass
+"#;
+        let (wa_tx, _wa_rx) = mpsc::channel();
+        session_a.install_worker(
+            Worker::start_with_script(&real_py, dir.path(), silent_script, wa_tx).unwrap(),
+        );
+        let (wb_tx, _wb_rx) = mpsc::channel();
+        session_b.install_worker(
+            Worker::start_with_script(&real_py, dir.path(), silent_script, wb_tx).unwrap(),
+        );
+
+        let family_dir = session_a.branch.dir_for_test().to_path_buf();
+        let family_path = family_dir.join("family.json");
+        let cp_ok = "d2000000000000000000000000000001";
+        let cp_fail = "d2000000000000000000000000000002";
+
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        for cp_id in [cp_ok, cp_fail] {
+            let mut frozen = session_a.notebook.clone();
+            let ctx_hash =
+                storage::write_notebook(&family_dir.join(format!("{cp_id}.tb")), &mut frozen)
+                    .unwrap();
+            raw_family["points"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "info": {
+                        "id": cp_id,
+                        "branch": branch_id,
+                        "cell": session_a.notebook.cells[0].id,
+                        "run": "run-1",
+                        "created_ms": 1,
+                        "names": ["x"],
+                        "size_bytes": 64,
+                        "pinned": false,
+                        "available": true,
+                        "location": "Colab · T4",
+                        "downloaded": false,
+                        "colab": true
+                    },
+                    "manifest": "a".repeat(64),
+                    "context_hash": ctx_hash,
+                    "parent_hash": "b".repeat(64),
+                    "backend": colab_backend,
+                    "python": real_py,
+                    "pending_op": {
+                        "kind": "deleting",
+                        "session": session_a.config.id,
+                        "unresolved": true,
+                        "op_id": format!("op-a-{cp_id}")
+                    }
+                }));
+        }
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        let retry_delete_on_b = |sess: &mut Session, cp: &str| -> String {
+            let op = sess
+                .start_deferred_branch_op(
+                    &BranchRequest::DeleteCheckpoint {
+                        checkpoint: cp.into(),
+                    },
+                    "cli",
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .unwrap()
+                .expect("expected WorkerRpc for delete retry");
+            let branches::DeferredBranchOp::WorkerRpc {
+                kind:
+                    WorkerRpcKind::CheckpointDelete {
+                        op_id: Some(oid), ..
+                    },
+                ..
+            } = op
+            else {
+                panic!("expected CheckpointDelete with op_id");
+            };
+            oid
+        };
+
+        // --- Part A: Local cleanup success path ---
+        // Session B retries unresolved delete on `cp_ok` with fresh `op_b_ok`.
+        let op_b_ok = retry_delete_on_b(&mut session_b, cp_ok);
+        let op_a_ok = format!("op-a-{cp_ok}");
+
+        // Session A's delayed confirmed-delete receipt arrives -> MUST NOT delete B's catalog entry
+        // or strip/overwrite B's `session`/`op_id`; MUST preserve `remote_deleted: true`!
+        session_a.finish_expired_delete(
+            cp_ok,
+            Some(&op_a_ok),
+            serde_json::json!({"checkpoint_id": cp_ok}),
+            None,
+            Some(Instant::now() - Duration::from_millis(10)),
+        );
+        let fam_after_a1: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let pt_ok_1 = fam_after_a1["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["info"]["id"] == cp_ok)
+            .expect(
+                "A's delayed receipt MUST NOT delete B's catalog entry while B holds reservation",
+            );
+        assert_eq!(pt_ok_1["pending_op"]["session"], session_b.config.id);
+        assert_eq!(pt_ok_1["pending_op"]["op_id"], op_b_ok);
+        assert_eq!(pt_ok_1["pending_op"]["unresolved"], true);
+        assert_eq!(pt_ok_1["pending_op"]["remote_deleted"], true);
+
+        // Repeating A's delayed receipt produces the exact same state!
+        session_a.finish_expired_delete(
+            cp_ok,
+            Some(&op_a_ok),
+            serde_json::json!({"checkpoint_id": cp_ok}),
+            None,
+            Some(Instant::now() - Duration::from_millis(10)),
+        );
+        let fam_after_a2: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_after_a1, fam_after_a2);
+
+        // Session B's retry now gets a remote "missing" error (because A already deleted it on
+        // Colab!) -> B observes `remote_deleted: true` on its own reservation and completes local
+        // cleanup cleanly!
+        let reply_b_ok = session_b.finish_async_delete(
+            cp_ok,
+            Some(&op_b_ok),
+            Value::Null,
+            Some("A checkpoint file is missing on this runtime.".into()),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(
+            matches!(reply_b_ok, Reply::Branch(_)),
+            "B must complete local cleanup when remote_deleted was already confirmed: {reply_b_ok:?}"
+        );
+        assert!(!family_dir.join(format!("{cp_ok}.tb")).exists());
+        let fam_after_b_ok: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(
+            fam_after_b_ok["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["info"]["id"] != cp_ok)
+        );
+        // Replaying A's or B's confirmed receipt after deletion is strictly idempotent!
+        session_a.finish_expired_delete(
+            cp_ok,
+            Some(&op_a_ok),
+            serde_json::json!({"checkpoint_id": cp_ok}),
+            None,
+            Some(Instant::now()),
+        );
+        let reply_b_repeat = session_b.finish_async_delete(
+            cp_ok,
+            Some(&op_b_ok),
+            serde_json::json!({"checkpoint_id": cp_ok}),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(matches!(reply_b_repeat, Reply::Branch(_)));
+        let fam_after_repeat: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_after_b_ok, fam_after_repeat);
+
+        // --- Part B: Local cleanup failure path ---
+        // Session B retries unresolved delete on `cp_fail` with fresh `op_b_fail`.
+        let op_b_fail = retry_delete_on_b(&mut session_b, cp_fail);
+        let op_a_fail = format!("op-a-{cp_fail}");
+        // Replace `<cp_fail>.tb` with a non-empty directory so `storage::remove` fails!
+        let frozen_fail = family_dir.join(format!("{cp_fail}.tb"));
+        fs::remove_file(&frozen_fail).unwrap();
+        fs::create_dir_all(&frozen_fail).unwrap();
+        fs::write(frozen_fail.join("blocker"), b"block").unwrap();
+
+        // A's delayed confirmed-delete receipt arrives -> records `remote_deleted: true` on B's
+        // reservation without corrupting B's `session` or `op_id`.
+        session_a.finish_expired_delete(
+            cp_fail,
+            Some(&op_a_fail),
+            serde_json::json!({"checkpoint_id": cp_fail}),
+            None,
+            Some(Instant::now()),
+        );
+        // B's confirmed receipt arrives -> local cleanup FAILS, yet B's `session`, `op_id`, and
+        // `remote_deleted: true` MUST remain completely intact (NEVER stripped to `op_id: null`!).
+        let reply_b_fail = session_b.finish_async_delete(
+            cp_fail,
+            Some(&op_b_fail),
+            serde_json::json!({"checkpoint_id": cp_fail}),
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(matches!(reply_b_fail, Reply::Error { .. }));
+        let fam_fail_1: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let pt_fail_1 = fam_fail_1["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["info"]["id"] == cp_fail)
+            .unwrap();
+        assert_eq!(pt_fail_1["pending_op"]["session"], session_b.config.id);
+        assert_eq!(pt_fail_1["pending_op"]["op_id"], op_b_fail);
+        assert_eq!(pt_fail_1["pending_op"]["unresolved"], true);
+        assert_eq!(pt_fail_1["pending_op"]["remote_deleted"], true);
+
+        // Delivering A's delayed receipt AGAIN while local cleanup is failed leaves B's exact
+        // reservation untouched!
+        session_a.finish_expired_delete(
+            cp_fail,
+            Some(&op_a_fail),
+            serde_json::json!({"checkpoint_id": cp_fail}),
+            None,
+            Some(Instant::now()),
+        );
+        let fam_fail_2: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(fam_fail_1, fam_fail_2);
+
+        // Clear the local obstacle and detach worker -> retrying DeleteCheckpoint finishes locally
+        // WITHOUT contacting Colab because `remote_deleted: true` was preserved!
+        fs::remove_dir_all(&frozen_fail).unwrap();
+        fs::write(&frozen_fail, b"restored-file").unwrap();
+        drop(session_b.worker.take());
+        let retry_op = session_b
+            .start_deferred_branch_op(
+                &BranchRequest::DeleteCheckpoint {
+                    checkpoint: cp_fail.into(),
+                },
+                "cli",
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap()
+            .expect("expected Immediate local completion");
+        assert!(matches!(
+            retry_op,
+            branches::DeferredBranchOp::Immediate(reply) if matches!(*reply, Reply::Branch(_))
+        ));
+        let fam_done: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(fam_done["points"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn successful_remote_receipts_never_block_on_held_locks_and_complete_deferred_cleanup() {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("nonblock_receipts.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/nonblock-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-nb".into()),
+        };
+        session.backend = colab_backend.clone();
+        session.init_family().unwrap();
+
+        let branch_dir = session.branch.dir_for_test().to_path_buf();
+        let family_path = branch_dir.join("family.json");
+        let family_lock = branch_dir.join("family.lock");
+        let cleanup_lock = branch_dir.join("remote_capture_cleanups.lock");
+
+        // --- Part A: Held `remote_capture_cleanups.lock` + successful capture cleanup receipt ---
+        let cp_cap = "e5000000000000000000000000000001";
+        let cap_sha = "a".repeat(64);
+        let cleanup_entry = UnresolvedRemoteCaptureCleanup {
+            checkpoint_id: cp_cap.into(),
+            runtime_name: "runtimes/nonblock-rt".into(),
+            manifest_sha256: cap_sha.clone(),
+        };
+        session
+            .branch
+            .upsert_remote_capture_cleanups(std::slice::from_ref(&cleanup_entry))
+            .unwrap();
+        session
+            .unresolved_remote_capture_cleanups
+            .insert(cp_cap.into(), cleanup_entry);
+        session.loaded_remote_capture_cleanups.insert(cp_cap.into());
+        session.in_flight_remote_capture_cleanups.insert(
+            "req-cap-cleanup-ok".into(),
+            InFlightRemoteCaptureCleanup {
+                worker_generation: session.worker_generation,
+                checkpoint_id: cp_cap.into(),
+                runtime_name: "runtimes/nonblock-rt".into(),
+                manifest_sha256: cap_sha.clone(),
+                deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+            },
+        );
+
+        let held_cleanup_lock = storage::lock(&cleanup_lock).unwrap();
+        let t_cap = Instant::now();
+        session.on_worker(
+            session.worker_generation,
+            WorkerEvent::Checkpoint {
+                request_id: "req-cap-cleanup-ok".into(),
+                result: serde_json::json!({"checkpoint_id": cp_cap}),
+                error: None,
+            },
+        );
+        assert!(
+            t_cap.elapsed() < Duration::from_millis(300),
+            "successful capture cleanup receipt MUST NOT block on held remote_capture_cleanups.lock, took {:?}",
+            t_cap.elapsed()
+        );
+        assert!(
+            session.is_remote_capture_cleanup_completed(cp_cap, "runtimes/nonblock-rt", &cap_sha),
+            "remote cleanup completion must be recorded immediately so remote delete is never repeated"
+        );
+        assert!(
+            !session.pending_remote_capture_cleanup_removals.is_empty(),
+            "disk removal must be retained for deferred retry while lock is held"
+        );
+        drop(held_cleanup_lock);
+        session.flush_deferred_local_work_nonblocking();
+        assert!(session.pending_remote_capture_cleanup_removals.is_empty());
+        assert!(
+            session
+                .branch
+                .load_remote_capture_cleanups()
+                .unwrap()
+                .is_empty(),
+            "deferred capture cleanup removal must persist once lock is released"
+        );
+
+        // --- Part B: Held `family.lock` + confirmed checkpoint delete receipts (active + expired) ---
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let silent_script = r#"
+import json, os, socket, sys
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0"}) + "\n").encode("utf-8"))
+    with sock.makefile("rb") as ch:
+        for _ in ch:
+            pass
+"#;
+        let (wtx, _wrx) = mpsc::channel();
+        session.install_worker(
+            Worker::start_with_script(&real_py, dir.path(), silent_script, wtx).unwrap(),
+        );
+        let cp_del_active = "e5000000000000000000000000000002";
+        let cp_del_expired = "e5000000000000000000000000000003";
+        let op_active = "op-del-active-nb";
+        let op_expired = "op-del-expired-nb";
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        for (cp_id, op_id) in [(cp_del_active, op_active), (cp_del_expired, op_expired)] {
+            let mut frozen = session.notebook.clone();
+            let ctx_hash =
+                storage::write_notebook(&branch_dir.join(format!("{cp_id}.tb")), &mut frozen)
+                    .unwrap();
+            raw_family["points"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "info": {
+                        "id": cp_id,
+                        "branch": branch_id,
+                        "cell": session.notebook.cells[0].id,
+                        "run": "run-1",
+                        "created_ms": 1,
+                        "names": ["x"],
+                        "size_bytes": 64,
+                        "pinned": false,
+                        "available": true,
+                        "location": "Colab · T4",
+                        "downloaded": false,
+                        "colab": true
+                    },
+                    "manifest": "b".repeat(64),
+                    "context_hash": ctx_hash,
+                    "parent_hash": "c".repeat(64),
+                    "backend": colab_backend,
+                    "python": "/usr/bin/python3",
+                    "pending_op": {
+                        "kind": "deleting",
+                        "session": session.config.id,
+                        "unresolved": true,
+                        "op_id": op_id
+                    }
+                }));
+        }
+        storage::write_json(&family_path, &raw_family).unwrap();
+
+        let (del_tx, del_rx) = mpsc::sync_channel(1);
+        session.pending_worker_rpcs.insert(
+            "req-del-active-nb".into(),
+            PendingWorkerRpc {
+                kind: WorkerRpcKind::CheckpointDelete {
+                    checkpoint_id: cp_del_active.into(),
+                    op_id: Some(op_active.into()),
+                },
+                recipient: WorkerRpcRecipient::Client(del_tx),
+                // Even with a 300-second RPC deadline, confirmed receipt MUST use bounded lock!
+                deadline: Instant::now() + CHECKPOINT_TIMEOUT,
+            },
+        );
+        session.expired_checkpoints.insert(
+            "req-del-expired-nb".into(),
+            ExpiredCheckpointOp::Delete {
+                checkpoint_id: cp_del_expired.into(),
+                op_id: Some(op_expired.into()),
+                worker_generation: session.worker_generation,
+                deadline: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let held_family_lock = storage::lock(&family_lock).unwrap();
+        let t_del = Instant::now();
+        session.on_worker(
+            session.worker_generation,
+            WorkerEvent::Checkpoint {
+                request_id: "req-del-active-nb".into(),
+                result: serde_json::json!({"checkpoint_id": cp_del_active}),
+                error: None,
+            },
+        );
+        session.on_worker(
+            session.worker_generation,
+            WorkerEvent::Checkpoint {
+                request_id: "req-del-expired-nb".into(),
+                result: serde_json::json!({"checkpoint_id": cp_del_expired}),
+                error: None,
+            },
+        );
+        assert!(
+            t_del.elapsed() < Duration::from_millis(400),
+            "confirmed checkpoint delete receipts MUST NOT block indefinitely on held family.lock, took {:?}",
+            t_del.elapsed()
+        );
+        assert!(matches!(del_rx.recv().unwrap(), Reply::Error { .. }));
+        assert!(session.branch.has_deferred_confirmed_delete(cp_del_active));
+        assert!(session.branch.has_deferred_confirmed_delete(cp_del_expired));
+
+        // Release `family.lock` and detach worker -> reconciling finishes local cleanup of both
+        // checkpoints WITHOUT any worker/Colab call!
+        drop(held_family_lock);
+        drop(session.worker.take());
+        assert!(session.worker.is_none());
+        session.flush_deferred_local_work_nonblocking();
+        assert!(!session.branch.has_deferred_confirmed_delete(cp_del_active));
+        assert!(!session.branch.has_deferred_confirmed_delete(cp_del_expired));
+        assert!(!branch_dir.join(format!("{cp_del_active}.tb")).exists());
+        assert!(!branch_dir.join(format!("{cp_del_expired}.tb")).exists());
+        let fam_final: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(fam_final["points"].as_array().unwrap().is_empty());
+
+        // Also test retrying DeleteCheckpoint directly BEFORE deferred flush runs (with no worker):
+        // must finish locally without contacting Colab!
+        let cp_del_retry = "e5000000000000000000000000000004";
+        let mut frozen = session.notebook.clone();
+        let ctx_hash =
+            storage::write_notebook(&branch_dir.join(format!("{cp_del_retry}.tb")), &mut frozen)
+                .unwrap();
+        let mut fam_retry: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        fam_retry["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "info": {
+                    "id": cp_del_retry,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 64,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "d".repeat(64),
+                "context_hash": ctx_hash,
+                "parent_hash": "e".repeat(64),
+                "backend": colab_backend,
+                "python": "/usr/bin/python3",
+                "pending_op": {
+                    "kind": "deleting",
+                    "session": session.config.id,
+                    "unresolved": true,
+                    "op_id": "op-del-retry-nb"
+                }
+            }));
+        storage::write_json(&family_path, &fam_retry).unwrap();
+        let held_again = storage::lock(&family_lock).unwrap();
+        session.finish_expired_delete(
+            cp_del_retry,
+            Some("op-del-retry-nb"),
+            serde_json::json!({"checkpoint_id": cp_del_retry}),
+            None,
+            Some(Instant::now()),
+        );
+        assert!(session.branch.has_deferred_confirmed_delete(cp_del_retry));
+        drop(held_again);
+        let _reply = session.start_deferred_branch_op(
+            &BranchRequest::DeleteCheckpoint {
+                checkpoint: cp_del_retry.into(),
+            },
+            "cli",
+            Instant::now() + Duration::from_secs(5),
+        );
+        // `start_deferred_branch_op` reconciles deferred confirmed delete immediately under lock
+        // (so `cp_del_retry` is already deleted cleanly without any remote delete call!).
+        assert!(
+            !branch_dir.join(format!("{cp_del_retry}.tb")).exists(),
+            "deferred confirmed delete must complete locally without repeating remote delete"
+        );
+        let fam_empty: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(fam_empty["points"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retire_corrupted_worker_during_active_run_does_not_block_on_held_family_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("retire_active_run_lock.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+
+        // Mock worker reads the initial `execute` command and then stalls reading for 400ms so a
+        // 512 KiB completion frame fills the kernel buffer and times out mid-frame!
+        let slow_script = r#"
+import json, os, socket, sys, time
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0"}) + "\n").encode("utf-8"))
+    buf = bytearray()
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            sys.exit(0)
+        buf.extend(chunk)
+    time.sleep(0.45)
+"#;
+        let (wtx, _wrx) = mpsc::channel();
+        let worker = Worker::start_with_script(&real_py, dir.path(), slow_script, wtx).unwrap();
+        session.install_worker(worker);
+
+        // Start a real active cell run on this branch-tracked notebook.
+        let cell_id = session.notebook.cells[0].id.clone();
+        let Reply::Run(run) = session
+            .request(
+                Request::Run {
+                    cell: cell_id.clone(),
+                    revision: 1,
+                    request_id: "req-active-branch-run".into(),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Reply::Run");
+        };
+        session.advance();
+        assert_eq!(session.active.as_deref(), Some(run.id.as_str()));
+        assert!(session.runs[&run.id].started);
+
+        let branch_dir = session.branch.dir_for_test().to_path_buf();
+        let family_path = branch_dir.join("family.json");
+        let lock_path = branch_dir.join("family.lock");
+
+        // Hold `family.lock` externally while triggering a partial completion write timeout!
+        let held_lock = storage::lock(&lock_path).unwrap();
+        let large_source = "a".repeat(512 * 1024);
+        let started = Instant::now();
+        let deferred = session
+            .try_defer_worker_rpc(
+                &Request::Complete {
+                    cell: cell_id,
+                    line: 0,
+                    col: 1,
+                    source: Some(large_source),
+                },
+                "cli",
+                Some(started + Duration::from_millis(100)),
+            )
+            .unwrap()
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(450),
+            "inspection timeout retiring worker during active run MUST NOT block on family.lock, took {elapsed:?}"
+        );
+        assert!(matches!(
+            deferred,
+            DeferredWorkerRpc::Immediate(reply) if matches!(*reply, Reply::Completions(ref items) if items.is_empty())
+        ));
+        assert!(session.active.is_none());
+        assert_eq!(session.runs[&run.id].outcome, Some(Outcome::Unknown));
+        assert!(
+            session.branch.has_deferred_finish(),
+            "branch finish catalog update must be deferred while family.lock is held"
+        );
+        let fam_while_locked: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(
+            fam_while_locked["nodes"][0]["info"]["last_run"].is_null(),
+            "family.json must not have been written while family.lock was held"
+        );
+
+        // Release `family.lock` -> deferred branch catalog update completes cleanly!
+        drop(held_lock);
+        session.flush_deferred_local_work_nonblocking();
+        assert!(!session.branch.has_deferred_finish());
+        let fam_after: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(
+            fam_after["nodes"][0]["info"]["last_run"].as_str(),
+            Some(run.id.as_str()),
+            "deferred branch finish update must persist once family.lock is released"
+        );
+        session.join_background_tasks();
+    }
+
+    #[test]
+    fn capture_approval_preserves_allow_on_post_replace_sync_error_with_contended_family_lock() {
+        use crate::guided::{Action, BranchProposal, Decision, Mode, Policy, Submission};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = dummy_session(dir.path());
+        let Reply::Cell(cell) = session
+            .request(
+                Request::Add {
+                    kind: CellKind::Code,
+                    source: "x = 7".into(),
+                    index: None,
+                    run: None,
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected cell");
+        };
+        session.init_family().unwrap();
+
+        // Mark last run succeeded so guided CreateCheckpoint validation passes.
+        let run_id = "run-cap-allow".to_owned();
+        session.runs.insert(
+            run_id.clone(),
+            Run {
+                id: run_id.clone(),
+                cell: Some(cell.id.clone()),
+                revision: Some(cell.revision),
+                source: cell.source.clone(),
+                actor: "cli".into(),
+                started: true,
+                outcome: Some(Outcome::Succeeded),
+                outputs: vec![],
+                duration_ms: Some(1),
+            },
+        );
+        session.branch.last = Some(run_id.clone());
+
+        let actor = "agent:cap-review";
+        let submission = Submission {
+            turn: "turn-cap-1".into(),
+            request_id: "req-cap-1".into(),
+            policy: Policy {
+                mode: Mode::Explore,
+                explore_turbo: false,
+                live_turbo: false,
+            },
+            anchor: None,
+            action: Action::Branch {
+                proposal: BranchProposal::CreateCheckpoint {
+                    names: vec!["x".into()],
+                },
+            },
+        };
+        let Reply::Review(review) = session
+            .request(Request::SubmitReview { item: submission }, actor)
+            .unwrap()
+        else {
+            panic!("expected Review");
+        };
+        assert!(review.decision.is_none());
+
+        let family_dir = session.branch.dir_for_test().to_path_buf();
+        let family_path = family_dir.join("family.json");
+        let lock_path = family_dir.join("family.lock");
+        let cp_id = "f7000000000000000000000000000001";
+        let data_dir = family_dir.join("data").join(cp_id);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("manifest.json"), b"{}").unwrap();
+
+        let pending = branches::PendingCapture {
+            checkpoint_id: cp_id.into(),
+            cell: cell.id,
+            run: run_id,
+            names: vec!["x".into()],
+            frozen_cells: session.notebook.cells.clone(),
+            parent_hash: "a".repeat(64),
+            backend: crate::colab::KernelBackend::Local,
+            review: Some((review.id.clone(), "desktop".into())),
+        };
+
+        // Immediately after `write_checked` replaces `family.json` and injects the post-persist
+        // directory sync failure, spawn a helper thread that grabs and holds `family.lock`!
+        let (trigger_tx, trigger_rx) = mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let lock_for_thread = lock_path.clone();
+        let holder = thread::spawn(move || {
+            trigger_rx.recv().unwrap();
+            let _ = entered_tx.send(());
+            let _held = storage::lock(&lock_for_thread).unwrap();
+            let _ = release_rx.recv();
+        });
+        storage::inject_post_persist_sync_fault_with_hook(family_path.clone(), move || {
+            let _ = trigger_tx.send(());
+            let _ = entered_rx.recv();
+            thread::sleep(Duration::from_millis(60));
+        });
+
+        let reply = session.finish_async_capture(
+            pending,
+            serde_json::json!({
+                "checkpoint_id": cp_id,
+                "manifest_sha256": "b".repeat(64),
+                "size_bytes": 16
+            }),
+            None,
+            Some(Instant::now() + Duration::from_millis(180)),
+        );
+        let Reply::Error { message, .. } = reply else {
+            panic!("expected durability warning reply, got: {reply:?}");
+        };
+        assert!(
+            message.contains("committed to the catalog before sync failed"),
+            "expected durability warning, got: {message}"
+        );
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        // Checkpoint MUST exist in `family.json`, frozen notebook & data dir MUST be preserved,
+        // AND the guided review MUST record `Decision::Allow` (NEVER `Decision::Reject`!)!
+        let fam: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert!(
+            fam["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["info"]["id"] == cp_id),
+            "committed checkpoint must exist in family.json"
+        );
+        assert!(family_dir.join(format!("{cp_id}.tb")).is_file());
+        assert!(data_dir.join("manifest.json").is_file());
+
+        let Reply::Review(resolved) = session
+            .request(Request::GetReview { id: review.id }, actor)
+            .unwrap()
+        else {
+            panic!("expected resolved Review");
+        };
+        assert_eq!(
+            resolved.decision,
+            Some(Decision::Allow),
+            "confirmed post-replace capture commit MUST record Decision::Allow (never Reject!)"
+        );
+    }
+
+    #[test]
+    fn empty_restored_cell_with_saved_result_revision_sets_previous_session_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = storage::absolute(&dir.path().join("empty_provenance.tb")).unwrap();
+        let mut initial = Notebook {
+            cells: vec![
+                StoredCell::new("if show:\n    print(42)\n".into()),
+                StoredCell::new("never_run = 1".into()),
+            ],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path.clone()), tx);
+        let cell_id = session.notebook.cells[0].id.clone();
+        let never_run_id = session.notebook.cells[1].id.clone();
+
+        // Never-run cell starts with `previous_session == false`.
+        assert!(
+            !session
+                .cell_state(&session.notebook.cells[1])
+                .previous_session
+        );
+        assert!(!session.snapshot().cells[1].previous_session);
+
+        // 1. Run cell 0 with `show=False` -> succeeds with 0 outputs (`outputs.is_empty() == true`)
+        //    and records `result_revision == Some(1)` in-session (`self.results` has `Some(1)`).
+        let run1 = "run-empty-show-false".to_owned();
+        session.runs.insert(
+            run1.clone(),
+            Run {
+                id: run1.clone(),
+                cell: Some(cell_id.clone()),
+                revision: Some(1),
+                source: session.notebook.cells[0].source.clone(),
+                actor: "desktop".into(),
+                started: true,
+                outcome: None,
+                outputs: vec![],
+                duration_ms: None,
+            },
+        );
+        session
+            .run_actor_kinds
+            .insert(run1.clone(), ActorKind::Editor);
+        session.active = Some(run1.clone());
+        session.finish(&run1, Outcome::Succeeded, PauseReason::RunFailed);
+
+        assert!(session.notebook.cells[0].outputs.is_empty());
+        assert_eq!(session.notebook.cells[0].result_revision(), Some(1));
+        assert!(
+            !session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session,
+            "in-session 0-output run MUST have previous_session == false in CellState"
+        );
+        assert!(
+            !session.snapshot().cells[0].previous_session,
+            "in-session 0-output run MUST have previous_session == false in Snapshot"
+        );
+
+        // Save the empty-output notebook state to disk.
+        let saved_empty_nb = session.notebook.clone();
+        session
+            .request(
+                Request::Save {
+                    revision: session.revision,
+                    path: None,
+                    overwrite: false,
+                    strip_outputs: false,
+                },
+                "desktop",
+            )
+            .unwrap();
+
+        // 2. Re-run cell 0 with `show=True` (same actor `desktop`, same revision 1, prints `42`).
+        let run2 = "run-show-true-42".to_owned();
+        session.runs.insert(
+            run2.clone(),
+            Run {
+                id: run2.clone(),
+                cell: Some(cell_id.clone()),
+                revision: Some(1),
+                source: session.notebook.cells[0].source.clone(),
+                actor: "desktop".into(),
+                started: true,
+                outcome: None,
+                outputs: vec![Output {
+                    kind: "stdout".into(),
+                    name: Some("stdout".into()),
+                    text: Some("42\n".into()),
+                    ..Output::default()
+                }],
+                duration_ms: None,
+            },
+        );
+        session
+            .run_actor_kinds
+            .insert(run2.clone(), ActorKind::Editor);
+        session.active = Some(run2.clone());
+        session.finish(&run2, Outcome::Succeeded, PauseReason::RunFailed);
+        assert_eq!(session.notebook.cells[0].outputs.len(), 1);
+
+        // 3. Reload / pull the saved empty-output version (clears `self.results` while keeping
+        //    `cell.outputs.is_empty() == true` and `cell.result_revision() == Some(1)`!).
+        let fake_outcome = crate::drive::DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: nb_path,
+            drive: crate::drive::DriveSyncMeta {
+                file_id: "f-empty".into(),
+                name: "empty_provenance.tb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: Some("rev-empty".into()),
+                state: crate::drive::DriveSyncState::Synced,
+                message: None,
+            },
+            remote: None,
+        };
+        let _ = session.reload_after_drive_pull(
+            saved_empty_nb,
+            "a".repeat(64),
+            fake_outcome,
+            None,
+            Some("op-reload-empty".into()),
+            "desktop",
+        );
+
+        assert!(session.notebook.cells[0].outputs.is_empty());
+        assert_eq!(session.notebook.cells[0].result_revision(), Some(1));
+        assert!(
+            session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session,
+            "restored empty cell with saved result_revision MUST report previous_session == true in CellState"
+        );
+        assert!(
+            session.snapshot().cells[0].previous_session,
+            "restored empty cell with saved result_revision MUST report previous_session == true in Snapshot"
+        );
+        // Never-run cell still reports `previous_session == false`.
+        let never_cell = session
+            .notebook
+            .cells
+            .iter()
+            .find(|c| c.id == never_run_id)
+            .unwrap();
+        assert!(!session.cell_state(never_cell).previous_session);
+        assert!(!session.snapshot().cells[1].previous_session);
+
+        // 4. Explicitly clearing outputs clears `result_revision` -> `previous_session == false`!
+        session
+            .request(
+                Request::ClearOutputs {
+                    cell: Some(cell_id),
+                },
+                "desktop",
+            )
+            .unwrap();
+        assert_eq!(session.notebook.cells[0].result_revision(), None);
+        assert!(
+            !session
+                .cell_state(&session.notebook.cells[0])
+                .previous_session
+        );
+        assert!(!session.snapshot().cells[0].previous_session);
     }
 }

@@ -565,7 +565,8 @@ impl Session {
             outputs: self.cell_output_range(cell),
             result_revision: result.or_else(|| cell.result_revision()),
             result_actor: cell.result_actor(),
-            previous_session: result.is_none() && !cell.outputs.is_empty(),
+            previous_session: result.is_none()
+                && (!cell.outputs.is_empty() || cell.result_revision().is_some()),
             exec_count: cell.exec_count(),
             exec_ms: cell.exec_ms(),
             collapsed: cell.collapsed(),

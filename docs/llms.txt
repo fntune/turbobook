@@ -8,7 +8,7 @@
 - **One live session daemon per notebook.** Terminal, Mac app (GPUI), CLI, MCP, VS Code, and Zed all attach over a local Unix socket to the same Python 3.12+ interpreter and share live variables, cell revisions, and outputs.
 - **Structured output.** Commands for live sessions print newline-delimited JSON envelopes to stdout (`{"version":1,"type":"<kind>","data":...}` or `{"version":1,"type":"ok"}`). Use the command output directly, without a `--json` flag. The MCP server uses JSON-RPC.
 - **Stable IDs + optimistic concurrency.** Cells have permanent UUIDs (`id`) and monotonically increasing source `revision` numbers (starting at `1`). Mutations require the reviewed cell `revision`; `save` requires the reviewed notebook `revision`.
-- **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict.
+- **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict. Live sessions retain up to 512 completed runs, a 64 MiB completed-run output cache, and 2,048 request-ID idempotency keys (evicting oldest entries once limits are exceeded).
 - **Session lifetimes.** An editor session closes with its last editor unless a hosted agent has made it persistent. Sessions started by `turbobook session start` (`lifetime: "headless"`) stay alive until `turbobook session stop`. Attaching to an open notebook joins the existing session and preserves its lifetime.
 
 ---
@@ -287,7 +287,7 @@ All tool input schemas enforce `"additionalProperties": false`. Arguments marked
 
 ### Revisions & Concurrency
 
-- **Cell revision (`cell.revision`):** Starts at `1`. Increments by `1` whenever source changes (`edit`) or cell kind changes (`set-type`). Unchanged no-op edits/set-types do not increment revision. `cell move` requires the current cell revision to guard against stale views, moves the cell without changing its source revision, and increments the notebook revision.
+- **Cell revision (`cell.revision`):** Starts at `1` and advances strictly monotonically whenever source changes (`edit`) or cell kind changes (`set-type`). Revisions may advance by more than `1` when a retained `result_revision` (or prior session revision for the cell) is higher; always use the `revision` value returned by the server rather than assuming `previous + 1`. Unchanged no-op edits/set-types do not increment revision. `cell move` requires the current cell revision to guard against stale views, moves the cell without changing its source revision, and increments the notebook revision.
 - **Notebook revision (`snapshot.revision`):** Increments on structural edits, source edits, cell moves, cell kind changes, output clears, and completed cell executions. `save --revision N` refuses if the notebook advanced past `N` (`notebook_changed`), ensuring you only persist reviewed state.
 - **Save safety:** `save --path FILE` refuses if `FILE` already exists unless `--overwrite` is passed. `save` atomically writes `.tb` JSON and reports any cells with unpublished private drafts (`drafts`).
 
@@ -324,6 +324,7 @@ The session dequeues runs in order. Live cells use the active kernel. Scratch co
 
 - `turbobook watch --after N` drains all events with `sequence > N`, then holds a push-based Unix-socket subscription (`Subscribe`) with zero polling.
 - Each line is `{"version":1,"type":"event","data":{"sequence":...,"kind":"...","run":...,"actor":...,"output":...}}`.
+- The server retains up to 512 recent events in history; if requested history (`--after N`) has expired, the server emits a `resync` event (`kind: "resync"`) requiring clients to reload current session state before resuming.
 - Persist the last seen `sequence` and pass `--after <seq>` on reconnect to resume without missing events.
 
 ### Rich Outputs & Context-Budget Control

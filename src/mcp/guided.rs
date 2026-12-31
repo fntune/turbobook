@@ -385,7 +385,10 @@ fn complete_review(
     policy: crate::guided::Policy,
     review: Review,
 ) -> Result<Value> {
-    if policy.mode == Mode::Explore && matches!(review.item.action, Action::Cells { .. }) {
+    if policy.mode == Mode::Explore
+        && matches!(review.item.action, Action::Cells { .. })
+        && review.decision.is_none()
+    {
         return Ok(
             json!({"proposal":review.id,"status":"awaiting_user","message":"The cells have been offered for review. Finish your answer now."}),
         );
@@ -1573,6 +1576,228 @@ mod tests {
         let _ = std::os::unix::net::UnixStream::connect(&socket_b);
         let _ = server_b.join();
         let _ = std::fs::remove_file(&socket_b);
+        Ok(())
+    }
+
+    #[test]
+    fn guided_call_explore_cells_recovery_respects_existing_review_decision() -> Result<()> {
+        use crate::protocol::{
+            Actor, ActorKind, Cursor, Lifetime, OutputOwner, OutputRange, Projection, SessionState,
+            StreamFrame,
+        };
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let root = crate::client::root()?;
+        let make_explore_scope =
+            |dir: &Path, session_id: &str| -> Result<(PathBuf, std::fs::File)> {
+                let scope_file = dir.join("scope");
+                let turn_id = Uuid::new_v4().to_string();
+                let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
+                let owner = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&lock_path)?;
+                owner.try_lock()?;
+                crate::write_atomic(
+                    &scope_file,
+                    &serde_json::to_vec(&json!({
+                        "actor": "agent:explore-recover",
+                        "turn_id": turn_id,
+                        "notebook": dir.join("book.tb"),
+                        "policy": {"mode": "explore", "explore_turbo": false, "live_turbo": false},
+                        "session": session_id
+                    }))?,
+                )?;
+                Ok((scope_file, owner))
+            };
+
+        let run_case = |decision: Option<Decision>,
+                        runs: Vec<String>,
+                        cells: Vec<(String, u64)>|
+         -> Result<Result<Value>> {
+            let session_id = Uuid::new_v4().simple().to_string();
+            let socket = crate::client::session_socket(&root, &session_id);
+            let listener = UnixListener::bind(&socket)?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let stored = Arc::new(std::sync::Mutex::new(None::<Review>));
+            let stored_s = stored.clone();
+            let sid_s = session_id.clone();
+            let server = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { break };
+                    let mut reader = BufReader::new(match stream.try_clone() {
+                        Ok(clone) => clone,
+                        Err(_) => continue,
+                    });
+                    let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                        continue;
+                    };
+                    match env.request {
+                        Request::SubmitReview { item } => {
+                            *stored_s.lock().unwrap() = Some(Review {
+                                id: "rev-explore-cells".into(),
+                                actor: env.actor,
+                                item,
+                                decision,
+                                runs: runs.clone(),
+                                cells: cells.clone(),
+                            });
+                            // Drop initial reply so client recovers via Request::FindReview.
+                            drop(stream);
+                        }
+                        Request::FindReview { .. } => {
+                            let rev = stored_s.lock().unwrap().clone().unwrap();
+                            let _ = crate::client::send(&mut stream, &Reply::Review(rev));
+                        }
+                        Request::Subscribe { .. } => {
+                            let frame = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid_s.clone(),
+                                    sequence: 1,
+                                },
+                                state: SessionState {
+                                    path: None,
+                                    lifetime: Lifetime::Headless,
+                                    python: PathBuf::from("/usr/bin/python3"),
+                                    revision: 1,
+                                    saved_revision: 1,
+                                    active: None,
+                                    pending: vec![],
+                                    pause: None,
+                                    drafts: vec![],
+                                    editor_count: 0,
+                                    recovery_available: false,
+                                    recovered_drafts: vec![],
+                                    unknown_runs: vec![],
+                                    stdin_prompt: None,
+                                    kernel_pid: None,
+                                    kernel_rss_bytes: None,
+                                    python_version: None,
+                                    vars_generation: 0,
+                                    backend: crate::colab::KernelBackend::Local,
+                                    drive: None,
+                                    draft_generation: 0,
+                                    kernel_generation: 0,
+                                    drive_sync_in_flight: false,
+                                    drive_sync_operation_id: None,
+                                    last_drive_pull_outcome: None,
+                                },
+                                cells: vec![],
+                                runs: runs
+                                    .iter()
+                                    .map(|run_id| RunState {
+                                        id: run_id.clone(),
+                                        cell: Some("c-exp-1".into()),
+                                        revision: Some(1),
+                                        source: "x = 1".into(),
+                                        actor: Actor {
+                                            id: env.actor.clone(),
+                                            kind: ActorKind::Cli,
+                                        },
+                                        started: true,
+                                        outcome: Some(Outcome::Succeeded),
+                                        outputs: OutputRange {
+                                            owner: OutputOwner::Run { id: run_id.clone() },
+                                            count: 0,
+                                        },
+                                        duration_ms: Some(1),
+                                        kernel_generation: None,
+                                    })
+                                    .collect(),
+                            }));
+                            let _ = crate::client::send(&mut stream, &frame);
+                        }
+                        Request::RunDetails { id } => {
+                            let _ = crate::client::send(
+                                &mut stream,
+                                &Reply::RunDetails {
+                                    run: RunState {
+                                        id: id.clone(),
+                                        cell: Some("c-exp-1".into()),
+                                        revision: Some(1),
+                                        source: "x = 1".into(),
+                                        actor: Actor {
+                                            id: env.actor,
+                                            kind: ActorKind::Cli,
+                                        },
+                                        started: true,
+                                        outcome: Some(Outcome::Succeeded),
+                                        outputs: OutputRange {
+                                            owner: OutputOwner::Run { id },
+                                            count: 0,
+                                        },
+                                        duration_ms: Some(1),
+                                        kernel_generation: None,
+                                    },
+                                    pause: None,
+                                    outputs: vec![],
+                                    interactive_chart: None,
+                                },
+                            );
+                        }
+                        _ => {
+                            let _ = crate::client::send(&mut stream, &Reply::Ok);
+                        }
+                    }
+                }
+            });
+
+            let dir = tempfile::tempdir()?;
+            let (scope_file, _owner) = make_explore_scope(dir.path(), &session_id)?;
+            let outcome = call(
+                &json!({
+                    "name": "propose_cells",
+                    "arguments": {
+                        "request_id": format!("req-exp-{decision:?}"),
+                        "run": false,
+                        "cells": [{"source": "x = 1"}]
+                    }
+                }),
+                &scope_file,
+            );
+
+            stop.store(true, Ordering::SeqCst);
+            let _ = std::os::unix::net::UnixStream::connect(&socket);
+            let _ = server.join();
+            let _ = std::fs::remove_file(&socket);
+            Ok(outcome)
+        };
+
+        // (a) Decision::Reject -> returns UserRejected (NOT awaiting_user!).
+        let rejected = run_case(Some(Decision::Reject), vec![], vec![])?.unwrap_err();
+        assert!(
+            rejected.is::<UserRejected>(),
+            "rejected Explore cell proposal must return UserRejected, got: {rejected:#}"
+        );
+
+        // (b1) Decision::Add -> returns committed approval & cells (NOT awaiting_user!).
+        let added = run_case(Some(Decision::Add), vec![], vec![("c-exp-1".into(), 2)])??;
+        assert_eq!(added["decision"], "add");
+        assert_eq!(added["cells"], json!([["c-exp-1", 2]]));
+        assert_eq!(added["results"], json!([]));
+        assert!(added.get("status").is_none());
+
+        // (b2) Decision::Run -> returns committed approval, cells, and run results (NOT awaiting_user!).
+        let ran = run_case(
+            Some(Decision::Run),
+            vec!["run-exp-1".into()],
+            vec![("c-exp-1".into(), 2)],
+        )??;
+        assert_eq!(ran["decision"], "run");
+        assert_eq!(ran["cells"], json!([["c-exp-1", 2]]));
+        assert_eq!(ran["results"][0]["run"], "run-exp-1");
+        assert!(ran.get("status").is_none());
+
+        // (c) decision: None -> returns awaiting_user.
+        let pending = run_case(None, vec![], vec![])??;
+        assert_eq!(pending["status"], "awaiting_user");
+        assert_eq!(pending["proposal"], "rev-explore-cells");
         Ok(())
     }
 }

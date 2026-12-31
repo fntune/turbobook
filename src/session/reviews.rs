@@ -589,12 +589,11 @@ impl Session {
         })
     }
 
-    pub(super) fn find_review(&mut self, item: &Submission, actor: &str) -> Response {
+    pub(super) fn find_review(&self, item: &Submission, actor: &str) -> Response {
         let now = Instant::now();
-        self.guided.prune_expired(now);
-        self.review_outcomes.prune_expired(now);
         if let Some(previous) = self.guided.reviews.iter().find(|entry| {
-            entry.review.actor == actor
+            (entry.expires > now || entry.resolving.is_some())
+                && entry.review.actor == actor
                 && entry.review.item.turn == item.turn
                 && entry.review.item.request_id == item.request_id
         }) {
@@ -603,9 +602,7 @@ impl Session {
                     "Request ID already used with different input.",
                 ));
             }
-            return Ok(Reply::Review(
-                self.guided.review(&previous.review.id)?.clone(),
-            ));
+            return Ok(Reply::Review(previous.review.clone()));
         }
         let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
         if let Some(outcome) = self.review_outcomes.get_by_request(&outcome_key, now) {
@@ -1269,5 +1266,86 @@ mod tests {
             1,
             "expired FindReview MUST NEVER enqueue a duplicate run"
         );
+    }
+
+    #[test]
+    fn find_review_does_not_prune_unrelated_expired_pending_reviews() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = super::super::tests::dummy_session(dir.path());
+        let actor = "agent:explore-expiry";
+        let policy = crate::guided::Policy {
+            mode: Mode::Explore,
+            explore_turbo: false,
+            live_turbo: false,
+        };
+        let sub_x = Submission {
+            turn: "turn-x".into(),
+            request_id: "req-x".into(),
+            policy,
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    kind: CellKind::Code,
+                    source: "x = 1".into(),
+                    cell: None,
+                    revision: None,
+                }],
+                run: false,
+            },
+        };
+        let Reply::Review(review_x) = session
+            .request(Request::SubmitReview { item: sub_x }, actor)
+            .unwrap()
+        else {
+            panic!("expected pending Review X");
+        };
+        assert!(review_x.decision.is_none());
+
+        // Expire pending review X.
+        let expired_at = Instant::now() - Duration::from_secs(1);
+        for entry in &mut session.guided.reviews {
+            if entry.review.id == review_x.id {
+                entry.expires = expired_at;
+            }
+        }
+
+        // Call FindReview for an unrelated request Y -> must NOT mutate or prune review X!
+        let sub_y = Submission {
+            turn: "turn-y".into(),
+            request_id: "req-y".into(),
+            policy,
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    kind: CellKind::Code,
+                    source: "y = 2".into(),
+                    cell: None,
+                    revision: None,
+                }],
+                run: false,
+            },
+        };
+        let err_y = session.find_review(&sub_y, actor).unwrap_err();
+        assert_eq!(err_y.code, "not_found");
+        assert!(
+            session
+                .guided
+                .reviews
+                .iter()
+                .any(|entry| entry.review.id == review_x.id),
+            "read-only find_review MUST NOT prune unrelated expired review X"
+        );
+
+        // GetReview(X) MUST still return the specific expiration conflict error (NOT not_found)!
+        let err_x = session
+            .request(
+                Request::GetReview {
+                    id: review_x.id.clone(),
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert_eq!(err_x.code, "conflict");
+        assert_eq!(err_x.message, "This request expired. Ask again.");
     }
 }
