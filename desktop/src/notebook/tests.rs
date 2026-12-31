@@ -9695,3 +9695,302 @@ fn resumed_stream_defers_widget_retry_until_missed_changes_and_prunes_replaced_w
         })
         .unwrap();
 }
+
+#[gpui_kit::test]
+fn resumed_snapshot_with_disconnected_pull_does_not_skip_missed_changes_or_flush_replaced_widget(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output};
+
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/resumed-pull-widget.tb");
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(path.clone()), cx);
+        book.test_connected_override = true;
+        let mut snap = many_cells(2);
+        snap.id = "sess-resumed-pull".into();
+        snap.path = Some(path.clone());
+        snap.event = 10;
+        book.receive_with_kernel_generation(snap, 0, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Register w_replaced on row-0 (gen 1) and w_survive on row-1 (gen 1).
+            for (cell_id, widget_id) in [("row-0", "w_replaced"), ("row-1", "w_survive")] {
+                let owner = OutputOwner::Cell {
+                    id: cell_id.into(),
+                    generation: 1,
+                };
+                book.cell_outputs.insert(
+                    cell_id.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+                let mut data = std::collections::BTreeMap::new();
+                data.insert(
+                    "application/vnd.turbobook.widget+json".to_owned(),
+                    serde_json::json!({
+                        "widget_id": widget_id,
+                        "kind": "checkbox",
+                        "label": widget_id,
+                        "value": false
+                    })
+                    .to_string(),
+                );
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    owner.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    &owner,
+                    &tok,
+                    Ok(vec![PresentedOutput::prepare(Output {
+                        kind: "display_data".into(),
+                        data,
+                        ..Default::default()
+                    })]),
+                    w,
+                    cx,
+                );
+            }
+
+            // Start destructive Drive pull + pending widget updates, then disconnect at event 10.
+            let _ = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start destructive pull");
+            book.widgets.test_connected_sink = None;
+            book.send_widget_update("w_replaced".into(), serde_json::json!(true), w, cx);
+            book.send_widget_update("w_survive".into(), serde_json::json!(true), w, cx);
+            book.disconnect_session();
+            assert!(
+                book.pending_destructive_pull
+                    .as_ref()
+                    .is_some_and(|p| p.disconnected)
+            );
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
+
+            // 1. StreamFrame::Resumed arrives at event 10, followed immediately by Request::Snapshot
+            //    reply reporting `snap.event = 12` and `drive_sync_in_flight = false` BEFORE
+            //    replayed Changes 11 (widget replaced with plain text) & 12 (drive_sync_failed)!
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
+                    session: "sess-resumed-pull".into(),
+                    sequence: 10,
+                }))),
+                w,
+                cx,
+            );
+            let mut snap_at_12 = book.state.clone().unwrap();
+            snap_at_12.event = 12;
+            book.finish_resumed_snapshot_reply("sess-resumed-pull", snap_at_12, 0, false, w, cx);
+
+            // MUST NOT jump `state.event` ahead of 10, MUST NOT flush widgets yet, and MUST keep
+            // `pending_destructive_pull` deferred until replayed Changes reach seq 12!
+            assert_eq!(
+                book.state.as_ref().unwrap().event,
+                10,
+                "resumed Snapshot reply with snap.event > current_event must NOT jump state.event ahead of queued Change frames"
+            );
+            assert!(
+                book.pending_destructive_pull.is_some(),
+                "disconnected pull reconciliation must wait until stream catches up to snap.event"
+            );
+            assert!(
+                book.widgets.test_dispatched_requests.is_empty(),
+                "must NOT flush stale widgets before replayed Change frames arrive"
+            );
+
+            // 2. Replayed Change seq 11 arrives replacing row-0 output (gen 1 -> gen 2, state: None):
+            //    MUST NOT be dropped!
+            let applied_11 = book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-resumed-pull".into(),
+                        sequence: 11,
+                    },
+                    kind: "run_completed".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "print('plain')".into(),
+                            revision: 2,
+                            result_revision: Some(2),
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 2,
+                                },
+                                count: 1,
+                            },
+                        },
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert!(applied_11, "replayed Change seq 11 must NOT be dropped");
+            assert_eq!(book.state.as_ref().unwrap().event, 11);
+            assert_eq!(
+                book.cell_outputs["row-0"].owner,
+                OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: 2
+                }
+            );
+            assert!(book.pending_destructive_pull.is_some());
+            assert!(book.widgets.test_dispatched_requests.is_empty());
+
+            // 3. Replayed Change seq 12 arrives (`drive_sync_failed`, even with `state: None`):
+            //    stream catches up to `snap_event = 12` -> reconciles `pending_destructive_pull`,
+            //    flushes ONLY unchanged `w_survive`, and keeps `w_replaced` waiting for gen-2 hydration!
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-resumed-pull".into(),
+                        sequence: 12,
+                    },
+                    kind: "drive_sync_failed".into(),
+                    actor: None,
+                    state: None,
+                    cell: None,
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert_eq!(book.state.as_ref().unwrap().event, 12);
+            assert!(
+                book.pending_destructive_pull.is_none(),
+                "pending_destructive_pull must reconcile once resumed stream reaches snap.event"
+            );
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_survive".to_owned(), serde_json::json!(true))][..]),
+                "only unchanged widget may retry once stream reaches snap.event"
+            );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+
+            // Hydrate row-0 gen 2 with plain text -> `w_replaced` is pruned with ZERO retries!
+            let owner0_gen2 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 2,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner0_gen2.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner0_gen2,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "stream".into(),
+                    name: Some("stdout".into()),
+                    text: Some("plain\n".into()),
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+            assert!(!book.widget_owners.contains_key("w_replaced"));
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+
+            // 4. When `snap_event == current_event` (zero missed events, e.g. dropped DriveSync),
+            //    `pending_destructive_pull` reconciles IMMEDIATELY!
+            let _ = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start second destructive pull");
+            book.disconnect_session();
+            assert!(book.pending_destructive_pull.is_some());
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
+                    session: "sess-resumed-pull".into(),
+                    sequence: 12,
+                }))),
+                w,
+                cx,
+            );
+            let snap_same_12 = book.state.clone().unwrap();
+            book.finish_resumed_snapshot_reply("sess-resumed-pull", snap_same_12, 0, false, w, cx);
+            assert!(
+                book.pending_destructive_pull.is_none(),
+                "disconnected pull must reconcile immediately when snap_event == current_event"
+            );
+
+            // 5. Even with NO widget work, `snap_event > current_event` defers pull reconciliation
+            //    without jumping `state.event` and reconciles once seq 13 lands!
+            let _ = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start third destructive pull");
+            book.disconnect_session();
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
+                    session: "sess-resumed-pull".into(),
+                    sequence: 12,
+                }))),
+                w,
+                cx,
+            );
+            let mut snap_at_13 = book.state.clone().unwrap();
+            snap_at_13.event = 13;
+            book.finish_resumed_snapshot_reply("sess-resumed-pull", snap_at_13, 0, false, w, cx);
+            assert_eq!(book.state.as_ref().unwrap().event, 12);
+            assert!(book.pending_destructive_pull.is_some());
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-resumed-pull".into(),
+                        sequence: 13,
+                    },
+                    kind: "drive_sync_failed".into(),
+                    actor: None,
+                    state: None,
+                    cell: None,
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert_eq!(book.state.as_ref().unwrap().event, 13);
+            assert!(
+                book.pending_destructive_pull.is_none(),
+                "deferred disconnected pull with no widget work must reconcile once seq 13 arrives"
+            );
+        })
+        .unwrap();
+}

@@ -170,6 +170,7 @@ pub(crate) struct PendingDestructiveDrivePull {
 struct PendingResumedWidgetReplay {
     session_id: String,
     target_sequence: Option<u64>,
+    reconcile_pull_on_catchup: Option<(Option<PathBuf>, bool)>,
     _settle_task: Option<Task<()>>,
 }
 
@@ -963,7 +964,20 @@ impl Notebook {
                     .is_some_and(|state| state.id == replay.session_id && state.event >= target)
             });
         if caught_up {
-            self.pending_resumed_widget_replay = None;
+            let finished = self
+                .pending_resumed_widget_replay
+                .take()
+                .expect("caught up resumed replay");
+            if let Some((path, in_flight)) = finished.reconcile_pull_on_catchup {
+                self.reconcile_drive_sync_in_flight(
+                    &finished.session_id,
+                    path.as_deref(),
+                    in_flight,
+                    None,
+                    window,
+                    cx,
+                );
+            }
             self.try_flush_verified_reconnect_widgets(window, cx);
         }
     }
@@ -983,6 +997,98 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn finish_resumed_snapshot_reply(
+        &mut self,
+        expected_session: &str,
+        snap: Snapshot,
+        next_kernel_gen: u64,
+        in_flight: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_changed = snap.id != expected_session;
+        let kernel_changed = self
+            .kernel_generation
+            .is_some_and(|prev| prev != next_kernel_gen);
+        let snap_id = snap.id.clone();
+        let snap_path = snap.path.clone();
+        let snap_event = snap.event;
+        if session_changed || kernel_changed {
+            self.pending_resumed_widget_replay = None;
+            self.receive_with_state_flags(snap, next_kernel_gen, in_flight, window, cx);
+            self.reconcile_drive_sync_in_flight(
+                &snap_id,
+                snap_path.as_deref(),
+                in_flight,
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
+        let current_event = self.state.as_ref().map_or(0, |s| s.event);
+        if snap_event <= current_event {
+            self.reconcile_drive_sync_in_flight(
+                &snap_id,
+                snap_path.as_deref(),
+                in_flight,
+                None,
+                window,
+                cx,
+            );
+            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+                && replay.session_id == snap_id
+            {
+                replay.target_sequence = Some(snap_event);
+                replay.reconcile_pull_on_catchup = None;
+                replay._settle_task = None;
+            }
+            self.maybe_finish_resumed_widget_replay(window, cx);
+            return;
+        }
+        // `snap_event > current_event`: NEVER jump `self.state.event` ahead of queued
+        // `StreamFrame::Change` frames in `(current_event + 1)..=snap_event`.
+        if in_flight {
+            self.reconcile_drive_sync_in_flight(
+                &snap_id,
+                snap_path.as_deref(),
+                true,
+                None,
+                window,
+                cx,
+            );
+            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+                && replay.session_id == snap_id
+            {
+                replay.target_sequence = Some(snap_event);
+                replay._settle_task = None;
+            }
+        } else {
+            let needs_pull_reconcile = self
+                .pending_destructive_pull
+                .as_ref()
+                .is_some_and(|pending| pending.disconnected);
+            let deferred_pull = needs_pull_reconcile.then_some((snap_path, false));
+            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+                && replay.session_id == snap_id
+            {
+                replay.target_sequence = Some(snap_event);
+                if deferred_pull.is_some() {
+                    replay.reconcile_pull_on_catchup = deferred_pull;
+                }
+                replay._settle_task = None;
+            } else if deferred_pull.is_some() {
+                self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
+                    session_id: snap_id,
+                    target_sequence: Some(snap_event),
+                    reconcile_pull_on_catchup: deferred_pull,
+                    _settle_task: None,
+                });
+            }
+        }
+        self.maybe_finish_resumed_widget_replay(window, cx);
+    }
+
     fn begin_resumed_replay(
         &mut self,
         cursor: turbobook::protocol::Cursor,
@@ -999,6 +1105,7 @@ impl Notebook {
             self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
                 session_id: cursor.session.clone(),
                 target_sequence: None,
+                reconcile_pull_on_catchup: None,
                 _settle_task: None,
             });
         }
@@ -1010,60 +1117,14 @@ impl Notebook {
                     Ok(Reply::Snapshot(snap)) => {
                         let in_flight = snapshot_drive_sync_in_flight(&snap);
                         let next_kernel_gen = snapshot_kernel_generation(&snap);
-                        let session_changed = snap.id != expected_session;
-                        let kernel_changed = this
-                            .kernel_generation
-                            .is_some_and(|prev| prev != next_kernel_gen);
-                        let disconnected_pull = this
-                            .pending_destructive_pull
-                            .as_ref()
-                            .is_some_and(|pending| pending.disconnected);
-                        let snap_id = snap.id.clone();
-                        let snap_path = snap.path.clone();
-                        let snap_event = snap.event;
-                        if session_changed || kernel_changed {
-                            this.pending_resumed_widget_replay = None;
-                            this.receive_with_state_flags(
-                                snap,
-                                next_kernel_gen,
-                                in_flight,
-                                window,
-                                cx,
-                            );
-                            this.reconcile_drive_sync_in_flight(
-                                &snap_id,
-                                snap_path.as_deref(),
-                                in_flight,
-                                None,
-                                window,
-                                cx,
-                            );
-                            return;
-                        }
-                        if disconnected_pull && !in_flight {
-                            this.receive_with_state_flags(
-                                snap,
-                                next_kernel_gen,
-                                in_flight,
-                                window,
-                                cx,
-                            );
-                        }
-                        this.reconcile_drive_sync_in_flight(
-                            &snap_id,
-                            snap_path.as_deref(),
+                        this.finish_resumed_snapshot_reply(
+                            &expected_session,
+                            snap,
+                            next_kernel_gen,
                             in_flight,
-                            None,
                             window,
                             cx,
                         );
-                        if let Some(replay) = this.pending_resumed_widget_replay.as_mut()
-                            && replay.session_id == snap_id
-                        {
-                            replay.target_sequence = Some(snap_event);
-                            replay._settle_task = None;
-                        }
-                        this.maybe_finish_resumed_widget_replay(window, cx);
                     }
                     Ok(_) | Err(_) => {
                         if this.pending_resumed_widget_replay.is_some() {
