@@ -1196,20 +1196,26 @@ impl Session {
         self.branch.last = None;
         self.guided = AgentState::default();
         let old_generation = self.worker_generation;
-        self.worker_generation += 1;
-        self.kernel_generation += 1;
         let old_worker = self.worker.take();
+        if let Some(ref worker) = old_worker {
+            // Sever the socket synchronously FIRST so Python sees EOF immediately and cannot
+            // receive or execute an incomplete/corrupted frame.
+            worker.shutdown_socket();
+        }
         self.kernel_pid = None;
         self.kernel_rss_bytes = None;
         self.stdin_prompt = None;
         self.widget_update_sequences.clear();
         self.vars_generation += 1;
+        // Fail pending worker RPCs BEFORE incrementing `self.worker_generation` (with
+        // `self.worker == None` so exploration cleanup never writes to the corrupted socket)
+        // so every inserted `ExpiredCheckpointOp` is stamped with `old_generation`!
         self.fail_pending_worker_rpcs();
+        self.worker_generation += 1;
+        self.kernel_generation += 1;
         if let Some(old_worker) = old_worker {
-            // Sever the socket synchronously FIRST so Python sees EOF immediately and cannot
-            // receive or execute an incomplete/corrupted frame, then retire the worker process
-            // in the background so Colab's 40s shutdown timeout never blocks the session thread!
-            old_worker.shutdown_socket();
+            // Retire the worker process in the background so Colab's 40s shutdown timeout never
+            // blocks the session thread!
             let forwarder_closed = !self.active_worker_forwarders.contains(&old_generation);
             self.retiring_workers.insert(
                 old_generation,
@@ -24655,6 +24661,154 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             logged.trim().is_empty(),
             "expired partial completion command MUST NOT reach Python, saw: {logged}"
         );
+    }
+
+    #[test]
+    fn partial_write_retirement_stamps_pending_checkpoint_ops_with_old_generation_and_reconciles() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_py = client::resolve_python(None, dir.path()).unwrap();
+        let nb_path = dir.path().join("retire_corrupt_cp.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let paused_script = r#"
+import json, os, socket, sys, time
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8"))
+    time.sleep(0.4)
+"#;
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/corrupt-retire-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-corrupt".into()),
+        };
+        session.backend = colab_backend.clone();
+        let (wtx, _wrx) = mpsc::channel();
+        let worker = Worker::start_with_script(&real_py, dir.path(), paused_script, wtx).unwrap();
+        let old_gen = 7u64;
+        session.worker_generation = old_gen;
+        session.active_worker_forwarders.insert(old_gen);
+        session.install_worker(worker);
+
+        let cp_id = "e1111111111111111111111111111111";
+        let manifest_sha = "7".repeat(64);
+        let orphan_dir = session.branch.data().join(cp_id);
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("orphan.bin"), b"orphan").unwrap();
+
+        // Register a live CheckpointCapture RPC in `pending_worker_rpcs` on `old_gen`.
+        let (cap_tx, cap_rx) = mpsc::sync_channel(1);
+        session.pending_worker_rpcs.insert(
+            "req-cap-in-flight".into(),
+            PendingWorkerRpc {
+                kind: WorkerRpcKind::CheckpointCapture(Box::new(branches::PendingCapture {
+                    checkpoint_id: cp_id.into(),
+                    cell: session.notebook.cells[0].id.clone(),
+                    run: "run-1".into(),
+                    names: vec!["x".into()],
+                    frozen_cells: session.notebook.cells.clone(),
+                    parent_hash: "a".repeat(64),
+                    backend: colab_backend,
+                    review: None,
+                })),
+                recipient: WorkerRpcRecipient::Client(cap_tx),
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        );
+
+        // Trigger a timed-out partial inspection write -> calls `retire_corrupted_worker`!
+        let large_source = "a".repeat(512 * 1024);
+        let deferred = session
+            .try_defer_worker_rpc(
+                &Request::Complete {
+                    cell: session.notebook.cells[0].id.clone(),
+                    line: 0,
+                    col: 1,
+                    source: Some(large_source),
+                },
+                "cli",
+                Some(Instant::now() + Duration::from_millis(100)),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(deferred, DeferredWorkerRpc::Immediate(_)));
+        assert!(matches!(cap_rx.recv().unwrap(), Reply::Error { .. }));
+        assert_eq!(session.worker_generation, old_gen + 1);
+        assert!(session.worker.is_none());
+        assert!(session.retiring_workers.contains_key(&old_gen));
+
+        // 1. ExpiredCheckpointOp::Capture MUST be stamped with `old_gen` (NOT `old_gen + 1`)!
+        let expired = session
+            .expired_checkpoints
+            .get("req-cap-in-flight")
+            .expect("pending capture must move to expired_checkpoints");
+        assert_eq!(
+            expired.worker_generation(),
+            old_gen,
+            "ExpiredCheckpointOp must carry old_generation so late receipts & reconcile match"
+        );
+
+        // 2. Late queued Checkpoint receipt on `old_gen` MUST match and capture `manifest_sha256`!
+        session.on_worker(
+            old_gen,
+            WorkerEvent::Checkpoint {
+                request_id: "req-cap-in-flight".into(),
+                result: serde_json::json!({
+                    "checkpoint_id": cp_id,
+                    "manifest_sha256": manifest_sha,
+                    "size_bytes": 64,
+                }),
+                error: None,
+            },
+        );
+        assert!(
+            session
+                .expired_checkpoints
+                .contains_key("req-cap-in-flight"),
+            "late receipt on retiring worker stays attached until both exit & forwarder close"
+        );
+        assert!(
+            orphan_dir.exists(),
+            "orphan dir must not be removed before retiring worker exits"
+        );
+
+        // 3. Once `OldWorkerExited` and `WorkerForwarderClosed` arrive for `old_gen`,
+        //    `reconcile_expired_checkpoints(Some(old_gen))` cleans up orphan files AND retains
+        //    the remote Colab capture cleanup with the captured `manifest_sha256`!
+        session.on_async(AsyncResult::OldWorkerExited {
+            generation: old_gen,
+        });
+        assert!(session.retiring_workers.contains_key(&old_gen));
+        session.on_async(AsyncResult::WorkerForwarderClosed {
+            generation: old_gen,
+        });
+        assert!(!session.retiring_workers.contains_key(&old_gen));
+        assert!(
+            !session
+                .expired_checkpoints
+                .contains_key("req-cap-in-flight"),
+            "expired checkpoint must reconcile cleanly once old_gen exits and drains"
+        );
+        assert!(
+            !orphan_dir.exists(),
+            "orphan capture dir must be cleaned up on reconciliation"
+        );
+        let retained = session
+            .unresolved_remote_capture_cleanups
+            .get(cp_id)
+            .expect("late capture manifest from old_gen MUST be recorded for remote cleanup");
+        assert_eq!(retained.runtime_name, "runtimes/corrupt-retire-rt");
+        assert_eq!(retained.manifest_sha256, manifest_sha);
+        session.join_background_tasks();
     }
 
     #[test]
