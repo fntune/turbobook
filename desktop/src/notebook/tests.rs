@@ -45,6 +45,7 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         backend: Default::default(),
         drive: None,
         draft_generation: 0,
+        kernel_generation: 0,
     }
 }
 
@@ -935,6 +936,7 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             backend: Default::default(),
                             drive: None,
                             draft_generation: 0,
+                            kernel_generation: 0,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -1443,6 +1445,7 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 backend: Default::default(),
                 drive: None,
                 draft_generation: 0,
+                kernel_generation: 0,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -4783,6 +4786,7 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
                     stdin_prompt,
                     drive: None,
                     draft_generation: 0,
+                    kernel_generation: 0,
                 },
                 cells,
                 runs: Vec::new(),
@@ -5516,6 +5520,7 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
             stdin_prompt: None,
             drive: None,
             draft_generation: 0,
+            kernel_generation: 0,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7201,6 +7206,7 @@ fn widget_client_id_survives_same_session_reconnect_and_resets_on_new_session_or
             stdin_prompt: None,
             drive: None,
             draft_generation: 0,
+            kernel_generation: 0,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7452,6 +7458,7 @@ fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_ret
                 stdin_prompt: None,
                 drive: None,
                 draft_generation: 0,
+                kernel_generation: 0,
             },
             cells,
             runs: Vec::new(),
@@ -7653,7 +7660,7 @@ fn test_projection_session_state(
         stdin_prompt: None,
         drive: None,
         draft_generation: 0,
-        // INTEGRATOR_WIRE: kernel_generation: 0,
+        kernel_generation: 0,
     }
 }
 

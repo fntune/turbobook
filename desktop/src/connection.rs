@@ -350,7 +350,7 @@ mod tests {
                     stdin_prompt: None,
                     drive: None,
                     draft_generation: 0,
-                    // INTEGRATOR_WIRE: kernel_generation: 0,
+                    kernel_generation: 0,
                 },
                 cells: Vec::new(),
                 runs: Vec::new(),

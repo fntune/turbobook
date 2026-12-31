@@ -266,14 +266,12 @@ pub(crate) fn widget_update_request(
     sequence: Option<u64>,
     kernel_generation: Option<u64>,
 ) -> Request {
-    // INTEGRATOR_WIRE: remove `let _ = kernel_generation;` and uncomment `kernel_generation,` below
-    let _ = kernel_generation;
     Request::WidgetUpdate {
         widget_id: widget_id.into(),
         value,
         client_id,
         sequence,
-        // INTEGRATOR_WIRE: kernel_generation,
+        kernel_generation,
     }
 }
 
@@ -1833,7 +1831,7 @@ mod tests {
                 value: json!("Bob"),
                 client_id: Some("client-1".into()),
                 sequence: Some(1),
-                // INTEGRATOR_WIRE: kernel_generation: Some(2),
+                kernel_generation: Some(2),
             }
         );
 

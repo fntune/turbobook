@@ -37,14 +37,12 @@ use crate::{
     transcript::Transcript,
 };
 
-fn state_kernel_generation(_state: &turbobook::protocol::SessionState) -> u64 {
-    // INTEGRATOR_WIRE: _state.kernel_generation
-    0
+fn state_kernel_generation(state: &turbobook::protocol::SessionState) -> u64 {
+    state.kernel_generation
 }
 
-fn snapshot_kernel_generation(_snapshot: &Snapshot) -> u64 {
-    // INTEGRATOR_WIRE: _snapshot.kernel_generation
-    0
+fn snapshot_kernel_generation(snapshot: &Snapshot) -> u64 {
+    snapshot.kernel_generation
 }
 
 mod agents;
