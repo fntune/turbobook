@@ -1161,3 +1161,214 @@ def test_personal_cli_delete_rejects_empty_200_body_malformed_endpoint_and_late_
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_slow_chunk_size_trailer_and_gzip_header_abort_before_deadline_all_transports(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gzip
+    import socket
+    import threading
+    import time
+
+    _require_optional("requests")
+    google_requests = _require_optional("google.auth.transport.requests")
+    google_creds = _require_optional("google.oauth2.credentials")
+    google_exc = _require_optional("google.auth.exceptions")
+
+    gz_body = gzip.compress(b'{"assignments":[],"access_token":"late"}')
+    seen_paths: list[str] = []
+    client_ports: list[int] = []
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    def drip(conn: socket.socket, data: bytes) -> None:
+        for b in data:
+            time.sleep(0.23)
+            conn.sendall(bytes([b]))
+
+    def handle_conn(conn: socket.socket, peer_port: int) -> None:
+        try:
+            conn.settimeout(3.0)
+            req = conn.recv(4096)
+            if not req:
+                return
+            first = req.split(b"\r\n", 1)[0].decode("latin-1")
+            path = first.split(" ")[1] if len(first.split(" ")) >= 2 else "/"
+            seen_paths.append(path)
+            if path == "/fast-ok":
+                client_ports.append(peer_port)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\n\r\n{\"assignments\":[]}")
+                return
+            if path == "/trunc-zero-sess":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0")
+                return
+            status_line = b"HTTP/1.1 200 OK\r\n"
+            extra_hdr = b""
+            if path.startswith("/302-"):
+                status_line = b"HTTP/1.1 302 Found\r\n"
+                extra_hdr = b"Location: /fast-ok\r\n"
+            elif path.startswith("/404-"):
+                status_line = b"HTTP/1.1 404 Not Found\r\n"
+            kind = path.rsplit("-", 1)[-1]
+            if path.startswith("/sess-"):
+                client_ports.append(peer_port)
+            if kind == "chunksize":
+                conn.sendall(status_line + extra_hdr + b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+                drip(conn, b"00000002\r\n")
+                conn.sendall(b"{}\r\n0\r\n\r\n")
+            elif kind == "trailer":
+                conn.sendall(status_line + extra_hdr + b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n")
+                drip(conn, b"X-Tr:1234\r\n\r\n")
+            elif kind == "gzip":
+                conn.sendall(
+                    status_line + extra_hdr
+                    + b"Content-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: "
+                    + str(len(gz_body)).encode() + b"\r\n\r\n"
+                )
+                drip(conn, gz_body[:10])
+                conn.sendall(gz_body[10:])
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                c, addr = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(c, addr[1]), daemon=True).start()
+
+    t_srv = threading.Thread(target=serve, daemon=True)
+    t_srv.start()
+    base = f"http://127.0.0.1:{port}"
+    kinds = ("chunksize", "trailer", "gzip")
+    try:
+        # 1. AuthorizedSession: slow chunk-size line, slow trailer, and slow gzip header all abort <= 2.0s;
+        #    and aborted pooled connections are closed so a subsequent request uses a fresh socket!
+        shared_sess = auth_worker._wrap_deadline_session(
+            google_requests.AuthorizedSession(google_creds.Credentials(token="tok")),
+        )
+        for kind in kinds:
+            client_ports.clear()
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                shared_sess.get(f"{base}/sess-{kind}")
+            elapsed = time.monotonic() - t0
+            assert elapsed <= 2.0, f"AuthorizedSession {kind} overran 2.0s: {elapsed:.2f}s"
+            # Verify pooled connection was closed and NOT reused for the next request.
+            monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+            ok = shared_sess.get(f"{base}/fast-ok")
+            assert ok.status_code == 200 and ok.json() == {"assignments": []}
+            assert len(client_ports) == 2 and client_ports[0] != client_ports[1]
+
+        # Also verify AuthorizedSession rejects truncated `2\r\n{}\r\n0` chunked framing without deadline.
+        monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+        with pytest.raises(Exception):
+            shared_sess.get(f"{base}/trunc-zero-sess")
+
+        # 2. Credential refresh transport (_resolve_colab_cli_token + _DeadlineTransport): all 3 abort <= 2.0s, no save!
+        for kind in kinds:
+            local_creds = google_creds.Credentials(
+                token=None, refresh_token="rtok", token_uri=f"{base}/refresh-{kind}",
+                client_id="cid", client_secret="csec",
+            )
+            creds_cls = SimpleNamespace(from_authorized_user_info=lambda _info, c=local_creds: c)
+            monkeypatch.setattr(auth_worker, "google_colab", sentinel.installed_cli)
+            monkeypatch.setattr(auth_worker, "keyring", keyring, raising=False)
+            monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+            monkeypatch.setattr(auth_worker, "Credentials", creds_cls, raising=False)
+            monkeypatch.setattr(auth_worker, "GoogleRequest", google_requests.Request, raising=False)
+            monkeypatch.setattr(auth_worker, "GoogleAuthError", google_exc.GoogleAuthError, raising=False)
+            keyring.get_password.return_value = json.dumps({"client_id": "cid", "client_secret": "csec", "refresh_token": "rtok"})
+            keyring.set_password.reset_mock()
+
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                auth_worker._resolve_colab_cli_token()
+            elapsed = time.monotonic() - t0
+            assert elapsed <= 2.0, f"Refresh transport {kind} overran 2.0s: {elapsed:.2f}s"
+            keyring.set_password.assert_not_called()
+
+        # 3. HTTP 302 redirect (both urllib _http_json AND AuthorizedSession): all 3 abort <= 2.0s and never follow!
+        monkeypatch.undo()
+        seen_paths.clear()
+        for kind in kinds:
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                auth_worker._http_json("GET", f"{base}/302-{kind}")
+            assert time.monotonic() - t0 <= 2.0, f"urllib 302 {kind} overran 2.0s"
+
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                shared_sess.get(f"{base}/302-{kind}")
+            assert time.monotonic() - t0 <= 2.0, f"AuthorizedSession 302 {kind} overran 2.0s"
+        assert "/fast-ok" not in seen_paths
+
+        # 4. HTTP 404 error body (both urllib _http_json AND AuthorizedSession): all 3 abort <= 2.0s!
+        for kind in kinds:
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                auth_worker._http_json("GET", f"{base}/404-{kind}")
+            assert time.monotonic() - t0 <= 2.0, f"urllib 404 {kind} overran 2.0s"
+
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                shared_sess.get(f"{base}/404-{kind}")
+            assert time.monotonic() - t0 <= 2.0, f"AuthorizedSession 404 {kind} overran 2.0s"
+    finally:
+        stop_srv.set()
+        srv.close()
+        t_srv.join(timeout=2)
+
+
+def test_colab_cli_refresh_clock_rollback_blocks_late_keyring_save(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = {"mono": 800.0, "wall": 1_700_000_000.0}
+    monkeypatch.setattr(auth_worker.time, "monotonic", lambda: clock["mono"])
+    monkeypatch.setattr(auth_worker.time, "time", lambda: clock["wall"])
+
+    class FakeExpiredCreds:
+        valid = False
+        token = "stale"
+        scopes: list[str] = []
+        account = "user@example.com"
+
+        def refresh(self, _transport: object) -> None:
+            clock["mono"] += 1.5
+            clock["wall"] -= 2.0
+            self.token = "late-refreshed-tok"
+            self.valid = True
+
+        def to_json(self) -> str:
+            return json.dumps({"token": self.token})
+
+    monkeypatch.setattr(auth_worker, "google_colab", sentinel.installed_cli)
+    monkeypatch.setattr(auth_worker, "keyring", keyring, raising=False)
+    monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+    monkeypatch.setattr(auth_worker, "Credentials", SimpleNamespace(from_authorized_user_info=lambda _info: FakeExpiredCreds()), raising=False)
+    monkeypatch.setattr(auth_worker, "GoogleRequest", Mock(return_value=SimpleNamespace()), raising=False)
+    monkeypatch.setattr(auth_worker, "GoogleAuthError", RuntimeError, raising=False)
+    keyring.get_password.return_value = json.dumps({"refresh_token": "rtok", "client_id": "cid"})
+    keyring.set_password.reset_mock()
+
+    monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((clock["wall"] + 2.0) * 1000)))
+    with pytest.raises(TimeoutError, match="deadline"):
+        auth_worker._resolve_colab_cli_token()
+    keyring.set_password.assert_not_called()
