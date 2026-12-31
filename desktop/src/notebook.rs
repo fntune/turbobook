@@ -66,13 +66,10 @@ pub(crate) fn snapshot_drive_sync_operation_id(snapshot: &Snapshot) -> Option<&s
 pub(crate) fn drive_pull_completion_fields(
     outcome: &turbobook::protocol::DrivePullCompletion,
 ) -> (&str, bool, bool) {
-    // INTEGRATOR_WIRE: replace `outcome.committed` with `outcome.discard_drafts` once
-    // `w12-core` adds `#[serde(default)] pub discard_drafts: bool` to `DrivePullCompletion`.
-    let discard_drafts = outcome.committed;
     (
         outcome.operation_id.as_str(),
         outcome.committed,
-        discard_drafts,
+        outcome.discard_drafts,
     )
 }
 
@@ -147,42 +144,23 @@ pub(crate) struct NotebookStatusProbe {
     pub(crate) drive_state: DriveSyncServerState,
 }
 
-impl NotebookStatusProbe {
-    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
-        Self {
-            id: snapshot.id.clone(),
-            path: snapshot.path.clone(),
-            event: snapshot.event,
-            kernel_generation: snapshot_kernel_generation(snapshot),
-            drive_state: DriveSyncServerState::from_snapshot(snapshot),
-        }
-    }
-}
-
 pub(crate) fn fetch_session_status(client: &Client) -> Result<NotebookStatusProbe> {
-    // INTEGRATOR_WIRE: switch to `client.status()` once `w12-core` adds
-    // `turbobook::protocol::SessionStatus` and `Client::status(&self) -> Result<SessionStatus>`:
-    // let status = client.status()?;
-    // Ok(NotebookStatusProbe {
-    //     id: status.id,
-    //     path: status.path,
-    //     event: status.event,
-    //     kernel_generation: status.kernel_generation,
-    //     drive_state: DriveSyncServerState {
-    //         in_flight: status.drive_sync_in_flight,
-    //         operation_id: status.drive_sync_operation_id,
-    //         last_pull_outcome: status
-    //             .last_drive_pull_outcome
-    //             .as_ref()
-    //             .map(drive_pull_completion_fields)
-    //             .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
-    //     },
-    // })
-    let snap = match request(client, Request::Snapshot)? {
-        Reply::Snapshot(snap) => snap,
-        other => bail!("Unexpected session status response: {other:?}"),
-    };
-    Ok(NotebookStatusProbe::from_snapshot(&snap))
+    let status = client.status()?;
+    Ok(NotebookStatusProbe {
+        id: status.id,
+        path: status.path,
+        event: status.event,
+        kernel_generation: status.kernel_generation,
+        drive_state: DriveSyncServerState {
+            in_flight: status.drive_sync_in_flight,
+            operation_id: status.drive_sync_operation_id,
+            last_pull_outcome: status
+                .last_drive_pull_outcome
+                .as_ref()
+                .map(drive_pull_completion_fields)
+                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
+        },
+    })
 }
 
 fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
