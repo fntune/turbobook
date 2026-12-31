@@ -323,6 +323,8 @@ pub struct Snapshot {
     pub drive: Option<crate::drive::DriveSyncMeta>,
     #[serde(default)]
     pub draft_generation: u64,
+    #[serde(default)]
+    pub kernel_generation: u64,
 }
 
 impl Snapshot {
@@ -560,6 +562,8 @@ pub struct SessionState {
     pub drive: Option<crate::drive::DriveSyncMeta>,
     #[serde(default)]
     pub draft_generation: u64,
+    #[serde(default)]
+    pub kernel_generation: u64,
 }
 
 impl SessionState {
@@ -589,6 +593,7 @@ impl SessionState {
             backend: self.backend,
             drive: self.drive,
             draft_generation: self.draft_generation,
+            kernel_generation: self.kernel_generation,
         }
     }
 }
@@ -985,6 +990,8 @@ pub enum Request {
         client_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kernel_generation: Option<u64>,
     },
     Keep {
         id: String,

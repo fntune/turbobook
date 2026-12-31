@@ -697,6 +697,7 @@ impl Client {
                 value,
                 client_id: None,
                 sequence: None,
+                kernel_generation: None,
             })?
             .checked()?
         else {
@@ -1987,6 +1988,7 @@ mod tests {
             backend: crate::colab::KernelBackend::Local,
             drive: None,
             draft_generation: 0,
+            kernel_generation: 0,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {

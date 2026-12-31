@@ -210,6 +210,8 @@ pub(super) struct Branch {
     lease: Option<File>,
     active_point_ops: HashMap<String, PendingOpKind>,
     unresolved_deletes: HashSet<String>,
+    deferred_download_clears: HashSet<String>,
+    deferred_restore_status: Option<bool>,
 }
 
 fn key(path: &Path) -> String {
@@ -322,6 +324,8 @@ impl Branch {
             lease: None,
             active_point_ops: HashMap::new(),
             unresolved_deletes: HashSet::new(),
+            deferred_download_clears: HashSet::new(),
+            deferred_restore_status: None,
         };
         if !enabled && private.is_none() {
             return Ok(branch);
@@ -536,14 +540,18 @@ impl Branch {
             storage::write_json(&path, &stored)
         }
     }
-    /// Persist any in-memory `unresolved_deletes` entries to `family.json` as soon as catalog
-    /// access succeeds, ensuring `pin`/`branch` remain blocked even across session restarts.
+    /// Persist any in-memory `unresolved_deletes`, deferred download pending-op clears, or
+    /// deferred child availability updates to `family.json` as soon as catalog access succeeds.
     pub(super) fn reconcile_unresolved_deletes(
         &mut self,
         session_id: &str,
         deadline: Option<Instant>,
     ) -> Result<()> {
-        if !self.enabled || self.unresolved_deletes.is_empty() {
+        if !self.enabled
+            || (self.unresolved_deletes.is_empty()
+                && self.deferred_download_clears.is_empty()
+                && self.deferred_restore_status.is_none())
+        {
             return Ok(());
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
@@ -583,15 +591,58 @@ impl Branch {
                 removed_ids.push(id.clone());
             }
         }
+        let mut cleared_downloads = Vec::new();
+        for id in &self.deferred_download_clears {
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.pending_op.as_ref().is_some_and(|op| {
+                    op.kind == PendingOpKind::Downloading && op.session == session_id
+                }) {
+                    point.pending_op = None;
+                    if !self.data().join(id).exists() {
+                        point.info.downloaded = false;
+                    }
+                    changed = true;
+                }
+                cleared_downloads.push(id.clone());
+            } else {
+                cleared_downloads.push(id.clone());
+            }
+        }
+        let mut applied_restore_status = false;
+        if let Some(available) = self.deferred_restore_status {
+            if self.child() {
+                if let Ok(node) = family.node_mut(&self.id) {
+                    if node.info.available != available {
+                        node.info.available = available;
+                        changed = true;
+                    }
+                    applied_restore_status = true;
+                }
+            } else {
+                applied_restore_status = true;
+            }
+        }
         if changed {
             if self.write(&family).is_ok() {
                 for id in removed_ids {
                     self.clear_active_point_op(&id);
                 }
+                for id in cleared_downloads {
+                    self.deferred_download_clears.remove(&id);
+                }
+                if applied_restore_status {
+                    self.deferred_restore_status = None;
+                }
             }
         } else {
             for id in removed_ids {
                 self.clear_active_point_op(&id);
+            }
+            for id in cleared_downloads {
+                self.deferred_download_clears.remove(&id);
+            }
+            if applied_restore_status {
+                self.deferred_restore_status = None;
             }
         }
         Ok(())
@@ -658,14 +709,38 @@ impl Branch {
     }
 
     pub(super) fn restore_status(&mut self, available: bool) -> Result<()> {
+        self.restore_status_with_deadline(available, None)
+    }
+
+    pub(super) fn restore_status_with_deadline(
+        &mut self,
+        available: bool,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if self.child() {
-            let _lock = self.transaction()?;
-            let mut family = self.read()?;
+            let _lock = match self.transaction_with_deadline(deadline) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
+            };
+            let mut family = match self.read() {
+                Ok(family) => family,
+                Err(error) => {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
+            };
             let info = &mut family.node_mut(&self.id)?.info;
             if info.available != available {
                 info.available = available;
-                self.write(&family)?;
+                if let Err(error) = self.write(&family) {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
             }
+            self.deferred_restore_status = None;
         }
         Ok(())
     }
@@ -711,20 +786,64 @@ fn original(config: &Config, id: &str, backend: &KernelBackend) -> BranchInfo {
 
 impl Session {
     pub(super) fn init_family(&mut self) -> Result<()> {
+        self.init_family_with_deadline(None)
+            .map_err(|fault| anyhow::anyhow!("{}", fault.message))
+    }
+
+    pub(super) fn init_family_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), Fault> {
         if self.branch.enabled {
             return Ok(());
         }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fault {
+                cause: Some(ErrorCause::Disconnected),
+                code: "unavailable",
+                message: "checkpoint capture timed out before initializing branch family".into(),
+            });
+        }
         let dir = &self.branch.dir;
         let root = self.branch.project().parent().expect("branch root");
-        fs::create_dir_all(root.parent().expect("state directory"))?;
+        fs::create_dir_all(root.parent().expect("state directory")).map_err(anyhow::Error::from)?;
         for folder in [root, self.branch.project(), dir, &self.branch.data()] {
             storage::private_dir(folder)?;
         }
-        let _lock = self.branch.transaction()?;
-        ensure!(
-            !dir.join("family.json").try_exists()?,
-            "Another session created this branch family. Reopen the notebook."
-        );
+        let _lock = self
+            .branch
+            .transaction_with_deadline(deadline)
+            .map_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::TimedOut)
+                {
+                    Fault {
+                        cause: Some(ErrorCause::Disconnected),
+                        code: "unavailable",
+                        message: "checkpoint capture timed out while waiting for catalog lock"
+                            .into(),
+                    }
+                } else {
+                    Fault::from(err)
+                }
+            })?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fault {
+                cause: Some(ErrorCause::Disconnected),
+                code: "unavailable",
+                message: "checkpoint capture timed out before initializing branch family".into(),
+            });
+        }
+        if dir
+            .join("family.json")
+            .try_exists()
+            .map_err(anyhow::Error::from)?
+        {
+            return Err(Fault::from(anyhow::anyhow!(
+                "Another session created this branch family. Reopen the notebook."
+            )));
+        }
         let mut family = Family::default();
         family.nodes.push(Node::new(original(
             &self.config,
@@ -865,6 +984,7 @@ impl Session {
         if self.recovery.is_some() {
             return Err(Fault::conflict("Resolve notebook recovery first."));
         }
+        self.require_not_reopen_required()?;
         let mut opened = None;
         let mut comparison = None;
         let mut kept = Vec::new();

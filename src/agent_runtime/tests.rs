@@ -1804,6 +1804,7 @@ fn live_turbo_uncertain_result_retrieval_rechecks_same_request_id_without_duplic
                             backend: crate::colab::KernelBackend::Local,
                             drive: None,
                             draft_generation: 0,
+                            kernel_generation: 0,
                         },
                         cells: vec![],
                         runs: vec![RunState {

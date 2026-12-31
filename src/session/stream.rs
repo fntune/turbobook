@@ -500,12 +500,25 @@ impl Session {
     }
 
     pub(super) fn state(&self) -> SessionState {
-        let drive = self.drive.clone().map(|mut meta| {
-            if meta.state == crate::drive::DriveSyncState::Synced && self.revision != self.saved {
+        let session_dirty = self.revision != self.saved;
+        let mut drive = self.drive.clone().map(|mut meta| {
+            if meta.state == crate::drive::DriveSyncState::Synced && session_dirty {
                 meta.state = crate::drive::DriveSyncState::Dirty;
             }
             meta
         });
+        if let Some(path) = self.config.path.as_deref()
+            && let Ok(Some(manifest)) = crate::drive::load_manifest(path)
+            && drive
+                .as_ref()
+                .is_none_or(|cached| cached.file_id != manifest.file_id)
+        {
+            drive = Some(crate::drive::status_for_manifest_with_hash(
+                &manifest,
+                self.file_hash.as_deref(),
+                session_dirty,
+            ));
+        }
         SessionState {
             path: self.config.path.clone(),
             lifetime: self.config.lifetime,
@@ -528,6 +541,7 @@ impl Session {
             backend: self.backend.clone(),
             drive,
             draft_generation: self.draft_generation,
+            kernel_generation: self.kernel_generation,
         }
     }
 
@@ -778,6 +792,7 @@ mod tests {
                 backend: crate::colab::KernelBackend::Local,
                 drive: None,
                 draft_generation: 0,
+                kernel_generation: 0,
             },
             cells: vec![CellState {
                 id: "cell".into(),

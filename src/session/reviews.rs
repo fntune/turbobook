@@ -282,6 +282,7 @@ impl Session {
                 "Resolve recovery or wait for the current run before inspecting the runtime.",
             ));
         }
+        self.require_not_reopen_required()?;
         if self.worker_init_in_flight() {
             return Err(Fault::conflict(
                 "Wait for the runtime reconnection or backend switch to finish.",
@@ -404,6 +405,9 @@ impl Session {
                         false,
                         Err(Fault::conflict("Resolve notebook recovery first.")),
                     );
+                }
+                if let Err(fault) = self.require_not_reopen_required() {
+                    return (false, Err(fault));
                 }
                 if let Err(fault) = self.idle() {
                     return (false, Err(fault));
@@ -785,6 +789,7 @@ impl Session {
         id: &str,
         decision: Decision,
         reviewer: &str,
+        deadline: Instant,
     ) -> Result<Option<branches::DeferredBranchOp>, Fault> {
         let entry = self.guided.review_entry(id)?;
         if entry.resolving.is_some() {
@@ -807,6 +812,7 @@ impl Session {
                 "resolve pending notebook recovery before making changes",
             ));
         }
+        self.require_not_reopen_required()?;
         if reviewer.starts_with("agent:") || reviewer == review.actor {
             return Err(Fault::invalid("Branch requests require a user decision."));
         }
@@ -821,7 +827,11 @@ impl Session {
         if let Some(entry) = self.guided.reviews.iter_mut().find(|e| e.review.id == id) {
             entry.resolving = Some(Decision::Allow);
         }
-        match self.start_async_capture(names, Some((id.to_owned(), reviewer.to_owned()))) {
+        match self.start_async_capture(
+            names,
+            Some((id.to_owned(), reviewer.to_owned())),
+            Some(deadline),
+        ) {
             Ok(op) => Ok(Some(op)),
             Err(fault) => {
                 // Settle the review immediately so the waiting agent does not hang for 30m.

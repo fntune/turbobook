@@ -931,6 +931,7 @@ mod tests {
                                 backend: crate::colab::KernelBackend::Local,
                                 drive: None,
                                 draft_generation: 0,
+                                kernel_generation: 0,
                             },
                             cells: vec![],
                             runs: vec![],
@@ -1070,6 +1071,7 @@ mod tests {
                                 backend: crate::colab::KernelBackend::Local,
                                 drive: None,
                                 draft_generation: 0,
+                                kernel_generation: 0,
                             },
                             cells: vec![],
                             runs: vec![RunState {
