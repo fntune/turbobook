@@ -1126,6 +1126,28 @@ impl Notebook {
                 cx.notify();
             }
             ProjectEvent::Ready | ProjectEvent::Catalog | ProjectEvent::Created { .. } => {
+                if matches!(event, ProjectEvent::Catalog) {
+                    let p = project.read(cx);
+                    if self
+                        .agents
+                        .pending_draft
+                        .as_deref()
+                        .is_some_and(|id| p.is_thread_deleted(id))
+                    {
+                        self.agents.pending_draft = None;
+                        self.agents.pending_draft_submission = None;
+                        self.agents.pending_draft_sources.clear();
+                    }
+                    if let Some(inline) = self.agents.inline.as_mut()
+                        && inline
+                            .pending
+                            .as_deref()
+                            .is_some_and(|id| p.is_thread_deleted(id))
+                    {
+                        inline.pending = None;
+                        inline.pending_submission = None;
+                    }
+                }
                 self.refresh_experiment_history(window, cx);
                 if pane_open && let Some(detail) = &self.agents.detail {
                     detail.update(cx, |_, cx| cx.notify());
@@ -4423,6 +4445,33 @@ sys.stdout.flush()
                     window,
                     cx,
                 );
+                assert!(book.agents.pending_draft.is_none());
+
+                // Remote deletion observed via an accepted SSH list (recorded in
+                // Project::deleted_thread_ids and emitting Catalog) also clears pending_draft!
+                let remote_deleted_id = uuid::Uuid::new_v4().to_string();
+                let remote_row: crate::agent_runtime::AgentThread =
+                    serde_json::from_value(serde_json::json!({
+                        "id": remote_deleted_id,
+                        "title": "Remote inline",
+                        "agent": { "executable": "/usr/bin/false", "arguments": [] },
+                        "updated": 2,
+                        "turns": []
+                    }))
+                    .unwrap();
+                book.agents.pending_draft = Some(remote_deleted_id.clone());
+                project.update(cx, |p, cx| {
+                    let existing_row = p.thread(&existing_id).unwrap().clone();
+                    let tok1 = p.begin_list_refresh();
+                    assert!(p.reconcile_saved_threads_with_token(
+                        vec![existing_row.clone(), remote_row],
+                        &tok1,
+                        cx,
+                    ));
+                    let tok2 = p.begin_list_refresh();
+                    assert!(p.reconcile_saved_threads_with_token(vec![existing_row], &tok2, cx));
+                });
+                book.on_project_event(&project, &ProjectEvent::Catalog, window, cx);
                 assert!(book.agents.pending_draft.is_none());
             })
             .unwrap();

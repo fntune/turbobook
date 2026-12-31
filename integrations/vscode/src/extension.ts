@@ -360,6 +360,7 @@ export async function executeCell(
   let activeRun: { id: string; started: boolean } | undefined;
   let confirmedOutcome: RunStateResult | undefined;
   let runExpired = false;
+  let runTerminated = false;
   let latestState: RunStateResult | undefined;
   let executionEnded = false;
   let stopInFlight: Promise<StopRunResult | undefined> | undefined;
@@ -391,6 +392,20 @@ export async function executeCell(
     }
   };
 
+  const hasTerminalRunOutcome = (cause: unknown, expectedRunId?: string, expectedCellId?: string): boolean => {
+    if (!cause || typeof cause !== "object") {
+      return false;
+    }
+    const candidate = cause as { id?: unknown; cell?: unknown; outcome?: unknown };
+    if (expectedRunId !== undefined && candidate.id !== expectedRunId) {
+      return false;
+    }
+    if (expectedCellId !== undefined && candidate.cell !== expectedCellId) {
+      return false;
+    }
+    return candidate.outcome !== null && candidate.outcome !== undefined;
+  };
+
   const validateRunIdentity = (run: RunStateResult["run"]) => {
     if (run.cell !== identity.data.id) {
       throw new CliError("Could not confirm the result for this cell.", "other", run);
@@ -408,10 +423,30 @@ export async function executeCell(
     if (confirmedOutcome) {
       return confirmedOutcome;
     }
-    validateRunIdentity(state.run);
+    if (activeRun && state.run.id !== activeRun.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
+    }
+    if (state.run.cell !== identity.data.id) {
+      throw new CliError("Could not confirm the result for this cell.", "other", state.run);
+    }
+    // Separate completion tracking from output validation: if the SAME runId for this
+    // cell reached a confirmed terminal outcome at a different revision, untrack it
+    // before rejecting with `source_changed` so subsequent refreshes do not loop forever.
+    if (state.run.revision !== identity.data.revision) {
+      if (state.run.outcome !== null) {
+        runTerminated = true;
+        untrack();
+      }
+      throw new CliError(
+        "This cell changed in Turbobook. Refresh before running it.",
+        "source_changed",
+        state.run,
+      );
+    }
     latestState = state;
     if (state.run.outcome !== null) {
       confirmedOutcome = state;
+      runTerminated = true;
       succeeded = outcomeSucceeded(state.run.outcome);
       untrack();
     }
@@ -427,12 +462,14 @@ export async function executeCell(
     }
     if (!observeInFlight) {
       const target = activeRun;
-      const attempt = Promise.resolve(cli.wait(session, target.id, { expected: identity.data }))
+      const attempt = Promise.resolve(cli.wait(session, target.id))
         .then((state) => {
           if (confirmedOutcome) {
             return confirmedOutcome;
           }
-          activeRun = { id: state.run.id, started: state.run.started ?? target.started };
+          if (state.run.id === target.id) {
+            activeRun = { id: state.run.id, started: state.run.started ?? target.started };
+          }
           return recordState(state);
         })
         .catch((error) => {
@@ -441,6 +478,13 @@ export async function executeCell(
           }
           if (error instanceof CliError && error.kind === "run_not_found") {
             runExpired = true;
+            untrack();
+          } else if (
+            error instanceof CliError
+            && error.kind === "source_changed"
+            && hasTerminalRunOutcome(error.cause, target.id, identity.data.id)
+          ) {
+            runTerminated = true;
             untrack();
           }
           throw error;
@@ -457,7 +501,7 @@ export async function executeCell(
 
   const runStopAttempt = (): Promise<StopRunResult | undefined> => {
     cancelRequested = true;
-    if (!activeRun || confirmedOutcome || runExpired) {
+    if (!activeRun || confirmedOutcome || runExpired || runTerminated) {
       return Promise.resolve(undefined);
     }
     if (!stopInFlight) {
@@ -516,7 +560,7 @@ export async function executeCell(
     if (confirmedOutcome) {
       return confirmedOutcome;
     }
-    if (!activeRun || runExpired) {
+    if (!activeRun || runExpired || runTerminated) {
       return latestState;
     }
     const state = await observeOnce();
@@ -614,7 +658,7 @@ export async function executeCell(
     // Retain run tracking from server acceptance until a confirmed terminal result,
     // explicit server `run_not_found` expiry, or explicit user detach — even when
     // BOTH Stop and observation wait fail transiently.
-    if (!activeRun || latchedOutcome() || runExpired) {
+    if (!activeRun || latchedOutcome() || runExpired || runTerminated) {
       untrack();
     }
     execution.end(succeeded, Date.now());
@@ -647,6 +691,17 @@ export function activate(context: vscode.ExtensionContext): void {
           if (item.status === "fulfilled" && item.value?.run.outcome) {
             anyTerminal = true;
           } else if (item.status === "rejected") {
+            if (
+              item.reason instanceof CliError
+              && item.reason.kind === "source_changed"
+              && item.reason.cause
+              && typeof item.reason.cause === "object"
+              && "outcome" in item.reason.cause
+              && (item.reason.cause as { outcome?: unknown }).outcome !== null
+              && (item.reason.cause as { outcome?: unknown }).outcome !== undefined
+            ) {
+              anyTerminal = true;
+            }
             void vscode.window.showErrorMessage(reportError(item.reason));
           }
         }

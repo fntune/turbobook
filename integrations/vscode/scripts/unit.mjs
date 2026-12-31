@@ -391,6 +391,8 @@ async function testRevisionMismatchRefusesOutputs() {
   const { controller, execs } = makeController();
   let previewCalled = false;
 
+  // Case 1: Immediate completion at changed revision rejects with source_changed,
+  // refuses outputs, AND removes the completed run from activeRuns tracking.
   await assert.rejects(
     executeCell(
       makeCell(uri, { revision: 3 }),
@@ -418,6 +420,150 @@ async function testRevisionMismatchRefusesOutputs() {
   );
   assert.equal(previewCalled, false);
   assert.equal(execs[0].outputs, null);
+  assert.equal(
+    activeRuns.get(uri.toString())?.size ?? 0,
+    0,
+    "completed run at a changed revision must be untracked immediately",
+  );
+  assert.equal(activeRuns.size, 0);
+
+  // Case 2: Queued on paused queue at rev 3 -> edited to rev 4 -> non-terminal refresh stays
+  // tracked -> completed at rev 4 on refresh #1 rejects with source_changed & untracks
+  // (tracked === 0) -> refresh #2 performs ZERO redundant run wait calls!
+  let waitCalls = 0;
+  let completedRev4 = false;
+  await executeCell(
+    makeCell(uri, { revision: 3 }),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-paused-rev", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "pause-rev", reason: "run_failed" },
+        requestId: "req-paused-rev",
+      }),
+      wait: async () => {
+        waitCalls += 1;
+        if (!completedRev4) {
+          return {
+            run: { id: "run-paused-rev", cell: "cell-1", revision: 4, started: false, outcome: null, outputs: { count: 0 } },
+            pause: { id: "pause-rev", reason: "run_failed" },
+          };
+        }
+        return {
+          run: { id: "run-paused-rev", cell: "cell-1", revision: 4, started: true, outcome: "succeeded", outputs: { count: 1 } },
+          pause: null,
+        };
+      },
+      stopRun: async () => ({ kind: "interrupt_acknowledged" }),
+      preview: async () => {
+        previewCalled = true;
+        return { count: 1, outputs: [{ kind: "complete", output: { type: "stdout", text: "stale" } }] };
+      },
+    }),
+  );
+  assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 1);
+
+  const refreshAll = async () => {
+    const entries = [...(activeRuns.get(uri.toString()) ?? [])];
+    return await Promise.allSettled(entries.map((entry) => entry.refresh()));
+  };
+
+  // Non-terminal wait at rev 4 still rejects with source_changed but keeps tracking until terminal.
+  const nonTerminal = await refreshAll();
+  assert.equal(nonTerminal.length, 1);
+  assert.equal(nonTerminal[0].status, "rejected");
+  assert.ok(nonTerminal[0].reason instanceof CliError && nonTerminal[0].reason.kind === "source_changed");
+  assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 1, "non-terminal run must stay tracked");
+  assert.equal(waitCalls, 1);
+
+  // Run now completes at rev 4: refresh #1 rejects with source_changed AND untracks!
+  completedRev4 = true;
+  const firstCompleted = await refreshAll();
+  assert.equal(firstCompleted.length, 1);
+  assert.equal(firstCompleted[0].status, "rejected");
+  assert.ok(firstCompleted[0].reason instanceof CliError && firstCompleted[0].reason.kind === "source_changed");
+  assert.equal(
+    activeRuns.get(uri.toString())?.size ?? 0,
+    0,
+    "completed run at changed revision must leave tracked === 0",
+  );
+  assert.equal(activeRuns.size, 0);
+  assert.equal(waitCalls, 2);
+  assert.equal(previewCalled, false);
+
+  // Refresh #2: tracked === 0 and ZERO redundant run wait calls!
+  const secondRefresh = await refreshAll();
+  assert.equal(secondRefresh.length, 0);
+  assert.equal(activeRuns.size, 0);
+  assert.equal(waitCalls, 2);
+
+  // Case 3: End-to-end with real Cli wrapper (run wait returning rev 4 terminal outcome).
+  const dir = mkdtempSync(join(tmpdir(), "tb-vscode-rev-cli-"));
+  const logFile = join(dir, "invocations.jsonl");
+  const script = join(dir, "fake-turbobook-rev");
+  writeFileSync(
+    script,
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
+const group = args[4];
+const op = args[5];
+if (group === "cell" && op === "run") {
+  process.stdout.write(JSON.stringify({
+    version: 1,
+    type: "run_state",
+    data: {
+      run: { id: "run-cli-rev", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+      pause: { id: "p-cli", reason: "run_failed" }
+    }
+  }));
+  process.exit(0);
+}
+if (group === "run" && op === "wait") {
+  process.stdout.write(JSON.stringify({
+    version: 1,
+    type: "run_state",
+    data: {
+      run: { id: args[6], cell: "cell-1", revision: 4, started: true, outcome: "succeeded", outputs: { count: 1 } },
+      pause: null
+    }
+  }));
+  process.exit(0);
+}
+process.exit(4);
+`,
+  );
+  chmodSync(script, 0o700);
+  try {
+    const realCli = new Cli(script);
+    await executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => realCli,
+    );
+    assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 1);
+
+    const cliRefresh1 = await refreshAll();
+    assert.equal(cliRefresh1.length, 1);
+    assert.equal(cliRefresh1[0].status, "rejected");
+    assert.ok(cliRefresh1[0].reason instanceof CliError && cliRefresh1[0].reason.kind === "source_changed");
+    assert.equal(activeRuns.size, 0, "real Cli completed run at changed revision must leave tracked === 0");
+
+    const cliRefresh2 = await refreshAll();
+    assert.equal(cliRefresh2.length, 0);
+    assert.equal(activeRuns.size, 0);
+
+    const invocations = readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const waits = invocations.filter((args) => args[4] === "run" && args[5] === "wait");
+    assert.equal(waits.length, 1, "second refresh must perform zero redundant run wait calls");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   files.dispose();
 }
 

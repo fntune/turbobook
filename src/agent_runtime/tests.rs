@@ -3298,3 +3298,289 @@ fn list_readonly_does_not_substitute_obsolete_recovery_copy_for_unreadable_prima
     assert_eq!(recovered_only[0].turns[0].response, "unwritable history");
     Ok(())
 }
+
+#[test]
+fn list_readonly_errors_when_recovery_dir_or_parent_is_not_a_directory() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let healthy = f.store.create("Healthy ordinary", f.adapter.clone())?;
+    let healthy_turn = f.start(&rt, Some(&healthy.id), "ordinary ok", false)?;
+    assert_eq!(finish(&healthy_turn)?.0, TurnStatus::Complete);
+
+    // Create a recovery-only thread by triggering an unwritable primary save and removing primary file.
+    let recovered_turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&recovered_turn)?.0, TurnStatus::Complete);
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let recovery_root = f._temp.path().join("state/reply-recovery");
+    let sidecar_dir = recovery_root.join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", recovered_turn.id));
+    let primary_recovered = f.store.dir.join(format!("{}.json", recovered_turn.id));
+    assert!(recovery_file.exists());
+    fs::remove_file(&primary_recovered)?;
+
+    // Sanity: before blocking, list_readonly sees both healthy and recovery-only threads.
+    assert_eq!(f.store.list_readonly()?.len(), 2);
+
+    // Case 1: The project recovery directory path itself is replaced with a regular file
+    // (ErrorKind::NotADirectory). list_readonly MUST fail instead of omitting recovery-only threads!
+    let backup_dir = f._temp.path().join("state/reply-recovery-backup");
+    fs::rename(&sidecar_dir, &backup_dir)?;
+    fs::write(&sidecar_dir, b"not a directory")?;
+    let err = f
+        .store
+        .list_readonly()
+        .expect_err("list_readonly must fail when recovery dir is a regular file");
+    assert!(
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+        }),
+        "expected NotADirectory in error chain, got: {err:#}"
+    );
+    // Startup list() still preserves access to healthy ordinary history!
+    let startup_rows = f.store.list()?;
+    assert_eq!(startup_rows.len(), 1);
+    assert_eq!(startup_rows[0].id, healthy.id);
+
+    // Case 2: A parent component (`state/reply-recovery`) is replaced with a regular file.
+    fs::remove_file(&sidecar_dir)?;
+    fs::remove_dir(&recovery_root)?;
+    fs::write(&recovery_root, b"not a directory")?;
+    let parent_err = f
+        .store
+        .list_readonly()
+        .expect_err("list_readonly must fail when reply-recovery parent is a regular file");
+    assert!(
+        parent_err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+        }),
+        "expected NotADirectory in parent error chain, got: {parent_err:#}"
+    );
+    // Startup list() still works for healthy ordinary history.
+    assert_eq!(f.store.list()?.len(), 1);
+
+    // Case 3: Genuine absence (ErrorKind::NotFound) succeeds cleanly.
+    fs::remove_file(&recovery_root)?;
+    let absent_rows = f.store.list_readonly()?;
+    assert_eq!(absent_rows.len(), 1);
+    assert_eq!(absent_rows[0].id, healthy.id);
+
+    // Restore recovery dir and confirm recovery-only thread reappears.
+    fs::create_dir(&recovery_root)?;
+    fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o700))?;
+    fs::rename(&backup_dir, &sidecar_dir)?;
+    assert_eq!(f.store.list_readonly()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn committed_deletion_marker_between_recovery_load_and_primary_read_never_resurrects_history()
+-> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Leave obsolete recovery copy (Turn A only) behind while Turn B saves to primary.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let turn_b = f.start(&rt, Some(&turn_a.id), "turn B", false)?;
+    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
+    assert!(recovery_file.exists());
+    let primary_bytes = fs::read(&primary_file)?;
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    let recovery_bytes = fs::read(&recovery_file)?;
+
+    // Case 1: Deletion tombstone is committed AFTER recovery copy is loaded and BEFORE
+    // primary read runs (primary file still exists). MUST fail instead of returning obsolete A!
+    let err1 = f
+        .store
+        .read_latest_with_hook(&turn_a.id, || {
+            fs::write(&tombstone_file, &primary_bytes)?;
+            Ok(())
+        })
+        .expect_err("committed deletion marker must block recovery fallback");
+    assert!(
+        err1.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    fs::remove_file(&tombstone_file)?;
+
+    // Case 2: Deletion tombstone is committed AND primary file is removed between recovery
+    // load and primary read. MUST fail instead of treating deletion as missing primary!
+    let err2 = f
+        .store
+        .read_latest_with_hook(&turn_a.id, || {
+            fs::write(&tombstone_file, &primary_bytes)?;
+            fs::remove_file(&primary_file)?;
+            Ok(())
+        })
+        .expect_err("committed deletion marker with removed primary must block recovery fallback");
+    assert!(
+        err2.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    fs::remove_file(&tombstone_file)?;
+    fs::write(&primary_file, &primary_bytes)?;
+
+    // Case 3: Display path (`display_thread`) ALSO must never fall back to recovery copy
+    // when a deletion marker was committed after recovery copy load!
+    let err3 = f
+        .store
+        .read_with_hook(&turn_a.id, || {
+            fs::write(&tombstone_file, &primary_bytes)?;
+            Ok(())
+        })
+        .expect_err("display_thread must never resurrect a deleted thread from recovery copy");
+    assert!(
+        err3.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    fs::remove_file(&tombstone_file)?;
+
+    // Case 4: Another client completes a FULL deletion (writes tombstone, clears recovery
+    // copy, deletes primary, removes tombstone) between recovery load and primary read!
+    // MUST still return Err and never resurrect obsolete recovery copy A!
+    let store_for_delete = f.store.clone();
+    let id_for_delete = turn_a.id.clone();
+    let err4 = f
+        .store
+        .read_latest_with_hook(&turn_a.id, move || {
+            store_for_delete.delete(&id_for_delete)?;
+            Ok(())
+        })
+        .expect_err("completed concurrent delete must never resurrect obsolete recovery copy");
+    assert!(
+        err4.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+
+    // Case 5: Genuine filesystem absence of primary file (NO tombstone, recovery copy present)
+    // STILL permits recovery fallback!
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let fallback = f.store.read_latest(&turn_a.id)?;
+    assert_eq!(fallback.turns.len(), 1);
+    assert_eq!(fallback.turns[0].response, "unwritable history");
+    Ok(())
+}
+
+#[test]
+fn persist_recovered_reply_propagates_unreadable_event_log_error_without_overwriting_running_turn()
+-> Result<()> {
+    let f = Fixture::new("live")?;
+    let events_dir = f._temp.path().join("state/agent-events");
+    let mut thread = f.store.create("Protected event log", f.adapter.clone())?;
+    let turn_id = Uuid::new_v4().to_string();
+    thread.turns.push(TurnRecord {
+        id: turn_id.clone(),
+        actor: "agent:test@codex".into(),
+        prompt: "Original prompt".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+    write_event_log(
+        &events_dir,
+        &turn_id,
+        &[
+            TurnEvent::Text("Original completed result".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let log_path = host::events_path_in(&events_dir, &turn_id)?;
+
+    // Case 1: Deny read permission on completed event log -> conflicting persist_recovered_reply
+    // MUST return Err and leave the Running record untouched!
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o000))?;
+        let err = f
+            .store
+            .persist_recovered_reply(RecoveredReply {
+                thread_id: thread.id.clone(),
+                turn_id: turn_id.clone(),
+                response: "Conflicting stale reply".into(),
+                activity: vec![],
+                links: vec![],
+                status: TurnStatus::Failed("stale timeout".into()),
+            })
+            .expect_err("unreadable event log must fail persist_recovered_reply");
+        fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))?;
+        assert!(
+            user_error(&err, "fallback").contains("agent event log"),
+            "unexpected error: {err:#}"
+        );
+        let still_running = f.store.read_saved(&thread.id)?;
+        assert_eq!(still_running.turns[0].status, TurnStatus::Running);
+        assert_eq!(still_running.turns[0].response, "");
+    }
+
+    // Case 2: Blocked event log directory (NotADirectory, works even under root) ALSO
+    // propagates Err without overwriting the Running record.
+    let backup_events = f._temp.path().join("state/agent-events-backup");
+    fs::rename(&events_dir, &backup_events)?;
+    fs::write(&events_dir, b"blocked")?;
+    let blocked_err = f
+        .store
+        .persist_recovered_reply(RecoveredReply {
+            thread_id: thread.id.clone(),
+            turn_id: turn_id.clone(),
+            response: "Conflicting reply while blocked".into(),
+            activity: vec![],
+            links: vec![],
+            status: TurnStatus::Complete,
+        })
+        .expect_err("blocked event log dir must fail persist_recovered_reply");
+    fs::remove_file(&events_dir)?;
+    fs::rename(&backup_events, &events_dir)?;
+    assert!(
+        user_error(&blocked_err, "fallback").contains("agent event log"),
+        "unexpected error: {blocked_err:#}"
+    );
+    let still_running = f.store.read_saved(&thread.id)?;
+    assert_eq!(still_running.turns[0].status, TurnStatus::Running);
+    assert_eq!(still_running.turns[0].response, "");
+
+    // After restoring access, original completed result is recovered cleanly and conflicting
+    // replies are still rejected!
+    let conflict_err = f
+        .store
+        .persist_recovered_reply(RecoveredReply {
+            thread_id: thread.id.clone(),
+            turn_id,
+            response: "Conflicting stale reply".into(),
+            activity: vec![],
+            links: vec![],
+            status: TurnStatus::Failed("stale timeout".into()),
+        })
+        .expect_err("conflicting reply must be rejected after event log recovery");
+    assert_eq!(
+        user_error(&conflict_err, "fallback"),
+        "The turn already finished with a different result."
+    );
+    let recovered = f.store.read_saved(&thread.id)?;
+    assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
+    assert_eq!(recovered.turns[0].response, "Original completed result");
+    Ok(())
+}

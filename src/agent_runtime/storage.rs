@@ -47,6 +47,31 @@ impl std::error::Error for EventLogReadError {
     }
 }
 
+#[derive(Debug)]
+struct ThreadDeletedError;
+
+impl std::fmt::Display for ThreadDeletedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("thread was deleted")
+    }
+}
+
+impl std::error::Error for ThreadDeletedError {}
+
+fn thread_deleted_error() -> anyhow::Error {
+    std::io::Error::new(ErrorKind::NotFound, ThreadDeletedError).into()
+}
+
+fn is_deleted(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ThreadDeletedError>())
+}
+
+enum PrimaryRead {
+    Present(AgentThread),
+    Missing,
+    Deleted,
+}
+
 #[derive(Clone)]
 pub struct ThreadStore {
     pub(super) project: PathBuf,
@@ -508,17 +533,36 @@ impl ThreadStore {
         Ok(file)
     }
 
+    fn read_primary(&self, id: &str) -> Result<PrimaryRead> {
+        if self.is_tombstoned(id)? {
+            return Ok(PrimaryRead::Deleted);
+        }
+        let bytes = match fs::read(self.dir.join(format!("{id}.json"))) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if self.is_tombstoned(id)? {
+                    return Ok(PrimaryRead::Deleted);
+                }
+                return Ok(PrimaryRead::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let row: AgentThread = serde_json::from_slice(&bytes)?;
+        ensure!(row.id == id, "thread filename does not match the record");
+        Ok(PrimaryRead::Present(row))
+    }
+
     pub fn read_saved(&self, id: &str) -> Result<AgentThread> {
         if let Some(transport) = &self.transport {
             return transport.call(&self.project, AgentCall::Read { thread: id.into() });
         }
-        if self.is_tombstoned(id)? {
-            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+        match self.read_primary(id)? {
+            PrimaryRead::Present(row) => Ok(row),
+            PrimaryRead::Deleted => Err(thread_deleted_error()),
+            PrimaryRead::Missing => {
+                Err(std::io::Error::new(ErrorKind::NotFound, "thread history was not found").into())
+            }
         }
-        let row: AgentThread =
-            serde_json::from_slice(&fs::read(self.dir.join(format!("{id}.json")))?)?;
-        ensure!(row.id == id, "thread filename does not match the record");
-        Ok(row)
     }
 
     #[cfg(test)]
@@ -529,7 +573,7 @@ impl ThreadStore {
     fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             self.resume_tombstoned_delete(id);
-            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+            return Err(thread_deleted_error());
         }
         let copy = if check_recovery {
             self.available_copy(id)?
@@ -584,17 +628,23 @@ impl ThreadStore {
     fn available_copy(&self, id: &str) -> Result<Option<std::sync::Arc<AgentThread>>> {
         match self.recovery.get(id) {
             Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
+                if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+                    )
+                }) =>
             {
-                match self.read_saved(id) {
-                    Ok(row) if row.turns.last().is_none_or(|turn| !turn.running()) => {
+                match self.read_primary(id) {
+                    Ok(PrimaryRead::Present(row))
+                        if row.turns.last().is_none_or(|turn| !turn.running()) =>
+                    {
                         // A turn is durably marked running before the agent receives its prompt.
                         // A terminal ordinary record stays usable if the recovery volume is inaccessible.
                         eprintln!("Turbobook cannot inspect reply recovery for {id}: {error:#}");
                         Ok(None)
                     }
+                    Ok(PrimaryRead::Deleted) => Err(thread_deleted_error()),
                     _ => Err(error),
                 }
             }
@@ -603,30 +653,51 @@ impl ThreadStore {
     }
 
     fn with_copy(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
-        match self.read_saved(id) {
-            Ok(mut row) => {
+        match self.read_primary(id)? {
+            PrimaryRead::Present(mut row) => {
                 if let Some(copy) = copy {
                     recovery::merge(&mut row, copy)?;
                 }
                 Ok(row)
             }
-            Err(error) => match copy {
-                // A missing ordinary file can be rebuilt from the complete snapshot.
-                Some(copy)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == ErrorKind::NotFound) =>
-                {
+            PrimaryRead::Deleted => Err(thread_deleted_error()),
+            PrimaryRead::Missing => match copy {
+                // A missing ordinary file can be rebuilt from the complete snapshot ONLY
+                // when no deletion tombstone was committed and the recovery copy was not
+                // cleared by a concurrent deletion.
+                Some(copy) => {
+                    if self.is_tombstoned(id)? {
+                        return Err(thread_deleted_error());
+                    }
+                    if !self.recovery.is_present(id)? {
+                        return match self.read_primary(id)? {
+                            PrimaryRead::Present(row) => Ok(row),
+                            PrimaryRead::Deleted | PrimaryRead::Missing => {
+                                Err(thread_deleted_error())
+                            }
+                        };
+                    }
+                    if self.is_tombstoned(id)? {
+                        return Err(thread_deleted_error());
+                    }
                     Ok(copy.clone())
                 }
-                _ => Err(error),
+                None => Err(std::io::Error::new(
+                    ErrorKind::NotFound,
+                    "thread history was not found",
+                )
+                .into()),
             },
         }
     }
 
     fn display_thread(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
         match (self.with_copy(id, copy), copy) {
+            (Err(error), _) if is_deleted(&error) => Err(error),
             (Err(error), Some(copy)) => {
+                if self.is_tombstoned(id)? {
+                    return Err(thread_deleted_error());
+                }
                 eprintln!("Turbobook showing recovered thread {id}: {error:#}");
                 Ok(copy.clone())
             }
@@ -648,7 +719,7 @@ impl ThreadStore {
             if let Err(error) = self.resume_tombstoned_delete_locked(id, &tombstone) {
                 eprintln!("Turbobook resuming deleted thread cleanup {id}: {error:#}");
             }
-            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+            return Err(thread_deleted_error());
         }
         let copy = self.available_copy(id)?;
         let mut row = self.with_copy(id, copy.as_deref())?;
@@ -751,6 +822,14 @@ impl ThreadStore {
         let Some(turn) = row.turns.last_mut().filter(|turn| turn.running()) else {
             return Ok(false);
         };
+        self.recover_turn_from_events(turn, close_scope)
+    }
+
+    fn recover_turn_from_events(
+        &self,
+        turn: &mut TurnRecord,
+        close_scope: bool,
+    ) -> std::io::Result<bool> {
         let Some(recovered) = host::recover_turn_from_log(&self.events_dir, &turn.id)? else {
             return Ok(false);
         };
@@ -851,30 +930,39 @@ impl ThreadStore {
                     reply.thread_id
                 );
             }
-            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+            return Err(thread_deleted_error());
         }
         let copy = self.available_copy(&reply.thread_id)?;
         let mut row = self.with_copy(&reply.thread_id, copy.as_deref())?;
-        let recovered_from_events = match self.recover_from_events(&mut row) {
-            Ok(recovered) => recovered,
-            Err(error) => {
-                eprintln!("Turbobook agent event recovery: {error}");
-                false
-            }
-        };
+        // Propagate event-log read errors strictly so a temporarily unreadable completed
+        // event log is NEVER overwritten with a conflicting recovered reply.
+        let mut recovered_from_events = self.recover_from_events(&mut row).map_err(|error| {
+            anyhow::Error::new(EventLogReadError(error)).context(UserError(
+                "Could not read the agent event log. Try again before saving this reply.",
+            ))
+        })?;
+        let turn_index = row
+            .turns
+            .iter()
+            .rposition(|t| t.id == reply.turn_id)
+            .context(UserError(
+                "Could not find the matching turn in thread history.",
+            ))?;
+        if row.turns[turn_index].running() && turn_index + 1 != row.turns.len() {
+            recovered_from_events |= self
+                .recover_turn_from_events(&mut row.turns[turn_index], true)
+                .map_err(|error| {
+                    anyhow::Error::new(EventLogReadError(error)).context(UserError(
+                        "Could not read the agent event log. Try again before saving this reply.",
+                    ))
+                })?;
+        }
         if recovered_from_events {
             row.updated = row.updated.max(now());
             self.save_or_recover(&row, copy.is_some())?;
         }
         let had_unpersisted_copy = copy.is_some() && !recovered_from_events;
-        let turn = row
-            .turns
-            .iter_mut()
-            .rev()
-            .find(|t| t.id == reply.turn_id)
-            .context(UserError(
-                "Could not find the matching turn in thread history.",
-            ))?;
+        let turn = &mut row.turns[turn_index];
         if turn.running() {
             turn.response = reply.response;
             if !reply.activity.is_empty() {
@@ -961,14 +1049,48 @@ impl ThreadStore {
     }
 
     fn read_latest_with_recovery(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
+        self.read_latest_with_recovery_hook(id, check_recovery, || Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_latest_with_hook(
+        &self,
+        id: &str,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
+        self.read_latest_with_recovery_hook(id, true, after_recovery_load)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_with_hook(
+        &self,
+        id: &str,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
-            return Err(std::io::Error::new(ErrorKind::NotFound, "thread was deleted").into());
+            self.resume_tombstoned_delete(id);
+            return Err(thread_deleted_error());
+        }
+        let copy = self.available_copy(id)?;
+        after_recovery_load()?;
+        self.display_thread(id, copy.as_deref())
+    }
+
+    fn read_latest_with_recovery_hook(
+        &self,
+        id: &str,
+        check_recovery: bool,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
+        if self.is_tombstoned(id)? {
+            return Err(thread_deleted_error());
         }
         let copy = if check_recovery {
             self.available_copy(id)?
         } else {
             None
         };
+        after_recovery_load()?;
         let mut row = self.with_copy(id, copy.as_deref())?;
         if let Err(error) = self.recover_from_events_inner(&mut row, false) {
             eprintln!("Turbobook agent event recovery: {error}");
