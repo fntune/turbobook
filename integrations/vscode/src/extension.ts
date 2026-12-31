@@ -515,14 +515,44 @@ export async function executeCell(
     return observeInFlight;
   };
 
-  const observeOnce = (caller: "execute" | "refresh" | "stop"): Promise<RunStateResult> => {
+  const claimAttemptError = (
+    attempt: ObserveAttempt,
+    caller: "execute" | "refresh" | "stop",
+  ): boolean => {
+    if (attempt.errorReported) {
+      return false;
+    }
+    if (caller === "refresh" && attempt.executeAttached) {
+      return false;
+    }
+    if (caller === "stop" && (attempt.executeAttached || attempt.refreshAttached)) {
+      return false;
+    }
+    attempt.errorReported = true;
+    return true;
+  };
+
+  const observeForExecute = async (waitForStopOnError: boolean): Promise<RunStateResult> => {
     if (confirmedOutcome) {
-      return Promise.resolve(confirmedOutcome);
+      return confirmedOutcome;
     }
     if (!activeRun) {
-      return Promise.reject(new CliError("No active run to observe.", "other"));
+      throw new CliError("No active run to observe.", "other");
     }
-    return startObserve(caller).promise;
+    const observation = startObserve("execute");
+    try {
+      return await observation.promise;
+    } catch (observeError) {
+      if (waitForStopOnError && stopInFlight) {
+        await stopInFlight;
+      }
+      const confirmed = latchedOutcome();
+      if (confirmed) {
+        return confirmed;
+      }
+      claimAttemptError(observation, "execute");
+      throw observeError;
+    }
   };
 
   const runStopAttempt = (): Promise<StopRunResult | undefined> => {
@@ -582,14 +612,9 @@ export async function executeCell(
               vscode.window.setStatusBarMessage(`Turbobook: ${status}`, 6500);
             }
           } catch (waitError) {
-            // Single-caller error reporting: if Refresh or executeCell is already
+            // Single-caller error reporting: if executeCell or Refresh is already
             // awaiting this shared observation, that caller owns reporting the error.
-            if (
-              !observation.refreshAttached
-              && !observation.executeAttached
-              && !observation.errorReported
-            ) {
-              observation.errorReported = true;
+            if (claimAttemptError(observation, "stop")) {
               onStopError?.(waitError);
             }
           }
@@ -614,7 +639,16 @@ export async function executeCell(
     if (!activeRun || runExpired || runTerminated) {
       return latestState;
     }
-    const state = await observeOnce("refresh");
+    const observation = startObserve("refresh");
+    let state: RunStateResult;
+    try {
+      state = await observation.promise;
+    } catch (waitError) {
+      if (claimAttemptError(observation, "refresh")) {
+        throw waitError;
+      }
+      return undefined;
+    }
     if (!runExpired) {
       const status = state.pause
         ? pauseLabel(state.pause.reason)
@@ -655,19 +689,7 @@ export async function executeCell(
         void runStopAttempt();
       }
       if (!submitted.pause) {
-        try {
-          finalState = await observeOnce("execute");
-        } catch (observeError) {
-          if (stopInFlight) {
-            await stopInFlight;
-          }
-          const confirmed = latchedOutcome();
-          if (confirmed) {
-            finalState = confirmed;
-          } else {
-            throw observeError;
-          }
-        }
+        finalState = await observeForExecute(true);
       }
     }
     if (!latchedOutcome() && !runExpired && !runTerminated && cancelRequested) {
@@ -683,7 +705,7 @@ export async function executeCell(
       ) {
         // Queue resumed or run transitioned out of waiting before Stop arrived:
         // resume observation via cli.wait and keep tracking until terminal outcome.
-        finalState = await observeOnce("execute");
+        finalState = await observeForExecute(false);
       }
     } else if (stopInFlight) {
       const stopResult = await stopInFlight;
@@ -696,7 +718,7 @@ export async function executeCell(
         && stopResult
         && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
       ) {
-        finalState = await observeOnce("execute");
+        finalState = await observeForExecute(false);
       }
     }
     finalState = latchedOutcome() ?? recordState(finalState);

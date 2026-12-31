@@ -586,7 +586,7 @@ impl Project {
         self.reconcile_saved_threads_inner(threads, None, cx);
     }
 
-    fn begin_tracked_operation(&mut self) -> (u64, u64) {
+    pub(crate) fn begin_tracked_operation(&mut self) -> (u64, u64) {
         self.next_operation_id += 1;
         let op_id = self.next_operation_id;
         let start_generation = self.catalog_mutation_generation;
@@ -595,7 +595,7 @@ impl Project {
         (op_id, start_generation)
     }
 
-    fn finish_tracked_operation(&mut self, op_id: u64) {
+    pub(crate) fn finish_tracked_operation(&mut self, op_id: u64) {
         if self.active_operation_generations.remove(&op_id).is_some() {
             self.prune_deleted_thread_ids();
         }
@@ -912,11 +912,16 @@ impl Project {
 
     pub fn reconcile_recovered_threads_with_token(
         &mut self,
-        recovered: Vec<AgentThread>,
+        mut recovered: Vec<AgentThread>,
         token: &ListRefreshToken,
         cx: &mut Context<Self>,
     ) -> bool {
-        let confirmed = self.confirm_recovered_replies(&recovered);
+        recovered.retain(|row| !self.was_deleted_since(&row.id, token.catalog_mutation_generation));
+        let confirmed = if recovered.is_empty() {
+            false
+        } else {
+            self.confirm_recovered_replies(&recovered)
+        };
         if token.refresh_generation < self.applied_refresh_generation {
             if confirmed {
                 self.refresh_catalog_readonly(cx);
@@ -947,7 +952,7 @@ impl Project {
 
     pub fn reconcile_refresh_with_token(
         &mut self,
-        recovered: Vec<AgentThread>,
+        mut recovered: Vec<AgentThread>,
         threads: Vec<AgentThread>,
         token: &ListRefreshToken,
         cx: &mut Context<Self>,
@@ -955,7 +960,16 @@ impl Project {
         let confirmed = if recovered.is_empty() {
             false
         } else {
-            self.confirm_recovered_replies(&recovered)
+            let returned_ids: HashSet<&str> = threads.iter().map(|row| row.id.as_str()).collect();
+            recovered.retain(|row| {
+                returned_ids.contains(row.id.as_str())
+                    && !self.was_deleted_since(&row.id, token.catalog_mutation_generation)
+            });
+            if recovered.is_empty() {
+                false
+            } else {
+                self.confirm_recovered_replies(&recovered)
+            }
         };
         let applied = self.reconcile_saved_threads_with_token_inner(threads, token, confirmed, cx);
         if !applied && confirmed {
@@ -1138,6 +1152,7 @@ impl Project {
         };
         self.refreshing_remote = true;
         let token = self.begin_list_refresh();
+        let (op_id, _) = self.begin_tracked_operation();
         let records = self.unsaved_hosted_reply_records();
         let job = cx.background_spawn(async move {
             let mut persisted = Vec::new();
@@ -1177,6 +1192,7 @@ impl Project {
                         cx.emit(ProjectEvent::Catalog);
                     }
                 }
+                this.finish_tracked_operation(op_id);
                 if followup && !this.refreshing_remote {
                     this.refresh_remote(cx);
                 }
@@ -8289,6 +8305,370 @@ sys.stdout.flush()
                     assert!(project.read(cx).thread(&thread_id).is_none());
                 });
             }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn combined_refresh_and_delayed_recovery_preserve_unsaved_reply_of_remotely_deleted_thread(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+
+        let make_row = |tid: &str, uid: &str, status: &str, resp: &str, updated: u128| {
+            serde_json::json!({
+                "id": tid,
+                "title": tid,
+                "agent": { "executable": "/usr/bin/false", "arguments": [] },
+                "updated": updated,
+                "turns": [{
+                    "id": uid,
+                    "actor": "agent",
+                    "prompt": "Ask",
+                    "response": resp,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            })
+        };
+
+        // Case 1: Combined SSH refresh where host saves Thread A (and unaffected Thread B),
+        // then another client deletes Thread A remotely BEFORE `list_readonly()` returns `[B]`.
+        // Thread A's retained unsaved reply MUST stay intact (not discarded before deletion is
+        // processed), while unaffected Thread B's unsaved reply IS confirmed and cleared!
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let thread_a = uuid::Uuid::new_v4().to_string();
+            let turn_a = uuid::Uuid::new_v4().to_string();
+            let thread_b = uuid::Uuid::new_v4().to_string();
+            let turn_b = uuid::Uuid::new_v4().to_string();
+            let running_a_json = make_row(&thread_a, &turn_a, "Running", "", 1);
+            let saved_a_json = make_row(&thread_a, &turn_a, "Complete", "Unsaved A", 2);
+            let running_b_json = make_row(&thread_b, &turn_b, "Running", "", 1);
+            let saved_b_json = make_row(&thread_b, &turn_b, "Complete", "Unsaved B", 2);
+
+            let helper = root.join("fake-combined-remote-delete-helper");
+            fs::write(
+                &helper,
+                format!(
+                    r#"#!/usr/bin/env python3
+import json, sys
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "RecoverReply":
+    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
+    row = json.loads({saved_a:?}) if tid == {thread_a:?} else json.loads({saved_b:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+elif op == "ListReadOnly":
+    # Another client deleted Thread A after RecoverReply succeeded and before ListReadOnly ran.
+    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({saved_b:?})]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": []}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                    thread_a = thread_a,
+                    saved_a = saved_a_json.to_string(),
+                    saved_b = saved_b_json.to_string(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+            let target_a = ThreadId(thread_a.clone());
+            let target_b = ThreadId(thread_b.clone());
+            let project = cx.new(|_| {
+                let mut p = Project::with_threads(
+                    root.clone(),
+                    vec![
+                        serde_json::from_value(running_a_json).unwrap(),
+                        serde_json::from_value(running_b_json).unwrap(),
+                    ],
+                );
+                p.set_test_store(store);
+                p.set_test_remote(SshConnection {
+                    destination: "user@remote".into(),
+                    executable: PathBuf::from("/usr/bin/false"),
+                });
+                for (target, uid, text) in [
+                    (&target_a, &turn_a, "Unsaved A"),
+                    (&target_b, &turn_b, "Unsaved B"),
+                ] {
+                    let mut live = LiveTurn::fixture(uid, "Ask");
+                    live.status = TurnStatus::Complete;
+                    live.text = text.into();
+                    live.unsaved = true;
+                    p.live.insert(target.clone(), live);
+                }
+                p.set_error(
+                    crate::agent_runtime::HistoryWarning::SaveReply
+                        .message()
+                        .into(),
+                );
+                p
+            });
+
+            project.update(cx, |p, cx| p.refresh_remote(cx));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while project.read_with(cx, |p, _| {
+                p.refreshing_remote || !p.active_operation_generations.is_empty()
+            }) {
+                cx.run_until_parked();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cx.run_until_parked();
+
+            cx.update(|cx| {
+                let p = project.read(cx);
+                assert!(p.thread(&thread_a).is_none());
+                assert!(p.is_thread_deleted(&thread_a));
+                assert!(!p.live.contains_key(&target_a));
+                assert_eq!(
+                    p.thread(&thread_b).unwrap().turns[0].response,
+                    "Unsaved B",
+                    "unaffected Thread B must still update cleanly"
+                );
+                assert!(
+                    !p.live.contains_key(&target_b),
+                    "unaffected Thread B must be confirmed and removed from live"
+                );
+                assert!(
+                    p.has_unsaved_hosted_replies(),
+                    "remotely deleted Thread A must keep its retained unsaved reply"
+                );
+                assert_eq!(p.unsaved_hosted_replies(), vec!["Unsaved A"]);
+                assert_eq!(
+                    p.error.as_deref(),
+                    Some(crate::agent_runtime::HistoryWarning::SaveReply.message())
+                );
+            });
+        }
+
+        // Case 2: Combined refresh where ONLY Thread A exists, host saves A, another client
+        // deletes A before list returns `[]` -> retained unsaved reply MUST survive!
+        // Also test a stale combined refresh (where A was in both `recovered` and `threads`)
+        // arriving AFTER an accepted remote-deletion list already deleted A.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let thread_a = uuid::Uuid::new_v4().to_string();
+            let turn_a = uuid::Uuid::new_v4().to_string();
+            let thread_b = uuid::Uuid::new_v4().to_string();
+            let turn_b = uuid::Uuid::new_v4().to_string();
+            let running_a: AgentThread =
+                serde_json::from_value(make_row(&thread_a, &turn_a, "Running", "", 1)).unwrap();
+            let saved_a: AgentThread = serde_json::from_value(make_row(
+                &thread_a,
+                &turn_a,
+                "Complete",
+                "Last local copy A",
+                2,
+            ))
+            .unwrap();
+            let running_b: AgentThread =
+                serde_json::from_value(make_row(&thread_b, &turn_b, "Running", "", 1)).unwrap();
+            let saved_b: AgentThread =
+                serde_json::from_value(make_row(&thread_b, &turn_b, "Complete", "Unaffected B", 2))
+                    .unwrap();
+            let target_a = ThreadId(thread_a.clone());
+            let target_b = ThreadId(thread_b.clone());
+
+            let project = cx.new(|_| {
+                let mut p =
+                    Project::with_threads(root.clone(), vec![running_a.clone(), running_b.clone()]);
+                for (target, uid, text) in [
+                    (&target_a, &turn_a, "Last local copy A"),
+                    (&target_b, &turn_b, "Unaffected B"),
+                ] {
+                    let mut live = LiveTurn::fixture(uid, "Ask");
+                    live.status = TurnStatus::Complete;
+                    live.text = text.into();
+                    live.unsaved = true;
+                    p.live.insert(target.clone(), live);
+                }
+                p.set_error(
+                    crate::agent_runtime::HistoryWarning::SaveReply
+                        .message()
+                        .into(),
+                );
+                p
+            });
+
+            project.update(cx, |p, cx| {
+                let stale_combined_tok = p.begin_list_refresh();
+                let newer_delete_tok = p.begin_list_refresh();
+
+                // Newer complete list omits Thread A (remote delete) while keeping Thread B running.
+                assert!(p.reconcile_saved_threads_with_token(
+                    vec![running_b.clone()],
+                    &newer_delete_tok,
+                    cx,
+                ));
+                assert!(p.thread(&thread_a).is_none());
+                assert!(p.is_thread_deleted(&thread_a));
+                assert_eq!(p.unsaved_hosted_replies().len(), 2);
+
+                // Older combined refresh arrives containing BOTH A and B in `recovered` and `threads`:
+                // MUST NOT confirm/discard Thread A (deleted since token), MUST still confirm Thread B!
+                assert!(!p.reconcile_refresh_with_token(
+                    vec![saved_a.clone(), saved_b.clone()],
+                    vec![saved_a.clone(), saved_b.clone()],
+                    &stale_combined_tok,
+                    cx,
+                ));
+                assert!(p.thread(&thread_a).is_none());
+                assert!(p.has_unsaved_hosted_replies());
+                assert_eq!(p.unsaved_hosted_replies(), vec!["Last local copy A"]);
+            });
+        }
+
+        // Case 3: Delayed recovery-only response (`reconcile_recovered_threads_with_token` via
+        // `refresh_remote` when `list_readonly()` fails) arriving AFTER an accepted remote delete
+        // of Thread A MUST keep Thread A's retained unsaved reply while confirming unaffected Thread B!
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let gate = root.join("release_delayed_recovery");
+            let thread_a = uuid::Uuid::new_v4().to_string();
+            let turn_a = uuid::Uuid::new_v4().to_string();
+            let thread_b = uuid::Uuid::new_v4().to_string();
+            let turn_b = uuid::Uuid::new_v4().to_string();
+            let running_a_json = make_row(&thread_a, &turn_a, "Running", "", 1);
+            let saved_a_json = make_row(&thread_a, &turn_a, "Complete", "Delayed unsaved A", 2);
+            let running_b_json = make_row(&thread_b, &turn_b, "Running", "", 1);
+            let saved_b_json = make_row(&thread_b, &turn_b, "Complete", "Delayed unsaved B", 2);
+
+            let helper = root.join("fake-delayed-recovery-only-helper");
+            fs::write(
+                &helper,
+                format!(
+                    r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "RecoverReply":
+    tid = agent_req["RecoverReply"]["reply"]["thread_id"]
+    row = json.loads({saved_a:?}) if tid == {thread_a:?} else json.loads({saved_b:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+elif op == "ListReadOnly":
+    deadline = time.time() + 10
+    while not Path({gate:?}).exists() and time.time() < deadline:
+        time.sleep(0.01)
+    # Fail first list so refresh_remote takes the recovery-only reconciliation path.
+    marker = Path({marker:?})
+    if not marker.exists():
+        marker.write_text("failed-once")
+        sys.stdout.write(json.dumps({{"error": {{"message": "transient ssh drop"}}}}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({saved_b:?})]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": []}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                    gate = gate.display().to_string(),
+                    marker = root.join("list_failed_once").display().to_string(),
+                    thread_a = thread_a,
+                    saved_a = saved_a_json.to_string(),
+                    saved_b = saved_b_json.to_string(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+            let running_b: AgentThread = serde_json::from_value(running_b_json.clone()).unwrap();
+            let target_a = ThreadId(thread_a.clone());
+            let target_b = ThreadId(thread_b.clone());
+
+            let project = cx.new(|_| {
+                let mut p = Project::with_threads(
+                    root.clone(),
+                    vec![
+                        serde_json::from_value(running_a_json).unwrap(),
+                        running_b.clone(),
+                    ],
+                );
+                p.set_test_store(store);
+                p.set_test_remote(SshConnection {
+                    destination: "user@remote".into(),
+                    executable: PathBuf::from("/usr/bin/false"),
+                });
+                for (target, uid, text) in [
+                    (&target_a, &turn_a, "Delayed unsaved A"),
+                    (&target_b, &turn_b, "Delayed unsaved B"),
+                ] {
+                    let mut live = LiveTurn::fixture(uid, "Ask");
+                    live.status = TurnStatus::Complete;
+                    live.text = text.into();
+                    live.unsaved = true;
+                    p.live.insert(target.clone(), live);
+                }
+                p.set_error(
+                    crate::agent_runtime::HistoryWarning::SaveReply
+                        .message()
+                        .into(),
+                );
+                p
+            });
+
+            // Start SSH refresh (persists A and B, then blocks on failing ListReadOnly).
+            project.update(cx, |p, cx| p.refresh_remote(cx));
+
+            // Before the delayed recovery-only response returns, an accepted remote-deletion list
+            // removes Thread A (retaining A's unsaved reply locally) while keeping Thread B.
+            project.update(cx, |p, cx| {
+                let del_tok = p.begin_list_refresh();
+                assert!(p.reconcile_saved_threads_with_token(
+                    vec![running_b.clone()],
+                    &del_tok,
+                    cx,
+                ));
+                assert!(p.thread(&thread_a).is_none());
+                assert!(p.is_thread_deleted(&thread_a));
+                assert!(p.has_unsaved_hosted_replies());
+            });
+
+            // Release the delayed recovery-only response!
+            fs::write(&gate, "go").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while project.read_with(cx, |p, _| {
+                p.refreshing_remote
+                    || p.pending_followup_refresh
+                    || !p.active_operation_generations.is_empty()
+            }) {
+                cx.run_until_parked();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cx.run_until_parked();
+
+            cx.update(|cx| {
+                let p = project.read(cx);
+                assert!(
+                    p.thread(&thread_a).is_none(),
+                    "delayed recovery-only response must NOT resurrect deleted Thread A"
+                );
+                assert_eq!(
+                    p.thread(&thread_b).unwrap().turns[0].response,
+                    "Delayed unsaved B",
+                    "unaffected Thread B must be confirmed and updated via followup refresh"
+                );
+                assert!(
+                    p.has_unsaved_hosted_replies(),
+                    "delayed recovery-only response must NOT discard retained unsaved reply for deleted Thread A"
+                );
+                assert_eq!(p.unsaved_hosted_replies(), vec!["Delayed unsaved A"]);
+            });
         }
     }
 }

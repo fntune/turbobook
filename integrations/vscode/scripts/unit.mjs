@@ -716,6 +716,237 @@ process.exit(4);
       );
     }
   }
+
+  // Case 6 (P3.1a): Active execution (`executeCell`) + Stop + Refresh sharing one in-flight
+  // observation wait -> shared rejection MUST be reported ONLY ONCE across all callers!
+  for (const stopAck of [{ kind: "interrupt_acknowledged" }, { kind: "already_settled" }]) {
+    for (const failureKind of ["source_changed", "transient"]) {
+      let sharedWaitCalls = 0;
+      let reportedErrors = 0;
+      let executeErrors = 0;
+      let refreshErrors = 0;
+      let stopErrors = 0;
+      let resolveSharedWait;
+      let rejectSharedWait;
+
+      const execPromise = executeCell(
+        makeCell(uri, { revision: 3 }),
+        controller,
+        files,
+        activeRuns,
+        () => ({
+          submit: async () => ({
+            run: {
+              id: `run-active-overlap-${stopAck.kind}-${failureKind}`,
+              cell: "cell-1",
+              revision: 3,
+              started: true,
+              outcome: null,
+              outputs: { count: 0 },
+            },
+            pause: null,
+          }),
+          wait: () => {
+            sharedWaitCalls += 1;
+            return new Promise((resolve, reject) => {
+              resolveSharedWait = resolve;
+              rejectSharedWait = reject;
+            });
+          },
+          stopRun: async () => stopAck,
+          preview: async () => ({ count: 0, outputs: [] }),
+        }),
+        () => {
+          stopErrors += 1;
+          reportedErrors += 1;
+        },
+      ).catch((err) => {
+        if (failureKind === "source_changed") {
+          assert.ok(err instanceof CliError && err.kind === "source_changed");
+        } else {
+          assert.ok(err instanceof CliError && err.kind === "other");
+        }
+        executeErrors += 1;
+        reportedErrors += 1;
+      });
+
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(activeRuns.get(uri.toString())?.size, 1);
+      const [tracked] = [...activeRuns.get(uri.toString())];
+
+      // Overlap Stop + Refresh with the active executeCell observation.
+      const stopPromise = tracked.cancel();
+      const refreshPromise = tracked.refresh().catch(() => {
+        refreshErrors += 1;
+        reportedErrors += 1;
+        return undefined;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(
+        sharedWaitCalls,
+        1,
+        `active executeCell + Stop + Refresh must share one wait (${stopAck.kind}/${failureKind})`,
+      );
+
+      if (failureKind === "source_changed") {
+        resolveSharedWait({
+          run: {
+            id: `run-active-overlap-${stopAck.kind}-${failureKind}`,
+            cell: "cell-1",
+            revision: 4,
+            started: true,
+            outcome: "succeeded",
+            outputs: { count: 1 },
+          },
+          pause: null,
+        });
+      } else {
+        rejectSharedWait(new CliError("Transient wait drop", "other"));
+      }
+
+      const [, , refreshResult] = await Promise.all([execPromise, stopPromise, refreshPromise]);
+      assert.equal(refreshResult, undefined);
+      assert.equal(sharedWaitCalls, 1);
+      assert.equal(executeErrors, 1, "executeCell owns reporting the shared wait rejection");
+      assert.equal(refreshErrors, 0, "Refresh sharing executeCell's wait must not emit a duplicate error");
+      assert.equal(stopErrors, 0, "Stop must not emit a duplicate error");
+      assert.equal(
+        reportedErrors,
+        1,
+        `active executeCell + Stop + Refresh (${stopAck.kind}/${failureKind}) must report error ONCE`,
+      );
+      if (failureKind === "source_changed") {
+        assert.equal(activeRuns.size, 0);
+      } else {
+        assert.equal(activeRuns.get(uri.toString())?.size, 1);
+        tracked.detach();
+        assert.equal(activeRuns.size, 0);
+      }
+    }
+  }
+
+  // Case 7 (P3.1b): Paused run + Stop + TWO concurrent Refresh requests sharing one in-flight
+  // observation wait -> shared rejection MUST be reported ONLY ONCE across all 3 callers!
+  for (const order of ["stop_first", "refresh_first", "interleaved"]) {
+    for (const stopAck of [{ kind: "interrupt_acknowledged" }, { kind: "already_settled" }]) {
+      for (const failureKind of ["source_changed", "run_not_found"]) {
+        let sharedWaitCalls = 0;
+        let reportedErrors = 0;
+        let refresh1Errors = 0;
+        let refresh2Errors = 0;
+        let stopErrors = 0;
+        let resolveSharedWait;
+        let rejectSharedWait;
+
+        await executeCell(
+          makeCell(uri, { revision: 3 }),
+          controller,
+          files,
+          activeRuns,
+          () => ({
+            submit: async () => ({
+              run: {
+                id: `run-paused-2refresh-${order}-${stopAck.kind}-${failureKind}`,
+                cell: "cell-1",
+                revision: 3,
+                started: false,
+                outcome: null,
+                outputs: { count: 0 },
+              },
+              pause: { id: "pause-2refresh", reason: "run_failed" },
+            }),
+            wait: () => {
+              sharedWaitCalls += 1;
+              return new Promise((resolve, reject) => {
+                resolveSharedWait = resolve;
+                rejectSharedWait = reject;
+              });
+            },
+            stopRun: async () => stopAck,
+            preview: async () => ({ count: 0, outputs: [] }),
+          }),
+          () => {
+            stopErrors += 1;
+            reportedErrors += 1;
+          },
+        );
+        const [tracked] = [...activeRuns.get(uri.toString())];
+
+        let stopPromise;
+        let refresh1Promise;
+        let refresh2Promise;
+        const startRefresh1 = () =>
+          tracked.refresh().catch((err) => {
+            assert.ok(err instanceof CliError && err.kind === failureKind);
+            refresh1Errors += 1;
+            reportedErrors += 1;
+            return undefined;
+          });
+        const startRefresh2 = () =>
+          tracked.refresh().catch((err) => {
+            assert.ok(err instanceof CliError && err.kind === failureKind);
+            refresh2Errors += 1;
+            reportedErrors += 1;
+            return undefined;
+          });
+
+        if (order === "stop_first") {
+          stopPromise = tracked.cancel();
+          await new Promise((r) => setTimeout(r, 10));
+          refresh1Promise = startRefresh1();
+          refresh2Promise = startRefresh2();
+        } else if (order === "refresh_first") {
+          refresh1Promise = startRefresh1();
+          refresh2Promise = startRefresh2();
+          await new Promise((r) => setTimeout(r, 10));
+          stopPromise = tracked.cancel();
+        } else {
+          refresh1Promise = startRefresh1();
+          await new Promise((r) => setTimeout(r, 10));
+          stopPromise = tracked.cancel();
+          await new Promise((r) => setTimeout(r, 10));
+          refresh2Promise = startRefresh2();
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(
+          sharedWaitCalls,
+          1,
+          `paused Stop + 2 Refreshes must share one wait (${order}/${stopAck.kind}/${failureKind})`,
+        );
+
+        if (failureKind === "source_changed") {
+          resolveSharedWait({
+            run: {
+              id: `run-paused-2refresh-${order}-${stopAck.kind}-${failureKind}`,
+              cell: "cell-1",
+              revision: 4,
+              started: true,
+              outcome: "succeeded",
+              outputs: { count: 1 },
+            },
+            pause: null,
+          });
+        } else {
+          rejectSharedWait(new CliError("Run expired", "run_not_found"));
+        }
+
+        await Promise.all([stopPromise, refresh1Promise, refresh2Promise]);
+        assert.equal(activeRuns.size, 0);
+        assert.equal(sharedWaitCalls, 1);
+        assert.equal(stopErrors, 0, "Stop must not emit a duplicate error when Refreshes are attached");
+        assert.equal(
+          refresh1Errors + refresh2Errors,
+          1,
+          "exactly one concurrent Refresh must report the shared wait rejection",
+        );
+        assert.equal(
+          reportedErrors,
+          1,
+          `paused Stop + 2 Refreshes (${order}/${stopAck.kind}/${failureKind}) must report error ONCE`,
+        );
+      }
+    }
+  }
   files.dispose();
 }
 

@@ -4161,3 +4161,114 @@ fn locked_mutation_reader_propagates_permission_denied_on_recovery_file_blocking
     assert_eq!(final_row.turns.len(), 3);
     Ok(())
 }
+
+#[test]
+fn concurrent_recovery_promotion_during_startup_does_not_hide_valid_thread() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn.id));
+    assert!(recovery_file.exists());
+    let recovery_bytes = fs::read(&recovery_file)?;
+
+    // Allow primary history writes again, then remove primary so only the recovery copy exists.
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    fs::remove_file(&primary_file)?;
+    assert!(!primary_file.exists());
+    assert!(recovery_file.exists());
+
+    // Case 1 (P2.2): Another process holds the repair lock (causing startup's `try_lock()` to
+    // return WouldBlock), then promotes the recovery copy to primary and deletes the recovery
+    // copy right AFTER startup's first primary-missing check and BEFORE `recovery.is_present`.
+    // Startup MUST recheck primary existence and return the valid thread instead of deletion!
+    let held_lock = std::cell::RefCell::new(None);
+    let row = f.store.open_thread_with_display_check_hook(
+        &turn.id,
+        || {
+            let lease = f.store.lease(&turn.id)?;
+            lease.try_lock()?;
+            *held_lock.borrow_mut() = Some(lease);
+            Ok(())
+        },
+        || {
+            // Other process promotes recovery -> primary and removes recovery copy.
+            let promoted = f.store.read_locked(&turn.id)?;
+            assert_eq!(promoted.id, turn.id);
+            assert!(primary_file.exists());
+            assert!(!recovery_file.exists());
+            held_lock.borrow_mut().take();
+            Ok(())
+        },
+    )?;
+    assert_eq!(row.id, turn.id);
+    assert_eq!(row.turns.len(), 1);
+    assert_eq!(row.turns[0].status, TurnStatus::Complete);
+    assert!(primary_file.exists());
+    assert!(!recovery_file.exists());
+
+    // Case 2: If a deletion tombstone IS committed after promotion (even while primary exists),
+    // the final deletion-marker check MUST still report deletion!
+    fs::remove_file(&primary_file)?;
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let tombstoned_err = f
+        .store
+        .open_thread_with_display_check_hook(
+            &turn.id,
+            || {
+                let lease = f.store.lease(&turn.id)?;
+                lease.try_lock()?;
+                *held_lock.borrow_mut() = Some(lease);
+                Ok(())
+            },
+            || {
+                let promoted = f.store.read_locked(&turn.id)?;
+                assert!(primary_file.exists());
+                assert!(!recovery_file.exists());
+                fs::write(&tombstone_file, serde_json::to_vec(&promoted)?)?;
+                held_lock.borrow_mut().take();
+                Ok(())
+            },
+        )
+        .expect_err("deletion tombstone written after promotion must still report deletion");
+    assert!(storage::is_deleted(&tombstoned_err));
+    fs::remove_file(&tombstone_file)?;
+
+    // Case 3: If concurrent deletion removes the recovery copy while primary stays missing,
+    // startup MUST still report deletion!
+    fs::remove_file(&primary_file)?;
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let deleted_err = f
+        .store
+        .open_thread_with_display_check_hook(
+            &turn.id,
+            || {
+                let lease = f.store.lease(&turn.id)?;
+                lease.try_lock()?;
+                *held_lock.borrow_mut() = Some(lease);
+                Ok(())
+            },
+            || {
+                held_lock.borrow_mut().take();
+                f.store.delete(&turn.id)?;
+                assert!(!primary_file.exists());
+                assert!(!recovery_file.exists());
+                Ok(())
+            },
+        )
+        .expect_err(
+            "concurrent deletion clearing recovery while primary is missing must report deletion",
+        );
+    assert!(storage::is_deleted(&deleted_err));
+
+    Ok(())
+}

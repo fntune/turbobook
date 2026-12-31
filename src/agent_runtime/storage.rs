@@ -589,7 +589,14 @@ impl ThreadStore {
     }
 
     fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
-        self.open_thread_with_hooks(id, check_recovery, || Ok(()), || Ok(()), || Ok(()))
+        self.open_thread_with_hooks(
+            id,
+            check_recovery,
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+        )
     }
 
     fn open_thread_with_hooks(
@@ -599,6 +606,7 @@ impl ThreadStore {
         after_recovery_load: impl FnOnce() -> Result<()>,
         on_event_log_error: impl FnOnce() -> Result<()>,
         before_repair: impl FnOnce() -> Result<()>,
+        after_display_primary_check: impl FnOnce() -> Result<()>,
     ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             self.resume_tombstoned_delete(id);
@@ -618,7 +626,11 @@ impl ThreadStore {
                 // recovery retries later without cancelling or failing the turn.
                 eprintln!("Turbobook agent event recovery: {error}");
                 on_event_log_error()?;
-                self.ensure_not_deleted_for_display(id, copy.is_some())?;
+                self.ensure_not_deleted_for_display(
+                    id,
+                    copy.is_some(),
+                    after_display_primary_check,
+                )?;
                 return Ok(row);
             }
         };
@@ -656,21 +668,38 @@ impl ThreadStore {
         } else {
             self.prune_finished_events(&row, EVENT_LOG_GRACE);
         }
-        self.ensure_not_deleted_for_display(id, copy.is_some())?;
+        self.ensure_not_deleted_for_display(id, copy.is_some(), after_display_primary_check)?;
         Ok(row)
     }
 
-    fn ensure_not_deleted_for_display(&self, id: &str, had_copy: bool) -> Result<()> {
-        if self.is_tombstoned(id)? {
-            return Err(thread_deleted_error());
-        }
-        let primary_missing = match fs::symlink_metadata(self.dir.join(format!("{id}.json"))) {
+    fn primary_missing(&self, id: &str) -> bool {
+        match fs::symlink_metadata(self.dir.join(format!("{id}.json"))) {
             Ok(_) => false,
             Err(error) if error.kind() == ErrorKind::NotFound => true,
             Err(_) => false,
-        };
-        if primary_missing && (!had_copy || matches!(self.recovery.is_present(id), Ok(false))) {
+        }
+    }
+
+    fn ensure_not_deleted_for_display(
+        &self,
+        id: &str,
+        had_copy: bool,
+        after_first_primary_check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.is_tombstoned(id)? {
             return Err(thread_deleted_error());
+        }
+        if self.primary_missing(id) {
+            after_first_primary_check()?;
+            if !had_copy {
+                return Err(thread_deleted_error());
+            }
+            // Another process holding the repair lock may have promoted the recovery copy
+            // to primary and cleared the recovery copy right after our first primary check.
+            // Always recheck primary existence before concluding deletion.
+            if matches!(self.recovery.is_present(id), Ok(false)) && self.primary_missing(id) {
+                return Err(thread_deleted_error());
+            }
         }
         if self.is_tombstoned(id)? {
             return Err(thread_deleted_error());
@@ -1164,7 +1193,14 @@ impl ThreadStore {
         after_recovery_load: impl FnOnce() -> Result<()>,
         before_repair: impl FnOnce() -> Result<()>,
     ) -> Result<AgentThread> {
-        self.open_thread_with_hooks(id, true, after_recovery_load, || Ok(()), before_repair)
+        self.open_thread_with_hooks(
+            id,
+            true,
+            after_recovery_load,
+            || Ok(()),
+            before_repair,
+            || Ok(()),
+        )
     }
 
     #[cfg(test)]
@@ -1182,6 +1218,24 @@ impl ThreadStore {
             after_recovery_load,
             on_event_log_error,
             before_repair,
+            || Ok(()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_thread_with_display_check_hook(
+        &self,
+        id: &str,
+        before_repair: impl FnOnce() -> Result<()>,
+        after_display_primary_check: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
+        self.open_thread_with_hooks(
+            id,
+            true,
+            || Ok(()),
+            || Ok(()),
+            before_repair,
+            after_display_primary_check,
         )
     }
 
