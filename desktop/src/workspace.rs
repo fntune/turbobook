@@ -304,9 +304,105 @@ impl Workspace {
         let mut outcome = ColdLaunchOutcome::default();
 
         // Resolve ALL saved workspace tabs, projects, active/collapsed state, and remembered
-        // project folders BEFORE recording any explicit cold-launch paths. Otherwise an explicit
-        // launch at a reused path P overwrites the saved bookmark P -> Q before Q is resolved!
+        // project folders against ONE immutable bookmark snapshot BEFORE committing bookmark
+        // renewals or recording any explicit cold-launch paths. Otherwise resolving a rename
+        // chain (e.g. B -> C, A -> B) or an explicit launch at a reused path overwrites the
+        // second saved bookmark before it is resolved!
+        let saved_project_folders = Preferences::current(cx).project_folders;
+        let mut batch_queries = Vec::new();
+        let mut tab_path_query_ix: Vec<Option<usize>> = Vec::with_capacity(state.open_tabs.len());
+        let mut tab_project_query_ix: Vec<Option<usize>> =
+            Vec::with_capacity(state.open_tabs.len());
         for saved in &state.open_tabs {
+            if saved.remote.is_some() {
+                tab_path_query_ix.push(None);
+                tab_project_query_ix.push(None);
+                continue;
+            }
+            let path_ix = saved.path.as_ref().map(|raw_path| {
+                let ix = batch_queries.len();
+                batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                    path: raw_path.clone(),
+                    acquire_scope: true,
+                });
+                ix
+            });
+            let proj_ix = saved.project.as_ref().map(|dir| {
+                let ix = batch_queries.len();
+                batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                    path: dir.clone(),
+                    acquire_scope: true,
+                });
+                ix
+            });
+            tab_path_query_ix.push(path_ix);
+            tab_project_query_ix.push(proj_ix);
+        }
+        let active_project_query_ix = state.active_project.as_ref().map(|dir| {
+            let ix = batch_queries.len();
+            batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                path: dir.clone(),
+                acquire_scope: true,
+            });
+            ix
+        });
+        let active_tab_query_ix = state
+            .active_tab_path
+            .as_ref()
+            .filter(|_| state.active_remote.is_none())
+            .map(|target| {
+                let ix = batch_queries.len();
+                batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                    path: target.clone(),
+                    acquire_scope: false,
+                });
+                ix
+            });
+        let collapsed_query_start = batch_queries.len();
+        for dir in &state.collapsed_projects {
+            batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                path: dir.clone(),
+                acquire_scope: true,
+            });
+        }
+        let project_folders_query_start = batch_queries.len();
+        for raw_root in &saved_project_folders {
+            batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                path: raw_root.clone(),
+                acquire_scope: true,
+            });
+        }
+
+        let mut batch_results: Vec<Option<crate::bookmarks::ResolvedSavedPath>> =
+            crate::bookmarks::resolve_saved_batch(&batch_queries, cx)
+                .into_iter()
+                .map(Some)
+                .collect();
+
+        // Migrate remembered project folders atomically first so `resolve_project` sees the
+        // updated folder roots, and retain their acquired scopes directly in `project_scopes`.
+        let mut initial_project_scopes: HashMap<PathBuf, ScopeGuard> = HashMap::new();
+        let mut project_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (offset, raw_root) in saved_project_folders.iter().enumerate() {
+            let resolved_entry = batch_results[project_folders_query_start + offset]
+                .take()
+                .expect("batch result for saved project folder");
+            let resolved = resolved_entry.resolved;
+            if resolved != *raw_root && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                any_migrated = true;
+                project_replacements.push((raw_root.clone(), resolved.clone()));
+            }
+            if let Some(guard) = resolved_entry.scope {
+                initial_project_scopes.insert(resolved, guard);
+            }
+        }
+        if !project_replacements.is_empty()
+            && let Err(error) = Preferences::current(cx).replace_projects(&project_replacements, cx)
+        {
+            eprintln!("Turbobook project bookmark migration: {error:#}");
+        }
+
+        for (tab_ix, saved) in state.open_tabs.iter().enumerate() {
             if let Some(remote) = &saved.remote {
                 let id = next_id;
                 next_id += 1;
@@ -335,10 +431,14 @@ impl Workspace {
                 });
                 continue;
             }
-            let Some(raw_path) = saved.path.as_ref() else {
+            let (Some(raw_path), Some(path_ix)) = (saved.path.as_ref(), tab_path_query_ix[tab_ix])
+            else {
                 continue;
             };
-            let (path, file_scope) = crate::bookmarks::acquire(raw_path, cx);
+            let resolved_file = batch_results[path_ix]
+                .take()
+                .expect("batch result for saved tab path");
+            let (path, file_scope) = (resolved_file.resolved, resolved_file.scope);
             if path != *raw_path && crate::bookmarks::has_persisted_bookmark(&path, cx) {
                 any_migrated = true;
             }
@@ -353,26 +453,40 @@ impl Workspace {
             }
             seen_paths.push(path.clone());
             let mut project_scope = None;
-            let explicit_project = saved.project.as_ref().and_then(|dir| {
-                let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
-                if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                    any_migrated = true;
-                }
-                if resolved.is_dir() {
-                    project_scope = guard;
-                    Some(resolved)
-                } else {
-                    None
-                }
-            });
-            let project =
-                resolve_project(&path, explicit_project.as_deref(), cx).or(explicit_project);
+            let explicit_project = saved
+                .project
+                .as_ref()
+                .zip(tab_project_query_ix[tab_ix])
+                .and_then(|(dir, proj_ix)| {
+                    let entry = batch_results[proj_ix]
+                        .take()
+                        .expect("batch result for saved tab project");
+                    let (resolved, guard) = (entry.resolved, entry.scope);
+                    if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                        any_migrated = true;
+                    }
+                    if resolved.is_dir() {
+                        project_scope = guard;
+                        Some(resolved)
+                    } else {
+                        None
+                    }
+                });
+            let project = resolve_project(&path, explicit_project.as_deref(), cx)
+                .or(explicit_project.clone());
             let project = project.map(|root| {
-                let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
-                if guard.is_some() {
-                    project_scope = guard;
+                if explicit_project.as_deref() == Some(root.as_path()) && project_scope.is_some() {
+                    root
+                } else if let Some(guard) = initial_project_scopes.get(&root).cloned() {
+                    project_scope = Some(guard);
+                    root
+                } else {
+                    let (resolved, guard) = crate::bookmarks::acquire(&root, cx);
+                    if guard.is_some() {
+                        project_scope = guard;
+                    }
+                    resolved
                 }
-                resolved
             });
             let id = next_id;
             next_id += 1;
@@ -401,23 +515,33 @@ impl Workspace {
             });
         }
 
-        let resolved_state_active_project = state.active_project.as_ref().and_then(|dir| {
-            let (resolved, guard) = crate::bookmarks::acquire(dir, cx);
-            if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                any_migrated = true;
-            }
-            resolved.is_dir().then_some((resolved, guard))
-        });
+        let resolved_state_active_project = state
+            .active_project
+            .as_ref()
+            .zip(active_project_query_ix)
+            .and_then(|(dir, ix)| {
+                let entry = batch_results[ix]
+                    .take()
+                    .expect("batch result for active_project");
+                let (resolved, guard) = (entry.resolved, entry.scope);
+                if resolved != *dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                    any_migrated = true;
+                }
+                resolved.is_dir().then_some((resolved, guard))
+            });
 
         let resolved_active_tab_path = state.active_tab_path.as_ref().map(|target| {
-            if state.active_remote.is_some() {
-                target.clone()
-            } else {
-                let remapped = crate::bookmarks::remap(target, cx);
+            if let Some(ix) = active_tab_query_ix {
+                let remapped = batch_results[ix]
+                    .take()
+                    .expect("batch result for active_tab_path")
+                    .resolved;
                 if remapped != *target && crate::bookmarks::has_persisted_bookmark(&remapped, cx) {
                     any_migrated = true;
                 }
                 remapped
+            } else {
+                target.clone()
             }
         });
 
@@ -425,8 +549,12 @@ impl Workspace {
         let collapsed_projects: HashSet<PathBuf> = state
             .collapsed_projects
             .into_iter()
-            .map(|dir| {
-                let (resolved, guard) = crate::bookmarks::acquire(&dir, cx);
+            .enumerate()
+            .map(|(offset, dir)| {
+                let entry = batch_results[collapsed_query_start + offset]
+                    .take()
+                    .expect("batch result for collapsed_projects");
+                let (resolved, guard) = (entry.resolved, entry.scope);
                 if resolved != dir && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                     any_migrated = true;
                 }
@@ -437,21 +565,6 @@ impl Workspace {
             })
             .filter(|dir| dir.is_dir())
             .collect();
-
-        for raw_root in Preferences::current(cx).project_folders {
-            let (resolved, guard) = crate::bookmarks::acquire(&raw_root, cx);
-            if resolved != raw_root && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                any_migrated = true;
-                if let Err(error) =
-                    Preferences::current(cx).replace_project(&raw_root, &resolved, cx)
-                {
-                    eprintln!("Turbobook project bookmark migration: {error:#}");
-                }
-            }
-            if let Some(guard) = guard {
-                retained_saved_scopes.push(guard);
-            }
-        }
 
         let mut requested_active: Option<usize> = None;
         let had_launch_paths = !launch_paths.is_empty();
@@ -599,10 +712,28 @@ impl Workspace {
                 .read(cx)
                 .remote
                 .is_none()
-                .then(|| resolved_state_active_project.map(|(dir, _)| dir))
+                .then(|| {
+                    resolved_state_active_project
+                        .as_ref()
+                        .map(|(dir, _)| dir.clone())
+                })
                 .flatten()
         });
         last_tab_by_project.insert(active_project.clone(), tabs[active].id);
+
+        let mut project_scopes = initial_project_scopes;
+        for tab in &tabs {
+            if let (Some(root), Some(guard)) = (&tab.project, &tab._project_scope) {
+                project_scopes
+                    .entry(root.clone())
+                    .or_insert_with(|| guard.clone());
+            }
+        }
+        if let Some((dir, Some(guard))) = &resolved_state_active_project {
+            project_scopes
+                .entry(dir.clone())
+                .or_insert_with(|| guard.clone());
+        }
 
         let mut this = Self {
             tabs,
@@ -610,7 +741,7 @@ impl Workspace {
             active_project,
             last_tab_by_project,
             collapsed_projects,
-            project_scopes: HashMap::new(),
+            project_scopes,
             scan_cache: HashMap::new(),
             next_id,
             closing_window: false,
@@ -956,12 +1087,62 @@ impl Workspace {
         {
             raw_roots.push(active.clone());
         }
+        let queries: Vec<crate::bookmarks::SavedBatchQuery> = raw_roots
+            .iter()
+            .map(|root| crate::bookmarks::SavedBatchQuery {
+                path: root.clone(),
+                acquire_scope: true,
+            })
+            .collect();
+        let resolved_batch = crate::bookmarks::resolve_saved_batch(&queries, cx);
         let mut live_roots = HashSet::new();
         let mut migrated = false;
-        for root in raw_roots {
-            let (resolved, changed) = self.ensure_project_scope(&root, cx);
-            migrated |= changed;
+        let mut pref_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut relocated_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (raw_root, entry) in raw_roots.into_iter().zip(resolved_batch) {
+            let resolved = entry.resolved;
+            let relocated = resolved != raw_root;
+            let can_persist = relocated && crate::bookmarks::has_persisted_bookmark(&resolved, cx);
+            if relocated {
+                if can_persist {
+                    pref_replacements.push((raw_root.clone(), resolved.clone()));
+                }
+                relocated_pairs.push((raw_root.clone(), resolved.clone()));
+            }
+            if let Some(guard) = entry.scope {
+                self.project_scopes.insert(resolved.clone(), guard);
+            }
+            migrated |= can_persist;
             live_roots.insert(resolved);
+        }
+        if !pref_replacements.is_empty()
+            && let Err(error) = Preferences::current(cx).replace_projects(&pref_replacements, cx)
+        {
+            eprintln!("Turbobook project bookmark migration: {error:#}");
+        }
+        if !relocated_pairs.is_empty() {
+            let remap_root = |old: &PathBuf| -> Option<PathBuf> {
+                relocated_pairs
+                    .iter()
+                    .find(|(src, _)| src == old)
+                    .map(|(_, dst)| dst.clone())
+            };
+            self.collapsed_projects = self
+                .collapsed_projects
+                .drain()
+                .map(|dir| remap_root(&dir).unwrap_or(dir))
+                .collect();
+            if let Some(active) = self.active_project.as_ref().and_then(remap_root) {
+                self.active_project = Some(active);
+            }
+            let old_last = std::mem::take(&mut self.last_tab_by_project);
+            for (proj, tab_id) in old_last {
+                let next_proj = proj.map(|dir| remap_root(&dir).unwrap_or(dir));
+                self.last_tab_by_project.insert(next_proj, tab_id);
+            }
+            for (old_root, _) in &relocated_pairs {
+                self.scan_cache.remove(old_root);
+            }
         }
         self.project_scopes
             .retain(|root, _| live_roots.contains(root));
@@ -2821,5 +3002,220 @@ mod tests {
             assert!(ws.tabs[1]._file_scope.is_some());
         })
         .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn restoring_two_renamed_store_notebooks_in_chain_preserves_both_tabs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+        let proj_c = root.join("proj_c");
+        // On disk after rename chain (B -> C, A -> B): B.tb and C.tb exist (A.tb does not),
+        // and proj_b and proj_c exist (proj_a does not).
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::create_dir_all(&proj_c).unwrap();
+        let file_a = root.join("A.tb");
+        let file_b = root.join("B.tb");
+        let file_c = root.join("C.tb");
+        fs::write(&file_b, "{}").unwrap();
+        fs::write(&file_c, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let prefs = Preferences {
+                project_folders: vec![proj_a.clone(), proj_b.clone()],
+                ..Default::default()
+            };
+            cx.set_global(prefs);
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            // Rename chain for tabs: B.tb -> C.tb, A.tb -> B.tb
+            harness.register_bookmark(file_a.clone(), file_b.clone());
+            harness.register_bookmark(file_b.clone(), file_c.clone());
+            // Rename chain for project folders: proj_b -> proj_c, proj_a -> proj_b
+            harness.register_bookmark(proj_a.clone(), proj_b.clone());
+            harness.register_bookmark(proj_b.clone(), proj_c.clone());
+            cx.set_global(harness);
+        });
+
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(file_a.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(file_b.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(file_b.clone()),
+            active_project: Some(proj_b.clone()),
+            collapsed_projects: vec![proj_a.clone(), proj_b.clone()],
+            ..WorkspaceState::default()
+        };
+
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+
+        win.update(cx, |ws, _, cx| {
+            assert_eq!(
+                ws.tabs.len(),
+                2,
+                "restoring [A.tb, B.tb] after B->C, A->B rename chain must keep BOTH tabs"
+            );
+            assert!(same_notebook_path(
+                ws.tabs[0].notebook.read(cx).path.as_deref(),
+                &file_b
+            ));
+            assert!(same_notebook_path(
+                ws.tabs[1].notebook.read(cx).path.as_deref(),
+                &file_c
+            ));
+            assert!(ws.tabs[0]._file_scope.is_some());
+            assert!(ws.tabs[1]._file_scope.is_some());
+            assert_eq!(ws.active, 1, "active_tab_path B.tb must resolve to C.tb");
+            assert!(ws.collapsed_projects.contains(&proj_b));
+            assert!(ws.collapsed_projects.contains(&proj_c));
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_b.clone(), proj_c.clone()]
+            );
+
+            // Persisted bookmark table must have been committed atomically with B, C, proj_b, proj_c.
+            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            assert_eq!(harness.persisted_entries().get(&file_b), Some(&file_b));
+            assert_eq!(harness.persisted_entries().get(&file_c), Some(&file_c));
+            assert!(!harness.persisted_entries().contains_key(&file_a));
+            assert_eq!(harness.persisted_entries().get(&proj_b), Some(&proj_b));
+            assert_eq!(harness.persisted_entries().get(&proj_c), Some(&proj_c));
+            assert!(!harness.persisted_entries().contains_key(&proj_a));
+
+            let snap = ws.snapshot_state(cx);
+            assert_eq!(snap.open_tabs.len(), 2);
+            assert_eq!(snap.open_tabs[0].path, Some(file_b.clone()));
+            assert_eq!(snap.open_tabs[1].path, Some(file_c.clone()));
+            assert_eq!(snap.active_tab_path, Some(file_c.clone()));
+        })
+        .unwrap();
+
+        // Also test project-scoped notebooks in a renamed folder chain (proj_b -> proj_c, proj_a -> proj_b)!
+        let n1_b = proj_b.join("n1.tb");
+        let n2_c = proj_c.join("n2.tb");
+        fs::write(&n1_b, "{}").unwrap();
+        fs::write(&n2_c, "{}").unwrap();
+        cx.update(|cx| {
+            let prefs = Preferences {
+                project_folders: vec![proj_a.clone(), proj_b.clone()],
+                ..Default::default()
+            };
+            cx.set_global(prefs);
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(proj_a.clone(), proj_b.clone());
+            harness.register_bookmark(proj_b.clone(), proj_c.clone());
+            cx.set_global(harness);
+        });
+        let saved_folders = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(proj_a.join("n1.tb")),
+                    project: Some(proj_a.clone()),
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(proj_b.join("n2.tb")),
+                    project: Some(proj_b.clone()),
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(proj_b.join("n2.tb")),
+            active_project: Some(proj_b.clone()),
+            ..WorkspaceState::default()
+        };
+        let win_folders = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved_folders, w, cx)
+        });
+        win_folders
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tabs.len(), 2);
+                assert!(same_notebook_path(
+                    ws.tabs[0].notebook.read(cx).path.as_deref(),
+                    &n1_b
+                ));
+                assert!(same_notebook_path(
+                    ws.tabs[1].notebook.read(cx).path.as_deref(),
+                    &n2_c
+                ));
+                assert_eq!(ws.tabs[0].project.as_deref(), Some(proj_b.as_path()));
+                assert_eq!(ws.tabs[1].project.as_deref(), Some(proj_c.as_path()));
+                assert_eq!(ws.active, 1);
+                assert_eq!(ws.active_project.as_deref(), Some(proj_c.as_path()));
+            })
+            .unwrap();
+
+        // Also verify persist failure preserves originals while still opening BOTH tabs!
+        cx.update(|cx| {
+            let prefs = Preferences {
+                project_folders: vec![proj_a.clone(), proj_b.clone()],
+                ..Default::default()
+            };
+            cx.set_global(prefs);
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(file_a.clone(), file_b.clone());
+            harness.register_bookmark(file_b.clone(), file_c.clone());
+            harness.register_bookmark(proj_a.clone(), proj_b.clone());
+            harness.register_bookmark(proj_b.clone(), proj_c.clone());
+            harness.set_fail_persist(true);
+            cx.set_global(harness);
+        });
+        let saved_fail = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(file_a.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(file_b.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(file_a.clone()),
+            active_project: Some(proj_a.clone()),
+            ..WorkspaceState::default()
+        };
+        let win_fail = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved_fail, w, cx)
+        });
+        win_fail
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tabs.len(), 2);
+                assert!(same_notebook_path(
+                    ws.tabs[0].notebook.read(cx).path.as_deref(),
+                    &file_b
+                ));
+                assert!(same_notebook_path(
+                    ws.tabs[1].notebook.read(cx).path.as_deref(),
+                    &file_c
+                ));
+                assert_eq!(ws.active, 0, "active_tab_path A.tb must resolve to B.tb");
+
+                // Original persisted bookmark entries preserved untouched when persistence fails!
+                let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+                assert_eq!(harness.persisted_entries().get(&file_a), Some(&file_b));
+                assert_eq!(harness.persisted_entries().get(&file_b), Some(&file_c));
+                let snap = ws.snapshot_state(cx);
+                assert_eq!(snap.open_tabs[0].path, Some(file_a.clone()));
+                assert_eq!(snap.open_tabs[1].path, Some(file_b.clone()));
+            })
+            .unwrap();
     }
 }

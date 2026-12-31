@@ -121,10 +121,16 @@ pub(crate) struct Field {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DeleteFieldSnapshot {
-    editor_entity_id: gpui_kit::EntityId,
-    text: String,
-    edit_generation: u64,
+pub(crate) struct FieldSnapshot {
+    pub(crate) editor_entity_id: gpui_kit::EntityId,
+    pub(crate) text: String,
+    pub(crate) edit_generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingDestructiveDrivePull {
+    pub(crate) id: u64,
+    pub(crate) drafts: HashMap<String, FieldSnapshot>,
 }
 
 impl Field {
@@ -340,6 +346,8 @@ pub(crate) struct Notebook {
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
     pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
+    next_destructive_pull_id: u64,
+    pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
     pub(crate) local_draft_generation: u64,
     pub stdin_input: Option<(String, u64, Entity<InputState>)>,
     pub sql_into_edit: Option<SqlIntoEdit>,
@@ -388,6 +396,12 @@ pub(crate) struct Notebook {
     force_output_eviction: bool,
     #[cfg(test)]
     drain_calls: usize,
+    #[cfg(test)]
+    pub(crate) test_connected_override: bool,
+    #[cfg(test)]
+    pub(crate) test_submitted_cells: Vec<CellSubmission>,
+    #[cfg(test)]
+    pub(crate) test_sent_drafts: Vec<Option<Draft>>,
 }
 
 impl Notebook {
@@ -535,6 +549,8 @@ impl Notebook {
             drive_modal: None,
             colab_download_modal: None,
             pending_drive_pull_confirm: None,
+            next_destructive_pull_id: 0,
+            pending_destructive_pull: None,
             local_draft_generation: 0,
             stdin_input: None,
             sql_into_edit: None,
@@ -585,6 +601,12 @@ impl Notebook {
             force_output_eviction: false,
             #[cfg(test)]
             drain_calls: 0,
+            #[cfg(test)]
+            test_connected_override: false,
+            #[cfg(test)]
+            test_submitted_cells: Vec::new(),
+            #[cfg(test)]
+            test_sent_drafts: Vec::new(),
         }
     }
 
@@ -678,6 +700,7 @@ impl Notebook {
         self.active_close_attempt = None;
         self.close_editor_in_flight = false;
         self.pending_drive_pull_confirm = None;
+        self.pending_destructive_pull = None;
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
@@ -789,6 +812,7 @@ impl Notebook {
         self.stream_lines.clear();
         self.stream_text.clear();
         if new_session {
+            self.pending_destructive_pull = None;
             self.expired_run_outputs.clear();
             self.widgets.clear();
             self.widget_owners.clear();
@@ -1775,7 +1799,14 @@ impl Notebook {
     }
 
     pub fn connected(&self) -> bool {
-        self.connection.is_some()
+        #[cfg(test)]
+        {
+            self.connection.is_some() || self.test_connected_override
+        }
+        #[cfg(not(test))]
+        {
+            self.connection.is_some()
+        }
     }
 
     pub(crate) fn connection_client(&self) -> Option<Client> {
@@ -1792,7 +1823,11 @@ impl Notebook {
         }
     }
 
-    pub(crate) fn note_draft_public(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn note_draft_public(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.note_draft(window, cx)
     }
 
@@ -2098,6 +2133,31 @@ impl Notebook {
         self.pending_draft.is_some()
             || !self.unpublished_fields.is_empty()
             || !self.pending_replacements.is_empty()
+    }
+
+    fn has_dirty_live_fields(&self, cx: &App) -> bool {
+        self.has_draft()
+            || self.fields.iter().any(|(id, field)| {
+                let live_text = field.input.read(cx).value();
+                let matches_published = match self.cell(id) {
+                    Some(cell) => live_text.as_ref() == cell.source.as_str(),
+                    None if id.is_empty() => live_text.is_empty(),
+                    None => self.state.is_none(),
+                };
+                field.dirty(id, cx) || field.conflict.is_some() || !matches_published
+            })
+    }
+
+    fn has_live_uncommitted_editor_edits(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.has_dirty_live_fields(cx) {
+            return true;
+        }
+        let inputs: Vec<Entity<EditorState>> = self
+            .fields
+            .values()
+            .map(|field| field.input.clone())
+            .collect();
+        inputs.iter().any(|input| composing(input, window, cx))
     }
 
     pub(super) fn has_active_draft(&self) -> bool {
@@ -2762,32 +2822,37 @@ impl Notebook {
         }
     }
 
-    fn note_draft(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn note_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.note_draft_inner(true, window, cx)
     }
 
-    fn note_draft_sync(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn note_draft_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.note_draft_inner(false, window, cx)
     }
 
     fn note_draft_inner(
         &mut self,
         from_user_edit: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let was_unsaved = self.has_draft();
         let active_id = self.active.clone();
         self.sync_field_dirty_flag(&active_id, cx);
-        let next = self.fields.get(&self.active).and_then(|field| {
-            let source = field.input.read(cx).text();
-            field.dirty(&self.active, cx).then(|| LocalDraft {
-                cell: (!self.active.is_empty()).then(|| self.active.clone()),
-                base_revision: field.revision,
-                base: field.base.clone(),
-                source: source.clone(),
-            })
-        });
+        let suppressed_for_pull =
+            self.field_confirmed_for_destructive_pull_discard(&active_id, window, cx);
+        let next = (!suppressed_for_pull)
+            .then(|| self.fields.get(&self.active))
+            .flatten()
+            .and_then(|field| {
+                let source = field.input.read(cx).text();
+                field.dirty(&self.active, cx).then(|| LocalDraft {
+                    cell: (!self.active.is_empty()).then(|| self.active.clone()),
+                    base_revision: field.revision,
+                    base: field.base.clone(),
+                    source: source.clone(),
+                })
+            });
         if self.pending_draft != next {
             self.pending_draft = next;
             self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
@@ -2819,8 +2884,25 @@ impl Notebook {
         cell_label_changed || !self.connected() || !self.state.as_ref().is_some_and(Snapshot::dirty)
     }
 
-    fn schedule_draft(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.pending_draft == self.draft_saved || self.sending_draft || !self.connected() {
+    fn draft_suppressed_by_destructive_pull(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.pending_destructive_pull.is_none() {
+            return false;
+        }
+        match self.pending_draft.as_ref() {
+            Some(pending) => {
+                let cell_id = pending.cell.as_deref().unwrap_or(EMPTY_CELL);
+                self.field_confirmed_for_destructive_pull_discard(cell_id, window, cx)
+            }
+            None => true,
+        }
+    }
+
+    fn schedule_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_suppressed_by_destructive_pull(window, cx)
+            || self.pending_draft == self.draft_saved
+            || self.sending_draft
+            || !self.connected()
+        {
             self.draft_timer.take();
             return;
         }
@@ -2829,9 +2911,9 @@ impl Notebook {
 
     fn start_draft_timer(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
-        flush: fn(&mut Self, &Window, &mut Context<Self>),
+        flush: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) {
         if self.draft_timer.is_some() {
             return;
@@ -2846,9 +2928,18 @@ impl Notebook {
         }));
     }
 
-    fn send_draft(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_suppressed_by_destructive_pull(window, cx) {
+            return;
+        }
         let sent = self.pending_draft.clone();
         self.sending_draft = true;
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_sent_drafts.push(sent.clone().map(Draft::from));
+            self.finish_draft_reply(sent, Ok(Reply::Ok), window, cx);
+            return;
+        }
         let draft = sent.clone();
         self.request_remote(
             move |client| match request(
@@ -2861,31 +2952,40 @@ impl Notebook {
                 _ => bail!("The session did not confirm the draft."),
             },
             move |this, result, window, cx| {
-                this.sending_draft = false;
-                match result {
-                    Ok(_) => {
-                        this.draft_saved = sent;
-                        let closed = this.active_close_attempt.is_some_and(|attempt_id| {
-                            this.finish_close_after_save(attempt_id, window, cx)
-                        });
-                        if !closed {
-                            this.schedule_draft(window, cx);
-                        }
-                    }
-                    Err(error) => {
-                        let was_closing = std::mem::take(&mut this.close_after_draft);
-                        if was_closing || this.pending_close || this.active_close_attempt.is_some()
-                        {
-                            this.cancel_pending_close(window, cx);
-                        }
-                        this.message = Some(explain(NotebookAction::StoreDraft, &error));
-                        cx.notify();
-                    }
-                }
+                this.finish_draft_reply(sent, result, window, cx);
             },
             window,
             cx,
         );
+    }
+
+    fn finish_draft_reply(
+        &mut self,
+        sent: Option<LocalDraft>,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sending_draft = false;
+        match result {
+            Ok(_) => {
+                self.draft_saved = sent;
+                let closed = self
+                    .active_close_attempt
+                    .is_some_and(|attempt_id| self.finish_close_after_save(attempt_id, window, cx));
+                if !closed {
+                    self.schedule_draft(window, cx);
+                }
+            }
+            Err(error) => {
+                let was_closing = std::mem::take(&mut self.close_after_draft);
+                if was_closing || self.pending_close || self.active_close_attempt.is_some() {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message = Some(explain(NotebookAction::StoreDraft, &error));
+                cx.notify();
+            }
+        }
     }
 
     fn maybe_recover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3116,8 +3216,11 @@ impl Notebook {
         self.publish_cell(id, run, finish, window, cx);
     }
 
-    fn next_unpublished_cell(&self, cx: &App) -> Option<String> {
-        let is_publishable = |id: &str| {
+    fn next_unpublished_cell(&self, window: &mut Window, cx: &mut App) -> Option<String> {
+        let is_publishable = |id: &str, window: &mut Window, cx: &mut App| {
+            if self.field_confirmed_for_destructive_pull_discard(id, window, cx) {
+                return false;
+            }
             let Some(field) = self.fields.get(id) else {
                 return false;
             };
@@ -3128,17 +3231,13 @@ impl Notebook {
             }
         };
         for id in &self.rows {
-            if is_publishable(id) {
+            if is_publishable(id, window, cx) {
                 return Some(id.clone());
             }
         }
-        let mut extras: Vec<&String> = self
-            .unpublished_fields
-            .iter()
-            .filter(|id| is_publishable(id))
-            .collect();
+        let mut extras: Vec<String> = self.unpublished_fields.iter().cloned().collect();
         extras.sort();
-        extras.into_iter().next().cloned()
+        extras.into_iter().find(|id| is_publishable(id, window, cx))
     }
 
     fn publish_all_unpublished(
@@ -3153,7 +3252,7 @@ impl Notebook {
             }
             return;
         }
-        if let Some(id) = self.next_unpublished_cell(cx) {
+        if let Some(id) = self.next_unpublished_cell(window, cx) {
             self.publish_cell(
                 id,
                 false,
@@ -3180,6 +3279,10 @@ impl Notebook {
             if self.pending_close {
                 self.cancel_pending_close(window, cx);
             }
+            return;
+        }
+        if !run && self.field_confirmed_for_destructive_pull_discard(&id, window, cx) {
+            finish(self, window, cx);
             return;
         }
         let Some(field) = self.fields.get(&id) else {
@@ -3276,6 +3379,11 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_submitted_cells.push(submission);
+            return;
+        }
         self.publishing = true;
         self.remote(
             move |client| request(&client, Request::SubmitCell { submission }),
@@ -5337,16 +5445,81 @@ impl Notebook {
         .detach();
     }
 
-    pub(crate) fn capture_delete_field_snapshot(
-        &self,
-        id: &str,
-        cx: &App,
-    ) -> Option<DeleteFieldSnapshot> {
-        self.fields.get(id).map(|field| DeleteFieldSnapshot {
+    pub(crate) fn capture_field_snapshot(&self, id: &str, cx: &App) -> Option<FieldSnapshot> {
+        self.fields.get(id).map(|field| FieldSnapshot {
             editor_entity_id: field.input.entity_id(),
             text: field.input.read(cx).value().to_string(),
             edit_generation: field.edit_generation,
         })
+    }
+
+    pub(crate) fn field_matches_snapshot(
+        &self,
+        id: &str,
+        snapshot: &FieldSnapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(field) = self.fields.get(id) else {
+            return false;
+        };
+        if field.input.entity_id() != snapshot.editor_entity_id
+            || field.edit_generation != snapshot.edit_generation
+        {
+            return false;
+        }
+        let input = field.input.clone();
+        if composing(&input, window, cx) {
+            return false;
+        }
+        input.read(cx).text() == snapshot.text.as_str()
+    }
+
+    pub(crate) fn begin_pending_destructive_drive_pull(
+        &mut self,
+        cx: &App,
+    ) -> (u64, HashMap<String, FieldSnapshot>) {
+        self.next_destructive_pull_id = self.next_destructive_pull_id.wrapping_add(1).max(1);
+        let pull_id = self.next_destructive_pull_id;
+        let drafts = self.snapshot_local_drafts_for_pull(cx);
+        self.draft_timer.take();
+        self.pending_destructive_pull = Some(PendingDestructiveDrivePull {
+            id: pull_id,
+            drafts: drafts.clone(),
+        });
+        (pull_id, drafts)
+    }
+
+    pub(crate) fn clear_pending_destructive_drive_pull(&mut self, pull_id: Option<u64>) -> bool {
+        let Some(pull_id) = pull_id else {
+            return false;
+        };
+        if self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.id == pull_id)
+        {
+            self.pending_destructive_pull = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn field_confirmed_for_destructive_pull_discard(
+        &self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(snapshot) = self
+            .pending_destructive_pull
+            .as_ref()
+            .and_then(|pending| pending.drafts.get(id))
+        else {
+            return false;
+        };
+        self.field_matches_snapshot(id, snapshot, window, cx)
     }
 
     pub fn delete_cell_immediate(
@@ -5362,7 +5535,7 @@ impl Notebook {
         }
         self.pending_delete = false;
         let row = self.row(&id);
-        let delete_snapshot = self.capture_delete_field_snapshot(&id, cx);
+        let delete_snapshot = self.capture_field_snapshot(&id, cx);
         let cell = id.clone();
         self.remote(
             move |client| request(&client, Request::Delete { cell, revision }),
@@ -5390,13 +5563,23 @@ impl Notebook {
         row: usize,
         deleted_revision: u64,
         keep_command_mode: bool,
-        delete_snapshot: Option<DeleteFieldSnapshot>,
+        delete_snapshot: Option<FieldSnapshot>,
         result: Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(_) => {
+                // If a newer restored cell already exists (e.g. delete followed by undo
+                // before this late Delete reply arrived), ignore the stale Delete reply
+                // completely BEFORE comparing editor identities so it neither wipes the
+                // restored cell nor resets its reconciled conflict preview.
+                if self
+                    .cell(id)
+                    .is_some_and(|cell| cell.revision > deleted_revision)
+                {
+                    return;
+                }
                 // Only remove the field if the same editor entity still holds the exact
                 // pre-delete text, has unchanged edit_generation, and has no active IME
                 // composition; otherwise retain local edits as a deleted-cell conflict
@@ -5405,21 +5588,14 @@ impl Notebook {
                     let is_composing = composing(&current_input, window, cx);
                     let current_entity_id = current_input.entity_id();
                     let current_text = current_input.read(cx).value();
-                    let cell_restored_newer = self
-                        .cell(id)
-                        .is_some_and(|cell| cell.revision > deleted_revision);
                     let (retain_as_conflict, ignore_stale_reply) = match &delete_snapshot {
                         Some(snapshot) if current_entity_id != snapshot.editor_entity_id => {
-                            if cell_restored_newer {
-                                (false, true)
-                            } else {
-                                let field = &self.fields[id];
-                                let edited = field.dirty(id, cx)
-                                    || field.edit_generation != 0
-                                    || is_composing
-                                    || current_text.as_ref() != snapshot.text.as_str();
-                                (edited, !edited)
-                            }
+                            let field = &self.fields[id];
+                            let edited = field.dirty(id, cx)
+                                || field.edit_generation != 0
+                                || is_composing
+                                || current_text.as_ref() != snapshot.text.as_str();
+                            (edited, !edited)
                         }
                         Some(snapshot) => {
                             let field = &self.fields[id];
@@ -5429,15 +5605,10 @@ impl Notebook {
                             (mutated, false)
                         }
                         None => {
-                            if cell_restored_newer {
-                                (false, true)
-                            } else {
-                                let field = &self.fields[id];
-                                let mutated = field.edit_generation != 0
-                                    || field.dirty(id, cx)
-                                    || is_composing;
-                                (mutated, false)
-                            }
+                            let field = &self.fields[id];
+                            let mutated =
+                                field.edit_generation != 0 || field.dirty(id, cx) || is_composing;
+                            (mutated, false)
                         }
                     };
                     if ignore_stale_reply {
@@ -6149,11 +6320,21 @@ impl Notebook {
         }
     }
 
-    pub(crate) fn snapshot_local_drafts_for_pull(&self, cx: &App) -> HashMap<String, String> {
+    pub(crate) fn snapshot_local_drafts_for_pull(
+        &self,
+        cx: &App,
+    ) -> HashMap<String, FieldSnapshot> {
         let mut drafts = HashMap::new();
         for (id, field) in &self.fields {
             if field.dirty(id, cx) || field.conflict.is_some() {
-                drafts.insert(id.clone(), field.input.read(cx).value().to_string());
+                drafts.insert(
+                    id.clone(),
+                    FieldSnapshot {
+                        editor_entity_id: field.input.entity_id(),
+                        text: field.input.read(cx).value().to_string(),
+                        edit_generation: field.edit_generation,
+                    },
+                );
             }
         }
         drafts
@@ -6161,19 +6342,18 @@ impl Notebook {
 
     pub(crate) fn discard_local_drafts_after_pull(
         &mut self,
-        pre_pull_drafts: &HashMap<String, String>,
+        pre_pull_drafts: &HashMap<String, FieldSnapshot>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.draft_timer.take();
         let mut to_discard: Vec<(String, Option<(u64, String)>)> = Vec::new();
-        for (id, snapshot_text) in pre_pull_drafts {
-            let Some(field) = self.fields.get(id) else {
-                continue;
-            };
-            // Only discard edits that were present when the user confirmed pull;
-            // preserve anything typed while the download was in flight.
-            if field.input.read(cx).text() == snapshot_text.as_str() {
+        for (id, snapshot) in pre_pull_drafts {
+            // Only discard edits that STILL match the exact pre-pull snapshot
+            // (editor_entity_id, edit_generation, live text) and have no active IME
+            // composition; preserve anything typed (including ABA edits) while the
+            // download was in flight.
+            if self.field_matches_snapshot(id, snapshot, window, cx) {
                 let server = self
                     .cell(id)
                     .map(|cell| (cell.revision, cell.source.clone()));
@@ -6477,7 +6657,7 @@ impl Notebook {
                     if !self.is_close_attempt_active(attempt_id) {
                         return;
                     }
-                    if self.has_draft() {
+                    if self.has_live_uncommitted_editor_edits(window, cx) {
                         self.cancel_pending_close(window, cx);
                     } else {
                         self.close_after_draft = true;
@@ -6567,7 +6747,7 @@ impl Notebook {
             return true;
         }
         self.state.as_ref().is_some_and(|state| {
-            CloseFacts::new(state, self.has_draft(), self.connected()).needs_prompt()
+            CloseFacts::new(state, self.has_dirty_live_fields(cx), self.connected()).needs_prompt()
         })
     }
 
@@ -6577,14 +6757,16 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.close_after_draft
-            && self.is_close_attempt_active(attempt_id)
-            && !self.has_draft()
-            && self.draft_saved.is_none()
-            && !self.sending_draft
-        {
+        if !self.close_after_draft || !self.is_close_attempt_active(attempt_id) {
+            return false;
+        }
+        if self.has_live_uncommitted_editor_edits(window, cx) {
+            self.cancel_pending_close(window, cx);
+            return false;
+        }
+        if self.draft_saved.is_none() && !self.sending_draft {
             self.close_after_draft = false;
-            self.finish_close(attempt_id, window, cx);
+            self.finish_close(attempt_id, true, window, cx);
             true
         } else {
             false
@@ -6621,8 +6803,18 @@ impl Notebook {
         false
     }
 
-    fn finish_close(&mut self, attempt_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_close(
+        &mut self,
+        attempt_id: u64,
+        require_clean_editors: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_close_attempt_active(attempt_id) {
+            return;
+        }
+        if require_clean_editors && self.has_live_uncommitted_editor_edits(window, cx) {
+            self.cancel_pending_close(window, cx);
             return;
         }
         let entered = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -6633,6 +6825,10 @@ impl Notebook {
             Box::new(move |this, window, cx| {
                 entered_flag.set(true);
                 if this.is_close_attempt_active(attempt_id) {
+                    if require_clean_editors && this.has_live_uncommitted_editor_edits(window, cx) {
+                        this.cancel_pending_close(window, cx);
+                        return;
+                    }
                     this.remove_window(window, cx);
                 }
             }),
@@ -6666,11 +6862,12 @@ impl Notebook {
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_draft = self.has_live_uncommitted_editor_edits(window, cx);
         let Some(state) = self.state.as_ref() else {
             self.remove_window(window, cx);
             return;
         };
-        let facts = CloseFacts::new(state, self.has_draft(), self.connected());
+        let facts = CloseFacts::new(state, has_draft, self.connected());
         if !facts.needs_prompt() {
             self.remove_window(window, cx);
             return;
@@ -6691,8 +6888,9 @@ impl Notebook {
                 this.closing = false;
                 let will_close =
                     matches!(choice, Some(CloseChoice::Save | CloseChoice::Close { .. }));
+                let live_has_draft = this.has_live_uncommitted_editor_edits(window, cx);
                 if will_close && let Some(state) = this.state.as_ref() {
-                    let now = CloseFacts::new(state, this.has_draft(), this.connected());
+                    let now = CloseFacts::new(state, live_has_draft, this.connected());
                     if now.unsaved && !facts.unsaved
                         || now.active && !facts.active
                         || now.queued > facts.queued
@@ -6794,7 +6992,7 @@ impl Notebook {
         match result {
             Ok(Reply::Ok) => {
                 self.close_editor_in_flight = false;
-                self.finish_close(attempt_id, window, cx);
+                self.finish_close(attempt_id, false, window, cx);
             }
             Ok(_) => {
                 self.cancel_pending_close(window, cx);

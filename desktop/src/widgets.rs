@@ -267,12 +267,29 @@ pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) 
 }
 
 const WIDGET_UPDATE_DEBOUNCE: Duration = Duration::from_millis(80);
+const WIDGET_RETRY_MAX_ATTEMPTS: u8 = 3;
+const WIDGET_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, PartialEq)]
 struct PendingWidgetUpdate {
     value: Value,
     seq: u64,
+    attempts: u8,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+struct InFlightWidgetUpdate {
+    update: PendingWidgetUpdate,
+    obsolete: bool,
+}
+
+#[cfg(test)]
+type DeferredWidgetReply = (
+    String,
+    PendingWidgetUpdate,
+    u64,
+    anyhow::Result<turbobook::protocol::Reply>,
+);
 
 fn is_widget_transport_error(error: &anyhow::Error) -> bool {
     if let Some(refusal) = error
@@ -317,8 +334,10 @@ pub(crate) struct WidgetHost {
     next_update_seq: u64,
     resume_epoch: u64,
     pending_updates: HashMap<String, PendingWidgetUpdate>,
-    in_flight_updates: HashMap<String, PendingWidgetUpdate>,
+    in_flight_updates: HashMap<String, InFlightWidgetUpdate>,
     debounce_tasks: HashMap<String, Task<()>>,
+    retry_tasks: HashMap<String, Task<()>>,
+    failed_updates: HashMap<String, (PendingWidgetUpdate, String)>,
     #[cfg(test)]
     pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
     #[cfg(test)]
@@ -326,7 +345,9 @@ pub(crate) struct WidgetHost {
     #[cfg(test)]
     pub(crate) test_defer_dispatch_errors: bool,
     #[cfg(test)]
-    test_deferred_errors: Vec<(String, PendingWidgetUpdate, u64, anyhow::Error)>,
+    pub(crate) test_defer_dispatch_ok: bool,
+    #[cfg(test)]
+    test_deferred_replies: std::collections::VecDeque<DeferredWidgetReply>,
 }
 
 impl WidgetHost {
@@ -344,15 +365,19 @@ impl WidgetHost {
         self.pending_updates.clear();
         self.in_flight_updates.clear();
         self.debounce_tasks.clear();
+        self.retry_tasks.clear();
+        self.failed_updates.clear();
         #[cfg(test)]
-        self.test_deferred_errors.clear();
+        self.test_deferred_replies.clear();
     }
 
     fn take_ready_pending_updates(&mut self) -> Vec<(String, PendingWidgetUpdate)> {
         let mut ready_ids: Vec<String> = self
             .pending_updates
             .keys()
-            .filter(|id| !self.debounce_tasks.contains_key(*id))
+            .filter(|id| {
+                !self.debounce_tasks.contains_key(*id) && !self.in_flight_updates.contains_key(*id)
+            })
             .cloned()
             .collect();
         ready_ids.sort();
@@ -369,11 +394,11 @@ impl WidgetHost {
         &mut self,
         widget_id: &str,
         seq: u64,
-    ) -> Option<PendingWidgetUpdate> {
+    ) -> Option<InFlightWidgetUpdate> {
         let matches = self
             .in_flight_updates
             .get(widget_id)
-            .is_some_and(|cur| cur.seq == seq);
+            .is_some_and(|cur| cur.update.seq == seq);
         if matches {
             self.in_flight_updates.remove(widget_id)
         } else {
@@ -381,13 +406,29 @@ impl WidgetHost {
         }
     }
 
+    fn mark_server_spec_reset(&mut self, widget_id: &str) {
+        self.debounce_tasks.remove(widget_id);
+        self.retry_tasks.remove(widget_id);
+        self.pending_updates.remove(widget_id);
+        self.failed_updates.remove(widget_id);
+        if let Some(in_flight) = self.in_flight_updates.get_mut(widget_id) {
+            in_flight.obsolete = true;
+        }
+    }
+
     /// Move any in-flight widget updates whose RPC callbacks will be discarded by a
     /// session generation bump back into `pending_updates` (unless superseded by a
     /// newer queued update) so reconnecting to the same session flushes them.
     pub(crate) fn requeue_in_flight_on_disconnect(&mut self) {
-        let in_flight: Vec<(String, PendingWidgetUpdate)> =
+        self.retry_tasks.clear();
+        let in_flight: Vec<(String, InFlightWidgetUpdate)> =
             self.in_flight_updates.drain().collect();
-        for (id, update) in in_flight {
+        for (id, entry) in in_flight {
+            if entry.obsolete {
+                continue;
+            }
+            let mut update = entry.update;
+            update.attempts = 0;
             let superseded = self
                 .pending_updates
                 .get(&id)
@@ -408,6 +449,8 @@ impl WidgetHost {
         self.pending_updates.remove(widget_id);
         self.in_flight_updates.remove(widget_id);
         self.debounce_tasks.remove(widget_id);
+        self.retry_tasks.remove(widget_id);
+        self.failed_updates.remove(widget_id);
     }
 
     /// Reconcile widget state against the set of widget IDs still present in the
@@ -423,6 +466,8 @@ impl WidgetHost {
             .chain(self.pending_updates.keys())
             .chain(self.in_flight_updates.keys())
             .chain(self.debounce_tasks.keys())
+            .chain(self.retry_tasks.keys())
+            .chain(self.failed_updates.keys())
         {
             if !keep.contains(id.as_str()) {
                 obsolete.insert(id.clone());
@@ -464,8 +509,32 @@ impl WidgetHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn in_flight_value(&self, widget_id: &str) -> Option<&Value> {
+        self.in_flight_updates
+            .get(widget_id)
+            .map(|entry| &entry.update.value)
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_debounce_task(&self, widget_id: &str) -> bool {
         self.debounce_tasks.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_retry_task(&self, widget_id: &str) -> bool {
+        self.retry_tasks.contains_key(widget_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_error(&self, widget_id: &str) -> Option<&str> {
+        self.failed_updates
+            .get(widget_id)
+            .map(|(_, err)| err.as_str())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deferred_reply_count(&self) -> usize {
+        self.test_deferred_replies.len()
     }
 
     #[cfg(test)]
@@ -488,8 +557,14 @@ impl WidgetHost {
         cx: &App,
     ) {
         let seq = self.next_seq();
-        self.pending_updates
-            .insert(widget_id.clone(), PendingWidgetUpdate { value, seq });
+        self.pending_updates.insert(
+            widget_id.clone(),
+            PendingWidgetUpdate {
+                value,
+                seq,
+                attempts: 0,
+            },
+        );
         let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
         let task = cx.background_spawn(async move {
             timer.await;
@@ -517,19 +592,36 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Strict invariant: at most one WidgetUpdate RPC in flight per widget_id.
+        if self.widgets.in_flight_updates.contains_key(&widget_id) {
+            let supersede = self
+                .widgets
+                .pending_updates
+                .get(&widget_id)
+                .is_none_or(|cur| update.seq >= cur.seq);
+            if supersede {
+                self.widgets.pending_updates.insert(widget_id, update);
+            }
+            return;
+        }
         let dispatch_epoch = self.widgets.resume_epoch;
-        self.widgets
-            .in_flight_updates
-            .insert(widget_id.clone(), update.clone());
+        self.widgets.retry_tasks.remove(&widget_id);
+        self.widgets.in_flight_updates.insert(
+            widget_id.clone(),
+            InFlightWidgetUpdate {
+                update: update.clone(),
+                obsolete: false,
+            },
+        );
         #[cfg(test)]
         if self.widgets.test_connected_sink.is_some() {
             if let Some(error) = self.widgets.test_next_dispatch_errors.pop_front() {
                 if self.widgets.test_defer_dispatch_errors {
-                    self.widgets.test_deferred_errors.push((
+                    self.widgets.test_deferred_replies.push_back((
                         widget_id,
                         update,
                         dispatch_epoch,
-                        error,
+                        Err(error),
                     ));
                 } else {
                     let action = turbobook::feedback::Action::for_request(&widget_update_request(
@@ -549,11 +641,32 @@ impl Notebook {
                 cx.notify();
                 return;
             }
-            self.widgets
-                .take_in_flight_if_matching(&widget_id, update.seq);
-            if let Some(sink) = &mut self.widgets.test_connected_sink {
-                sink.push((widget_id, update.value));
+            if self.widgets.test_defer_dispatch_ok {
+                self.widgets.test_deferred_replies.push_back((
+                    widget_id,
+                    update,
+                    dispatch_epoch,
+                    Ok(turbobook::protocol::Reply::Ok),
+                ));
+                cx.notify();
+                return;
             }
+            if let Some(sink) = &mut self.widgets.test_connected_sink {
+                sink.push((widget_id.clone(), update.value.clone()));
+            }
+            let action = turbobook::feedback::Action::for_request(&widget_update_request(
+                widget_id.clone(),
+                update.value.clone(),
+            ));
+            self.finish_widget_update_with_action(
+                widget_id,
+                update,
+                dispatch_epoch,
+                action,
+                Ok(turbobook::protocol::Reply::Ok),
+                window,
+                cx,
+            );
             cx.notify();
             return;
         }
@@ -584,66 +697,202 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let errors = std::mem::take(&mut self.widgets.test_deferred_errors);
-        for (widget_id, update, dispatch_epoch, error) in errors {
-            let action = turbobook::feedback::Action::for_request(&widget_update_request(
-                widget_id.clone(),
-                update.value.clone(),
-            ));
-            self.finish_widget_update_with_action(
-                widget_id,
-                update,
-                dispatch_epoch,
-                action,
-                Err(error),
-                window,
-                cx,
-            );
+        self.deliver_all_deferred_widget_replies(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_next_deferred_widget_reply(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((widget_id, update, dispatch_epoch, result)) =
+            self.widgets.test_deferred_replies.pop_front()
+        else {
+            return false;
+        };
+        if result.is_ok()
+            && let Some(sink) = &mut self.widgets.test_connected_sink
+        {
+            sink.push((widget_id.clone(), update.value.clone()));
         }
+        let action = turbobook::feedback::Action::for_request(&widget_update_request(
+            widget_id.clone(),
+            update.value.clone(),
+        ));
+        self.finish_widget_update_with_action(
+            widget_id,
+            update,
+            dispatch_epoch,
+            action,
+            result,
+            window,
+            cx,
+        );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_all_deferred_widget_replies(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.widgets.test_deferred_replies.len();
+        for _ in 0..count {
+            if !self.deliver_next_deferred_widget_reply(window, cx) {
+                break;
+            }
+        }
+    }
+
+    fn drain_ready_pending_widget_update(
+        &mut self,
+        widget_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.widget_transport_connected()
+            || self.widgets.in_flight_updates.contains_key(widget_id)
+            || self.widgets.debounce_tasks.contains_key(widget_id)
+        {
+            return;
+        }
+        if let Some(next) = self.widgets.pending_updates.remove(widget_id) {
+            self.dispatch_widget_update(widget_id.to_owned(), next, window, cx);
+        }
+    }
+
+    fn schedule_widget_retry(
+        &mut self,
+        widget_id: String,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = widget_id.clone();
+        let timer = cx.background_executor().timer(delay);
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.widgets.retry_tasks.remove(&id);
+                this.drain_ready_pending_widget_update(&id, window, cx);
+            });
+        });
+        self.widgets.retry_tasks.insert(widget_id, task);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn finish_widget_update_with_action(
         &mut self,
         widget_id: String,
-        update: PendingWidgetUpdate,
+        mut update: PendingWidgetUpdate,
         dispatch_epoch: u64,
         action: turbobook::feedback::Action,
         result: anyhow::Result<turbobook::protocol::Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was_current = self
+        let Some(in_flight) = self
             .widgets
             .take_in_flight_if_matching(&widget_id, update.seq)
-            .is_some();
+        else {
+            return;
+        };
+        let superseded_by_pending = self
+            .widgets
+            .pending_updates
+            .get(&widget_id)
+            .is_some_and(|pending| pending.seq > update.seq);
         match result {
-            Ok(_) => {}
+            Ok(_) => {
+                if self
+                    .widgets
+                    .failed_updates
+                    .get(&widget_id)
+                    .is_some_and(|(failed, _)| failed.seq <= update.seq)
+                {
+                    self.widgets.failed_updates.remove(&widget_id);
+                }
+                self.widgets.retry_tasks.remove(&widget_id);
+                if superseded_by_pending {
+                    self.drain_ready_pending_widget_update(&widget_id, window, cx);
+                }
+            }
             Err(error) => {
+                if in_flight.obsolete || superseded_by_pending {
+                    if superseded_by_pending {
+                        self.drain_ready_pending_widget_update(&widget_id, window, cx);
+                    }
+                    return;
+                }
                 if is_widget_transport_error(&error) {
-                    if was_current {
-                        let superseded_by_pending = self
-                            .widgets
+                    if self.widgets.resume_epoch > dispatch_epoch
+                        && self.widget_transport_connected()
+                        && !self.widgets.debounce_tasks.contains_key(&widget_id)
+                    {
+                        // Session already resumed while the failing RPC was in flight;
+                        // retry immediately on the resumed connection with fresh budget.
+                        update.attempts = 0;
+                        self.dispatch_widget_update(widget_id, update, window, cx);
+                    } else if !self.widget_transport_connected() {
+                        // Session disconnected; keep queued for reconnect/resume without spinning.
+                        update.attempts = 0;
+                        self.widgets.retry_tasks.remove(&widget_id);
+                        self.widgets.pending_updates.insert(widget_id, update);
+                    } else if update.attempts < WIDGET_RETRY_MAX_ATTEMPTS {
+                        // Isolated transport failure on a connected session: schedule bounded
+                        // exponential backoff retry (cancelled if superseded or widget pruned).
+                        update.attempts += 1;
+                        let delay = WIDGET_RETRY_BASE_DELAY
+                            .saturating_mul(1u32 << (update.attempts - 1).min(4));
+                        self.widgets
                             .pending_updates
-                            .get(&widget_id)
-                            .is_some_and(|pending| pending.seq > update.seq);
-                        if !superseded_by_pending {
-                            if self.widgets.resume_epoch > dispatch_epoch
-                                && self.widget_transport_connected()
-                                && !self.widgets.debounce_tasks.contains_key(&widget_id)
-                            {
-                                // Session already resumed while the failing RPC was in flight;
-                                // retry once immediately on the resumed connection.
-                                self.dispatch_widget_update(widget_id, update, window, cx);
-                            } else {
-                                self.widgets.pending_updates.insert(widget_id, update);
-                            }
-                        }
+                            .insert(widget_id.clone(), update);
+                        self.schedule_widget_retry(widget_id, delay, window, cx);
+                    } else {
+                        // Bounded retries exhausted: surface an explicit retryable error instead
+                        // of staying silently queued forever.
+                        self.widgets.retry_tasks.remove(&widget_id);
+                        let detail = crate::connection::explain(action, &error);
+                        self.message = Some(format!(
+                            "Widget update failed after {WIDGET_RETRY_MAX_ATTEMPTS} retries: {detail}"
+                        ));
+                        self.widgets
+                            .failed_updates
+                            .insert(widget_id, (update, detail));
                     }
                 } else {
+                    self.widgets.retry_tasks.remove(&widget_id);
                     self.message = Some(crate::connection::explain(action, &error));
                 }
             }
+        }
+    }
+
+    pub(crate) fn retry_failed_widget_update(
+        &mut self,
+        widget_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((mut update, _)) = self.widgets.failed_updates.remove(widget_id) else {
+            return;
+        };
+        update.attempts = 0;
+        self.widgets.retry_tasks.remove(widget_id);
+        self.message = None;
+        if self.widget_transport_connected()
+            && !self.widgets.in_flight_updates.contains_key(widget_id)
+            && !self.widgets.debounce_tasks.contains_key(widget_id)
+        {
+            self.widgets.pending_updates.remove(widget_id);
+            self.dispatch_widget_update(widget_id.to_owned(), update, window, cx);
+        } else {
+            self.widgets
+                .pending_updates
+                .insert(widget_id.to_owned(), update);
+            cx.notify();
         }
     }
 
@@ -656,7 +905,33 @@ impl Notebook {
         if !self.widget_transport_connected() {
             return;
         }
-        for (widget_id, update) in self.widgets.take_ready_pending_updates() {
+        let failed: Vec<(String, PendingWidgetUpdate)> = self
+            .widgets
+            .failed_updates
+            .drain()
+            .map(|(id, (mut update, _))| {
+                update.attempts = 0;
+                (id, update)
+            })
+            .collect();
+        for (id, update) in failed {
+            let superseded = self
+                .widgets
+                .pending_updates
+                .get(&id)
+                .is_some_and(|cur| cur.seq > update.seq)
+                || self
+                    .widgets
+                    .in_flight_updates
+                    .get(&id)
+                    .is_some_and(|cur| cur.update.seq > update.seq);
+            if !superseded {
+                self.widgets.pending_updates.insert(id, update);
+            }
+        }
+        for (widget_id, mut update) in self.widgets.take_ready_pending_updates() {
+            self.widgets.retry_tasks.remove(&widget_id);
+            update.attempts = 0;
             self.dispatch_widget_update(widget_id, update, window, cx);
         }
     }
@@ -669,10 +944,17 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let seq = self.widgets.next_seq();
+        self.widgets.retry_tasks.remove(&widget_id);
+        self.widgets.failed_updates.remove(&widget_id);
         self.widgets.values.insert(widget_id.clone(), value.clone());
-        self.widgets
-            .pending_updates
-            .insert(widget_id.clone(), PendingWidgetUpdate { value, seq });
+        self.widgets.pending_updates.insert(
+            widget_id.clone(),
+            PendingWidgetUpdate {
+                value,
+                seq,
+                attempts: 0,
+            },
+        );
         if !self.widget_transport_connected() {
             self.widgets.debounce_tasks.remove(&widget_id);
             cx.notify();
@@ -684,14 +966,10 @@ impl Notebook {
             timer.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.widgets.debounce_tasks.remove(&id);
-                // If the session disconnected while the 80 ms debounce timer was waiting,
-                // keep the pending value so it flushes when the same session reconnects.
-                if !this.widget_transport_connected() {
-                    return;
-                }
-                if let Some(pending) = this.widgets.pending_updates.remove(&id) {
-                    this.dispatch_widget_update(id, pending, window, cx);
-                }
+                // If the session disconnected or an earlier update is still in flight for this
+                // widget, keep the pending value so reconnect or completion of the in-flight RPC
+                // dispatches it strictly in order.
+                this.drain_ready_pending_widget_update(&id, window, cx);
             });
         });
         self.widgets.debounce_tasks.insert(widget_id, task);
@@ -709,16 +987,75 @@ impl Notebook {
         let update = PendingWidgetUpdate {
             value: value.clone(),
             seq,
+            attempts: 0,
         };
         self.widgets.debounce_tasks.remove(&widget_id);
+        self.widgets.retry_tasks.remove(&widget_id);
+        self.widgets.failed_updates.remove(&widget_id);
         self.widgets.values.insert(widget_id.clone(), value);
-        if self.widget_transport_connected() {
+        if self.widget_transport_connected()
+            && !self.widgets.in_flight_updates.contains_key(&widget_id)
+        {
             self.widgets.pending_updates.remove(&widget_id);
             self.dispatch_widget_update(widget_id, update, window, cx);
         } else {
             self.widgets.pending_updates.insert(widget_id, update);
             cx.notify();
         }
+    }
+
+    fn wrap_widget_with_error(
+        &self,
+        widget_id: &str,
+        element: AnyElement,
+        colors: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some((_, detail)) = self.widgets.failed_updates.get(widget_id) else {
+            return element;
+        };
+        let retry_id = widget_id.to_owned();
+        let message = format!("Update failed: {detail}");
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(element)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px_3()
+                    .py(px(4.))
+                    .border_1()
+                    .border_color(colors.danger.opacity(0.45))
+                    .bg(colors.danger.opacity(0.08))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(colors.danger)
+                            .child(message),
+                    )
+                    .child(
+                        Button::new((
+                            ElementId::from("widget-retry"),
+                            SharedString::from(widget_id.to_owned()),
+                        ))
+                        .xsmall()
+                        .ghost()
+                        .label("Retry")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.retry_failed_widget_update(&retry_id, window, cx);
+                            },
+                        )),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn render_widget_output(
@@ -738,9 +1075,7 @@ impl Notebook {
                     let entity = existing.entity.clone();
                     if existing.last_spec_value != *value {
                         existing.last_spec_value.clone_from(value);
-                        self.widgets.debounce_tasks.remove(widget_id);
-                        self.widgets.pending_updates.remove(widget_id);
-                        self.widgets.in_flight_updates.remove(widget_id);
+                        self.widgets.mark_server_spec_reset(widget_id);
                         self.widgets
                             .values
                             .insert(widget_id.clone(), Value::String(value.clone()));
@@ -788,8 +1123,11 @@ impl Notebook {
                                 }
                                 InputEvent::PressEnter { .. } => {
                                     let next = state.read(cx).value().to_string();
-                                    let has_pending =
-                                        this.widgets.pending_updates.contains_key(&id_for_sub);
+                                    let has_pending = this
+                                        .widgets
+                                        .pending_updates
+                                        .contains_key(&id_for_sub)
+                                        || this.widgets.failed_updates.contains_key(&id_for_sub);
                                     if has_pending
                                         || this
                                             .widgets
@@ -820,7 +1158,7 @@ impl Notebook {
                     self.widgets.subscriptions.insert(widget_id.clone(), sub);
                     entity
                 };
-                div()
+                let element = div()
                     .id((
                         ElementId::from("widget-input"),
                         SharedString::from(widget_id.clone()),
@@ -851,7 +1189,8 @@ impl Notebook {
                                 .aria_label(label.clone()),
                         ),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                self.wrap_widget_with_error(widget_id, element, colors, cx)
             }
             WidgetSpec::Select {
                 widget_id,
@@ -869,65 +1208,65 @@ impl Notebook {
                 let weak = cx.weak_entity();
                 let opts = options.clone();
                 let id_for_menu = widget_id.clone();
-                div()
-                    .id((
-                        ElementId::from("widget-select"),
-                        SharedString::from(widget_id.clone()),
-                    ))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px_3()
-                    .py_2()
-                    .border_1()
-                    .border_color(colors.stroke())
-                    .bg(colors.card_fill(false))
-                    .when(!label.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(colors.foreground)
-                                .flex_shrink_0()
-                                .child(label.clone()),
-                        )
-                    })
-                    .child(
-                        Button::new((
-                            ElementId::from("widget-select-btn"),
+                let element =
+                    div()
+                        .id((
+                            ElementId::from("widget-select"),
                             SharedString::from(widget_id.clone()),
                         ))
-                        .small()
-                        .ghost()
-                        .h(px(24.))
-                        .px_2()
-                        .bg(colors.plate_fill(false))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px_3()
+                        .py_2()
                         .border_1()
                         .border_color(colors.stroke())
-                        .dropdown_caret(true)
-                        .accessibility_label(if label.is_empty() {
-                            format!("Select value: {current_label}")
-                        } else {
-                            format!("{label}: {current_label}")
+                        .bg(colors.card_fill(false))
+                        .when(!label.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.foreground)
+                                    .flex_shrink_0()
+                                    .child(label.clone()),
+                            )
                         })
-                        .label(current_label)
-                        .dropdown_menu_with_anchor(
-                            gpui_kit::Anchor::TopLeft,
-                            move |menu, _, _| {
-                                opts.iter().fold(menu, |menu, opt| {
-                                    let text = display_json_option(opt);
-                                    let checked = *opt == current_val;
-                                    let opt_val = opt.clone();
-                                    let id_click = id_for_menu.clone();
-                                    let wk = weak.clone();
-                                    menu.item(
-                                        PopupMenuItem::new(if checked {
-                                            format!("✓ {text}")
-                                        } else {
-                                            text
-                                        })
-                                        .on_click(
-                                            move |_, window, cx| {
+                        .child(
+                            Button::new((
+                                ElementId::from("widget-select-btn"),
+                                SharedString::from(widget_id.clone()),
+                            ))
+                            .small()
+                            .ghost()
+                            .h(px(24.))
+                            .px_2()
+                            .bg(colors.plate_fill(false))
+                            .border_1()
+                            .border_color(colors.stroke())
+                            .dropdown_caret(true)
+                            .accessibility_label(if label.is_empty() {
+                                format!("Select value: {current_label}")
+                            } else {
+                                format!("{label}: {current_label}")
+                            })
+                            .label(current_label)
+                            .dropdown_menu_with_anchor(
+                                gpui_kit::Anchor::TopLeft,
+                                move |menu, _, _| {
+                                    opts.iter().fold(menu, |menu, opt| {
+                                        let text = display_json_option(opt);
+                                        let checked = *opt == current_val;
+                                        let opt_val = opt.clone();
+                                        let id_click = id_for_menu.clone();
+                                        let wk = weak.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(if checked {
+                                                format!("✓ {text}")
+                                            } else {
+                                                text
+                                            })
+                                            .on_click(move |_, window, cx| {
                                                 let _ = wk.update(cx, |this, cx| {
                                                     this.send_widget_update(
                                                         id_click.clone(),
@@ -936,14 +1275,14 @@ impl Notebook {
                                                         cx,
                                                     );
                                                 });
-                                            },
-                                        ),
-                                    )
-                                })
-                            },
-                        ),
-                    )
-                    .into_any_element()
+                                            }),
+                                        )
+                                    })
+                                },
+                            ),
+                        )
+                        .into_any_element();
+                self.wrap_widget_with_error(widget_id, element, colors, cx)
             }
             WidgetSpec::Slider {
                 widget_id,
@@ -968,9 +1307,7 @@ impl Notebook {
                     self.widgets
                         .subscriptions
                         .remove(&format!("slider:{widget_id}"));
-                    self.widgets.debounce_tasks.remove(widget_id);
-                    self.widgets.pending_updates.remove(widget_id);
-                    self.widgets.in_flight_updates.remove(widget_id);
+                    self.widgets.mark_server_spec_reset(widget_id);
                     if old_spec.is_some_and(|prev| (prev - *value).abs() > 1e-12) {
                         self.widgets
                             .values
@@ -990,9 +1327,7 @@ impl Notebook {
                     if (existing.last_spec_value - *value).abs() > 1e-12 {
                         existing.last_spec_value = *value;
                         let clamped = value.clamp(*min, *max);
-                        self.widgets.debounce_tasks.remove(widget_id);
-                        self.widgets.pending_updates.remove(widget_id);
-                        self.widgets.in_flight_updates.remove(widget_id);
+                        self.widgets.mark_server_spec_reset(widget_id);
                         self.widgets
                             .values
                             .insert(widget_id.clone(), slider_json_value(clamped, *is_int));
@@ -1053,8 +1388,11 @@ impl Notebook {
                                 SliderEvent::Release(val) => {
                                     let next = f64::from(val.end());
                                     let json_val = slider_json_value(next, slider_is_int);
-                                    let has_pending =
-                                        this.widgets.pending_updates.contains_key(&id_for_sub);
+                                    let has_pending = this
+                                        .widgets
+                                        .pending_updates
+                                        .contains_key(&id_for_sub)
+                                        || this.widgets.failed_updates.contains_key(&id_for_sub);
                                     let unchanged = this
                                         .widgets
                                         .values
@@ -1108,7 +1446,7 @@ impl Notebook {
                 let min_val = *min;
                 let max_val = *max;
                 let is_int_flag = *is_int;
-                div()
+                let element = div()
                     .id((
                         ElementId::from("widget-slider"),
                         SharedString::from(widget_id.clone()),
@@ -1234,7 +1572,8 @@ impl Notebook {
                             .max_w(px(360.))
                             .child(Slider::new(&slider_entity).accessibility_label(label.clone())),
                     )
-                    .into_any_element()
+                    .into_any_element();
+                self.wrap_widget_with_error(widget_id, element, colors, cx)
             }
             WidgetSpec::Checkbox {
                 widget_id,
@@ -1248,7 +1587,7 @@ impl Notebook {
                     .and_then(Value::as_bool)
                     .unwrap_or(*value);
                 let toggle_id = widget_id.clone();
-                Checkbox::new((
+                let element = Checkbox::new((
                     ElementId::from("widget-checkbox"),
                     SharedString::from(widget_id.clone()),
                 ))
@@ -1268,7 +1607,8 @@ impl Notebook {
                 .on_change(cx.listener(move |this, &next, window, cx| {
                     this.send_widget_update(toggle_id.clone(), Value::Bool(next), window, cx);
                 }))
-                .into_any_element()
+                .into_any_element();
+                self.wrap_widget_with_error(widget_id, element, colors, cx)
             }
             WidgetSpec::Progress {
                 label,
@@ -1551,6 +1891,70 @@ mod tests {
                 }
             });
             window.draw(cx).clear(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn exhausted_widget_renders_inline_error_and_retry_button(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Entity, Render, base::Root, size, test::TestWindowExt as _};
+
+        struct RetryHarness(Entity<Notebook>);
+
+        impl Render for RetryHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let spec = WidgetSpec::Checkbox {
+                    widget_id: "w_retry_ui".into(),
+                    label: "Feature".into(),
+                    value: false,
+                };
+                self.0.update(cx, |book, cx| {
+                    book.render_widget_output(&spec, Colors::from(cx), window, cx)
+                })
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let book = cx.update(|cx| cx.new(|cx| Notebook::unconnected(None, cx)));
+        let window = cx.open_window(size(px(640.), px(480.)), |window, cx| {
+            let view = cx.new(|_| RetryHarness(book.clone()));
+            Root::new(view, window, cx)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            book.update(cx, |book, cx| {
+                book.widgets.test_connected_sink = Some(Vec::new());
+                for _ in 0..4 {
+                    book.widgets
+                        .test_next_dispatch_errors
+                        .push_back(anyhow::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "pipe closed",
+                        )));
+                }
+                book.send_widget_update("w_retry_ui".into(), json!(true), window, cx);
+            });
+        })
+        .unwrap();
+
+        for step_ms in [260_u64, 520, 1020] {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(step_ms));
+            cx.run_until_parked();
+        }
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let retry_id = (
+                ElementId::from("widget-retry"),
+                SharedString::from("w_retry_ui"),
+            );
+            assert_eq!(window.find(retry_id.clone()).label(), Some("Retry"));
+            window.click(retry_id, cx);
+            assert!(book.read(cx).widgets.failed_error("w_retry_ui").is_none());
+            assert_eq!(
+                book.read(cx).widgets.test_connected_sink.as_deref(),
+                Some(&[("w_retry_ui".to_owned(), json!(true))][..])
+            );
         })
         .unwrap();
     }

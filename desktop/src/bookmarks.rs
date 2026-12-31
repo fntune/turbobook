@@ -157,6 +157,28 @@ impl<H> ScopeTable<H> {
         self.retired_overrides.insert(path.to_path_buf());
     }
 
+    /// Record a simultaneous batch of relocations resolved from one immutable
+    /// bookmark snapshot without chaining entries from the same batch into each
+    /// other or leaving a live resolved destination redirected elsewhere.
+    fn apply_batch_relocations(&mut self, relocations: &[(PathBuf, PathBuf)]) {
+        if relocations.is_empty() {
+            return;
+        }
+        let resolved_targets: HashSet<&PathBuf> = relocations.iter().map(|(_, new)| new).collect();
+        for target in &resolved_targets {
+            self.relocations.remove(*target);
+        }
+        for (old, new) in relocations {
+            if old == new {
+                continue;
+            }
+            if !resolved_targets.contains(old) {
+                self.retired_overrides.remove(old);
+                self.relocations.insert(old.clone(), new.clone());
+            }
+        }
+    }
+
     fn acquire_or_start<F>(&mut self, resolved_path: &Path, start: F) -> Option<Arc<H>>
     where
         F: FnOnce() -> Option<H>,
@@ -179,6 +201,21 @@ impl<H> ScopeTable<H> {
             .filter(|weak| weak.strong_count() > 0)
             .count()
     }
+}
+
+/// Query item for `resolve_saved_batch`: resolves a saved path against a single
+/// immutable snapshot of the persisted bookmark table.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SavedBatchQuery {
+    pub(crate) path: PathBuf,
+    pub(crate) acquire_scope: bool,
+}
+
+/// Resolution result returned by `resolve_saved_batch`.
+#[derive(Clone)]
+pub(crate) struct ResolvedSavedPath {
+    pub(crate) resolved: PathBuf,
+    pub(crate) scope: Option<ScopeGuard>,
 }
 
 /// Refcounted RAII lease keeping a security-scoped resource active while held
@@ -263,9 +300,13 @@ impl BookmarkStore {
         })
     }
 
-    fn find_matching_entry(&self, target: &Path) -> Option<(String, String)> {
-        let persisted = self.data.find_matching_key(target);
-        let aliased = find_matching_key_in_map(&self.session_aliases, target);
+    fn find_matching_entry_in(
+        entries: &BTreeMap<String, String>,
+        session_aliases: &BTreeMap<String, String>,
+        target: &Path,
+    ) -> Option<(String, String)> {
+        let persisted = find_matching_key_in_map(entries, target);
+        let aliased = find_matching_key_in_map(session_aliases, target);
         match (persisted, aliased) {
             (Some((pk, pe)), Some((ak, ae))) => {
                 let p_depth = Path::new(pk).components().count();
@@ -282,6 +323,10 @@ impl BookmarkStore {
             (None, Some((ak, ae))) => Some((ak.to_owned(), ae.to_owned())),
             (None, None) => None,
         }
+    }
+
+    fn find_matching_entry(&self, target: &Path) -> Option<(String, String)> {
+        Self::find_matching_entry_in(&self.data.entries, &self.session_aliases, target)
     }
 
     fn reverse_alias_conflicts(&self, old_base: &Path, candidate: &Path) -> bool {
@@ -306,25 +351,36 @@ impl BookmarkStore {
             None => true,
         };
         persisted_conflicts
-            || find_matching_key_in_map(&self.session_aliases, candidate)
-                .is_some_and(|(ak, _)| Path::new(ak).components().count() >= old_depth)
+            || find_matching_key_in_map(&self.session_aliases, candidate).is_some_and(|(ak, _)| {
+                let ak_path = Path::new(ak);
+                ak_path.components().count() >= old_depth
+                    && !self.unpersisted_reverse.contains_key(ak_path)
+            })
+    }
+
+    fn has_unshadowed_persisted_at_depth(&self, target: &Path, min_depth: usize) -> bool {
+        let Some((pk, _)) = self.data.find_matching_key(target) else {
+            return false;
+        };
+        let p_depth = Path::new(pk).components().count();
+        if p_depth < min_depth {
+            return false;
+        }
+        !find_matching_key_in_map(&self.session_aliases, target)
+            .is_some_and(|(ak, _)| Path::new(ak).components().count() >= p_depth)
     }
 
     fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
-        let persisted_depth = self
-            .data
-            .find_matching_key(target)
-            .map(|(k, _)| Path::new(k).components().count());
         if let Some(old_base) = self.unpersisted_reverse.get(target) {
             let depth = target.components().count();
-            if persisted_depth.is_none_or(|pd| pd < depth) {
+            if !self.has_unshadowed_persisted_at_depth(target, depth) {
                 return Some((target, old_base.as_path()));
             }
         }
         for ancestor in target.ancestors().skip(1) {
             if let Some(old_base) = self.unpersisted_reverse.get(ancestor) {
                 let depth = ancestor.components().count();
-                if persisted_depth.is_none_or(|pd| pd < depth) {
+                if !self.has_unshadowed_persisted_at_depth(target, depth) {
                     return Some((ancestor, old_base.as_path()));
                 }
                 return None;
@@ -591,6 +647,238 @@ impl BookmarkStore {
             None => (lookup_path, None),
         }
     }
+
+    fn resolve_saved_batch(&mut self, queries: &[SavedBatchQuery]) -> Vec<ResolvedSavedPath> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        struct CachedResolution {
+            url: Retained<NSURL>,
+            resolved_path: PathBuf,
+            encoded: String,
+            is_stale: bool,
+            scope: Option<Arc<ActiveScope>>,
+        }
+        struct BatchRelocation {
+            old_key: String,
+            old_encoded: String,
+            resolved_path: PathBuf,
+            new_key: String,
+            relocated: bool,
+            needs_renewal: bool,
+            renewed_encoded: Option<String>,
+        }
+
+        // Snapshot persisted entries, aliases, and reverse map immutably so
+        // resolving a rename chain (e.g. B -> C, A -> B) never mutates or
+        // overwrites another bookmark before every saved path is resolved.
+        let snapshot_entries = self.data.entries.clone();
+        let snapshot_aliases = self.session_aliases.clone();
+        let snapshot_unpersisted_reverse = self.unpersisted_reverse.clone();
+
+        let (results, mut relocations) = objc2::rc::autoreleasepool(|_| {
+            let mut cache: BTreeMap<String, Option<CachedResolution>> = BTreeMap::new();
+            let mut results = Vec::with_capacity(queries.len());
+            for query in queries {
+                let lookup_path = self.remap_only(&query.path);
+                let Some((matched_key, encoded)) = Self::find_matching_entry_in(
+                    &snapshot_entries,
+                    &snapshot_aliases,
+                    &lookup_path,
+                ) else {
+                    results.push(ResolvedSavedPath {
+                        resolved: lookup_path,
+                        scope: None,
+                    });
+                    continue;
+                };
+                if !cache.contains_key(&matched_key) {
+                    let resolved = BASE64.decode(&encoded).ok().and_then(|raw_bytes| {
+                        let ns_data = NSData::with_bytes(&raw_bytes);
+                        let mut is_stale = Bool::NO;
+                        // SAFETY: `is_stale` is a valid stack pointer to `objc2::runtime::Bool`.
+                        let url = unsafe {
+                            NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                                &ns_data,
+                                NSURLBookmarkResolutionOptions::WithSecurityScope,
+                                None,
+                                &mut is_stale,
+                            )
+                        }
+                        .ok()?;
+                        let resolved_path = url.to_file_path()?;
+                        Some(CachedResolution {
+                            url,
+                            resolved_path,
+                            encoded: encoded.clone(),
+                            is_stale: is_stale.as_bool(),
+                            scope: None,
+                        })
+                    });
+                    cache.insert(matched_key.clone(), resolved);
+                }
+                let exact_match = Path::new(&matched_key) == lookup_path.as_path();
+                match cache.get_mut(&matched_key).and_then(Option::as_mut) {
+                    Some(entry) => {
+                        if query.acquire_scope && entry.scope.is_none() {
+                            let url = entry.url.clone();
+                            entry.scope =
+                                self.scopes.acquire_or_start(&entry.resolved_path, || {
+                                    // SAFETY: `url` is a valid security-scoped NSURL resolved above.
+                                    let ok = unsafe { url.startAccessingSecurityScopedResource() };
+                                    ok.then(|| ActiveScope { url })
+                                });
+                        }
+                        let final_path = if exact_match {
+                            entry.resolved_path.clone()
+                        } else if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
+                            entry.resolved_path.join(rel)
+                        } else {
+                            lookup_path
+                        };
+                        let guard = if query.acquire_scope {
+                            entry.scope.clone().map(|_scope| ScopeGuard { _scope })
+                        } else {
+                            None
+                        };
+                        results.push(ResolvedSavedPath {
+                            resolved: final_path,
+                            scope: guard,
+                        });
+                    }
+                    None => {
+                        results.push(ResolvedSavedPath {
+                            resolved: lookup_path,
+                            scope: None,
+                        });
+                    }
+                }
+            }
+
+            let mut relocations = Vec::new();
+            for (matched_key, entry) in cache.into_iter().filter_map(|(k, v)| v.map(|e| (k, e))) {
+                let relocated = entry.resolved_path != Path::new(&matched_key);
+                let needs_renewal = entry.scope.is_some() && (entry.is_stale || relocated);
+                if !relocated && !needs_renewal {
+                    continue;
+                }
+                let new_key = entry.resolved_path.to_string_lossy().into_owned();
+                let renewed_encoded = if needs_renewal {
+                    entry
+                        .url
+                        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                            NSURLBookmarkCreationOptions::WithSecurityScope,
+                            None,
+                            None,
+                        )
+                        .ok()
+                        .map(|refreshed| BASE64.encode(refreshed.to_vec()))
+                } else {
+                    None
+                };
+                relocations.push(BatchRelocation {
+                    old_key: matched_key,
+                    old_encoded: entry.encoded,
+                    resolved_path: entry.resolved_path,
+                    new_key,
+                    relocated,
+                    needs_renewal,
+                    renewed_encoded,
+                });
+            }
+            (results, relocations)
+        });
+
+        // Never overwrite an unrenewed bookmark's original persisted key with
+        // another entry's renewed key in the same batch.
+        let mut pinned_old_keys: HashSet<String> = relocations
+            .iter()
+            .filter(|r| r.needs_renewal && r.renewed_encoded.is_none())
+            .map(|r| r.old_key.clone())
+            .collect();
+        loop {
+            let mut changed = false;
+            for r in &mut relocations {
+                if r.renewed_encoded.is_some()
+                    && r.new_key != r.old_key
+                    && pinned_old_keys.contains(&r.new_key)
+                {
+                    r.renewed_encoded = None;
+                    pinned_old_keys.insert(r.old_key.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Apply all removals first, then all additions, and persist atomically.
+        let has_renewals = relocations.iter().any(|r| r.renewed_encoded.is_some());
+        let batch_persisted = if has_renewals {
+            let pre_commit_entries = self.data.entries.clone();
+            for r in &relocations {
+                if r.renewed_encoded.is_some() && r.new_key != r.old_key {
+                    self.data.entries.remove(&r.old_key);
+                }
+            }
+            for r in &relocations {
+                if let Some(ref encoded) = r.renewed_encoded {
+                    self.data.entries.insert(r.new_key.clone(), encoded.clone());
+                }
+            }
+            if self.persist() {
+                true
+            } else {
+                self.data.entries = pre_commit_entries;
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut scope_relocations = Vec::new();
+        for r in &relocations {
+            if r.relocated {
+                scope_relocations.push((PathBuf::from(&r.old_key), r.resolved_path.clone()));
+            }
+            if !r.needs_renewal {
+                continue;
+            }
+            if batch_persisted && r.renewed_encoded.is_some() {
+                self.session_aliases.remove(&r.new_key);
+                self.unpersisted_reverse.remove(&r.resolved_path);
+                if let Ok(canon) = std::fs::canonicalize(&r.resolved_path) {
+                    self.session_aliases
+                        .remove(canon.to_string_lossy().as_ref());
+                    self.unpersisted_reverse.remove(&canon);
+                }
+            } else {
+                self.session_aliases
+                    .insert(r.new_key.clone(), r.old_encoded.clone());
+                let canon_resolved = std::fs::canonicalize(&r.resolved_path)
+                    .ok()
+                    .filter(|c| c != &r.resolved_path);
+                if let Some(ref canon) = canon_resolved {
+                    self.session_aliases
+                        .insert(canon.to_string_lossy().into_owned(), r.old_encoded.clone());
+                }
+                if r.relocated {
+                    let orig_persisted = snapshot_unpersisted_reverse
+                        .get(Path::new(&r.old_key))
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(&r.old_key));
+                    self.unpersisted_reverse
+                        .insert(r.resolved_path.clone(), orig_persisted.clone());
+                    if let Some(canon) = canon_resolved {
+                        self.unpersisted_reverse.insert(canon, orig_persisted);
+                    }
+                }
+            }
+        }
+        self.scopes.apply_batch_relocations(&scope_relocations);
+        results
+    }
 }
 
 #[cfg(test)]
@@ -738,9 +1026,13 @@ impl TestBookmarkHarness {
         None
     }
 
-    fn find_entry(&self, target: &Path) -> Option<(PathBuf, PathBuf)> {
-        let persisted = Self::find_in_map(&self.entries, target);
-        let aliased = Self::find_in_map(&self.session_aliases, target);
+    fn find_entry_in(
+        entries: &BTreeMap<PathBuf, PathBuf>,
+        session_aliases: &BTreeMap<PathBuf, PathBuf>,
+        target: &Path,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let persisted = Self::find_in_map(entries, target);
+        let aliased = Self::find_in_map(session_aliases, target);
         match (persisted, aliased) {
             (Some((pk, pr)), Some((ak, ar))) => {
                 if ak.components().count() >= pk.components().count() {
@@ -753,6 +1045,10 @@ impl TestBookmarkHarness {
             (None, Some(a)) => Some(a),
             (None, None) => None,
         }
+    }
+
+    fn find_entry(&self, target: &Path) -> Option<(PathBuf, PathBuf)> {
+        Self::find_entry_in(&self.entries, &self.session_aliases, target)
     }
 
     fn reverse_alias_conflicts(&self, old_base: &Path, candidate: &Path) -> bool {
@@ -775,23 +1071,34 @@ impl TestBookmarkHarness {
             None => true,
         };
         persisted_conflicts
-            || Self::find_in_map(&self.session_aliases, candidate)
-                .is_some_and(|(ak, _)| ak.components().count() >= old_depth)
+            || Self::find_in_map(&self.session_aliases, candidate).is_some_and(|(ak, _)| {
+                ak.components().count() >= old_depth && !self.unpersisted_reverse.contains_key(&ak)
+            })
+    }
+
+    fn has_unshadowed_persisted_at_depth(&self, target: &Path, min_depth: usize) -> bool {
+        let Some((pk, _)) = Self::find_in_map(&self.entries, target) else {
+            return false;
+        };
+        let p_depth = pk.components().count();
+        if p_depth < min_depth {
+            return false;
+        }
+        !Self::find_in_map(&self.session_aliases, target)
+            .is_some_and(|(ak, _)| ak.components().count() >= p_depth)
     }
 
     fn matching_unpersisted_base<'a>(&'a self, target: &'a Path) -> Option<(&'a Path, &'a Path)> {
-        let persisted_depth =
-            Self::find_in_map(&self.entries, target).map(|(k, _)| k.components().count());
         if let Some(old_base) = self.unpersisted_reverse.get(target) {
             let depth = target.components().count();
-            if persisted_depth.is_none_or(|pd| pd < depth) {
+            if !self.has_unshadowed_persisted_at_depth(target, depth) {
                 return Some((target, old_base.as_path()));
             }
         }
         for ancestor in target.ancestors().skip(1) {
             if let Some(old_base) = self.unpersisted_reverse.get(ancestor) {
                 let depth = ancestor.components().count();
-                if persisted_depth.is_none_or(|pd| pd < depth) {
+                if !self.has_unshadowed_persisted_at_depth(target, depth) {
                     return Some((ancestor, old_base.as_path()));
                 }
                 return None;
@@ -919,6 +1226,160 @@ impl TestBookmarkHarness {
         }
         (final_path, scope)
     }
+
+    pub(crate) fn persisted_entries(&self) -> &BTreeMap<PathBuf, PathBuf> {
+        &self.entries
+    }
+
+    pub(crate) fn resolve_saved_batch_test(
+        &mut self,
+        queries: &[SavedBatchQuery],
+    ) -> Vec<(PathBuf, Option<Arc<TestScopeHandle>>)> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        struct BatchRelocation {
+            old_key: PathBuf,
+            resolved_base: PathBuf,
+            needs_renewal: bool,
+            renewable: bool,
+        }
+
+        let snapshot_entries = self.entries.clone();
+        let snapshot_aliases = self.session_aliases.clone();
+        let snapshot_unpersisted_reverse = self.unpersisted_reverse.clone();
+
+        let mut results = Vec::with_capacity(queries.len());
+        let mut touched: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+
+        for query in queries {
+            let lookup_path = self.remap_only(&query.path);
+            let Some((matched_key, resolved_base)) =
+                Self::find_entry_in(&snapshot_entries, &snapshot_aliases, &lookup_path)
+            else {
+                results.push((lookup_path, None));
+                continue;
+            };
+            let exact_match = matched_key == lookup_path;
+            let final_path = if exact_match {
+                resolved_base.clone()
+            } else if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
+                resolved_base.join(rel)
+            } else {
+                lookup_path
+            };
+            let scope = if query.acquire_scope {
+                let starts = Arc::clone(&self.starts);
+                let stops = Arc::clone(&self.stops);
+                let resolved_for_handle = resolved_base.clone();
+                self.scopes.acquire_or_start(&resolved_base, move || {
+                    if let Ok(mut guard) = starts.lock() {
+                        guard.push(resolved_for_handle.clone());
+                    }
+                    Some(TestScopeHandle {
+                        path: resolved_for_handle,
+                        stops,
+                    })
+                })
+            } else {
+                None
+            };
+            let entry = touched
+                .entry(matched_key)
+                .or_insert_with(|| (resolved_base.clone(), false));
+            entry.1 |= scope.is_some();
+            results.push((final_path, scope));
+        }
+
+        let mut relocations: Vec<BatchRelocation> = touched
+            .into_iter()
+            .filter(|(old_key, (resolved_base, _))| old_key != resolved_base)
+            .map(|(old_key, (resolved_base, acquired_scope))| {
+                let renewal_blocked = self.fail_all_renewals
+                    || self.fail_renewals.contains(&old_key)
+                    || snapshot_unpersisted_reverse
+                        .get(&old_key)
+                        .is_some_and(|orig| self.fail_renewals.contains(orig));
+                BatchRelocation {
+                    old_key,
+                    resolved_base,
+                    needs_renewal: acquired_scope,
+                    renewable: acquired_scope && !renewal_blocked,
+                }
+            })
+            .collect();
+
+        let mut pinned_old_keys: HashSet<PathBuf> = relocations
+            .iter()
+            .filter(|r| r.needs_renewal && !r.renewable)
+            .map(|r| r.old_key.clone())
+            .collect();
+        loop {
+            let mut changed = false;
+            for r in &mut relocations {
+                if r.renewable && pinned_old_keys.contains(&r.resolved_base) {
+                    r.renewable = false;
+                    pinned_old_keys.insert(r.old_key.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let has_renewals = relocations.iter().any(|r| r.renewable);
+        let batch_persisted = if has_renewals && !self.fail_persist {
+            for r in &relocations {
+                if r.renewable {
+                    self.entries.remove(&r.old_key);
+                }
+            }
+            for r in &relocations {
+                if r.renewable {
+                    self.entries
+                        .insert(r.resolved_base.clone(), r.resolved_base.clone());
+                }
+            }
+            true
+        } else {
+            false
+        };
+
+        let mut scope_relocations = Vec::new();
+        for r in &relocations {
+            scope_relocations.push((r.old_key.clone(), r.resolved_base.clone()));
+            if !r.needs_renewal {
+                continue;
+            }
+            if batch_persisted && r.renewable {
+                self.session_aliases.remove(&r.resolved_base);
+                self.unpersisted_reverse.remove(&r.resolved_base);
+                if let Ok(canon) = std::fs::canonicalize(&r.resolved_base) {
+                    self.session_aliases.remove(&canon);
+                    self.unpersisted_reverse.remove(&canon);
+                }
+            } else {
+                self.session_aliases
+                    .insert(r.resolved_base.clone(), r.resolved_base.clone());
+                let orig_persisted = snapshot_unpersisted_reverse
+                    .get(&r.old_key)
+                    .cloned()
+                    .unwrap_or_else(|| r.old_key.clone());
+                self.unpersisted_reverse
+                    .insert(r.resolved_base.clone(), orig_persisted.clone());
+                if let Ok(canon) = std::fs::canonicalize(&r.resolved_base)
+                    && canon != r.resolved_base
+                {
+                    self.session_aliases
+                        .insert(canon.clone(), r.resolved_base.clone());
+                    self.unpersisted_reverse.insert(canon, orig_persisted);
+                }
+            }
+        }
+        self.scopes.apply_batch_relocations(&scope_relocations);
+        results
+    }
 }
 
 pub(crate) fn init(cx: &mut App) {
@@ -951,6 +1412,51 @@ pub(crate) fn record(path: &Path, cx: &mut App) {
     {
         let _ = (path, cx);
     }
+}
+
+/// Resolve a batch of saved paths against a single immutable snapshot of the
+/// persisted bookmark table, committing renewed bookmarks atomically afterwards.
+/// Prevents rename chains (e.g. B -> C, A -> B) from clobbering each other mid-loop.
+pub(crate) fn resolve_saved_batch(
+    queries: &[SavedBatchQuery],
+    cx: &mut App,
+) -> Vec<ResolvedSavedPath> {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    {
+        if cx.has_global::<BookmarkStore>() {
+            return cx
+                .global_mut::<BookmarkStore>()
+                .resolve_saved_batch(queries);
+        }
+    }
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        if cx.has_global::<TestBookmarkHarness>() {
+            return cx
+                .global_mut::<TestBookmarkHarness>()
+                .resolve_saved_batch_test(queries)
+                .into_iter()
+                .map(|(resolved, scope)| ResolvedSavedPath {
+                    resolved,
+                    scope: scope.map(|_scope| ScopeGuard { _scope }),
+                })
+                .collect();
+        }
+    }
+    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
+    {
+        let _ = cx;
+    }
+    queries
+        .iter()
+        .map(|query| {
+            let _ = query.acquire_scope;
+            ResolvedSavedPath {
+                resolved: query.path.clone(),
+                scope: None,
+            }
+        })
+        .collect()
 }
 
 /// Resolve a bookmark path and acquire a refcounted security-scoped access lease.
@@ -1340,5 +1846,95 @@ mod tests {
         assert!(harness.has_persisted_bookmark(&path_q));
         assert!(harness.has_persisted_bookmark(&path_p));
         assert_eq!(harness.unpersisted_reverse_for(&path_q), None);
+    }
+
+    #[test]
+    fn batch_resolve_handles_rename_chain_and_rolls_back_atomically_on_persist_failure() {
+        let a = PathBuf::from("/tmp/chain/A.tb");
+        let b = PathBuf::from("/tmp/chain/B.tb");
+        let c = PathBuf::from("/tmp/chain/C.tb");
+
+        // 1. Happy path: [A.tb, B.tb] with B -> C and A -> B resolves BOTH to [B.tb, C.tb]
+        // against one immutable snapshot and atomically commits { B -> B, C -> C }.
+        let mut harness = TestBookmarkHarness::new();
+        harness.register_bookmark(a.clone(), b.clone());
+        harness.register_bookmark(b.clone(), c.clone());
+        let resolved = harness.resolve_saved_batch_test(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: false,
+            },
+        ]);
+        assert_eq!(resolved[0].0, b);
+        assert!(resolved[0].1.is_some());
+        assert_eq!(resolved[1].0, c);
+        assert!(resolved[1].1.is_some());
+        assert_eq!(resolved[2].0, c);
+        assert!(resolved[2].1.is_none());
+        assert_eq!(harness.active_scope_count(), 2);
+        assert_eq!(harness.persisted_entries().len(), 2);
+        assert_eq!(harness.persisted_entries().get(&b), Some(&b));
+        assert_eq!(harness.persisted_entries().get(&c), Some(&c));
+        assert!(!harness.persisted_entries().contains_key(&a));
+        // Subsequent lookups of live resolved destination B must NOT redirect to C!
+        assert_eq!(harness.remap_only(&b), b);
+        assert_eq!(harness.acquire_test(&b).0, b);
+        assert_eq!(harness.acquire_test(&c).0, c);
+
+        // 2. Persist failure preserves original persisted table { A -> B, B -> C } intact
+        // while keeping both tabs distinct and persistable as [A, B]!
+        let mut fail_persist = TestBookmarkHarness::new();
+        fail_persist.register_bookmark(a.clone(), b.clone());
+        fail_persist.register_bookmark(b.clone(), c.clone());
+        fail_persist.set_fail_persist(true);
+        let res_fail = fail_persist.resolve_saved_batch_test(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: true,
+            },
+        ]);
+        assert_eq!(res_fail[0].0, b);
+        assert_eq!(res_fail[1].0, c);
+        assert_eq!(fail_persist.persisted_entries().get(&a), Some(&b));
+        assert_eq!(fail_persist.persisted_entries().get(&b), Some(&c));
+        assert!(!fail_persist.has_persisted_bookmark(&b));
+        assert!(!fail_persist.has_persisted_bookmark(&c));
+        assert_eq!(fail_persist.persistable_path(&b), a);
+        assert_eq!(fail_persist.persistable_path(&c), b);
+
+        // 3. Partial renewal failure on B -> C prevents A -> B from overwriting B's original
+        // persisted bookmark entry!
+        let mut partial = TestBookmarkHarness::new();
+        partial.register_bookmark(a.clone(), b.clone());
+        partial.register_bookmark(b.clone(), c.clone());
+        partial.fail_renewal_for(b.clone());
+        let res_partial = partial.resolve_saved_batch_test(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: true,
+            },
+        ]);
+        assert_eq!(res_partial[0].0, b);
+        assert_eq!(res_partial[1].0, c);
+        assert_eq!(partial.persisted_entries().get(&a), Some(&b));
+        assert_eq!(partial.persisted_entries().get(&b), Some(&c));
+        assert_eq!(partial.persistable_path(&b), a);
+        assert_eq!(partial.persistable_path(&c), b);
     }
 }

@@ -568,10 +568,11 @@ impl Notebook {
             fallback_path.as_deref(),
             fallback_session_id.as_deref(),
         );
-        let pre_pull_drafts = if pull && discard_local {
-            self.snapshot_local_drafts_for_pull(cx)
+        let (destructive_pull_id, pre_pull_drafts) = if pull && discard_local {
+            let (pull_id, drafts) = self.begin_pending_destructive_drive_pull(cx);
+            (Some(pull_id), drafts)
         } else {
-            std::collections::HashMap::new()
+            (None, std::collections::HashMap::new())
         };
         self.message = Some(if pull {
             "Pulling from Google Drive…".into()
@@ -586,6 +587,7 @@ impl Notebook {
                     pull,
                     discard_local,
                     expected_session_id.as_deref(),
+                    destructive_pull_id,
                     &pre_pull_drafts,
                     result,
                     window,
@@ -603,15 +605,20 @@ impl Notebook {
         pull: bool,
         discard_local: bool,
         expected_session_id: Option<&str>,
-        pre_pull_drafts: &std::collections::HashMap<String, String>,
+        destructive_pull_id: Option<u64>,
+        pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
         result: anyhow::Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
         match result {
             Ok(Reply::DriveSynced(outcome)) => {
                 if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path)
                 {
+                    if cleared_guard {
+                        self.note_draft_sync(window, cx);
+                    }
                     self.message = Some(
                         "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
                             .into(),
@@ -621,6 +628,8 @@ impl Notebook {
                 }
                 if pull && discard_local && !outcome.conflict {
                     self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
+                } else if cleared_guard {
+                    self.note_draft_sync(window, cx);
                 }
                 if let Some(state) = &mut self.state {
                     state.drive = Some(outcome.drive.clone());
@@ -637,6 +646,8 @@ impl Notebook {
                     message,
                     pull && discard_local,
                     expected_session_id,
+                    destructive_pull_id,
+                    cleared_guard,
                     pre_pull_drafts,
                     window,
                     cx,
@@ -644,9 +655,15 @@ impl Notebook {
                 return;
             }
             Ok(_) => {
+                if cleared_guard {
+                    self.note_draft_sync(window, cx);
+                }
                 self.message = Some("Unexpected Drive sync response.".into());
             }
             Err(err) => {
+                if cleared_guard {
+                    self.note_draft_sync(window, cx);
+                }
                 self.message = Some(format!("Google Drive sync failed: {err:#}"));
             }
         }
@@ -662,11 +679,18 @@ impl Notebook {
         message: String,
         discarded_drafts: bool,
         expected_session_id: Option<&str>,
-        pre_pull_drafts: &std::collections::HashMap<String, String>,
+        destructive_pull_id: Option<u64>,
+        already_cleared_guard: bool,
+        pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cleared_guard =
+            already_cleared_guard || self.clear_pending_destructive_drive_pull(destructive_pull_id);
         if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
+            if cleared_guard {
+                self.note_draft_sync(window, cx);
+            }
             self.message = Some(
                 "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
                     .into(),
@@ -680,6 +704,9 @@ impl Notebook {
         if let Some(expected) = expected_session_id
             && current_session != Some(expected)
         {
+            if cleared_guard {
+                self.note_draft_sync(window, cx);
+            }
             self.message = Some(
                 "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
                     .into(),
@@ -689,6 +716,8 @@ impl Notebook {
         }
         if discarded_drafts && !outcome.conflict {
             self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
+        } else if cleared_guard {
+            self.note_draft_sync(window, cx);
         }
         if let Some(state) = &mut self.state {
             state.drive = Some(outcome.drive.clone());
@@ -1509,6 +1538,7 @@ mod tests {
                     true,
                     true,
                     None,
+                    None,
                     &pre_pull,
                     Ok(Reply::DriveSynced(outcome)),
                     w,
@@ -1762,11 +1792,11 @@ mod tests {
             .update(cx, |book, w, cx| {
                 let pre_pull = book.snapshot_local_drafts_for_pull(cx);
                 assert_eq!(
-                    pre_pull.get("row-0").map(String::as_str),
+                    pre_pull.get("row-0").map(|s| s.text.as_str()),
                     Some("pre_confirm_draft_0")
                 );
                 assert_eq!(
-                    pre_pull.get("row-1").map(String::as_str),
+                    pre_pull.get("row-1").map(|s| s.text.as_str()),
                     Some("pre_confirm_draft_1")
                 );
 
@@ -1794,6 +1824,8 @@ mod tests {
                     "manifest failed".into(),
                     true,
                     Some("sess-a"),
+                    None,
+                    false,
                     &pre_pull,
                     w,
                     cx,
@@ -1816,6 +1848,8 @@ mod tests {
                     "manifest failed".into(),
                     true,
                     Some("sess-stale"),
+                    None,
+                    false,
                     &pre_pull,
                     w,
                     cx,
@@ -1839,6 +1873,8 @@ mod tests {
                     "Drive pull saved on disk, but manifest update failed.".into(),
                     true,
                     Some("sess-a"),
+                    None,
+                    false,
                     &pre_pull,
                     w,
                     cx,
@@ -1952,6 +1988,7 @@ mod tests {
                     true,
                     true,
                     Some("sess-a"),
+                    None,
                     &pre_pull,
                     Ok(preserved),
                     w,

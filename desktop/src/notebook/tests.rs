@@ -3410,7 +3410,7 @@ fn rejected_replacement_and_disconnect_retain_unpublished_fields_for_dirty_save_
             assert!(facts.unsaved);
             assert!(facts.needs_prompt());
             // Save's publish_all_unpublished discovers row-1 first, then row-2.
-            assert_eq!(book.next_unpublished_cell(cx).as_deref(), Some("row-1"));
+            assert_eq!(book.next_unpublished_cell(w, cx).as_deref(), Some("row-1"));
 
             // Disconnect also retains unpublished fields until explicitly accepted or discarded.
             book.stream_frame(Err(anyhow::anyhow!("connection dropped")), w, cx);
@@ -3436,7 +3436,7 @@ fn rejected_replacement_and_disconnect_retain_unpublished_fields_for_dirty_save_
                 cx,
             );
             assert!(book.has_draft());
-            assert_eq!(book.next_unpublished_cell(cx).as_deref(), Some("row-2"));
+            assert_eq!(book.next_unpublished_cell(w, cx).as_deref(), Some("row-2"));
             book.reconcile_publish_reply(
                 "row-2",
                 "beta = 3".into(),
@@ -3758,6 +3758,7 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
                 true,
                 true,
                 None,
+                None,
                 &pre_pull,
                 Err(anyhow::anyhow!("network timeout")),
                 w,
@@ -3808,6 +3809,7 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
             book.finish_drive_sync_reply(
                 true,
                 true,
+                None,
                 None,
                 &pre_pull_2,
                 Ok(Reply::DriveSynced(outcome)),
@@ -4622,8 +4624,8 @@ fn deleting_dirty_cell_clears_unpublished_indicator_in_either_reply_order(cx: &m
             assert!(book.has_cell_draft("row-0"));
             assert!(book.has_cell_draft("row-1"));
 
-            let snap0 = book.capture_delete_field_snapshot("row-0", cx);
-            let snap1 = book.capture_delete_field_snapshot("row-1", cx);
+            let snap0 = book.capture_field_snapshot("row-0", cx);
+            let snap1 = book.capture_field_snapshot("row-1", cx);
 
             // Subscription deletes row-0 first (retaining dirty field until reply arrives).
             book.apply(
@@ -5018,8 +5020,8 @@ fn delayed_delete_reply_preserves_subsequent_typing_in_both_orders(cx: &mut Test
     // Capture delete snapshots right when Delete starts for both row-0 and row-1.
     let (snap0, snap1) = window
         .update(cx, |book, w, cx| {
-            let snap0 = book.capture_delete_field_snapshot("row-0", cx);
-            let snap1 = book.capture_delete_field_snapshot("row-1", cx);
+            let snap0 = book.capture_field_snapshot("row-0", cx);
+            let snap1 = book.capture_field_snapshot("row-1", cx);
             // User types into BOTH cells AFTER confirming Delete (while Delete RPC is in flight)!
             book.fields["row-0"].input.update(cx, |input, cx| {
                 input.set_value("typed_after_delete_0", w, cx);
@@ -5740,10 +5742,10 @@ fn delayed_delete_reply_preserves_uncommitted_ime_composition_and_replacement_ed
 
     window
         .update(cx, |book, w, cx| {
-            let snap0 = book.capture_delete_field_snapshot("row-0", cx);
-            let snap1 = book.capture_delete_field_snapshot("row-1", cx);
-            let snap2 = book.capture_delete_field_snapshot("row-2", cx);
-            let snap3 = book.capture_delete_field_snapshot("row-3", cx);
+            let snap0 = book.capture_field_snapshot("row-0", cx);
+            let snap1 = book.capture_field_snapshot("row-1", cx);
+            let snap2 = book.capture_field_snapshot("row-2", cx);
+            let snap3 = book.capture_field_snapshot("row-3", cx);
             let gen0 = snap0.as_ref().unwrap().edit_generation;
             let gen1 = snap1.as_ref().unwrap().edit_generation;
             let gen2 = snap2.as_ref().unwrap().edit_generation;
@@ -6153,6 +6155,828 @@ fn sql_connection_menu_reads_live_sql_into_and_revision_at_click_time(cx: &mut T
                 book.plan_set_sql_connection("missing-cell", "warehouse".into()),
                 None
             );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn save_and_close_cancels_when_any_editor_has_uncommitted_ime_composition(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(crate::Quitting(false));
+    });
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(PathBuf::from("/tmp/ime-save.tb")), cx);
+        let mut snap = many_cells(2);
+        snap.path = Some(PathBuf::from("/tmp/ime-save.tb"));
+        // Unsaved result (dirty notebook) with clean source editors.
+        snap.saved_revision = 0;
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // 1. Save reply arrives while inactive editor holds uncommitted IME composition
+    // (`replace_and_mark_text_in_range` emits NO `InputEvent::Change`, so `has_draft()` is false).
+    window
+        .update(cx, |book, w, cx| {
+            cx.global_mut::<crate::Quitting>().0 = true;
+            let attempt_id = book.begin_close_attempt();
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "漢字", None, w, cx);
+            });
+            assert!(
+                !book.has_draft(),
+                "IME marked text without InputEvent::Change leaves has_draft() false"
+            );
+            assert!(composing(&book.fields["row-1"].input.clone(), w, cx));
+
+            book.saved(
+                Ok(Reply::Saved {
+                    path: PathBuf::from("/tmp/ime-save.tb"),
+                    revision: 1,
+                    drafts: Vec::new(),
+                }),
+                Some(attempt_id),
+                w,
+                cx,
+            );
+            assert!(
+                !book.is_close_after_draft_for_test(),
+                "save reply must cancel pending close when any editor has uncommitted IME composition"
+            );
+            assert!(!cx.global::<crate::Quitting>().0);
+            assert!(book.fields["row-1"].input.read(cx).value().contains("漢字"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "tab window must remain open");
+
+    // 2. Final draft acknowledgement (`finish_draft_reply` -> `finish_close_after_save`) arrives
+    // while active editor has active IME composition -> must cancel close and keep tab open!
+    window
+        .update(cx, |book, w, cx| {
+            // Reset row-1 back to clean published text first so only row-0 has IME composition.
+            let orig_1 = book.cell("row-1").unwrap().source.clone();
+            book.fields["row-1"].input.update(cx, |input, cx| {
+                input.replace_all(orig_1, w, cx);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            cx.global_mut::<crate::Quitting>().0 = true;
+            let _attempt_id = book.arm_close_after_draft_for_test();
+            book.sending_draft = true;
+            book.draft_saved = Some(LocalDraft {
+                cell: Some("row-0".into()),
+                base_revision: Some(1),
+                base: Arc::from("x = 0"),
+                source: Rope::from("old"),
+            });
+            // User starts IME composition in row-0 while Draft(None) ack is in flight!
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "候補", None, w, cx);
+            });
+            assert!(!book.has_draft());
+            assert!(composing(&book.fields["row-0"].input.clone(), w, cx));
+
+            book.finish_draft_reply(None, Ok(Reply::Ok), w, cx);
+            assert!(
+                !book.is_close_after_draft_for_test(),
+                "final draft acknowledgement must cancel close when IME composition is active"
+            );
+            assert!(!cx.global::<crate::Quitting>().0);
+            assert!(book.fields["row-0"].input.read(cx).value().contains("候補"));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1, "tab window must remain open");
+}
+
+#[gpui_kit::test]
+fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::drive::{DriveSyncMeta, DriveSyncOutcome, DriveSyncState};
+
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/pull-nav.tb");
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(path.clone()), cx);
+        let mut snap = many_cells(2);
+        snap.id = "sess-nav".into();
+        snap.path = Some(path.clone());
+        snap.cells[0].source = "x = 0".into();
+        snap.cells[1].source = "y = 0".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // User edits row-0 before confirming destructive Drive pull.
+    window
+        .update(cx, |book, w, cx| {
+            book.fields["row-0"].input.update(cx, |input, cx| {
+                input.set_value("discard_me = 1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let (pull_id, pre_pull) = window
+        .update(cx, |book, w, cx| {
+            book.test_connected_override = true;
+            book.test_submitted_cells.clear();
+            book.test_sent_drafts.clear();
+
+            let (pull_id, pre_pull) = book.begin_pending_destructive_drive_pull(cx);
+            assert!(book.pending_destructive_pull.is_some());
+
+            // Navigating from row-0 -> row-1 during the in-flight destructive pull MUST NOT
+            // auto-publish row-0's confirmed-for-discard draft or send a Draft RPC!
+            book.enter("row-1", true, w, cx);
+            assert_eq!(book.active, "row-1");
+            assert!(
+                book.test_submitted_cells.is_empty(),
+                "navigation during in-flight destructive Drive pull must NOT publish discarded draft"
+            );
+            assert!(
+                book.test_sent_drafts.is_empty(),
+                "navigation during in-flight destructive Drive pull must NOT send Draft RPC"
+            );
+
+            // Navigating back to row-0 and triggering note_draft/send_draft also suppresses it.
+            book.enter("row-0", true, w, cx);
+            assert_eq!(book.active, "row-0");
+            book.note_draft(w, cx);
+            book.send_draft(w, cx);
+            assert!(book.test_submitted_cells.is_empty());
+            assert!(book.test_sent_drafts.is_empty());
+            (pull_id, pre_pull)
+        })
+        .unwrap();
+
+    // Advancing the draft timer while pull is in flight must still emit zero Draft RPCs.
+    cx.background_executor
+        .advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.test_submitted_cells.is_empty());
+            assert!(book.test_sent_drafts.is_empty());
+
+            // Output-only pull completes (source stays "x = 0", only outputs changed on server).
+            let outcome = DriveSyncOutcome {
+                action: "pulled".into(),
+                conflict: false,
+                local_path: path.clone(),
+                drive: DriveSyncMeta {
+                    file_id: "f-nav".into(),
+                    name: "pull-nav.ipynb".into(),
+                    web_view_link: None,
+                    last_synced_at: None,
+                    remote_modified_time: None,
+                    head_revision_id: None,
+                    state: DriveSyncState::Synced,
+                    message: None,
+                },
+                remote: None,
+            };
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                Some("sess-nav"),
+                Some(pull_id),
+                &pre_pull,
+                Ok(Reply::DriveSynced(outcome)),
+                w,
+                cx,
+            );
+            assert!(book.pending_destructive_pull.is_none());
+            assert_eq!(book.fields["row-0"].input.read(cx).value(), "x = 0");
+            assert!(
+                book.test_submitted_cells.is_empty(),
+                "discarded draft must never have been published"
+            );
+            assert!(!book.has_draft());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_error(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::drive::{DriveSyncMeta, DriveSyncOutcome, DriveSyncState};
+
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/pull-aba.tb");
+    let make_outcome = |state: DriveSyncState| DriveSyncOutcome {
+        action: "pulled".into(),
+        conflict: false,
+        local_path: path.clone(),
+        drive: DriveSyncMeta {
+            file_id: "f-aba".into(),
+            name: "pull-aba.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state,
+            message: None,
+        },
+        remote: None,
+    };
+
+    for use_committed_with_error in [false, true] {
+        let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = many_cells(3);
+            snap.id = "sess-aba".into();
+            snap.path = Some(path.clone());
+            snap.cells[0].source = "x = 0".into();
+            snap.cells[1].source = "y = 0".into();
+            snap.cells[2].source = "z = 0".into();
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book.ensure_field("row-1", w, cx);
+            book.ensure_field("row-2", w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        // Dirty all three cells before confirming pull.
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("x = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.fields["row-1"].input.update(cx, |i, cx| {
+                    i.set_value("y = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.fields["row-2"].input.update(cx, |i, cx| {
+                    i.set_value("z = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (pull_id, pre_pull) = window
+            .update(cx, |book, w, cx| {
+                let (pull_id, pre_pull) = book.begin_pending_destructive_drive_pull(cx);
+                // Perform ABA edit on row-0 while pull is in flight: "x = 1" -> "x = 2" -> "x = 1"!
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("x = 2", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                (pull_id, pre_pull)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("x = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                // Leave row-1 untouched; start uncommitted IME composition on row-2!
+                book.fields["row-2"].input.update(cx, |i, cx| {
+                    i.replace_and_mark_text_in_range(None, "あ", None, w, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // Verify row-0 text equals pre-pull text ("x = 1"), yet edit_generation advanced!
+                assert_eq!(book.fields["row-0"].input.read(cx).value(), "x = 1");
+                assert_ne!(
+                    book.fields["row-0"].edit_generation,
+                    pre_pull["row-0"].edit_generation
+                );
+                // Because row-0 was re-edited, navigating away now IS allowed to publish it.
+                assert!(!book.field_confirmed_for_destructive_pull_discard("row-0", w, cx));
+                assert!(book.field_confirmed_for_destructive_pull_discard("row-1", w, cx));
+                assert!(!book.field_confirmed_for_destructive_pull_discard("row-2", w, cx));
+
+                // Server reloads pulled sources.
+                book.state.as_mut().unwrap().cells[0].revision = 2;
+                book.state.as_mut().unwrap().cells[0].source = "remote_x = 99".into();
+                book.state.as_mut().unwrap().cells[1].revision = 2;
+                book.state.as_mut().unwrap().cells[1].source = "remote_y = 99".into();
+                book.state.as_mut().unwrap().cells[2].revision = 2;
+                book.state.as_mut().unwrap().cells[2].source = "remote_z = 99".into();
+
+                let reply = if use_committed_with_error {
+                    Reply::DriveSyncCommittedWithError {
+                        outcome: make_outcome(DriveSyncState::Dirty),
+                        message: "manifest write failed".into(),
+                    }
+                } else {
+                    Reply::DriveSynced(make_outcome(DriveSyncState::Synced))
+                };
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-aba"),
+                    Some(pull_id),
+                    &pre_pull,
+                    Ok(reply),
+                    w,
+                    cx,
+                );
+
+                // row-0 (ABA edit x=1 -> x=2 -> x=1) MUST be preserved!
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "x = 1",
+                    "ABA edit must be preserved (committed_with_error={use_committed_with_error})"
+                );
+                // row-1 (untouched during pull) MUST be discarded to pulled source.
+                assert_eq!(book.fields["row-1"].input.read(cx).value(), "remote_y = 99");
+                // row-2 (active IME composition during pull) MUST be preserved!
+                assert!(book.fields["row-2"].input.read(cx).value().contains('あ'));
+                assert!(book.pending_destructive_pull.is_none());
+            })
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn widget_updates_enforce_strict_one_in_flight_no_out_of_order_overwrite(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(1), w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // 1. Value 10 is in flight; newer value 20 arrives via debounce AND send AND flush ->
+    // MUST stay queued in pending_updates until 10 completes, then dispatch 20 strictly after 10!
+    window
+        .update(cx, |book, w, cx| {
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_defer_dispatch_ok = true;
+            book.send_widget_update("w_order".into(), serde_json::json!(10), w, cx);
+            assert_eq!(
+                book.widgets.in_flight_value("w_order"),
+                Some(&serde_json::json!(10))
+            );
+            assert_eq!(book.widgets.deferred_reply_count(), 1);
+
+            // Schedule newer value 20 while 10 is still in flight.
+            book.schedule_widget_update("w_order".into(), serde_json::json!(20), w, cx);
+            assert_eq!(
+                book.widgets.pending_value("w_order"),
+                Some(&serde_json::json!(20))
+            );
+        })
+        .unwrap();
+
+    // Even after the 80 ms debounce fires, 20 MUST NOT dispatch concurrently with 10!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(120));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                book.widgets.deferred_reply_count(),
+                1,
+                "20 must not dispatch concurrently while 10 is in flight"
+            );
+            assert_eq!(
+                book.widgets.in_flight_value("w_order"),
+                Some(&serde_json::json!(10))
+            );
+            assert_eq!(
+                book.widgets.pending_value("w_order"),
+                Some(&serde_json::json!(20))
+            );
+
+            // Explicit immediate send (20) and resume flush ALSO must respect one-in-flight!
+            book.send_widget_update("w_order".into(), serde_json::json!(20), w, cx);
+            book.flush_pending_widget_updates(w, cx);
+            assert_eq!(book.widgets.deferred_reply_count(), 1);
+            assert_eq!(
+                book.widgets.in_flight_value("w_order"),
+                Some(&serde_json::json!(10))
+            );
+            assert_eq!(
+                book.widgets.pending_value("w_order"),
+                Some(&serde_json::json!(20))
+            );
+
+            // Complete 10 -> strictly dispatches 20 next (no out-of-order overwrite possible!).
+            book.widgets.test_defer_dispatch_ok = false;
+            assert!(book.deliver_next_deferred_widget_reply(w, cx));
+            assert!(!book.widgets.has_in_flight_update("w_order"));
+            assert!(!book.widgets.has_pending_update("w_order"));
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(
+                    &[
+                        ("w_order".to_owned(), serde_json::json!(10)),
+                        ("w_order".to_owned(), serde_json::json!(20)),
+                    ][..]
+                )
+            );
+        })
+        .unwrap();
+
+    // 2. Delayed retry 10 in flight while 20 and 30 arrive -> coalesces to 30 and dispatches
+    // strictly after retry 10 finishes!
+    window
+        .update(cx, |book, w, cx| {
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_defer_dispatch_errors = false;
+            book.widgets.test_defer_dispatch_ok = true;
+            book.widgets
+                .test_next_dispatch_errors
+                .push_back(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "transient drop",
+                )));
+            book.send_widget_update("w_retry_ord".into(), serde_json::json!(10), w, cx);
+            assert!(book.widgets.has_retry_task("w_retry_ord"));
+        })
+        .unwrap();
+
+    // Advance 250ms so retry 10 is dispatched and held in flight!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(260));
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                book.widgets.in_flight_value("w_retry_ord"),
+                Some(&serde_json::json!(10))
+            );
+            assert_eq!(book.widgets.deferred_reply_count(), 1);
+            book.send_widget_update("w_retry_ord".into(), serde_json::json!(20), w, cx);
+            book.send_widget_update("w_retry_ord".into(), serde_json::json!(30), w, cx);
+            assert_eq!(book.widgets.deferred_reply_count(), 1);
+            assert_eq!(
+                book.widgets.pending_value("w_retry_ord"),
+                Some(&serde_json::json!(30))
+            );
+
+            book.widgets.test_defer_dispatch_ok = false;
+            assert!(book.deliver_next_deferred_widget_reply(w, cx));
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(
+                    &[
+                        ("w_retry_ord".to_owned(), serde_json::json!(10)),
+                        ("w_retry_ord".to_owned(), serde_json::json!(30)),
+                    ][..]
+                )
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn widget_isolated_connected_transport_error_retries_and_surfaces_error_on_exhaustion(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(1), w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    // 1. Transient isolated transport failure on a connected session recovers via automatic retry!
+    window
+        .update(cx, |book, w, cx| {
+            book.widgets.test_connected_sink = Some(Vec::new());
+            for _ in 0..2 {
+                book.widgets
+                    .test_next_dispatch_errors
+                    .push_back(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "isolated transport glitch",
+                    )));
+            }
+            book.send_widget_update("w_auto".into(), serde_json::json!("ok"), w, cx);
+            assert!(book.widgets.has_retry_task("w_auto"));
+            assert_eq!(
+                book.widgets.pending_value("w_auto"),
+                Some(&serde_json::json!("ok"))
+            );
+            assert!(book.widgets.failed_error("w_auto").is_none());
+        })
+        .unwrap();
+
+    // Retry 1 (250ms) fails -> schedules retry 2 (500ms).
+    cx.background_executor
+        .advance_clock(Duration::from_millis(260));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert!(book.widgets.has_retry_task("w_auto"));
+            assert!(
+                book.widgets
+                    .test_connected_sink
+                    .as_deref()
+                    .unwrap()
+                    .is_empty()
+            );
+        })
+        .unwrap();
+
+    // Retry 2 (500ms) succeeds!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(520));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert!(!book.widgets.has_retry_task("w_auto"));
+            assert!(!book.widgets.has_pending_update("w_auto"));
+            assert!(book.widgets.failed_error("w_auto").is_none());
+            assert!(book.message.is_none());
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_auto".to_owned(), serde_json::json!("ok"))][..])
+            );
+        })
+        .unwrap();
+
+    // 2. Persistent isolated transport failure exhausts bounded retries (3 retries) and surfaces
+    // an explicit error + manual Retry capability instead of staying silently queued forever!
+    window
+        .update(cx, |book, w, cx| {
+            book.widgets.test_connected_sink = Some(Vec::new());
+            for _ in 0..4 {
+                book.widgets
+                    .test_next_dispatch_errors
+                    .push_back(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "persistent widget pipe failure",
+                    )));
+            }
+            book.send_widget_update("w_exhaust".into(), serde_json::json!(42), w, cx);
+            assert!(book.widgets.has_retry_task("w_exhaust"));
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520, 1020] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert!(
+                !book.widgets.has_pending_update("w_exhaust"),
+                "exhausted widget update must not remain silently queued forever"
+            );
+            assert!(!book.widgets.has_retry_task("w_exhaust"));
+            assert!(!book.widgets.has_in_flight_update("w_exhaust"));
+            assert!(
+                book.widgets.failed_error("w_exhaust").is_some(),
+                "exhausted widget must expose explicit per-widget error state"
+            );
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("retries")),
+                "exhausted widget must surface explicit error message"
+            );
+
+            // Manual Retry recovers once transport succeeds again!
+            book.retry_failed_widget_update("w_exhaust", w, cx);
+            assert!(book.widgets.failed_error("w_exhaust").is_none());
+            assert!(book.message.is_none());
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_exhaust".to_owned(), serde_json::json!(42))][..])
+            );
+        })
+        .unwrap();
+
+    // 3. Obsolete retry is cancelled immediately when a newer value arrives OR widget is pruned!
+    window
+        .update(cx, |book, w, cx| {
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets
+                .test_next_dispatch_errors
+                .push_back(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "err1",
+                )));
+            book.send_widget_update("w_cancel".into(), serde_json::json!("stale"), w, cx);
+            assert!(book.widgets.has_retry_task("w_cancel"));
+            book.widgets.prune_id("w_cancel");
+            assert!(!book.widgets.has_retry_task("w_cancel"));
+
+            book.widgets
+                .test_next_dispatch_errors
+                .push_back(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "err2",
+                )));
+            book.send_widget_update("w_newer".into(), serde_json::json!("old"), w, cx);
+            assert!(book.widgets.has_retry_task("w_newer"));
+            book.send_widget_update("w_newer".into(), serde_json::json!("fresh"), w, cx);
+            assert!(!book.widgets.has_retry_task("w_newer"));
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_newer".to_owned(), serde_json::json!("fresh"))][..])
+            );
+        })
+        .unwrap();
+
+    cx.background_executor.advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_newer".to_owned(), serde_json::json!("fresh"))][..]),
+                "cancelled/pruned retries must never fire later"
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn late_delete_reply_after_undo_preserves_reconciled_conflict_preview(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(2);
+        snap.cells[0].source = "orig = 1".into();
+        snap.cells[1].source = "clean = 2".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let (snap0, snap1, orig_entity_0) = window
+        .update(cx, |book, w, cx| {
+            let snap0 = book.capture_field_snapshot("row-0", cx);
+            let snap1 = book.capture_field_snapshot("row-1", cx);
+            let orig_entity_0 = book.fields["row-0"].input.entity_id();
+            // User edits row-0 while Delete RPC (rev 1) is in flight!
+            book.fields["row-0"].input.update(cx, |i, cx| {
+                i.set_value("my_post_delete_edit = 42", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            (snap0, snap1, orig_entity_0)
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // 1. Subscription delivers CellChange::Delete for row-0 -> retained as deleted conflict
+            // on the SAME editor entity (`orig_entity_0`).
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 2,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-0".into() }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert_eq!(book.fields["row-0"].input.entity_id(), orig_entity_0);
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.revision),
+                None
+            );
+
+            // 2. Undo restores row-0 at revision 2 BEFORE the late Delete reply arrives!
+            let mut restored = book.cell("row-1").unwrap().clone();
+            restored.id = "row-0".into();
+            restored.revision = 2;
+            restored.source = "restored_by_undo = 7".into();
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "test".into(),
+                        sequence: 3,
+                    },
+                    kind: "undo".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: turbobook::protocol::CellState {
+                            id: restored.id.clone(),
+                            kind: restored.kind,
+                            source: restored.source.clone(),
+                            revision: restored.revision,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: restored.id.clone(),
+                                    generation: 2,
+                                },
+                                count: 0,
+                            },
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                        },
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            assert_eq!(book.fields["row-0"].input.entity_id(), orig_entity_0);
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.revision),
+                Some(2)
+            );
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.published.as_deref()),
+                Some("restored_by_undo = 7")
+            );
+
+            // 3. Late Delete reply (deleted_revision = 1) arrives with SAME editor entity!
+            // MUST be ignored completely so the reconciled conflict preview is NEVER reset!
+            book.finish_delete_cell_reply("row-0", 0, 1, false, snap0, Ok(Reply::Ok), w, cx);
+            assert_eq!(book.fields["row-0"].input.entity_id(), orig_entity_0);
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.revision),
+                Some(2),
+                "late Delete reply must not reset reconciled conflict revision to None"
+            );
+            assert_eq!(
+                book.fields["row-0"]
+                    .conflict
+                    .as_ref()
+                    .and_then(|c| c.published.as_deref()),
+                Some("restored_by_undo = 7"),
+                "late Delete reply must not reset reconciled conflict preview text to None"
+            );
+            assert_eq!(
+                book.plan_resolve_draft_keep_submission("row-0", cx),
+                Some(CellSubmission::Edit {
+                    cell: "row-0".into(),
+                    revision: 2,
+                    source: "my_post_delete_edit = 42".into(),
+                    run: None,
+                })
+            );
+
+            // 4. Clean cell restored at newer revision 2 also ignores late Delete reply completely.
+            book.collapsed_cells.insert("row-1".into());
+            book.state.as_mut().unwrap().cells[1].revision = 2;
+            book.finish_delete_cell_reply("row-1", 1, 1, false, snap1, Ok(Reply::Ok), w, cx);
+            assert!(book.fields.contains_key("row-1"));
+            assert!(book.collapsed_cells.contains("row-1"));
         })
         .unwrap();
 }

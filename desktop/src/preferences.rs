@@ -278,19 +278,32 @@ impl Preferences {
         self.save(cx)
     }
 
-    pub(crate) fn replace_project(mut self, old: &Path, new: &Path, cx: &mut App) -> Result<()> {
+    pub(crate) fn replace_project(self, old: &Path, new: &Path, cx: &mut App) -> Result<()> {
         if old == new {
+            return Ok(());
+        }
+        self.replace_projects(&[(old.to_path_buf(), new.to_path_buf())], cx)
+    }
+
+    pub(crate) fn replace_projects(
+        mut self,
+        replacements: &[(PathBuf, PathBuf)],
+        cx: &mut App,
+    ) -> Result<()> {
+        if replacements.is_empty() {
             return Ok(());
         }
         let mut changed = false;
         let mut updated = Vec::with_capacity(self.project_folders.len());
         for folder in self.project_folders {
-            let candidate = if folder == old {
-                changed = true;
-                new.to_path_buf()
-            } else {
-                folder
-            };
+            let candidate = replacements
+                .iter()
+                .find(|(old, new)| *old == folder && old != new)
+                .map(|(_, new)| {
+                    changed = true;
+                    new.clone()
+                })
+                .unwrap_or(folder);
             if !updated.iter().any(|existing| existing == &candidate) {
                 updated.push(candidate);
             }
