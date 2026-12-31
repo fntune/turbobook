@@ -871,3 +871,74 @@ printf '%s\n' '{{"ok":true,"data":{{"file":{{"id":"1CreatedCliCopy99","name":"ca
     assert_eq!(preserved.file_id, "1OrigCliFile00001");
     assert!(preserved.conflict);
 }
+
+#[test]
+fn client_status_returns_compact_status_across_real_session_daemon() {
+    use turbobook::protocol::{Reply, Request};
+    use turbobook::storage;
+
+    let temp = tempfile::Builder::new()
+        .prefix("tb-st-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("w");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let small_nb = work_dir.join("status_roundtrip.tb");
+    let started = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["session", "start", small_nb.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        started.status.success(),
+        "session start failed: {}",
+        combined_output(&started)
+    );
+    let payload: Value = serde_json::from_slice(&started.stdout).unwrap();
+    let session_id = payload["data"]["id"].as_str().unwrap().to_owned();
+
+    let client = turbobook::client::Client::connect_in(runtime_dir.clone(), &session_id).unwrap();
+    let status = client.status().expect("Client::status() must succeed");
+    assert_eq!(status.id, session_id);
+    assert_eq!(
+        status.path.as_deref(),
+        Some(storage::absolute(&small_nb).unwrap().as_path())
+    );
+    assert_eq!(status.kernel_generation, 0);
+    assert!(!status.drive_sync_in_flight);
+    assert_eq!(status.drive_sync_operation_id, None);
+    assert_eq!(status.last_drive_pull_outcome, None);
+    let wire_bytes = serde_json::to_vec(&Reply::Status(status)).unwrap();
+    assert!(wire_bytes.len() < 1024);
+
+    // Also verify `Request::Status` works cleanly when wrapped in `Request::AtNotebook`.
+    let Reply::Status(at_status) = client
+        .call(Request::AtNotebook {
+            path: storage::absolute(&small_nb).unwrap(),
+            expected_session: Some(session_id.clone()),
+            request: Box::new(Request::Status),
+        })
+        .unwrap()
+        .checked()
+        .unwrap()
+    else {
+        panic!("expected Reply::Status");
+    };
+    assert_eq!(at_status.id, session_id);
+
+    let _ = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", &session_id, "session", "stop", "--force"],
+        &[],
+    );
+}

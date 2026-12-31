@@ -293,6 +293,21 @@ pub struct StdinPrompt {
 pub struct DrivePullCompletion {
     pub operation_id: String,
     pub committed: bool,
+    #[serde(default)]
+    pub discard_drafts: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SessionStatus {
+    pub id: String,
+    pub path: Option<PathBuf>,
+    pub event: u64,
+    pub kernel_generation: u64,
+    pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -817,6 +832,7 @@ pub enum Request {
         operation: EditOperation,
     },
     Ping,
+    Status,
     HoldSession,
     Snapshot,
     BranchSnapshot {
@@ -1122,6 +1138,7 @@ pub enum Reply {
         edit: Option<String>,
     },
     Snapshot(Snapshot),
+    Status(SessionStatus),
     Cell(Cell),
     AcceptedCell(AcceptedCell),
     CellRevision {
@@ -1440,13 +1457,65 @@ mod tests {
         let completion = DrivePullCompletion {
             operation_id: "op-uuid-1".into(),
             committed: true,
+            discard_drafts: true,
         };
         let encoded_comp = serde_json::to_value(&completion).unwrap();
         assert_eq!(
             encoded_comp,
-            json!({"operation_id": "op-uuid-1", "committed": true})
+            json!({
+                "operation_id": "op-uuid-1",
+                "committed": true,
+                "discard_drafts": true
+            })
         );
         let decoded_comp: DrivePullCompletion = serde_json::from_value(encoded_comp).unwrap();
         assert_eq!(decoded_comp, completion);
+
+        // Legacy payload without `discard_drafts` MUST default safely to `false`.
+        let legacy_comp: DrivePullCompletion = serde_json::from_value(json!({
+            "operation_id": "op-legacy",
+            "committed": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_comp,
+            DrivePullCompletion {
+                operation_id: "op-legacy".into(),
+                committed: true,
+                discard_drafts: false,
+            }
+        );
+
+        let status_req: Request = serde_json::from_value(json!({"command": "status"})).unwrap();
+        assert_eq!(status_req, Request::Status);
+        assert_eq!(
+            serde_json::to_value(&status_req).unwrap(),
+            json!({"command": "status"})
+        );
+
+        let status = SessionStatus {
+            id: "sess-123".into(),
+            path: Some(PathBuf::from("/tmp/huge.ipynb")),
+            event: 42,
+            kernel_generation: 3,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: Some(completion),
+        };
+        let status_reply = Reply::Status(status.clone());
+        let encoded_status = serde_json::to_value(&status_reply).unwrap();
+        let decoded_status: Reply = serde_json::from_value(encoded_status).unwrap();
+        assert_eq!(decoded_status, status_reply);
+
+        let minimal_status: SessionStatus = serde_json::from_value(json!({
+            "id": "sess-min",
+            "path": null,
+            "event": 0,
+            "kernel_generation": 0,
+            "drive_sync_in_flight": false
+        }))
+        .unwrap();
+        assert_eq!(minimal_status.drive_sync_operation_id, None);
+        assert_eq!(minimal_status.last_drive_pull_outcome, None);
     }
 }

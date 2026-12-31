@@ -427,6 +427,12 @@ impl Branch {
     fn persist(&self, family: &Family) -> Result<()> {
         storage::write_json(&self.dir.join("family.json"), family)
     }
+    fn persist_checked(
+        &self,
+        family: &Family,
+    ) -> std::result::Result<(), storage::AtomicWriteError> {
+        storage::write_json_checked(&self.dir.join("family.json"), family)
+    }
     fn write(&mut self, family: &Family) -> Result<()> {
         self.persist(family)?;
         self.catalog_changed(family);

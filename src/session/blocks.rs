@@ -85,7 +85,7 @@ impl Session {
                     .get(&cell.id)
                     .copied()
                     .unwrap_or_else(|| cell.source_revision());
-                let highest = self.highest_cell_revisions.get(&cell.id).copied();
+                let highest = self.highest_reserved_revisions.get(&cell.id).copied();
                 if let Some(live_idx) = same_content_in_live {
                     // Cell content/kind/SQL metadata is identical to live: preserve live revision
                     // (never regressing it backwards if an earlier undo monotonically bumped it).

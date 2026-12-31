@@ -42,6 +42,63 @@ const EXPLORE: &str = concat!(
 );
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct WorkerWriteError {
+    pub(crate) timed_out: bool,
+    pub(crate) partial_write: bool,
+    pub(crate) source: anyhow::Error,
+}
+
+impl std::fmt::Display for WorkerWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for WorkerWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+struct RestoreWriteTimeout<'a>(&'a UnixStream);
+
+impl Drop for RestoreWriteTimeout<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set_write_timeout(Some(Duration::from_secs(5)));
+    }
+}
+
+fn remaining_inspection_budget(
+    default_timeout: Duration,
+    deadline: Option<Instant>,
+) -> std::result::Result<(Duration, u64, Option<Instant>), WorkerWriteError> {
+    match deadline {
+        Some(d) => {
+            let remaining = d
+                .saturating_duration_since(Instant::now())
+                .min(default_timeout);
+            if remaining.is_zero() {
+                return Err(WorkerWriteError {
+                    timed_out: true,
+                    partial_write: false,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "inspection command deadline expired before transmission",
+                    )
+                    .into(),
+                });
+            }
+            let timeout_ms = remaining.as_millis().max(1).min(u64::MAX as u128) as u64;
+            Ok((remaining, timeout_ms, Some(d)))
+        }
+        None => {
+            let timeout_ms = default_timeout.as_millis().min(u64::MAX as u128) as u64;
+            Ok((default_timeout, timeout_ms, None))
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkerInfo {
     pub pid: u32,
@@ -322,7 +379,14 @@ pub(crate) trait NotebookRuntime: Sized {
     fn inspect_vars(&self, request_id: &str) -> Result<()> {
         self.inspect_vars_with_timeout(request_id, None)
     }
+    #[cfg(test)]
     fn inspect_vars_with_timeout(&self, request_id: &str, timeout_ms: Option<u64>) -> Result<()>;
+    fn inspect_vars_with_deadline(
+        &self,
+        request_id: &str,
+        default_timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Duration, WorkerWriteError>;
     fn checkpoint(
         &self,
         root: &Path,
@@ -411,11 +475,30 @@ impl NotebookRuntime for Worker {
         self.send(&Outgoing::Interrupt { run })
     }
 
+    #[cfg(test)]
     fn inspect_vars_with_timeout(&self, request_id: &str, timeout_ms: Option<u64>) -> Result<()> {
         self.send(&Outgoing::InspectVars {
             request_id,
             timeout_ms,
         })
+    }
+
+    fn inspect_vars_with_deadline(
+        &self,
+        request_id: &str,
+        default_timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Duration, WorkerWriteError> {
+        let (remaining, timeout_ms, write_deadline) =
+            remaining_inspection_budget(default_timeout, deadline)?;
+        self.write_json_with_deadline(
+            &Outgoing::InspectVars {
+                request_id,
+                timeout_ms: Some(timeout_ms),
+            },
+            write_deadline,
+        )?;
+        Ok(remaining)
     }
 
     fn checkpoint_with_deadline(
@@ -828,6 +911,10 @@ impl Worker {
         &self.info
     }
 
+    pub(crate) fn shutdown_socket(&self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+    }
+
     pub fn exploration_request(&self, request_id: &str, action: &Value) -> Result<()> {
         self.send(&Outgoing::ExplorationRequest { request_id, action })
     }
@@ -877,6 +964,7 @@ impl Worker {
         self.complete_with_timeout(request_id, code, line, col, None)
     }
 
+    #[cfg(test)]
     pub fn complete_with_timeout(
         &self,
         request_id: &str,
@@ -894,11 +982,36 @@ impl Worker {
         })
     }
 
+    pub(crate) fn complete_with_deadline(
+        &self,
+        request_id: &str,
+        code: &str,
+        line: usize,
+        col: usize,
+        default_timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Duration, WorkerWriteError> {
+        let (remaining, timeout_ms, write_deadline) =
+            remaining_inspection_budget(default_timeout, deadline)?;
+        self.write_json_with_deadline(
+            &Outgoing::Complete {
+                request_id,
+                code,
+                line,
+                col,
+                timeout_ms: Some(timeout_ms),
+            },
+            write_deadline,
+        )?;
+        Ok(remaining)
+    }
+
     #[cfg(test)]
     pub fn introspect_schema(&self, request_id: &str, connection: Option<&Value>) -> Result<()> {
         self.introspect_schema_with_timeout(request_id, connection, None)
     }
 
+    #[cfg(test)]
     pub fn introspect_schema_with_timeout(
         &self,
         request_id: &str,
@@ -910,6 +1023,26 @@ impl Worker {
             connection,
             timeout_ms,
         })
+    }
+
+    pub(crate) fn introspect_schema_with_deadline(
+        &self,
+        request_id: &str,
+        connection: Option<&Value>,
+        default_timeout: Duration,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<Duration, WorkerWriteError> {
+        let (remaining, timeout_ms, write_deadline) =
+            remaining_inspection_budget(default_timeout, deadline)?;
+        self.write_json_with_deadline(
+            &Outgoing::IntrospectSchema {
+                request_id,
+                connection,
+                timeout_ms: Some(timeout_ms),
+            },
+            write_deadline,
+        )?;
+        Ok(remaining)
     }
 
     pub fn stdin_reply(&self, run: &str, text: &str) -> Result<()> {
@@ -925,6 +1058,108 @@ impl Worker {
 
     pub fn widget_update(&self, widget_id: &str, value: &Value) -> Result<()> {
         self.send(&Outgoing::WidgetUpdate { widget_id, value })
+    }
+
+    fn write_json_with_deadline(
+        &self,
+        request: &impl Serialize,
+        deadline: Option<Instant>,
+    ) -> std::result::Result<(), WorkerWriteError> {
+        let mut frame = serde_json::to_vec(request).map_err(|err| WorkerWriteError {
+            timed_out: false,
+            partial_write: false,
+            source: err.into(),
+        })?;
+        frame.push(b'\n');
+        if frame.len() as u64 > MAX_FRAME {
+            return Err(WorkerWriteError {
+                timed_out: false,
+                partial_write: false,
+                source: anyhow::anyhow!("Python request exceeds the 8 MiB frame limit"),
+            });
+        }
+        let Some(deadline) = deadline else {
+            return (&self.socket)
+                .write_all(&frame)
+                .context("send command to Python")
+                .map_err(|source| WorkerWriteError {
+                    timed_out: false,
+                    partial_write: false,
+                    source,
+                });
+        };
+        if deadline.saturating_duration_since(Instant::now()).is_zero() {
+            return Err(WorkerWriteError {
+                timed_out: true,
+                partial_write: false,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Python command write timed out before sending",
+                )
+                .into(),
+            });
+        }
+        let _restore = RestoreWriteTimeout(&self.socket);
+        let mut written = 0usize;
+        while written < frame.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WorkerWriteError {
+                    timed_out: true,
+                    partial_write: written > 0,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Python command write timed out",
+                    )
+                    .into(),
+                });
+            }
+            if let Err(err) = self
+                .socket
+                .set_write_timeout(Some(remaining.min(Duration::from_secs(5))))
+            {
+                return Err(WorkerWriteError {
+                    timed_out: false,
+                    partial_write: written > 0,
+                    source: err.into(),
+                });
+            }
+            match (&self.socket).write(&frame[written..]) {
+                Ok(0) => {
+                    return Err(WorkerWriteError {
+                        timed_out: false,
+                        partial_write: written > 0,
+                        source: anyhow::anyhow!("Python worker disconnected during command write"),
+                    });
+                }
+                Ok(n) => written += n,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(WorkerWriteError {
+                        timed_out: true,
+                        partial_write: written > 0,
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Python command write timed out",
+                        )
+                        .into(),
+                    });
+                }
+                Err(error) => {
+                    return Err(WorkerWriteError {
+                        timed_out: false,
+                        partial_write: written > 0,
+                        source: anyhow::Error::from(error).context("send command to Python"),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn send(&self, request: &impl Serialize) -> Result<()> {
@@ -1444,6 +1679,71 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             }
             other => bail!("unexpected event: {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_socket_write_with_deadline_aborts_and_flags_partial_frame() -> Result<()> {
+        let cwd = tempfile::tempdir()?;
+        let python = crate::client::resolve_python(None, cwd.path())?;
+        let log_path = cwd.path().join("cmds.log");
+        // Ready worker pauses reading for 400ms so a large completion frame fills the kernel
+        // socket buffer and stalls mid-write past the 100ms deadline!
+        let mock_script = format!(
+            r#"
+import json, os, socket, sys, time
+
+with socket.socket(fileno=int(sys.argv[1])) as sock:
+    sock.sendall((json.dumps({{"event": "ready", "version": 2, "pid": os.getpid(), "python_version": "3.12.9"}}) + "\n").encode("utf-8"))
+    time.sleep(0.4)
+    with sock.makefile("rb") as ch:
+        for line in ch:
+            if not line.endswith(b"\n"):
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            with open(r"{}", "a") as fh:
+                fh.write(msg.get("command", "") + "\n")
+"#,
+            log_path.display()
+        );
+        let (sender, _receiver) = mpsc::channel();
+        let worker = Worker::start_with_script(&python, cwd.path(), &mock_script, sender)?;
+
+        let huge_code = "x".repeat(512 * 1024);
+        let started = Instant::now();
+        let err = worker
+            .complete_with_deadline(
+                "c-slow",
+                &huge_code,
+                0,
+                1,
+                Duration::from_secs(8),
+                Some(Instant::now() + Duration::from_millis(100)),
+            )
+            .expect_err("large write to paused reader must time out at 100ms deadline");
+        let elapsed = started.elapsed();
+        assert!(err.timed_out, "expected timed_out=true, got {err:?}");
+        assert!(
+            err.partial_write,
+            "expected partial_write=true after filling socket buffer, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(350),
+            "write must abort near 100ms deadline, took {elapsed:?}"
+        );
+
+        // Immediately sever the socket so the partial frame cannot complete into Python.
+        worker.shutdown_socket();
+        drop(worker);
+
+        let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            logged.trim().is_empty(),
+            "expired partial completion frame must NEVER reach Python, saw: {logged}"
+        );
         Ok(())
     }
 }

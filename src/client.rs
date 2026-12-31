@@ -395,6 +395,13 @@ impl Client {
             .or_else(|_| self.call(Request::Snapshot))
     }
 
+    pub fn status(&self) -> Result<SessionStatus> {
+        let Reply::Status(status) = self.call(Request::Status)?.checked()? else {
+            bail!("invalid status reply");
+        };
+        Ok(status)
+    }
+
     pub fn attach(&self) -> Result<Attachment> {
         self.attach_with(Request::Attach)
     }

@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_PASSWORD_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_PASSWORD_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CMD_STDERR_BYTES: usize = 512;
 
 /// Supported SQL connection backends.
@@ -217,8 +217,18 @@ impl ConnectionConfig {
     /// payload suitable for the Python worker's `execute_sql` and
     /// `introspect_schema` commands.
     pub(crate) fn worker_spec(&self, colab: bool) -> Result<Value> {
+        self.resolve_for_worker_with_timeout(colab, DEFAULT_PASSWORD_CMD_TIMEOUT)
+    }
+
+    /// Resolve runtime credentials into a worker payload, bounding any `password_cmd`
+    /// execution to `cmd_timeout`.
+    pub(crate) fn resolve_for_worker_with_timeout(
+        &self,
+        colab: bool,
+        cmd_timeout: Duration,
+    ) -> Result<Value> {
         if !colab {
-            return self.resolve_runtime_spec();
+            return self.resolve_runtime_spec_with_timeout(cmd_timeout);
         }
         ensure!(
             matches!(self.kind, ConnectionKind::Duckdb | ConnectionKind::Sqlite),
@@ -296,6 +306,16 @@ impl ConnectionConfig {
             })?;
             map.insert("password".into(), Value::String(secret));
         } else if let Some(cmd) = &self.password_cmd {
+            if cmd_timeout.is_zero() {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!(
+                        "password_cmd for connection '{}' timed out after {cmd_timeout:?}",
+                        self.name
+                    ),
+                )
+                .into());
+            }
             let secret = run_password_cmd(&self.name, cmd, cmd_timeout)?;
             map.insert("password".into(), Value::String(secret));
         }
@@ -428,7 +448,13 @@ fn run_password_cmd(conn_name: &str, cmd: &str, timeout: Duration) -> Result<Str
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    bail!("password_cmd for connection '{conn_name}' timed out after {timeout:?}");
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "password_cmd for connection '{conn_name}' timed out after {timeout:?}"
+                        ),
+                    )
+                    .into());
                 }
                 thread::sleep(Duration::from_millis(10));
             }

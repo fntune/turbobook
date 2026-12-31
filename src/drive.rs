@@ -1187,18 +1187,30 @@ fn unsynced_drive_meta(
     meta
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ExpectedLocalFile {
+    MustBeAbsent,
+    Digest(String),
+    Unchecked,
+}
+
 pub(crate) fn commit_drive_pull_checked(
     staged: StagedDrivePull,
     discard_local: bool,
 ) -> Result<CommittedDrivePull> {
-    commit_drive_pull_checked_with_revisions(staged, discard_local, &HashMap::new(), None)
+    commit_drive_pull_checked_with_revisions(
+        staged,
+        discard_local,
+        &HashMap::new(),
+        &ExpectedLocalFile::Unchecked,
+    )
 }
 
 pub(crate) fn commit_drive_pull_checked_with_revisions(
     mut staged: StagedDrivePull,
     discard_local: bool,
     bumped_revisions: &HashMap<String, u64>,
-    expected_local_hash: Option<&str>,
+    expected_local: &ExpectedLocalFile,
 ) -> Result<CommittedDrivePull> {
     let previous_manifest = staged.manifest.clone();
     let mut patches = Vec::with_capacity(staged.parsed_notebook.cells.len());
@@ -1223,14 +1235,15 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             patches.push(None);
         }
     }
-    // Prepare replacement bytes BEFORE acquiring the manifest lock so CPU/temp-file work stays
-    // off-lock and ONE lock covers final `file_id` + disk-digest verification -> local replace -> manifest write.
+    // Prepare replacement bytes AND write + `sync_all()` the replacement temporary file FIRST
+    // BEFORE acquiring the manifest lock and running final destination verification!
     let (prepared_bytes, expected_sha) = prepare_staged_pull_bytes(
         &staged.staged_ipynb,
         &mut staged.parsed_notebook,
         &staged.abs_path,
         &patches,
     )?;
+    let prepared_write = storage::PreparedAtomicWrite::prepare(&staged.abs_path, &prepared_bytes)?;
 
     let (written_sha256, durability_error, external_write_conflict, manifest_error) = {
         let (manifest_path, manifest_lock) = lock_manifest(&staged.abs_path)?;
@@ -1241,21 +1254,52 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             !staged.had_manifest,
             &manifest_lock,
         )?;
-        // Verify the on-disk notebook STILL matches the pre-preparation digest under the manifest
-        // lock immediately before replacement — INCLUDING for confirmed destructive pulls
-        // (`discard_local = true`), because discard only authorizes changes already observed at
-        // confirmation time, never a newer external local save!
-        if let Some(expected_hash) = expected_local_hash {
-            let disk_bytes = fs::read(&staged.abs_path)
-                .context("read local notebook before pulling from Google Drive")?;
-            if storage::digest(&disk_bytes) != expected_hash {
-                return Err(crate::protocol::SessionRefusal {
-                    cause: Some(crate::protocol::ErrorCause::FileChanged),
-                    code: "changed".into(),
-                    message: "local notebook changed on disk; save a copy or reopen before pulling from Google Drive".into(),
+        // Verify the on-disk destination state under the manifest lock IMMEDIATELY before
+        // replacement — INCLUDING for confirmed destructive pulls (`discard_local = true`),
+        // because discard only authorizes state already observed at confirmation time, never a
+        // newly created or modified external local file!
+        match expected_local {
+            ExpectedLocalFile::MustBeAbsent => match fs::symlink_metadata(&staged.abs_path) {
+                Ok(_) => {
+                    return Err(crate::protocol::SessionRefusal {
+                        cause: Some(crate::protocol::ErrorCause::FileChanged),
+                        code: "changed".into(),
+                        message: "local notebook was created on disk; save a copy or reopen before pulling from Google Drive".into(),
+                    }
+                    .into());
                 }
-                .into());
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(error)
+                        .context("check local notebook before pulling from Google Drive");
+                }
+            },
+            ExpectedLocalFile::Digest(expected_hash) => {
+                let disk_bytes = match fs::read(&staged.abs_path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(crate::protocol::SessionRefusal {
+                            cause: Some(crate::protocol::ErrorCause::FileChanged),
+                            code: "changed".into(),
+                            message: "local notebook was removed on disk; save a copy or reopen before pulling from Google Drive".into(),
+                        }
+                        .into());
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .context("read local notebook before pulling from Google Drive");
+                    }
+                };
+                if storage::digest(&disk_bytes) != *expected_hash {
+                    return Err(crate::protocol::SessionRefusal {
+                        cause: Some(crate::protocol::ErrorCause::FileChanged),
+                        code: "changed".into(),
+                        message: "local notebook changed on disk; save a copy or reopen before pulling from Google Drive".into(),
+                    }
+                    .into());
+                }
             }
+            ExpectedLocalFile::Unchecked => {}
         }
         if !discard_local {
             ensure_pull_safe_on_disk(&staged.abs_path, &staged.manifest)?;
@@ -1265,8 +1309,9 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
         let (written_sha256, durability_error, external_write_conflict) =
             replace_local_notebook_from_prepared(
                 &staged.abs_path,
-                &prepared_bytes,
+                prepared_write,
                 &expected_sha,
+                expected_local,
                 &mut staged.parsed_notebook,
             )?;
         let manifest_error = if durability_error.is_none() {
@@ -1533,18 +1578,25 @@ fn prepare_staged_pull_bytes(
 
 fn replace_local_notebook_from_prepared(
     abs_path: &Path,
-    bytes: &[u8],
+    prepared: storage::PreparedAtomicWrite,
     expected_sha: &str,
+    expected_local: &ExpectedLocalFile,
     parsed_notebook: &mut storage::Notebook,
 ) -> Result<(String, Option<anyhow::Error>, bool)> {
-    match storage::write_atomic_checked(abs_path, bytes) {
+    let commit_result = match expected_local {
+        ExpectedLocalFile::MustBeAbsent => prepared.commit_exclusive(abs_path),
+        ExpectedLocalFile::Digest(expected_hash) => {
+            prepared.commit_replacing_expected_digest(abs_path, expected_hash, expected_sha)
+        }
+        ExpectedLocalFile::Unchecked => prepared.commit_unchecked(abs_path),
+    };
+    match commit_result {
         Ok(()) => Ok((expected_sha.to_owned(), None, false)),
         Err(write_err) => {
             if !write_err.replaced {
                 return Err(write_err.source);
             }
-            // `write_atomic_checked` confirmed `persist(abs_path)` atomically replaced the
-            // destination with `bytes` (`expected_sha`) BEFORE parent-dir `sync_all` failed.
+            // The replacement already landed on `abs_path` BEFORE parent-dir `sync_all` failed.
             // Verify on-disk contents if readable, but NEVER discard the committed replacement
             // just because a second I/O error makes verification unreadable.
             match read_post_replace_verification_bytes(abs_path) {
@@ -2339,7 +2391,12 @@ mod tests {
             };
             let staged = test_stage_drive_pull(&path, &remote_nb, "rev-2")?;
             let bumped = HashMap::from([("cell-sw-1".to_owned(), 7u64)]);
-            let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped, None)?;
+            let committed = commit_drive_pull_checked_with_revisions(
+                staged,
+                false,
+                &bumped,
+                &ExpectedLocalFile::Unchecked,
+            )?;
             assert!(committed.manifest_error.is_none());
 
             let disk_bytes = fs::read(&path)?;
@@ -2605,7 +2662,12 @@ mod tests {
             parsed_notebook,
         };
         let bumped = HashMap::from([("dup-id-1".to_owned(), 3u64)]);
-        let committed = commit_drive_pull_checked_with_revisions(staged, false, &bumped, None)?;
+        let committed = commit_drive_pull_checked_with_revisions(
+            staged,
+            false,
+            &bumped,
+            &ExpectedLocalFile::Unchecked,
+        )?;
         assert!(committed.durability_error.is_none());
         assert!(committed.manifest_error.is_none());
 
@@ -3125,7 +3187,7 @@ mod tests {
                 staged,
                 true,
                 &HashMap::new(),
-                Some(&expected_hash),
+                &ExpectedLocalFile::Digest(expected_hash),
             )
         });
 
@@ -3331,6 +3393,231 @@ mod tests {
                 .as_deref(),
             Some("rev-new-2")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_drive_pull_must_be_absent_refuses_concurrent_file_creation_even_after_verify()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("missing_until_race.ipynb"))?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1TestFileId12345".into(),
+                name: "missing_until_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: None,
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        assert!(!nb_path.exists());
+
+        let remote_nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'remote-pull'".into())],
+            ..storage::Notebook::default()
+        };
+
+        // 1. Another process creates the file DURING temp-file write/fsync -> refused under lock!
+        let staged_1 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
+        let nb_for_prepare = nb_path.clone();
+        storage::set_during_prepare_atomic_write_hook(nb_path.clone(), move || {
+            let mut ext = storage::Notebook {
+                cells: vec![storage::StoredCell::new(
+                    "x = 'created-during-prepare'".into(),
+                )],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_for_prepare, &mut ext).unwrap();
+        });
+        let err_1 = commit_drive_pull_checked_with_revisions(
+            staged_1,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::MustBeAbsent,
+        )
+        .err()
+        .expect("MustBeAbsent pull must refuse file created during temp-file prepare");
+        let refusal_1 = err_1
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal_1.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_1, _) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_1.cells[0].source, "x = 'created-during-prepare'");
+
+        // 2. Remove file and race creation AFTER absence verification right before exclusive link!
+        fs::remove_file(&nb_path)?;
+        let staged_2 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-3")?;
+        let nb_for_link = nb_path.clone();
+        set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            let mut ext = storage::Notebook {
+                cells: vec![storage::StoredCell::new(
+                    "x = 'created-before-hardlink'".into(),
+                )],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_for_link, &mut ext).unwrap();
+        });
+        let err_2 = commit_drive_pull_checked_with_revisions(
+            staged_2,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::MustBeAbsent,
+        )
+        .err()
+        .expect("MustBeAbsent exclusive hard_link must refuse file created after verify");
+        let refusal_2 = err_2
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(
+            refusal_2.cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_2, _) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_2.cells[0].source, "x = 'created-before-hardlink'");
+
+        // 3. When destination stays absent, MustBeAbsent exclusive hard_link commits cleanly!
+        fs::remove_file(&nb_path)?;
+        let staged_3 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-4")?;
+        let committed = commit_drive_pull_checked_with_revisions(
+            staged_3,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::MustBeAbsent,
+        )?;
+        assert!(committed.durability_error.is_none());
+        assert!(committed.manifest_error.is_none());
+        let (on_disk_3, _) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_3.cells[0].source, "x = 'remote-pull'");
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_drive_pull_digest_preserves_external_edit_across_prepare_verify_and_rename_races()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nb_path = storage::absolute(&dir.path().join("digest_race.ipynb"))?;
+        let mut initial = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'initial'".into())],
+            ..storage::Notebook::default()
+        };
+        let initial_sha = storage::write_notebook(&nb_path, &mut initial)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1TestFileId12345".into(),
+                name: "digest_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(initial_sha.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        let remote_nb = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'remote-pull'".into())],
+            ..storage::Notebook::default()
+        };
+
+        // 1. External edit during temp-file write/sync -> caught by lock-protected re-verify!
+        let staged_1 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-2")?;
+        let nb_1 = nb_path.clone();
+        storage::set_during_prepare_atomic_write_hook(nb_path.clone(), move || {
+            let mut ext = storage::Notebook {
+                cells: vec![storage::StoredCell::new("x = 'edit-during-prepare'".into())],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_1, &mut ext).unwrap();
+        });
+        let err_1 = commit_drive_pull_checked_with_revisions(
+            staged_1,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::Digest(initial_sha.clone()),
+        )
+        .err()
+        .expect("pull must refuse external edit written during temp-file prepare/sync");
+        assert_eq!(
+            err_1
+                .downcast_ref::<crate::protocol::SessionRefusal>()
+                .unwrap()
+                .cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_1, sha_1) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_1.cells[0].source, "x = 'edit-during-prepare'");
+
+        // 2. External edit written AFTER initial lock digest verification (before backup/rename)!
+        let staged_2 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-3")?;
+        let nb_2 = nb_path.clone();
+        set_post_verify_before_replace_hook(nb_path.clone(), move || {
+            let mut ext = storage::Notebook {
+                cells: vec![storage::StoredCell::new("x = 'edit-after-verify'".into())],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_2, &mut ext).unwrap();
+        });
+        let err_2 = commit_drive_pull_checked_with_revisions(
+            staged_2,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::Digest(sha_1),
+        )
+        .err()
+        .expect("pull must refuse external edit written after initial verification");
+        assert_eq!(
+            err_2
+                .downcast_ref::<crate::protocol::SessionRefusal>()
+                .unwrap()
+                .cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_2, sha_2) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_2.cells[0].source, "x = 'edit-after-verify'");
+
+        // 3. In-place unlocked external edit written AFTER hard-link backup & RIGHT BEFORE rename!
+        //    Post-rename backup digest check detects the mismatch and cleanly restores external bytes!
+        let staged_3 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-4")?;
+        let mut ext_inplace = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'inplace-race-rename'".into())],
+            ..storage::Notebook::default()
+        };
+        let ext_inplace_bytes = storage::notebook_bytes_for_path(&nb_path, &mut ext_inplace)?;
+        let ext_inplace_sha = storage::digest(&ext_inplace_bytes);
+        let nb_3 = nb_path.clone();
+        storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
+            fs::write(&nb_3, &ext_inplace_bytes).unwrap();
+        });
+        let err_3 = commit_drive_pull_checked_with_revisions(
+            staged_3,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::Digest(sha_2),
+        )
+        .err()
+        .expect(
+            "pull must detect in-place race during rename and restore displaced external bytes",
+        );
+        assert_eq!(
+            err_3
+                .downcast_ref::<crate::protocol::SessionRefusal>()
+                .unwrap()
+                .cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_3, sha_3) = storage::read_notebook(&nb_path)?;
+        assert_eq!(sha_3, ext_inplace_sha);
+        assert_eq!(on_disk_3.cells[0].source, "x = 'inplace-race-rename'");
         Ok(())
     }
 }

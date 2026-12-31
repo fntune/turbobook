@@ -36,7 +36,7 @@ impl Batch {
         matches!(self, Self::Frames { frames, .. } if frames.is_empty())
     }
 
-    fn write(self, stream: &mut UnixStream) -> Result<u64> {
+    pub(super) fn write(self, stream: &mut UnixStream) -> Result<u64> {
         match self {
             Self::Frames { sequence, frames } => {
                 for frame in frames {

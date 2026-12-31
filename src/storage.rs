@@ -363,6 +363,17 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_atomic(path, &json_bytes(value)?)
 }
 
+pub(crate) fn write_json_checked(
+    path: &Path,
+    value: &impl Serialize,
+) -> std::result::Result<(), AtomicWriteError> {
+    let bytes = json_bytes(value).map_err(|source| AtomicWriteError {
+        replaced: false,
+        source,
+    })?;
+    write_atomic_checked(path, &bytes)
+}
+
 #[derive(Debug)]
 pub struct AtomicWriteError {
     pub replaced: bool,
@@ -438,10 +449,386 @@ pub fn write_atomic_checked(
     Ok(())
 }
 
+pub(crate) enum PreparedAtomicWrite {
+    TempFile {
+        parent: PathBuf,
+        file: NamedTempFile,
+    },
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    SelectedFileFallback { bytes: Vec<u8> },
+}
+
+struct BackupFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl BackupFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BackupFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn file_changed_err(message: impl Into<String>) -> AtomicWriteError {
+    AtomicWriteError {
+        replaced: false,
+        source: crate::protocol::SessionRefusal {
+            cause: Some(crate::protocol::ErrorCause::FileChanged),
+            code: "changed".into(),
+            message: message.into(),
+        }
+        .into(),
+    }
+}
+
+fn hard_link_backup(
+    dest: &Path,
+    parent: &Path,
+) -> std::result::Result<BackupFileGuard, AtomicWriteError> {
+    for _ in 0..8 {
+        let candidate = parent.join(format!(".tb-backup-{}", uuid::Uuid::new_v4().simple()));
+        match fs::hard_link(dest, &candidate) {
+            Ok(()) => return Ok(BackupFileGuard::new(candidate)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(file_changed_err(
+                    "local notebook was removed on disk; save a copy or reopen before pulling from Google Drive",
+                ));
+            }
+            Err(error) => {
+                return Err(AtomicWriteError {
+                    replaced: false,
+                    source: anyhow::Error::from(error).context(format!(
+                        "create hard-link backup of {} before replacement",
+                        dest.display()
+                    )),
+                });
+            }
+        }
+    }
+    Err(AtomicWriteError {
+        replaced: false,
+        source: anyhow::anyhow!(
+            "could not allocate temporary backup name for {}",
+            dest.display()
+        ),
+    })
+}
+
+impl PreparedAtomicWrite {
+    /// Prepare, write, and `sync_all()` a replacement temporary file BEFORE acquiring the final
+    /// manifest lock and running destination state verification.
+    pub(crate) fn prepare(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let parent = path.parent().context("path needs a parent")?.to_path_buf();
+        let mut file = match NamedTempFile::new_in(&parent) {
+            Ok(file) => file,
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                #[cfg(test)]
+                run_during_prepare_atomic_write_hook(path);
+                return Ok(Self::SelectedFileFallback {
+                    bytes: bytes.to_vec(),
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Ok(metadata) = fs::metadata(path) {
+            file.as_file().set_permissions(metadata.permissions())?;
+        }
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        run_during_prepare_atomic_write_hook(path);
+        file.as_file().sync_all()?;
+        Ok(Self::TempFile { parent, file })
+    }
+
+    pub(crate) fn commit_unchecked(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
+        let pre_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: false,
+            source,
+        };
+        let post_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: true,
+            source,
+        };
+        #[cfg(test)]
+        if let Some(err) = take_pre_persist_write_fault(path) {
+            return Err(pre_err(err));
+        }
+        match self {
+            Self::TempFile { parent, file } => {
+                if let Ok(metadata) = fs::metadata(path) {
+                    let _ = file.as_file().set_permissions(metadata.permissions());
+                }
+                file.persist(path)
+                    .with_context(|| format!("replace {}", path.display()))
+                    .map_err(pre_err)?;
+                #[cfg(test)]
+                if let Some(err) = take_post_persist_sync_fault(path) {
+                    return Err(post_err(err));
+                }
+                File::open(&parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|err| post_err(err.into()))?;
+                Ok(())
+            }
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            Self::SelectedFileFallback { bytes } => {
+                replace_selected_file(path, &bytes).map_err(pre_err)
+            }
+        }
+    }
+
+    /// Commit exclusively to a destination that MUST still be absent, failing with `FileChanged`
+    /// (never overwriting) if another process created `path` concurrently.
+    pub(crate) fn commit_exclusive(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
+        let pre_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: false,
+            source,
+        };
+        let post_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: true,
+            source,
+        };
+        #[cfg(test)]
+        if let Some(err) = take_pre_persist_write_fault(path) {
+            return Err(pre_err(err));
+        }
+        match self {
+            Self::TempFile { parent, file } => {
+                match fs::hard_link(file.path(), path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        return Err(file_changed_err(
+                            "local notebook was created on disk; save a copy or reopen before pulling from Google Drive",
+                        ));
+                    }
+                    Err(error) => {
+                        return Err(pre_err(
+                            anyhow::Error::from(error)
+                                .context(format!("create {}", path.display())),
+                        ));
+                    }
+                }
+                // `path` is now linked to the synced inode; any error from here is post-replace.
+                let _ = file.close();
+                #[cfg(test)]
+                if let Some(err) = take_post_persist_sync_fault(path) {
+                    return Err(post_err(err));
+                }
+                File::open(&parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|err| post_err(err.into()))?;
+                Ok(())
+            }
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            Self::SelectedFileFallback { bytes } => {
+                let mut created = match OpenOptions::new().write(true).create_new(true).open(path) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        return Err(file_changed_err(
+                            "local notebook was created on disk; save a copy or reopen before pulling from Google Drive",
+                        ));
+                    }
+                    Err(error) => return Err(pre_err(error.into())),
+                };
+                if let Err(error) = created.write_all(&bytes).and_then(|()| created.sync_all()) {
+                    let _ = fs::remove_file(path);
+                    return Err(pre_err(error.into()));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Atomically replace an existing file ONLY if its on-disk content still matches
+    /// `expected_digest`. Hard-links the existing destination to a temporary backup before
+    /// `rename` and verifies the backup digest both before and after `rename`, restoring
+    /// displaced external bytes cleanly if an unlocked external writer raced the rename itself.
+    pub(crate) fn commit_replacing_expected_digest(
+        self,
+        path: &Path,
+        expected_digest: &str,
+        expected_new_digest: &str,
+    ) -> std::result::Result<(), AtomicWriteError> {
+        let pre_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: false,
+            source,
+        };
+        let post_err = |source: anyhow::Error| AtomicWriteError {
+            replaced: true,
+            source,
+        };
+        #[cfg(test)]
+        if let Some(err) = take_pre_persist_write_fault(path) {
+            return Err(pre_err(err));
+        }
+        match self {
+            Self::TempFile { parent, file } => {
+                let mut backup = hard_link_backup(path, &parent)?;
+                let pre_bytes = fs::read(&backup.path)
+                    .with_context(|| format!("verify backup of {}", path.display()))
+                    .map_err(pre_err)?;
+                if digest(&pre_bytes) != expected_digest {
+                    return Err(file_changed_err(
+                        "local notebook changed on disk; save a copy or reopen before pulling from Google Drive",
+                    ));
+                }
+                if let Ok(metadata) = fs::metadata(&backup.path) {
+                    let _ = file.as_file().set_permissions(metadata.permissions());
+                }
+                #[cfg(test)]
+                run_post_backup_before_rename_hook(path);
+                file.persist(path)
+                    .with_context(|| format!("replace {}", path.display()))
+                    .map_err(pre_err)?;
+                let post_bytes = match fs::read(&backup.path) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return Err(post_err(anyhow::Error::from(error).context(format!(
+                            "verify displaced backup of {} after rename",
+                            path.display()
+                        ))));
+                    }
+                };
+                if digest(&post_bytes) != expected_digest {
+                    // An unlocked concurrent writer modified the displaced inode between the
+                    // pre-rename digest check and `rename`! Restore the displaced inode if `path`
+                    // still holds our pulled bytes so no external edit is ever lost.
+                    let dest_is_ours = fs::read(path)
+                        .map(|bytes| digest(&bytes) == expected_new_digest)
+                        .unwrap_or(false);
+                    if dest_is_ours {
+                        match fs::rename(&backup.path, path) {
+                            Ok(()) => {
+                                backup.disarm();
+                                let _ = File::open(&parent).and_then(|dir| dir.sync_all());
+                                return Err(file_changed_err(
+                                    "local notebook changed on disk during Google Drive pull; restored concurrent external changes",
+                                ));
+                            }
+                            Err(restore_err) => {
+                                backup.disarm();
+                                return Err(post_err(anyhow::anyhow!(
+                                    "local notebook changed concurrently during Google Drive pull and restoring displaced file failed ({restore_err}); external bytes preserved at {}",
+                                    backup.path.display()
+                                )));
+                            }
+                        }
+                    }
+                    // Another writer already replaced `path` again after our rename; preserve
+                    // `backup.path` so displaced bytes are not lost either.
+                    backup.disarm();
+                    return Err(file_changed_err(format!(
+                        "local notebook changed concurrently during Google Drive pull; displaced bytes preserved at {}",
+                        backup.path.display()
+                    )));
+                }
+                // Match confirmed: unlink backup before parent directory fsync.
+                drop(backup);
+                #[cfg(test)]
+                if let Some(err) = take_post_persist_sync_fault(path) {
+                    return Err(post_err(err));
+                }
+                File::open(&parent)
+                    .and_then(|dir| dir.sync_all())
+                    .map_err(|err| post_err(err.into()))?;
+                Ok(())
+            }
+            #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+            Self::SelectedFileFallback { bytes } => {
+                let disk_bytes = match fs::read(path) {
+                    Ok(disk) => disk,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Err(file_changed_err(
+                            "local notebook was removed on disk; save a copy or reopen before pulling from Google Drive",
+                        ));
+                    }
+                    Err(error) => return Err(pre_err(error.into())),
+                };
+                if digest(&disk_bytes) != expected_digest {
+                    return Err(file_changed_err(
+                        "local notebook changed on disk; save a copy or reopen before pulling from Google Drive",
+                    ));
+                }
+                replace_selected_file(path, &bytes).map_err(pre_err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 std::thread_local! {
     static PRE_PERSIST_WRITE_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    static POST_PERSIST_SYNC_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static POST_PERSIST_SYNC_FAULT: std::cell::RefCell<Option<(PathBuf, bool)>> = const { std::cell::RefCell::new(None) };
+    #[allow(clippy::type_complexity)]
+    static DURING_PREPARE_ATOMIC_WRITE_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+    #[allow(clippy::type_complexity)]
+    static POST_BACKUP_BEFORE_RENAME_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_during_prepare_atomic_write_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
+    DURING_PREPARE_ATOMIC_WRITE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((path, Box::new(hook)));
+    });
+}
+
+#[cfg(test)]
+fn run_during_prepare_atomic_write_hook(path: &Path) {
+    let hook = DURING_PREPARE_ATOMIC_WRITE_HOOK.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
+        if matches {
+            slot.borrow_mut().take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_post_backup_before_rename_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
+    POST_BACKUP_BEFORE_RENAME_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some((path, Box::new(hook)));
+    });
+}
+
+#[cfg(test)]
+fn run_post_backup_before_rename_hook(path: &Path) {
+    let hook = POST_BACKUP_BEFORE_RENAME_HOOK.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
+        if matches {
+            slot.borrow_mut().take().map(|(_, hook)| hook)
+        } else {
+            None
+        }
+    });
+    if let Some(hook) = hook {
+        hook();
+    }
 }
 
 #[cfg(test)]
@@ -470,24 +857,41 @@ fn take_pre_persist_write_fault(path: &Path) -> Option<anyhow::Error> {
 #[cfg(test)]
 pub(crate) fn inject_post_persist_sync_fault(path: PathBuf) {
     POST_PERSIST_SYNC_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some(path);
+        *slot.borrow_mut() = Some((path, false));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn inject_post_persist_sync_fault_then_pre_fault(path: PathBuf) {
+    POST_PERSIST_SYNC_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some((path, true));
     });
 }
 
 #[cfg(test)]
 fn take_post_persist_sync_fault(path: &Path) -> Option<anyhow::Error> {
-    POST_PERSIST_SYNC_FAULT.with(|slot| {
-        let matches = slot.borrow().as_deref() == Some(path);
+    let arm_followup = POST_PERSIST_SYNC_FAULT.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
         if matches {
-            slot.borrow_mut().take();
-            Some(anyhow::anyhow!(
-                "simulated parent directory sync_all failure after atomic persist of {}",
-                path.display()
-            ))
+            slot.borrow_mut().take().map(|(_, followup)| followup)
         } else {
             None
         }
-    })
+    });
+    if let Some(followup) = arm_followup {
+        if followup {
+            inject_pre_persist_write_fault(path.to_path_buf());
+        }
+        Some(anyhow::anyhow!(
+            "simulated parent directory sync_all failure after atomic persist of {}",
+            path.display()
+        ))
+    } else {
+        None
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
