@@ -4196,5 +4196,559 @@ def test_api_delete_runtime_non_object_bodies_verify_via_get(
         srv.server_close()
 
 
+def test_chunked_transfer_encoding_trailing_ows_and_conflicting_framing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import http.client
+
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    raw_responses: dict[str, bytes] = {
+        "/files/space-trunc.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0",
+        "/files/tab-trunc.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n3\r\nabc\r\n0",
+        "/files/space-ok.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/files/tab-ok.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/files/dup-te.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/files/gzip-te.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/files/te-cl.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\n\r\n3\r\nabc\r\n0",
+        "/files/bad-te.bin": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, identity\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/drive/v3/files/fidspace?alt=media": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0",
+        "/drive/v3/files/fidtab?alt=media": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n3\r\nabc\r\n0",
+        "/drive/v3/files/fidspaceok?alt=media": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked \r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/drive/v3/files/fidtabok?alt=media": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+        "/json-space-trunc": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked \r\n\r\n2\r\n{}\r\n0",
+        "/json-tab-trunc": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\n{}\r\n0",
+        "/json-space-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked \r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "/json-tab-ok": b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+    }
+
+    def handle_conn(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            req = conn.recv(4096)
+            first = req.split(b"\r\n", 1)[0].decode("latin-1")
+            path = first.split(" ")[1] if len(first.split(" ")) >= 2 else "/"
+            if path.startswith("/v1beta/runtimes/rt-ows"):
+                body = json.dumps({
+                    "name": "runtimes/rt-ows",
+                    "connectionInfo": {"url": f"http://127.0.0.1:{port}", "token": "ptok"},
+                }).encode("utf-8")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+            elif path.startswith("/drive/v3/files/") and "?fields=" in path:
+                fid = path.split("/drive/v3/files/", 1)[1].split("?", 1)[0]
+                body = json.dumps({"id": fid, "name": "nb.ipynb"}).encode("utf-8")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+            elif path in raw_responses:
+                conn.sendall(raw_responses[path])
+            else:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                c, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+
+    t_srv = threading.Thread(target=serve, daemon=True)
+    t_srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_DRIVE_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-ows")
+
+        dest = tmp_path / "existing.bin"
+        dest.write_bytes(b"preserve-me")
+
+        for with_deadline in (True, False):
+            if with_deadline:
+                monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 10.0) * 1000)))
+            else:
+                monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+
+            # Direct _read_deadline_body rejects trailing space and tab incomplete chunked framing.
+            for p in ("/files/space-trunc.bin", "/files/tab-trunc.bin"):
+                resp = colab_worker.urllib.request.urlopen(f"{base}{p}", timeout=5.0)
+                with pytest.raises(http.client.IncompleteRead):
+                    colab_worker._read_deadline_body(resp, 5.0)
+                assert resp.isclosed()
+
+            # Runtime binary downloads reject trailing OWS incomplete AND conflicting TE; dest untouched!
+            for remote in ("space-trunc.bin", "tab-trunc.bin", "dup-te.bin", "gzip-te.bin", "te-cl.bin", "bad-te.bin"):
+                with pytest.raises(RuntimeError):
+                    colab_worker.api_download_file({"runtime_name": "rt-ows", "remote_path": remote, "local_path": str(dest)})
+                assert dest.read_bytes() == b"preserve-me"
+
+            # Drive downloads reject trailing space & tab incomplete chunked; dest untouched!
+            for fid in ("fidspace", "fidtab"):
+                with pytest.raises(RuntimeError):
+                    colab_worker.api_drive_download({"file_id": fid, "local_path": str(dest)})
+                assert dest.read_bytes() == b"preserve-me"
+
+            # JSON responses reject trailing space & tab incomplete chunked framing!
+            for p in ("/json-space-trunc", "/json-tab-trunc"):
+                with pytest.raises(colab_worker._HttpRequestError):
+                    colab_worker._http_json("GET", f"{base}{p}")
+
+            # Complete valid responses with trailing space AND tab decode cleanly (3 bytes, NOT 13)!
+            for remote in ("space-ok.bin", "tab-ok.bin"):
+                ok_dest = tmp_path / f"ok-{with_deadline}-{remote}"
+                res = colab_worker.api_download_file({"runtime_name": "rt-ows", "remote_path": remote, "local_path": str(ok_dest)})
+                assert ok_dest.read_bytes() == b"abc" and res["bytes"] == 3
+            for fid in ("fidspaceok", "fidtabok"):
+                ok_dest = tmp_path / f"drive-{with_deadline}-{fid}.bin"
+                res = colab_worker.api_drive_download({"file_id": fid, "local_path": str(ok_dest)})
+                assert ok_dest.read_bytes() == b"abc" and res["bytes"] == 3
+            for p in ("/json-space-ok", "/json-tab-ok"):
+                assert colab_worker._http_json("GET", f"{base}{p}") == {}
+    finally:
+        stop_srv.set()
+        srv.close()
+        t_srv.join(timeout=2)
+
+
+def test_schema_timeout_matches_session_and_timeout_ms_propagation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Production SCHEMA_TIMEOUT must match Session's 10s SCHEMA_RPC_TIMEOUT (src/session.rs:46).
+    assert colab_worker.SCHEMA_TIMEOUT == 10.0
+    assert colab_worker.SCHEMA_TIMEOUT <= 10.0
+
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        bridge = colab_worker._ColabKernelBridge(child_sock)
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = recv()
+            assert ready["event"] == "ready"
+            kid = ready["kernel_id"]
+
+            ws_sent: list[dict[str, Any]] = []
+            orig_send_text = bridge.ws.send_text  # type: ignore[union-attr]
+
+            def track_ws(text: str) -> None:
+                ws_sent.append(json.loads(text))
+                orig_send_text(text)
+
+            bridge.ws.send_text = track_ws  # type: ignore[union-attr,method-assign]
+
+            # 1. Zero / negative timeout_ms rejected BEFORE transmitting any kernel message!
+            send({"command": "introspect_schema", "request_id": "s-zero", "connection": {"type": "sqlite", "path": ":memory:"}, "timeout_ms": 0})
+            send({"command": "inspect_vars", "request_id": "v-neg", "timeout_ms": -50})
+            send({"command": "complete", "request_id": "c-zero", "code": "a", "line": 0, "col": 1, "timeout_ms": 0})
+            got_imm: dict[str, dict[str, Any]] = {}
+            while len(got_imm) < 3:
+                ev = recv()
+                if ev.get("request_id") in ("s-zero", "v-neg", "c-zero"):
+                    got_imm[ev["request_id"]] = ev
+            assert got_imm["s-zero"]["tables"] == [] and got_imm["s-zero"].get("error")
+            assert got_imm["v-neg"]["variables"] == []
+            assert got_imm["c-zero"]["items"] == []
+            assert ws_sent == []
+
+            # 2. Cell waiting on input() while 3 inspections (inside MAX_PENDING_INSPECTIONS=4!) use timeout_ms=200.
+            send({"command": "execute", "run": "wait-in", "source": "val = input('x: ')"})
+            while True:
+                ev = recv()
+                if ev.get("event") == "stdin_request" and ev.get("run") == "wait-in":
+                    break
+
+            t0 = time.monotonic()
+            send({"command": "introspect_schema", "request_id": "s-prop", "connection": {"type": "sqlite", "path": ":memory:"}, "timeout_ms": 200})
+            send({"command": "inspect_vars", "request_id": "v-prop", "timeout_ms": 200})
+            send({"command": "complete", "request_id": "c-prop", "code": "v", "line": 0, "col": 1, "timeout_ms": 200})
+
+            got: dict[str, dict[str, Any]] = {}
+            while len(got) < 3:
+                ev = recv()
+                if ev.get("request_id") in ("s-prop", "v-prop", "c-prop"):
+                    got[ev["request_id"]] = ev
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.5, f"timeout_ms=200 overran: {elapsed:.2f}s"
+            assert got["s-prop"]["tables"] == [] and got["s-prop"].get("error")
+            assert got["v-prop"]["variables"] == []
+            assert got["c-prop"]["items"] == []
+
+            # Release input() AFTER inspections expired -> ZERO schema execution and NO SQL conn cache created!
+            send({"command": "stdin_reply", "run": "wait-in", "text": "ok"})
+            while True:
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "wait-in":
+                    assert ev["outcome"] == "succeeded"
+                    break
+
+            time.sleep(0.08)
+            assert "__turbobook_sql_conns__" not in server.kernels[kid].globals
+            assert [m["header"]["msg_type"] for m in ws_sent] == ["execute_request", "input_reply"]
+
+            # 3. Caller timeout_ms larger than default is clamped to default SCHEMA_TIMEOUT.
+            monkeypatch.setattr(colab_worker, "SCHEMA_TIMEOUT", 0.2)
+            send({"command": "execute", "run": "wait-cap", "source": "val2 = input('y: ')"})
+            while True:
+                ev = recv()
+                if ev.get("event") == "stdin_request" and ev.get("run") == "wait-cap":
+                    break
+            t1 = time.monotonic()
+            send({"command": "introspect_schema", "request_id": "s-cap", "connection": {"type": "sqlite", "path": ":memory:"}, "timeout_ms": 60000})
+            ev = recv()
+            assert ev["event"] == "schema" and ev["request_id"] == "s-cap" and ev["tables"] == [] and ev.get("error")
+            assert time.monotonic() - t1 < 1.0
+            send({"command": "stdin_reply", "run": "wait-cap", "text": "done"})
+            while recv().get("event") != "finished":
+                pass
+            reader.close()
+        finally:
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+
+def test_ws_send_lock_socket_write_and_interrupt_drain_respect_inspection_deadlines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        bridge = colab_worker._ColabKernelBridge(child_sock)
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = recv()
+            assert ready["event"] == "ready"
+            assert bridge.ws is not None
+
+            # 1. Held WS _send_lock past deadline: complete & inspect_vars abort at deadline and NEVER transmit!
+            monkeypatch.setattr(colab_worker, "COMPLETE_TIMEOUT", 0.2)
+            sent_after_lock: list[dict[str, Any]] = []
+            orig_send_frame = bridge.ws._send_frame
+
+            def spy_send_frame(opcode: int, payload: bytes, deadline: float | None = None) -> None:
+                orig_send_frame(opcode, payload, deadline=deadline)
+                if opcode == 0x1:
+                    sent_after_lock.append(json.loads(payload.decode("utf-8")))
+
+            monkeypatch.setattr(bridge.ws, "_send_frame", spy_send_frame)
+
+            lock_acquired = threading.Event()
+            release_lock = threading.Event()
+
+            def hold_ws_lock() -> None:
+                assert bridge.ws is not None
+                with bridge.ws._send_lock:
+                    lock_acquired.set()
+                    release_lock.wait(timeout=1.5)
+
+            holder = threading.Thread(target=hold_ws_lock, daemon=True)
+            holder.start()
+            assert lock_acquired.wait(timeout=2.0)
+
+            t0 = time.monotonic()
+            send({"command": "complete", "request_id": "c-lock", "code": "x", "line": 0, "col": 1})
+            send({"command": "inspect_vars", "request_id": "v-lock", "timeout_ms": 200})
+            got_lock: dict[str, dict[str, Any]] = {}
+            while len(got_lock) < 2:
+                ev = recv()
+                if ev.get("request_id") in ("c-lock", "v-lock"):
+                    got_lock[ev["request_id"]] = ev
+            elapsed_lock = time.monotonic() - t0
+            assert elapsed_lock < 0.65, f"Held WS send lock overran deadline: {elapsed_lock:.2f}s"
+            assert got_lock["c-lock"]["items"] == []
+            assert got_lock["v-lock"]["variables"] == []
+
+            release_lock.set()
+            holder.join(timeout=2.0)
+            time.sleep(0.08)
+            assert sent_after_lock == [], f"Expired inspections transmitted after lock release: {sent_after_lock}"
+
+            # 2. Interrupt completion check (`pass` taking 250ms) with only 40ms remaining:
+            #    inspection aborts near 40ms, does NOT taint healthy kernel, and preserves _drain_interrupt=True!
+            pass_calls = 0
+            orig_send_jupyter = bridge._send_jupyter
+
+            def delayed_pass_send(channel: str, msg_type: str, content: dict[str, Any], **kwargs: Any) -> str:
+                nonlocal pass_calls
+                if msg_type == "execute_request" and content.get("code") == "pass":
+                    pass_calls += 1
+                    mid = kwargs.get("msg_id") or uuid.uuid4().hex
+                    def _late_reply() -> None:
+                        time.sleep(0.25)
+                        bridge._dispatch_jupyter_msg({"header": {"msg_type": "execute_reply"}, "parent_header": {"msg_id": mid}, "content": {"status": "ok"}})
+                        bridge._dispatch_jupyter_msg({"header": {"msg_type": "status"}, "parent_header": {"msg_id": mid}, "content": {"execution_state": "idle"}})
+                    threading.Thread(target=_late_reply, daemon=True).start()
+                    return mid
+                return orig_send_jupyter(channel, msg_type, content, **kwargs)
+
+            monkeypatch.setattr(bridge, "_send_jupyter", delayed_pass_send)
+            with bridge._lock:
+                bridge._drain_interrupt = True
+                bridge._interrupt_unconfirmed = False
+
+            t1 = time.monotonic()
+            send({"command": "inspect_vars", "request_id": "v-40ms", "timeout_ms": 40})
+            ev = recv()
+            elapsed_drain = time.monotonic() - t1
+            assert ev["event"] == "variables" and ev["request_id"] == "v-40ms" and ev["variables"] == []
+            assert elapsed_drain < 0.18, f"40ms inspection waited for 250ms pass probe: {elapsed_drain:.3f}s"
+            assert bridge._interrupt_unconfirmed is False, "Healthy kernel was wrongly marked tainted!"
+            assert bridge._drain_interrupt is True, "Pending interrupt drain state was wrongly cleared!"
+
+            # Subsequent normal execution runs the full 250ms `pass` probe, clears _drain_interrupt, and succeeds!
+            send({"command": "execute", "run": "post-drain", "source": "print('DRAIN_OK')"})
+            outs: list[str] = []
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and ev.get("run") == "post-drain":
+                    outs.append(ev["output"].get("text") or "")
+                elif ev.get("event") == "finished" and ev.get("run") == "post-drain":
+                    assert ev["outcome"] == "succeeded", (ev, outs)
+                    break
+            assert any("DRAIN_OK" in t for t in outs), outs
+            assert bridge._drain_interrupt is False and bridge._interrupt_unconfirmed is False
+            assert pass_calls >= 2
+            reader.close()
+        finally:
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+    # 3. Real socket write past deadline on _WebSocketClient aborts without breaking concurrent recv!
+    a, b = socket.socketpair()
+    try:
+        ws = object.__new__(colab_worker._WebSocketClient)
+        ws._sock, ws._send_lock, ws._closed, ws._leftover = a, threading.Lock(), False, b""
+        # Fill send buffer so writes block.
+        a.setblocking(False)
+        try:
+            while True:
+                a.send(b"X" * 65536)
+        except BlockingIOError:
+            pass
+        a.setblocking(True)
+
+        recv_got: list[bytes] = []
+        recv_err: list[Exception] = []
+
+        def _reader() -> None:
+            try:
+                recv_got.append(a.recv(4))
+            except Exception as err:
+                recv_err.append(err)
+
+        rt_thr = threading.Thread(target=_reader, daemon=True)
+        rt_thr.start()
+        time.sleep(0.03)
+
+        t2 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            ws.send_text("blocked-frame", deadline=time.monotonic() + 0.12)
+        assert time.monotonic() - t2 < 0.5
+        assert ws._closed is False, "Zero-byte blocked write should leave WS intact"
+        b.sendall(b"PING")
+        rt_thr.join(timeout=2.0)
+        assert recv_err == [] and recv_got == [b"PING"]
+    finally:
+        a.close()
+        b.close()
+
+
+def test_delayed_keychain_failure_blocks_late_deletion_and_file_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("TURBOBOOK_CONFIG_DIR", str(tmp_path))
+    token_file = tmp_path / "google-oauth-token.json"
+
+    for clock_rollback in (False, True):
+        token_file.unlink(missing_ok=True)
+        clock = {"mono": 500.0, "wall": 1_700_000_000.0}
+        monkeypatch.setattr(colab_worker.time, "monotonic", lambda c=clock: c["mono"])
+        monkeypatch.setattr(colab_worker.time, "time", lambda c=clock: c["wall"])
+        # Effective monotonic deadline = 500.0 + (2.0 - 1.0) = 501.0.
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((clock["wall"] + 2.0) * 1000)))
+
+        del_mock = Mock(return_value=True)
+        monkeypatch.setattr(colab_worker, "_delete_keyring_secret", del_mock)
+
+        # Case A: Keychain write fails after 1.5s (mono=501.5 > 501.0) -> must raise TimeoutError,
+        # NOT swallow under `except OSError:`, ZERO deletion, ZERO fallback file write!
+        def slow_write_fail(*_a: Any, c: dict[str, float] = clock, rb: bool = clock_rollback) -> bool:
+            c["mono"] += 1.5
+            if rb:
+                c["wall"] -= 2.0
+            return False
+
+        monkeypatch.setattr(colab_worker, "_write_keyring_secret", slow_write_fail)
+        monkeypatch.setattr(
+            colab_worker,
+            "_refresh_oauth_token",
+            lambda *_a, c=clock: {"access_token": "fresh", "expiry": c["wall"] + 3600},
+        )
+        expired_cred = {"access_token": "old", "expiry": 1.0, "refresh_token": "rtok", "client_id": "cid"}
+
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._extract_token_from_json(
+                expired_cred, "turbobook-oauth", save_fn=colab_worker._save_custom_oauth_token,
+            )
+        del_mock.assert_not_called()
+        assert not token_file.exists()
+
+        # Case B: Keychain write fails quickly (+0.2s), then Keychain delete takes +1.3s (mono=501.5 > 501.0) ->
+        # must raise TimeoutError and NEVER write fallback file!
+        clock["mono"], clock["wall"] = 500.0, 1_700_000_000.0
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((clock["wall"] + 2.0) * 1000) + 1))
+
+        def fast_write_fail(*_a: Any, c: dict[str, float] = clock) -> bool:
+            c["mono"] += 0.2
+            return False
+
+        def slow_delete_ok(*_a: Any, c: dict[str, float] = clock, rb: bool = clock_rollback) -> bool:
+            c["mono"] += 1.3
+            if rb:
+                c["wall"] -= 2.0
+            return True
+
+        monkeypatch.setattr(colab_worker, "_write_keyring_secret", fast_write_fail)
+        monkeypatch.setattr(colab_worker, "_delete_keyring_secret", slow_delete_ok)
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._save_custom_oauth_token({"access_token": "late"})
+        assert not token_file.exists()
+
+        # Case C: Keychain write succeeds late (+1.5s, mono=501.5 > 501.0) -> must raise TimeoutError
+        # and NOT delete existing fallback file!
+        token_file.write_text('{"access_token":"existing"}', encoding="utf-8")
+        clock["mono"], clock["wall"] = 500.0, 1_700_000_000.0
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((clock["wall"] + 2.0) * 1000) + 2))
+
+        def slow_write_ok(*_a: Any, c: dict[str, float] = clock, rb: bool = clock_rollback) -> bool:
+            c["mono"] += 1.5
+            if rb:
+                c["wall"] -= 2.0
+            return True
+
+        monkeypatch.setattr(colab_worker, "_write_keyring_secret", slow_write_ok)
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._save_custom_oauth_token({"access_token": "late-ok"})
+        assert token_file.read_text(encoding="utf-8") == '{"access_token":"existing"}'
+
+
+def test_api_delete_runtime_whitespace_only_body_verifies_via_get(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+
+    monkeypatch.setattr(colab_worker, "DELETE_POLL_TIMEOUT", 0.25)
+    get_hits: dict[str, int] = {}
+
+    class WhitespaceDeleteHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str = "text/plain") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if self.path in ("/v1beta/runtimes/rt-ws-alive", "/v1beta/runtimes/rt-ws-gone"):
+                self._send(200, b" \r\n")
+            elif self.path == "/v1beta/runtimes/rt-ws-err":
+                self._send(200, b'{"error":{}}', "application/json")
+            elif self.path == "/v1beta/runtimes/rt-ws-empty":
+                self._send(200, b"")
+            else:
+                self._send(404, b"missing")
+
+        def do_GET(self) -> None:  # noqa: N802
+            get_hits[self.path] = get_hits.get(self.path, 0) + 1
+            if self.path == "/v1beta/runtimes/rt-ws-gone":
+                self._send(404, b'{"error":"gone"}', "application/json")
+            else:
+                self._send(200, b'{"name":"active"}', "application/json")
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), WhitespaceDeleteHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-ws")
+
+        # HTTP 200 with b" \r\n" + GET 200 MUST fail after issuing GET!
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-ws-alive"})
+        assert get_hits.get("/v1beta/runtimes/rt-ws-alive", 0) >= 1
+
+        # HTTP 200 with b" \r\n" + GET 404 MUST confirm deletion via GET!
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-ws-gone"}) == {"deleted": "runtimes/rt-ws-gone"}
+        assert get_hits.get("/v1beta/runtimes/rt-ws-gone", 0) == 1
+
+        # Non-null "error" dict still rejects immediately without GET!
+        with pytest.raises(RuntimeError, match="deletion failed"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-ws-err"})
+        assert get_hits.get("/v1beta/runtimes/rt-ws-err", 0) == 0
+
+        # Truly empty 0-byte 200 confirms without GET!
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-ws-empty"}) == {"deleted": "runtimes/rt-ws-empty"}
+        assert get_hits.get("/v1beta/runtimes/rt-ws-empty", 0) == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
