@@ -46,6 +46,7 @@ pub(crate) fn state(revision: u64, source: &str) -> Snapshot {
         drive: None,
         draft_generation: 0,
         kernel_generation: 0,
+        drive_sync_in_flight: false,
     }
 }
 
@@ -937,6 +938,7 @@ fn replacement_projection_releases_new_or_edited_cells_deleted_in_a_gap(cx: &mut
                             drive: None,
                             draft_generation: 0,
                             kernel_generation: 0,
+                            drive_sync_in_flight: false,
                         },
                         cells: Vec::new(),
                         runs: Vec::new(),
@@ -1081,6 +1083,7 @@ pub(super) fn scratch(id: &str) -> RunState {
             count: 0,
         },
         duration_ms: None,
+        kernel_generation: None,
     }
 }
 
@@ -1446,6 +1449,7 @@ fn draft_acknowledgements_update_session_state_without_requesting_a_redraw(
                 drive: None,
                 draft_generation: 0,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             };
             let change = |meta: &SessionState, sequence| SessionChange {
                 cursor: Cursor {
@@ -3898,6 +3902,7 @@ fn repeated_runs_on_visible_cell_release_superseded_outputs_and_allow_eviction(
                     owner: OutputOwner::Run { id: id.into() },
                     count: 1,
                 },
+                kernel_generation: None,
             };
             book.upsert_run(make_run("run-1", 1), false);
             let owner_1 = OutputOwner::Run { id: "run-1".into() };
@@ -4012,6 +4017,7 @@ fn expired_run_output_falls_back_to_retained_cell_output_when_revision_matches(
                         },
                         count: 1,
                     },
+                    kernel_generation: None,
                 },
                 false,
             );
@@ -4508,6 +4514,7 @@ fn expired_run_output_blocks_repeated_requests_distinguishes_transient_errors_an
                     owner: OutputOwner::Run { id: id.into() },
                     count: 1,
                 },
+                kernel_generation: None,
             };
 
             // run-1 completed first, then run-2 superseded it at the SAME revision and actor.
@@ -4787,6 +4794,7 @@ fn same_session_projection_preserves_live_widgets_debounce_and_typed_stdin(
                     drive: None,
                     draft_generation: 0,
                     kernel_generation: 0,
+                    drive_sync_in_flight: false,
                 },
                 cells,
                 runs: Vec::new(),
@@ -5381,6 +5389,7 @@ fn activity_expired_run_fallback_is_pinned_under_cache_pressure(cx: &mut TestApp
                         count: 1,
                     },
                     duration_ms: Some(12),
+                    kernel_generation: None,
                 },
                 false,
             );
@@ -5521,6 +5530,7 @@ fn widget_pending_update_survives_generation_bump_and_disconnect_reconnect(
             drive: None,
             draft_generation: 0,
             kernel_generation: 0,
+            drive_sync_in_flight: false,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7280,6 +7290,7 @@ fn widget_client_id_survives_same_session_reconnect_and_resets_on_new_session_or
             drive: None,
             draft_generation: 0,
             kernel_generation: 0,
+            drive_sync_in_flight: false,
         },
         cells: vec![CellState {
             id: "row-0".into(),
@@ -7532,6 +7543,7 @@ fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_ret
                 drive: None,
                 draft_generation: 0,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             },
             cells,
             runs: Vec::new(),
@@ -7745,6 +7757,7 @@ fn test_projection_session_state(
         drive: None,
         draft_generation: 0,
         kernel_generation: 0,
+        drive_sync_in_flight: false,
     }
 }
 
@@ -8295,12 +8308,11 @@ fn export_ipynb_and_html_marks_uncommitted_edits_with_existing_results_as_stale(
         Some(reopened.cells[2].source_revision())
     );
 
-    // Cell 3: imported cell without result_actor keeps source_revision == 2 (and once w10-core
-    // updates src/ipynb.rs:167,355 to persist/reopen authorless result_revision, result_revision == Some(0))!
+    // Cell 3: imported cell without result_actor retains source_revision == 2 and result_revision == Some(0).
     assert_eq!(reopened.cells[3].source, "print('imported2')");
     assert_eq!(reopened.cells[3].source_revision(), 2);
     assert!(reopened.cells[3].result_actor().is_none());
-    // INTEGRATOR_WIRE: assert_eq!(reopened.cells[3].result_revision(), Some(0));
+    assert_eq!(reopened.cells[3].result_revision(), Some(0));
 
     // 2. Verify HTML export renders stale-output warnings ONLY for the 3 edited cells, NOT the fresh cell!
     let html = std::fs::read_to_string(&html_path).unwrap();
@@ -8983,6 +8995,7 @@ fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget
                         count: 1,
                     },
                     duration_ms: Some(10),
+                    kernel_generation: Some(0),
                 },
                 false,
                 Some(0),
@@ -9099,6 +9112,7 @@ fn pre_restart_widget_renders_statically_and_never_mutates_new_generation_widget
                         count: 1,
                     },
                     duration_ms: Some(10),
+                    kernel_generation: Some(1),
                 },
                 false,
                 Some(1),

@@ -351,6 +351,7 @@ mod tests {
                     drive: None,
                     draft_generation: 0,
                     kernel_generation: 0,
+                    drive_sync_in_flight: false,
                 },
                 cells: Vec::new(),
                 runs: Vec::new(),

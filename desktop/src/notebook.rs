@@ -45,24 +45,20 @@ fn snapshot_kernel_generation(snapshot: &Snapshot) -> u64 {
     snapshot.kernel_generation
 }
 
-fn state_drive_sync_in_flight(_state: &turbobook::protocol::SessionState) -> bool {
-    // INTEGRATOR_WIRE: _state.drive_sync_in_flight
-    false
+fn state_drive_sync_in_flight(state: &turbobook::protocol::SessionState) -> bool {
+    state.drive_sync_in_flight
 }
 
-fn snapshot_drive_sync_in_flight(_snapshot: &Snapshot) -> bool {
-    // INTEGRATOR_WIRE: _snapshot.drive_sync_in_flight
-    false
+fn snapshot_drive_sync_in_flight(snapshot: &Snapshot) -> bool {
+    snapshot.drive_sync_in_flight
 }
 
-fn run_state_kernel_generation(_run: &RunState) -> Option<u64> {
-    // INTEGRATOR_WIRE: _run.kernel_generation
-    None
+fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
+    run.kernel_generation
 }
 
 fn run_state_kernel_generation_wired() -> bool {
-    // INTEGRATOR_WIRE: true
-    false
+    true
 }
 
 mod agents;

@@ -72,14 +72,14 @@ pub(crate) fn build_drive_sync_request(
 ) -> Request {
     let expected_revision = confirm.map(|c| c.revision);
     let expected_draft_generation = confirm.map(|c| c.server_draft_generation);
-    let _expected_file_id = planned_drive_sync_expected_file_id(pull, confirm, fallback_file_id);
+    let expected_file_id = planned_drive_sync_expected_file_id(pull, confirm, fallback_file_id);
     let sync = Request::DriveSync {
         force,
         pull,
         discard_local,
         expected_revision,
         expected_draft_generation,
-        // INTEGRATOR_WIRE: expected_file_id: _expected_file_id,
+        expected_file_id,
     };
     if let Some(confirm) = confirm {
         Request::AtNotebook {
@@ -1925,15 +1925,14 @@ mod tests {
                                 discard_local,
                                 expected_revision,
                                 expected_draft_generation,
-                                // INTEGRATOR_WIRE: expected_file_id,
-                                ..
+                                expected_file_id,
                             } => {
                                 assert!(!force);
                                 assert!(pull);
                                 assert!(discard_local);
                                 assert_eq!(expected_revision, Some(5));
                                 assert_eq!(expected_draft_generation, Some(9));
-                                // INTEGRATOR_WIRE: assert_eq!(expected_file_id, confirm.file_id);
+                                assert_eq!(expected_file_id, confirm.file_id);
                             }
                             other => panic!("expected DriveSync inside AtNotebook, got {other:?}"),
                         }
@@ -2725,6 +2724,7 @@ mod tests {
                 drive,
                 draft_generation: 1,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             };
 
         let make_proj =
@@ -3017,6 +3017,7 @@ mod tests {
                 drive: Some(drive_a.clone()),
                 draft_generation: 0,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             },
             cells: vec![CellState {
                 id: "cell".into(),
@@ -3196,6 +3197,7 @@ mod tests {
                 drive: Some(drive),
                 draft_generation: 0,
                 kernel_generation: 0,
+                drive_sync_in_flight: false,
             }),
             cell: None,
             run: None,
