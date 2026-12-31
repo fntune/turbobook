@@ -4092,6 +4092,9 @@ impl Session {
                 &bumped_revisions,
             )?;
             let post_commit_error = match (committed.durability_error, committed.manifest_error) {
+                (Some(err), _) if committed.outcome.conflict => Some(err.context(
+                    "notebook was replaced by Google Drive pull before directory durability sync failed, and an external concurrent write modified the file",
+                )),
                 (Some(err), _) => Some(err.context(
                     "notebook was replaced and reloaded from Google Drive, but directory durability sync failed",
                 )),
@@ -15239,6 +15242,130 @@ with socket.socket(fileno=int(sys.argv[1])) as sock:
             pruned_state.checkpoints.is_empty(),
             "explicit --prune must remove unresolved deleted checkpoint"
         );
+    }
+
+    #[test]
+    fn failed_prune_write_preserves_in_memory_unresolved_delete_lock() {
+        use crate::branches::BranchRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nb_path = dir.path().join("failed_prune_write.tb");
+        let mut initial = Notebook {
+            cells: vec![StoredCell::new("x = 1".into())],
+            ..Notebook::default()
+        };
+        storage::write_notebook(&nb_path, &mut initial).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut session = dummy_session_with(dir.path(), Some(nb_path), tx);
+        session.init_family().unwrap();
+
+        let cp_id = "67777777777777777777777777777777";
+        let colab_backend = crate::colab::KernelBackend::Colab {
+            runtime_name: "runtimes/prune-fail-rt".into(),
+            variant: "VARIANT_GPU".into(),
+            accelerator: "T4".into(),
+            shape: "SHAPE_STANDARD".into(),
+            label: "Colab · T4".into(),
+            kernel_id: Some("k-pf".into()),
+        };
+        session.backend = colab_backend.clone();
+        let frozen_path = session.branch.dir_for_test().join(format!("{cp_id}.tb"));
+        let mut frozen = session.notebook.clone();
+        let ctx_hash = storage::write_notebook(&frozen_path, &mut frozen).unwrap();
+        let family_path = session.branch.dir_for_test().join("family.json");
+        let mut raw_family: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        let branch_id = raw_family["nodes"][0]["info"]["id"].clone();
+        raw_family["points"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "info": {
+                    "id": cp_id,
+                    "branch": branch_id,
+                    "cell": session.notebook.cells[0].id,
+                    "run": "run-1",
+                    "created_ms": 1,
+                    "names": ["x"],
+                    "size_bytes": 64,
+                    "pinned": false,
+                    "available": true,
+                    "location": "Colab · T4",
+                    "downloaded": false,
+                    "colab": true
+                },
+                "manifest": "f".repeat(64),
+                "context_hash": ctx_hash,
+                "parent_hash": "0".repeat(64),
+                "backend": colab_backend,
+                "python": "/usr/bin/python3",
+                "pending_op": {
+                    "kind": "deleting",
+                    "session": session.config.id,
+                    "unresolved": false
+                }
+            }));
+        storage::write_json(&family_path, &raw_family).unwrap();
+        let valid_family_without_unresolved = fs::read(&family_path).unwrap();
+
+        // Simulate unreadable catalog during confirmed remote delete completion so `cp_id` is
+        // tracked ONLY in-memory in `unresolved_deletes` (not yet `unresolved: true` on disk).
+        fs::write(&family_path, b"{corrupt").unwrap();
+        let reply =
+            session.finish_async_delete(cp_id, serde_json::json!({"checkpoint_id": cp_id}), None);
+        assert!(matches!(reply, Reply::Error { .. }));
+
+        // Catalog becomes readable (still without `unresolved: true`), but `write(&family)` fails
+        // during `prune_point`!
+        fs::write(&family_path, &valid_family_without_unresolved).unwrap();
+        storage::inject_pre_persist_write_fault(family_path.clone());
+        let prune_err = session.prune_point(cp_id).unwrap_err();
+        assert!(
+            prune_err.message.contains("simulated pre-persist"),
+            "{}",
+            prune_err.message
+        );
+
+        // In-memory `unresolved_deletes` MUST still contain `cp_id`, keeping `pin` and `branch`
+        // blocked even though `family.json` on disk did not yet have `unresolved: true`!
+        let on_disk_before_pin: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(
+            on_disk_before_pin["points"][0]["pending_op"]["unresolved"],
+            serde_json::json!(false)
+        );
+        let pin_err = session
+            .branch_action(
+                BranchRequest::PinCheckpoint {
+                    checkpoint: cp_id.into(),
+                    pinned: true,
+                },
+                "cli",
+            )
+            .unwrap_err();
+        assert!(
+            pin_err.message.contains("being deleted"),
+            "pin must stay blocked after failed prune write: {}",
+            pin_err.message
+        );
+        // And `branch_action` persisted `unresolved: true` once catalog writes succeeded!
+        let persisted: Value = storage::read_optional(&family_path).unwrap().unwrap();
+        assert_eq!(
+            persisted["points"][0]["pending_op"]["unresolved"],
+            serde_json::json!(true)
+        );
+
+        // A subsequent writable `--prune` succeeds and removes the checkpoint cleanly.
+        let Reply::Branch(pruned) = session
+            .branch_action(
+                BranchRequest::PruneCheckpoint {
+                    checkpoint: cp_id.into(),
+                },
+                "cli",
+            )
+            .unwrap()
+        else {
+            panic!("expected Branch reply");
+        };
+        assert!(pruned.checkpoints.is_empty());
     }
 
     #[test]

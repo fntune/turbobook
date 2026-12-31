@@ -1048,7 +1048,7 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn prune_point(&mut self, id: &str) -> Result<(), Fault> {
+    pub(in crate::session) fn prune_point(&mut self, id: &str) -> Result<(), Fault> {
         self.idle()?;
         let _lock = self.branch.transaction()?;
         let mut family = self.branch.read()?;
@@ -1087,6 +1087,7 @@ impl Session {
         remove_dir_if_exists(&self.branch.data().join(id))?;
         storage::remove(&self.branch.frozen(id))?;
         family.points.retain(|p| p.info.id != id);
+        self.branch.write(&family)?;
         self.branch.clear_active_point_op(id);
         self.clear_expired_delete_for(id);
         self.branch.notice = Some(if is_colab {
@@ -1099,7 +1100,6 @@ impl Session {
                 "Permanently deleted local checkpoint {id} data, saved notebook copy, and catalog entry."
             )
         });
-        self.branch.write(&family)?;
         Ok(())
     }
 
