@@ -164,7 +164,7 @@ pub(crate) fn fetch_session_status(client: &Client) -> Result<NotebookStatusProb
     Ok(NotebookStatusProbe {
         id: status.id,
         path: status.path,
-        path_digest: None, // INTEGRATOR_WIRE: status.path_digest
+        path_digest: status.path_digest,
         event: status.event,
         kernel_generation: status.kernel_generation,
         drive_state: DriveSyncServerState {

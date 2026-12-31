@@ -83,6 +83,7 @@ fn write_preferences_checked(
             PreferencesSaveFault::PreReplace => {
                 return Err(turbobook::storage::AtomicWriteError {
                     replaced: false,
+                    external_conflict: false,
                     source: anyhow::anyhow!(
                         "injected pre-replace failure writing {}",
                         path.display()
@@ -93,6 +94,7 @@ fn write_preferences_checked(
                 turbobook::storage::write_atomic_checked(path, bytes)?;
                 return Err(turbobook::storage::AtomicWriteError {
                     replaced: true,
+                    external_conflict: false,
                     source: anyhow::anyhow!(
                         "injected post-replace parent-dir sync_all failure for {}",
                         path.display()

@@ -134,6 +134,7 @@ impl BookmarkFile {
         let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
             turbobook::storage::AtomicWriteError {
                 replaced: false,
+                external_conflict: false,
                 source: err.into(),
             }
         })?;
@@ -143,6 +144,7 @@ impl BookmarkFile {
                 BookmarkSaveFault::PreReplace => {
                     return Err(turbobook::storage::AtomicWriteError {
                         replaced: false,
+                        external_conflict: false,
                         source: anyhow::anyhow!(
                             "injected pre-replace failure writing {}",
                             path.display()
@@ -153,6 +155,7 @@ impl BookmarkFile {
                     turbobook::storage::write_atomic_checked(path, &bytes)?;
                     return Err(turbobook::storage::AtomicWriteError {
                         replaced: true,
+                        external_conflict: false,
                         source: anyhow::anyhow!(
                             "injected post-replace parent-dir sync_all failure for {}",
                             path.display()
