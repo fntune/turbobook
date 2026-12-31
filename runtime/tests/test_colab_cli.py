@@ -1621,3 +1621,186 @@ def test_authorized_session_chunked_trailing_ows_rejects_incomplete_and_decodes_
         stop_srv.set()
         srv.close()
         t_srv.join(timeout=2)
+
+
+def test_https_proxy_slow_connect_headers_abort_within_deadline_all_transports(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+    import threading
+    import time
+
+    _require_optional("requests")
+    google_requests = _require_optional("google.auth.transport.requests")
+    google_creds = _require_optional("google.oauth2.credentials")
+    google_exc = _require_optional("google.auth.exceptions")
+
+    created_timers: list[threading.Timer] = []
+    orig_timer_cls = threading.Timer
+
+    def _track_timer(interval: float, fn: object, *args: object, **kwargs: object) -> threading.Timer:
+        t = orig_timer_cls(interval, fn, *args, **kwargs)  # type: ignore[arg-type]
+        created_timers.append(t)
+        return t
+
+    monkeypatch.undo()
+    monkeypatch.setattr(auth_worker.threading, "Timer", _track_timer)
+
+    def assert_zero_stray_timers() -> None:
+        live = [t for t in created_timers if t.is_alive()]
+        assert live == [], f"Stray deadline timers left alive: {live}"
+        all_live = [t for t in threading.enumerate() if isinstance(t, orig_timer_cls) and t.is_alive()]
+        assert all_live == [], f"Global stray Timer threads left alive: {all_live}"
+        created_timers.clear()
+
+    connect_hits: list[str] = []
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(32)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    # 20 bytes dripped at 1 byte / 100ms = 2.0s (> 1.2s deadline, reproduces 1.68-1.72s overrun!).
+    slow_connect_hdrs = b"X-Proxy-Slow: 012345\r\n\r\n"
+
+    def handle_proxy(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(5.0)
+            req = b""
+            while b"\r\n\r\n" not in req:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                req += chunk
+            first = req.split(b"\r\n", 1)[0].decode("latin-1")
+            connect_hits.append(first)
+            conn.sendall(b"HTTP/1.1 200 Connection Established\r\n")
+            for b in slow_connect_hdrs:
+                if stop_srv.is_set():
+                    return
+                time.sleep(0.1)
+                conn.sendall(bytes([b]))
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                c, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_proxy, args=(c,), daemon=True).start()
+
+    t_srv = threading.Thread(target=serve, daemon=True)
+    t_srv.start()
+    proxy_url = f"http://127.0.0.1:{port}"
+    for key in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    monkeypatch.setenv("https_proxy", proxy_url)
+    monkeypatch.setenv("HTTP_PROXY", proxy_url)
+    monkeypatch.setenv("http_proxy", proxy_url)
+
+    try:
+        # 1. AuthorizedSession (both fresh lazy proxy_manager_for AND pre-populated proxy_manager)
+        #    MUST abort <= 1.2s with TimeoutError, leave no aborted conn in pool, and 0 stray timers!
+        sess = auth_worker._wrap_deadline_session(
+            google_requests.AuthorizedSession(google_creds.Credentials(token="tok")),
+        )
+        before = len(connect_hits)
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 1.2) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            sess.get("https://proxy-target.invalid/v1beta/runtimes")
+        elapsed = time.monotonic() - t0
+        assert elapsed <= 1.2, f"AuthorizedSession CONNECT headers overran 1.2s: {elapsed:.3f}s"
+        assert len(connect_hits) > before and connect_hits[-1].startswith("CONNECT ")
+        assert_zero_stray_timers()
+        # Aborted connection must NOT be returned to any proxy pool!
+        for ad in sess.adapters.values():
+            for pm in (getattr(ad, "proxy_manager", None) or {}).values():
+                with pm.pools.lock:
+                    pools = list(pm.pools._container.values())
+                for pool in pools:
+                    if pool.pool is not None:
+                        while not pool.pool.empty():
+                            c = pool.pool.get_nowait()
+                            assert c is None, f"Aborted proxy connection leaked back into pool: {c}"
+
+        # Also verify direct _with_deadline(now + 0.8) (no 1.0s reserve subtraction!) aborts <= 1.2s!
+        monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+        before = len(connect_hits)
+        t0 = time.monotonic()
+        with auth_worker._with_deadline(time.monotonic() + 0.8):
+            with pytest.raises(TimeoutError, match="deadline"):
+                sess.get("https://proxy-target.invalid/v1beta/runtimes")
+        elapsed = time.monotonic() - t0
+        assert elapsed <= 1.2, f"AuthorizedSession _with_deadline CONNECT overran 1.2s: {elapsed:.3f}s"
+        assert len(connect_hits) > before
+        assert_zero_stray_timers()
+
+        # 2. Credential refresh (_resolve_colab_cli_token + _DeadlineTransport(GoogleRequest()))
+        #    MUST abort <= 1.2s with TimeoutError, never save credentials, and 0 stray timers!
+        local_creds = google_creds.Credentials(
+            token=None, refresh_token="rtok", token_uri="https://proxy-refresh.invalid/token",
+            client_id="cid", client_secret="csec",
+        )
+        creds_cls = SimpleNamespace(from_authorized_user_info=lambda _info, c=local_creds: c)
+        monkeypatch.setattr(auth_worker, "google_colab", sentinel.installed_cli)
+        monkeypatch.setattr(auth_worker, "keyring", keyring, raising=False)
+        monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+        monkeypatch.setattr(auth_worker, "Credentials", creds_cls, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleRequest", google_requests.Request, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleAuthError", google_exc.GoogleAuthError, raising=False)
+        keyring.get_password.return_value = json.dumps({"client_id": "cid", "client_secret": "csec", "refresh_token": "rtok"})
+        keyring.set_password.reset_mock()
+
+        before = len(connect_hits)
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 1.2) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker._resolve_colab_cli_token()
+        elapsed = time.monotonic() - t0
+        assert elapsed <= 1.2, f"Credential refresh CONNECT headers overran 1.2s: {elapsed:.3f}s"
+        assert len(connect_hits) > before and connect_hits[-1].startswith("CONNECT ")
+        keyring.set_password.assert_not_called()
+        assert_zero_stray_timers()
+
+        # 3. urllib (_http_json, _http_bytes, _refresh_oauth_token) MUST abort <= 1.2s with
+        #    TimeoutError and 0 stray timers!
+        monkeypatch.setenv("TURBOBOOK_OAUTH_TOKEN_URL", "https://proxy-oauth.invalid/token")
+        for label, fn in (
+            ("_http_json", lambda: auth_worker._http_json("GET", "https://proxy-urllib.invalid/v1beta/runtimes")),
+            ("_http_bytes", lambda: auth_worker._http_bytes("GET", "https://proxy-urllib.invalid/file")),
+            ("_refresh_oauth_token", lambda: auth_worker._refresh_oauth_token("cid", "rtok", "csec")),
+        ):
+            before = len(connect_hits)
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 1.2) * 1000)))
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="deadline"):
+                fn()
+            elapsed = time.monotonic() - t0
+            assert elapsed <= 1.2, f"urllib {label} CONNECT headers overran 1.2s: {elapsed:.3f}s"
+            assert len(connect_hits) > before and connect_hits[-1].startswith("CONNECT ")
+            assert_zero_stray_timers()
+
+        # Also check direct _with_deadline(now + 0.8) on urllib!
+        monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+        before = len(connect_hits)
+        t0 = time.monotonic()
+        with auth_worker._with_deadline(time.monotonic() + 0.8):
+            with pytest.raises(TimeoutError, match="deadline"):
+                auth_worker._http_json("GET", "https://proxy-urllib.invalid/v1beta/runtimes")
+        assert time.monotonic() - t0 <= 1.2
+        assert len(connect_hits) > before
+        assert_zero_stray_timers()
+    finally:
+        stop_srv.set()
+        srv.close()
+        t_srv.join(timeout=2)

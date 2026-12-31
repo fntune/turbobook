@@ -598,3 +598,96 @@ def test_inspect_vars_preserves_globals_handles_shadowed_str_and_sanitizes_surro
     outputs, outcome = session.collect("check-globals")
     assert outcome == "succeeded"
     assert outputs[0]["text"] == "('my value', 97)"
+
+
+def test_expired_inspections_queued_during_input_never_execute_user_code_or_sql(
+    session: Session, tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "spy.sqlite"
+    with sqlite3.connect(db_path) as con:
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        con.commit()
+    sqlite_conn = {"id": "spy-db", "type": "sqlite", "path": str(db_path)}
+
+    def send_raw(payload: dict[str, Any]) -> None:
+        session.connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+
+    # Set up spy object tracking __repr__ and __dir__ calls.
+    session.send(
+        "execute",
+        "setup-spy",
+        source=(
+            "repr_hits = 0\n"
+            "dir_hits = 0\n"
+            "class Spy:\n"
+            "    def __repr__(self):\n"
+            "        global repr_hits\n"
+            "        repr_hits += 1\n"
+            "        return f'spy-{repr_hits}'\n"
+            "    def __dir__(self):\n"
+            "        global dir_hits\n"
+            "        dir_hits += 1\n"
+            "        return ['alpha_attr']\n"
+            "spy = Spy()\n"
+        ),
+    )
+    outputs, outcome = session.collect("setup-spy")
+    assert outcome == "succeeded", outputs
+
+    # Block cell on input().
+    session.send("execute", "wait-input", source="answer = input('name: ')")
+    ev = session.read()
+    assert ev["event"] == "stdin_request" and ev["run"] == "wait-input"
+
+    # Zero-timeout inspection expires immediately even while cell is blocked on input().
+    send_raw({"command": "inspect_vars", "request_id": "v-zero", "timeout_ms": 0})
+    z_ev = session.read()
+    assert z_ev == {"event": "variables", "request_id": "v-zero", "variables": []}
+
+    # Queue inspect_vars, complete, and introspect_schema with timeout_ms=40 while blocked on input().
+    send_raw({"command": "inspect_vars", "request_id": "v-40", "timeout_ms": 40})
+    send_raw({"command": "complete", "request_id": "c-40", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 40})
+    send_raw({"command": "introspect_schema", "request_id": "s-40", "connection": sqlite_conn, "timeout_ms": 40})
+
+    # Wait 250ms (well past 40ms deadline), then release input().
+    time.sleep(0.25)
+    send_raw({"command": "stdin_reply", "run": "wait-input", "text": "Alice"})
+
+    got: dict[str, dict[str, Any]] = {}
+    finished = False
+    while not finished or len(got) < 3:
+        msg = session.read()
+        if msg["event"] == "finished" and msg.get("run") == "wait-input":
+            assert msg["outcome"] == "succeeded"
+            finished = True
+        elif msg.get("request_id") in ("v-40", "c-40", "s-40"):
+            got[msg["request_id"]] = msg
+
+    assert got["v-40"] == {"event": "variables", "request_id": "v-40", "variables": []}
+    assert got["c-40"] == {"event": "completions", "request_id": "c-40", "items": []}
+    assert got["s-40"]["event"] == "schema" and got["s-40"]["request_id"] == "s-40"
+    assert got["s-40"]["tables"] == [] and "timed out" in got["s-40"].get("error", "").lower()
+
+    # Verify ZERO __repr__ and ZERO __dir__ calls ran for expired requests!
+    session.send("execute", "check-counters", source="(answer, repr_hits, dir_hits)")
+    outputs, outcome = session.collect("check-counters")
+    assert outcome == "succeeded", outputs
+    assert outputs[0]["text"] == "('Alice', 0, 0)"
+
+    # Verify fresh non-expired inspections still work cleanly right afterward!
+    send_raw({"command": "inspect_vars", "request_id": "v-ok", "timeout_ms": 5000})
+    v_ok = session.read()
+    assert v_ok["event"] == "variables" and v_ok["request_id"] == "v-ok"
+    assert any(v["name"] == "spy" for v in v_ok["variables"])
+
+    send_raw({"command": "complete", "request_id": "c-ok", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 5000})
+    c_ok = session.read()
+    assert c_ok["event"] == "completions" and c_ok["request_id"] == "c-ok"
+    assert any(item["label"] == "alpha_attr" for item in c_ok["items"])
+
+    send_raw({"command": "introspect_schema", "request_id": "s-ok", "connection": sqlite_conn, "timeout_ms": 5000})
+    s_ok = session.read()
+    assert s_ok["event"] == "schema" and s_ok["request_id"] == "s-ok"
+    assert [t["table"] for t in s_ok["tables"]] == ["items"]

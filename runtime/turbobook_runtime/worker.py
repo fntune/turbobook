@@ -26,6 +26,12 @@ MAX_SVG_BYTES = 2 * 1024 * 1024
 MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
 MAX_VARS, MAX_COMPLETIONS, MAX_WIDGETS, MAX_STDIN_PROMPT_BYTES = 200, 100, 256, 4096
+_INSP_TTL = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
+def _insp_dl(m: dict[str, Any], d: float) -> float:
+    t, n = m.get("timeout_ms"), time.monotonic()
+    return n + (min(d, max(0.0, float(t) / 1000.0)) if isinstance(t, (int, float)) and not isinstance(t, bool) and t == t else d)
+def _insp_exp(c: str, r: str) -> dict[str, Any]:
+    return {"event": "variables", "request_id": r, "variables": []} if c == "inspect_vars" else ({"event": "completions", "request_id": r, "items": []} if c == "complete" else {"event": "schema", "request_id": r, "tables": [], "error": "Kernel inspection timed out."})
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -2554,40 +2560,22 @@ class _Worker:
             if cmd == "execute":
                 self._execute(message["run"], message["source"])
             elif cmd == "execute_sql":
-                self._execute_sql(
-                    message["run"],
-                    message.get("sql", ""),
-                    message.get("connection"),
-                    message.get("into"),
-                )
-            elif cmd == "inspect_vars":
-                self._handle_inspect_vars(message.get("request_id", ""))
-            elif cmd == "complete":
-                self._handle_complete(
-                    message.get("request_id", ""),
-                    message.get("code", ""),
-                    int(message.get("line", 0)),
-                    int(message.get("col", 0)),
-                )
-            elif cmd == "introspect_schema":
-                self._handle_introspect_schema(
-                    message.get("request_id", ""),
-                    message.get("connection"),
-                )
+                self._execute_sql(message["run"], message.get("sql", ""), message.get("connection"), message.get("into"))
+            elif cmd in _INSP_TTL:
+                rid, dl = message.get("request_id", ""), message.get("_dl")
+                if dl is not None and time.monotonic() >= dl:
+                    self.events.put(_insp_exp(cmd, rid))
+                elif cmd == "inspect_vars":
+                    self._handle_inspect_vars(rid)
+                elif cmd == "complete":
+                    self._handle_complete(rid, message.get("code", ""), int(message.get("line", 0)), int(message.get("col", 0)))
+                else:
+                    self._handle_introspect_schema(rid, message.get("connection"))
             elif cmd.startswith("checkpoint_"):
                 if self.explorer is None:
-                    self.events.put({
-                        "event": "checkpoint",
-                        "request_id": message.get("request_id", ""),
-                        "result": None,
-                        "error": "Checkpoints are not enabled in this worker.",
-                    })
+                    self.events.put({"event": "checkpoint", "request_id": message.get("request_id", ""), "result": None, "error": "Checkpoints are not enabled in this worker."})
                 else:
-                    self.events.put(self.extension["checkpoint_event"](
-                        message, lambda: self.extension["checkpoint_command"](
-                            self.namespace, message, self.runtime_kind
-                        )
-                    ))
+                    self.events.put(self.extension["checkpoint_event"](message, lambda: self.extension["checkpoint_command"](self.namespace, message, self.runtime_kind)))
             elif cmd == "exploration_request" and self.explorer is not None:
                 self.explorer.request(message["request_id"], message["action"])
             elif cmd == "execute_experiment" and self.explorer is not None:
@@ -2664,6 +2652,12 @@ class _Worker:
                         "checkpoint_download", "checkpoint_read", "checkpoint_write",
                         "checkpoint_discard",
                     ):
+                        if cmd in _INSP_TTL:
+                            dl = _insp_dl(message, _INSP_TTL[cmd])
+                            if time.monotonic() >= dl:
+                                self.events.put(_insp_exp(cmd, message.get("request_id", "")))
+                                continue
+                            message["_dl"] = dl
                         self.commands.put(message)
                     elif cmd == "interrupt":
                         target_run = message["run"]
@@ -2720,20 +2714,11 @@ class _Worker:
         items = _complete_code(self.namespace, code, line, col)
         self.events.put({"event": "completions", "request_id": request_id, "items": items})
 
-    def _handle_introspect_schema(
-        self, request_id: str, connection: dict[str, Any] | None
-    ) -> None:
+    def _handle_introspect_schema(self, request_id: str, connection: dict[str, Any] | None) -> None:
         try:
             tables = self._sql.introspect_schema(connection, self.namespace)
         except Exception as error:
-            self.events.put(
-                {
-                    "event": "schema",
-                    "request_id": request_id,
-                    "tables": [],
-                    "error": _clip(_scrub_sql_secrets(str(error), connection), 1024)[0],
-                }
-            )
+            self.events.put({"event": "schema", "request_id": request_id, "tables": [], "error": _clip(_scrub_sql_secrets(str(error), connection), 1024)[0]})
             return
         self.events.put({"event": "schema", "request_id": request_id, "tables": tables})
 

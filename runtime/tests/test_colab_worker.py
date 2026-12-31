@@ -4750,5 +4750,244 @@ def test_api_delete_runtime_whitespace_only_body_verifies_via_get(
         srv.server_close()
 
 
+def test_ws_tls_large_write_aborts_at_deadline_and_preserves_unwritten_reader(
+    tmp_path: Path,
+) -> None:
+    import select
+    import ssl
+    import subprocess
+
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", str(key), "-out", str(cert), "-days", "1", "-nodes",
+            "-subj", "/CN=127.0.0.1",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    srv_ctx.load_cert_chain(str(cert), str(key))
+    cli_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    cli_ctx.load_verify_locations(str(cert))
+    cli_ctx.check_hostname = False
+
+    def make_tls_pair(bufsize: int = 16384) -> tuple[ssl.SSLSocket, ssl.SSLSocket]:
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(1)
+        port = ls.getsockname()[1]
+        accepted: list[ssl.SSLSocket] = []
+
+        def _accept() -> None:
+            c, _ = ls.accept()
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+            accepted.append(srv_ctx.wrap_socket(c, server_side=True))
+
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+        raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+        raw.connect(("127.0.0.1", port))
+        cli = cli_ctx.wrap_socket(raw, server_hostname="127.0.0.1")
+        t.join(timeout=5.0)
+        ls.close()
+        assert len(accepted) == 1
+        return cli, accepted[0]
+
+    # 1. Full _ColabKernelBridge._handle_complete with 384 KiB source over loopback TLS,
+    #    16 KiB socket buffers, slow reader (16 KiB / 35ms) under a 180ms deadline:
+    #    MUST abort near 180ms (not ~779ms) and close the partially-written TLS socket!
+    cli, srv = make_tls_pair(16384)
+    stop_slow = threading.Event()
+    srv_read_bytes = 0
+
+    def _slow_reader() -> None:
+        nonlocal srv_read_bytes
+        try:
+            while not stop_slow.is_set():
+                chunk = srv.recv(16384)
+                if not chunk:
+                    break
+                srv_read_bytes += len(chunk)
+                time.sleep(0.035)
+        except OSError:
+            pass
+
+    slow_thr = threading.Thread(target=_slow_reader, daemon=True)
+    slow_thr.start()
+    host, child = socket.socketpair()
+    try:
+        ws = object.__new__(colab_worker._WebSocketClient)
+        ws._sock, ws._send_lock, ws._closed, ws._leftover = cli, threading.Lock(), False, b""
+        bridge = colab_worker._ColabKernelBridge(child)
+        bridge.ws = ws
+        # Run concurrent _ws_reader_loop on the same TLS socket!
+        reader_thr = threading.Thread(target=bridge._ws_reader_loop, daemon=True)
+        reader_thr.start()
+        time.sleep(0.02)
+
+        big_source = "x" * (384 * 1024)
+        t0 = time.monotonic()
+        bridge._handle_complete("c-tls-384k", big_source, 0, len(big_source), deadline=t0 + 0.18)
+        elapsed = time.monotonic() - t0
+        comp_ev = None
+        for _ in range(4):
+            ev = bridge.events.get(timeout=2.0)
+            if ev.get("event") == "completions":
+                comp_ev = ev
+                break
+        assert comp_ev == {"event": "completions", "request_id": "c-tls-384k", "items": []}
+        assert elapsed < 0.35, f"TLS 384 KiB completion write overran 180ms deadline: {elapsed:.3f}s"
+        assert ws._closed is True, "Partially written TLS WS frame must close socket on timeout"
+        assert srv_read_bytes < len(big_source), f"Expected partial abort, server read {srv_read_bytes} B"
+        bridge.stop_event.set()
+        reader_thr.join(timeout=2.0)
+    finally:
+        stop_slow.set()
+        cli.close()
+        srv.close()
+        slow_thr.join(timeout=2.0)
+        host.close()
+        child.close()
+
+    # 2. Zero-byte blocked TLS write (buffer already full before send) leaves TLS socket &
+    #    concurrent reader completely intact and raises TimeoutError at deadline!
+    cli2, srv2 = make_tls_pair(16384)
+    try:
+        # Fill both client SO_SNDBUF and server SO_RCVBUF completely using small complete TLS
+        # records until select stays non-writable past TCP delayed ACK (zero pending partial write).
+        cli2.settimeout(0.0)
+        while select.select([], [cli2], [], 0.25)[1]:
+            try:
+                cli2.send(b"Z" * 1024)
+            except (ssl.SSLWantWriteError, BlockingIOError):
+                break
+        cli2.settimeout(None)
+        assert not select.select([], [cli2], [], 0.05)[1], "Send buffer must be full before test"
+
+        ws2 = object.__new__(colab_worker._WebSocketClient)
+        ws2._sock, ws2._send_lock, ws2._closed, ws2._leftover = cli2, threading.Lock(), False, b""
+
+        recv_got: list[str | None] = []
+        recv_err: list[Exception] = []
+
+        def _ws_reader() -> None:
+            try:
+                recv_got.append(ws2.recv_text())
+            except Exception as err:
+                recv_err.append(err)
+
+        rthr = threading.Thread(target=_ws_reader, daemon=True)
+        rthr.start()
+        time.sleep(0.02)
+
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            ws2.send_text("blocked-tls-zero", deadline=t1 + 0.12)
+        assert time.monotonic() - t1 < 0.35
+        assert ws2._closed is False, "Zero-byte blocked TLS write must leave WS connection intact"
+        assert cli2.gettimeout() is None, "Original blocking timeout must remain intact"
+
+        # Send a valid unmasked server text frame ("PONG") -> concurrent reader receives it cleanly!
+        srv2.sendall(b"\x81\x04PONG")
+        rthr.join(timeout=2.0)
+        assert recv_err == [] and recv_got == ["PONG"]
+    finally:
+        cli2.close()
+        srv2.close()
+
+
+def test_slow_macos_keychain_lookup_blocks_late_modify_delete_and_cli_file_fallback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import ctypes as ct
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(colab_worker.sys, "platform", "darwin")
+    monkeypatch.setattr(colab_worker, "google_colab", None)
+    fallback_file = tmp_path / "cli-token.json"
+    fallback_file.write_text(
+        json.dumps({"access_token": "fallback-tok", "expiry": time.time() + 3600}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TURBOBOOK_COLAB_CLI_TOKEN_FILE", str(fallback_file))
+
+    for clock_rollback in (False, True):
+        clock = {"mono": 500.0, "wall": 1_700_000_000.0}
+        monkeypatch.setattr(colab_worker.time, "monotonic", lambda c=clock: c["mono"])
+        monkeypatch.setattr(colab_worker.time, "time", lambda c=clock: c["wall"])
+
+        def _arm_deadline(salt: int) -> None:
+            clock["mono"], clock["wall"] = 500.0, 1_700_000_000.0
+            # Effective monotonic deadline = 500.0 + (2.0 - 1.0) = 501.0.
+            monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((clock["wall"] + 2.0) * 1000) + salt))
+
+        def _advance_past_dl(rb: bool = clock_rollback) -> None:
+            clock["mono"] += 1.5
+            if rb:
+                clock["wall"] -= 2.0
+
+        # Case 1: _write_keyring_secret hits duplicate (-25299), slow SecKeychainFindGenericPassword
+        #         returns at mono=501.5 (> 501.0) with valid item_ref -> ZERO modify call, CFRelease RUNS!
+        _arm_deadline(1)
+        released: list[int] = []
+        modify_mock = Mock(return_value=0)
+        delete_mock = Mock(return_value=0)
+
+        def slow_find_item(_kc: Any, _sl: int, _s: bytes, _al: int, _a: bytes, _pl: Any, _pd: Any, item_out: Any) -> int:
+            _advance_past_dl()
+            if item_out is not None:
+                ct.cast(item_out, ct.POINTER(ct.c_void_p)).contents.value = 0x1234
+            return 0
+
+        fake_sec = SimpleNamespace(
+            SecKeychainAddGenericPassword=Mock(return_value=-25299),
+            SecKeychainFindGenericPassword=slow_find_item,
+            SecKeychainItemModifyAttributesAndData=modify_mock,
+            SecKeychainItemDelete=delete_mock,
+            SecKeychainItemFreeContent=Mock(return_value=0),
+        )
+        fake_cf = SimpleNamespace(CFRelease=lambda ref: released.append(int(ref.value)))
+        monkeypatch.setattr(colab_worker, "_macos_keychain", lambda: (fake_sec, fake_cf))
+
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._write_keyring_secret("turbobook-google-oauth", "oauth_token", "secret-val")
+        modify_mock.assert_not_called()
+        assert released == [0x1234], f"CFRelease must run on late lookup abort: {released}"
+
+        # Case 2: _delete_keyring_secret slow SecKeychainFindGenericPassword returns at mono=501.5 ->
+        #         ZERO SecKeychainItemDelete call, CFRelease RUNS!
+        _arm_deadline(2)
+        released.clear()
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._delete_keyring_secret("turbobook-google-oauth", "oauth_token")
+        delete_mock.assert_not_called()
+        assert released == [0x1234], f"CFRelease must run on late delete lookup abort: {released}"
+
+        # Case 3: Failed CLI Keychain lookup returns not-found (-25300) at mono=501.5 ->
+        #         _resolve_colab_cli_token raises TimeoutError with ZERO fallback file reads!
+        _arm_deadline(3)
+        read_spy = Mock(side_effect=AssertionError("Fallback CLI token file must not be read after deadline"))
+        monkeypatch.setattr(colab_worker, "_read_oauth_file", read_spy)
+
+        def slow_find_missing(*_args: Any) -> int:
+            _advance_past_dl()
+            return -25300
+
+        fake_sec.SecKeychainFindGenericPassword = slow_find_missing
+        with pytest.raises(TimeoutError, match="deadline"):
+            colab_worker._resolve_colab_cli_token()
+        read_spy.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

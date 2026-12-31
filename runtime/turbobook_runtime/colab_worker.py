@@ -230,19 +230,21 @@ def _wadd(x):
  if (w := _ga(_TL, "watch", None)) is not None: w.add(x)
  return w
 class _DlHTTPResp(_hc.HTTPResponse):
+ def __init__(self, *a, **kw): super().__init__(*a, **kw); _wadd(self)
  def begin(self): _wadd(self); super().begin()
 class _DlConnMixin:
  response_class = _DlHTTPResp
- def connect(self): super().connect(); _wadd(self)
- def request(self, *a, **kw): _wadd(self); return super().request(*a, **kw)
- def getresponse(self):
+ def _new_conn(self): s = super()._new_conn(); _wadd(s); return s
+ def _wc(self, fn):
   w = _wadd(self)
-  try: r = super().getresponse()
+  try: return fn()
   except BaseException:
    if w is not None: _close(self)
    raise
-  if w is not None: w.add(r)
-  return r
+ def _tunnel(self): return self._wc(super()._tunnel)
+ def connect(self): self._wc(super().connect); _wadd(self)
+ def request(self, *a, **kw): _wadd(self); return super().request(*a, **kw)
+ def getresponse(self): r = self._wc(super().getresponse); _wadd(r); return r
 class _DlHTTPConn(_DlConnMixin, _hc.HTTPConnection): pass
 class _DlHTTPSConn(_DlConnMixin, _hc.HTTPSConnection): pass
 class _DlHTTPHandler(_ur.HTTPHandler):
@@ -252,6 +254,11 @@ class _DlHTTPSHandler(_ur.HTTPSHandler):
 _U3_POOLS = {}
 def _dl_u3_pools(orig):
  return {k: _U3_POOLS.setdefault(c, type(f"_Dl{c.__name__}", (c,), {"ConnectionCls": type(f"_Dl{c.ConnectionCls.__name__}", (_DlConnMixin, c.ConnectionCls), {})})) for k, c in orig.items()}
+def _dl_pm(pm):
+ if pm is not None and not _ga(pm, "_tb_dl", False) and (pcs := _ga(pm, "pool_classes_by_scheme", None)) is not None:
+  pm._tb_dl = True; pm.pool_classes_by_scheme = _dl_u3_pools(pcs)
+  with _SE: pm.clear()
+ return pm
 def _is_timeout_err(err):
  seen, cur = set(), err
  while cur is not None and id(cur) not in seen:
@@ -335,9 +342,10 @@ def _wrap_deadline_session(session, default_s=30.0):
  if not (_ca(orig_req) or _ca(orig_send)): return session
  session._tb_dl = True
  for ad in _ga(session, "adapters", {}).values():
-  if (pm := _ga(ad, "poolmanager", None)) is not None and not _ga(pm, "_tb_dl", False):
-   pm._tb_dl = True; pm.pool_classes_by_scheme = _dl_u3_pools(pm.pool_classes_by_scheme)
-   with _SE: pm.clear()
+  _dl_pm(_ga(ad, "poolmanager", None))
+  for pm in (_ga(ad, "proxy_manager", None) or {}).values(): _dl_pm(pm)
+  if _ca(opm := _ga(ad, "proxy_manager_for", None)) and not _ga(ad, "_tb_dl_pm", False):
+   ad._tb_dl_pm = True; ad.proxy_manager_for = lambda *a, _o=opm, **kw: _dl_pm(_o(*a, **kw))
  if _ca(orig_req):
   def _req(method, url, *args, **kwargs):
    kwargs["timeout"] = _clamp_timeout(kwargs.get("timeout"), default_s)
@@ -417,7 +425,7 @@ def _secret_tool(*args, input_text=None, timeout=3):
   return None
  except _TE: raise
  except _EX: return None
-def _kc_find(sec, s, a, *out): return sec.SecKeychainFindGenericPassword(None, len(s), s, len(a), a, *out)
+def _kc_find(sec, s, a, *out): _chk_dl(); return sec.SecKeychainFindGenericPassword(None, len(s), s, len(a), a, *out)
 def _read_keyring_secret(service, account):
  if sys.platform == "darwin":
   if (kc := _macos_keychain()) is None: return None
@@ -460,12 +468,13 @@ def _write_keyring_secret(service, account, secret):
    import ctypes as ct
    sec, cf = kc
    s, a, raw = service.encode(), account.encode(), secret.encode()
+   _chk_dl()
    st = sec.SecKeychainAddGenericPassword(None, len(s), s, len(a), a, len(raw), raw, None)
    if st == 0: return True
    if st == -25299:
     item = ct.c_void_p()
     if _kc_find(sec, s, a, None, None, ct.byref(item)) == 0 and item.value:
-     try: return sec.SecKeychainItemModifyAttributesAndData(item, None, len(raw), raw) == 0
+     try: _chk_dl(); return sec.SecKeychainItemModifyAttributesAndData(item, None, len(raw), raw) == 0
      finally: cf.CFRelease(item)
   except _TE: raise
   except _EX: return False
@@ -482,7 +491,7 @@ def _delete_keyring_secret(service, account):
    st = _kc_find(sec, service.encode(), account.encode(), None, None, ct.byref(item))
    if st == -25300: return True
    if st == 0 and item.value:
-    try: return sec.SecKeychainItemDelete(item) == 0
+    try: _chk_dl(); return sec.SecKeychainItemDelete(item) == 0
     finally: cf.CFRelease(item)
   except _TE: raise
   except _EX: return False
@@ -559,6 +568,7 @@ def _extract_token_from_json(raw_obj, source_name, *, save_fn=None):
   return str(refreshed["access_token"]), {"source": source_name, "scopes": updated.get("scopes") or [], "account": updated.get("account") or updated.get("email")}
  raise _RE(f"The saved {source_name} credential has no usable access token. Sign in again.")
 def _resolve_colab_cli_token():
+ _chk_dl()
  if google_colab is not None:
   try: raw = keyring.get_password(*_K_CLI)
   except NoKeyringError: raw = None
@@ -576,9 +586,10 @@ def _resolve_colab_cli_token():
      raise _RE("Cannot refresh the saved Colab CLI credential. Sign in with `colab sessions`.") from None
     _chk_dl(); keyring.set_password(*_K_CLI, login.to_json()); _chk_dl()
    return login.token, {"source": COLAB_CLI_SOURCE, "scopes": login.scopes or [], "account": login.account}
- elif (raw := _read_keyring_secret(*_K_CLI)) is not None:
-  _chk_dl()
-  return _extract_token_from_json(_parse_saved_oauth(raw, COLAB_CLI_SOURCE, allow_plaintext=True), COLAB_CLI_SOURCE, save_fn=lambda upd: _write_keyring_secret(*_K_CLI, json.dumps(upd)))
+ else:
+  raw = _read_keyring_secret(*_K_CLI); _chk_dl()
+  if raw is not None:
+   return _extract_token_from_json(_parse_saved_oauth(raw, COLAB_CLI_SOURCE, allow_plaintext=True), COLAB_CLI_SOURCE, save_fn=lambda upd: _write_keyring_secret(*_K_CLI, json.dumps(upd)))
  legacy_file = os.environ.get("TURBOBOOK_COLAB_CLI_TOKEN_FILE")
  legacy, source = Path(legacy_file) if legacy_file else Path.home() / ".config" / "colab-cli" / "token.json", "google-colab-cli (file)"
  raw = _read_oauth_file(legacy, source, required=bool(legacy_file))
@@ -676,10 +687,8 @@ class _DeadlineRedirect(_ur.HTTPRedirectHandler):
   return super().http_error_302(req, fp, code, msg, headers)
  http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 _ORIG_URLOPEN = _ur.urlopen
-_NO_REDIRECT_OPENER = _ur.build_opener(_DlHTTPHandler(), _DlHTTPSHandler(), _NoRedirect())
-_DEADLINE_OPENER = _ur.build_opener(_DlHTTPHandler(), _DlHTTPSHandler(), _DeadlineRedirect())
 def _urlopen(req, timeout, *, allow_redirects=True):
- fn = _NO_REDIRECT_OPENER.open if not allow_redirects else (_DEADLINE_OPENER.open if _ur.urlopen is _ORIG_URLOPEN else _ur.urlopen)
+ fn = _ur.urlopen if allow_redirects and _ur.urlopen is not _ORIG_URLOPEN else _ur.build_opener(_DlHTTPHandler(), _DlHTTPSHandler(), _DeadlineRedirect() if allow_redirects else _NoRedirect()).open
  with _dl_watch(_dl_end(timeout)): return fn(req, timeout=timeout)
 class _HttpRequestError(_RE):
  def __init__(self, message, status=None): super().__init__(message); self.status = status
@@ -748,10 +757,15 @@ class _WebSocketClient:
   out = bytearray()
   if self._leftover: take = min(n, len(self._leftover)); out.extend(self._leftover[:take]); self._leftover = self._leftover[take:]
   while len(out) < n:
-   if not (chunk := self._sock.recv(n - len(out))): raise EOFError("WebSocket connection closed")
+   try: chunk = self._sock.recv(n - len(out))
+   except (ssl.SSLWantReadError, BlockingIOError): select.select([self._sock], [], [], 0.05); continue
+   except ssl.SSLWantWriteError: select.select([], [self._sock], [], 0.05); continue
+   if not chunk: raise EOFError("WebSocket connection closed")
    out.extend(chunk)
   return bytes(out)
- def _xor(self, data, key): return bytes(b ^ key[i & 3] for i, b in enumerate(data))
+ def _xor(self, data, key):
+  n = len(data)
+  return (int.from_bytes(data, "little") ^ int.from_bytes((key * ((n + 3) // 4))[:n], "little")).to_bytes(n, "little") if n else b""
  def _send_frame(self, opcode, payload, deadline=None):
   dl = _ga(_TL, "ws_dl", None) if deadline is None else deadline
   if dl is not None and _now() >= dl: raise _TE("WebSocket send timed out.")
@@ -769,22 +783,22 @@ class _WebSocketClient:
    if dl is None: sk.sendall(data); return
    if (rem := dl - _now()) <= 0: raise _TE("WebSocket send timed out.")
    if _is(sk, socket.socket):
-    v, sent, z = memoryview(data), 0, struct.pack("ll", 0, 0)
+    v, sent, dirty, is_ssl, nb, wr = memoryview(data), 0, False, _is(sk, ssl.SSLSocket), _ga(socket, "MSG_DONTWAIT", 0), False
     while v:
-     if (rem := dl - _now()) <= 0 or not select.select([], [sk], [], rem)[1] or (rem := dl - _now()) <= 0: break
-     with _SO: sk.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", int(rem), max(1, int((rem % 1) * 1_000_000))))
+     if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or (rem := dl - _now()) <= 0: break
+     wr, use_nb = False, not is_ssl and nb
+     if not use_nb: prev = sk.gettimeout(); sk.settimeout(0.0)
      try:
-      if _is(sk, ssl.SSLSocket):
-       try: sk.sendall(v); sent += len(v); v = v[len(v):]
-       except (BlockingIOError, _TE): sent = 1; break
-      else:
-       if (k := sk.send(v)) <= 0: raise _OE("WebSocket send closed")
-       sent += k; v = v[k:]
-     except (BlockingIOError, _TE): break
+      if (k := sk.send(v, nb) if use_nb else sk.send(v[:8192] if is_ssl else v)) <= 0: raise _OE("WebSocket send closed")
+      sent += k; v = v[k:]
+     except ssl.SSLWantReadError: dirty = wr = True
+     except ssl.SSLWantWriteError: dirty = True
+     except BlockingIOError: pass
      finally:
-      with _SO: sk.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, z)
+      if not use_nb:
+       with _SE: sk.settimeout(prev)
     if v:
-     if sent: self._closed = True; _shut_socks([sk])
+     if sent or dirty: self._closed = True; _shut_socks([sk])
      raise _TE("WebSocket send timed out.")
    else:
     st, gt = _ga(sk, "settimeout", None), _ga(sk, "gettimeout", None)

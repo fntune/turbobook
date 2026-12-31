@@ -417,3 +417,124 @@ def test_container_endpoint_closed_when_forwarding_threads_exit() -> None:
         a.close()
         if endpoint.fileno() != -1:
             endpoint.close()
+
+
+def test_container_worker_drops_expired_inspections_without_forwarding_and_clamps_timeout() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    ext: dict[str, Any] = {"__name__": "_tb_explore_container_queue"}
+    exec(
+        compile(
+            (RUNTIME / "exploration_state.py").read_text()
+            + "\n"
+            + (RUNTIME / "checkpoints.py").read_text()
+            + "\n"
+            + (RUNTIME / "exploration.py").read_text(),
+            "<explore_container>",
+            "exec",
+        ),
+        ext,
+    )
+
+    host_end, worker_end = socket.socketpair()
+    peer_host_end, peer_container_end = socket.socketpair()
+    host_end.settimeout(10.0)
+    peer_container_end.settimeout(10.0)
+
+    fake_proc = SimpleNamespace(pid=0, kill=lambda: None, wait=lambda: 0)
+    fake_peer = ext["_Peer"](fake_proc, peer_host_end)
+    ext["_container_peer"] = lambda _launch, *, experiment=False: fake_peer
+
+    work_blocked = threading.Event()
+    unblock_work = threading.Event()
+
+    def _blocking_relay(message: dict[str, Any], _rpc: Any, **_kw: Any) -> dict[str, Any]:
+        work_blocked.set()
+        assert unblock_work.wait(timeout=5.0)
+        return {"id": message.get("checkpoint_id", "c1"), "ok": True}
+
+    ext["relay_checkpoint"] = _blocking_relay
+
+    worker_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(worker_end, ("", "", "")),
+        daemon=True,
+    )
+    worker_thread.start()
+
+    host_reader = host_end.makefile("rb")
+    peer_reader = peer_container_end.makefile("rb")
+    try:
+        def host_send(msg: dict[str, Any]) -> None:
+            host_end.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+
+        def host_recv() -> dict[str, Any]:
+            line = host_reader.readline()
+            assert line, "container worker disconnected"
+            return json.loads(line.decode("utf-8"))
+
+        def peer_send(msg: dict[str, Any]) -> None:
+            peer_container_end.sendall((json.dumps(msg) + "\n").encode("utf-8"))
+
+        def peer_recv() -> dict[str, Any]:
+            line = peer_reader.readline()
+            assert line, "peer socket disconnected"
+            return json.loads(line.decode("utf-8"))
+
+        # Complete container ready handshake.
+        peer_send({"event": "ready", "version": 1, "pid": 123, "python_version": "3.12.0", "rss_bytes": 1024})
+        assert host_recv()["event"] == "ready"
+
+        # Block work_loop inside relay_checkpoint.
+        host_send({"command": "checkpoint_capture", "request_id": "cp-block", "checkpoint_id": "c1"})
+        assert work_blocked.wait(timeout=5.0)
+
+        # Zero-timeout inspection expires immediately while work_loop is blocked!
+        host_send({"command": "inspect_vars", "request_id": "dq-v0", "timeout_ms": 0})
+        assert host_recv() == {"event": "variables", "request_id": "dq-v0", "variables": []}
+
+        # Queue inspect_vars, complete, and introspect_schema with timeout_ms=40 behind blocked checkpoint.
+        host_send({"command": "inspect_vars", "request_id": "dq-v40", "timeout_ms": 40})
+        host_send({"command": "complete", "request_id": "dq-c40", "code": "x.", "line": 0, "col": 2, "timeout_ms": 40})
+        host_send({"command": "introspect_schema", "request_id": "dq-s40", "connection": {"type": "sqlite", "path": ":memory:"}, "timeout_ms": 40})
+
+        # Hold checkpoint for 250ms so all 3 queued inspections expire before work_loop pops them.
+        time.sleep(0.25)
+        unblock_work.set()
+
+        got: dict[str, dict[str, Any]] = {}
+        while len(got) < 4:
+            ev = host_recv()
+            if ev.get("request_id") in ("cp-block", "dq-v40", "dq-c40", "dq-s40"):
+                got[ev["request_id"]] = ev
+
+        assert got["cp-block"]["event"] == "checkpoint" and got["cp-block"].get("error") is None
+        assert got["dq-v40"] == {"event": "variables", "request_id": "dq-v40", "variables": []}
+        assert got["dq-c40"] == {"event": "completions", "request_id": "dq-c40", "items": []}
+        assert got["dq-s40"]["event"] == "schema" and got["dq-s40"]["request_id"] == "dq-s40"
+        assert got["dq-s40"]["tables"] == [] and "timed out" in got["dq-s40"].get("error", "").lower()
+
+        # Send a sentinel execute command and fresh non-expired inspections with large timeout_ms ->
+        # peer MUST receive ZERO expired inspections, then the sentinel, then clamped fresh inspections!
+        host_send({"command": "execute", "run": "after-exp", "source": "1"})
+        host_send({"command": "inspect_vars", "request_id": "dq-vok", "timeout_ms": 60000})
+        host_send({"command": "complete", "request_id": "dq-cok", "code": "x", "line": 0, "col": 1, "timeout_ms": 60000})
+        host_send({"command": "introspect_schema", "request_id": "dq-sok", "connection": None, "timeout_ms": 60000})
+
+        forwarded = [peer_recv() for _ in range(4)]
+        assert forwarded[0]["command"] == "execute" and forwarded[0]["run"] == "after-exp"
+        assert forwarded[1]["command"] == "inspect_vars" and forwarded[1]["request_id"] == "dq-vok"
+        assert 0 < forwarded[1]["timeout_ms"] <= 8000
+        assert forwarded[2]["command"] == "complete" and forwarded[2]["request_id"] == "dq-cok"
+        assert 0 < forwarded[2]["timeout_ms"] <= 8000
+        assert forwarded[3]["command"] == "introspect_schema" and forwarded[3]["request_id"] == "dq-sok"
+        assert 0 < forwarded[3]["timeout_ms"] <= 10000
+    finally:
+        host_reader.close()
+        peer_reader.close()
+        host_end.close()
+        peer_container_end.close()
+        worker_thread.join(timeout=5.0)
+        worker_end.close()
+        peer_host_end.close()
