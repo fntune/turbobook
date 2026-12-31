@@ -462,7 +462,7 @@ impl Notebook {
         }
     }
 
-    fn active_run(&self, id: &str) -> Option<&RunView> {
+    pub(crate) fn active_run(&self, id: &str) -> Option<&RunView> {
         self.state
             .as_ref()?
             .active
@@ -472,17 +472,7 @@ impl Notebook {
     }
 
     pub(crate) fn result_range(&self, id: &str) -> Option<OutputRange> {
-        let run = self.active_run(id).or_else(|| {
-            self.runs_by_cell
-                .get(id)
-                .and_then(|r| r.latest.as_ref())
-                .filter(|run_id| !self.is_run_output_expired(run_id))
-                .and_then(|r| self.runs.get(r))
-                .filter(|view| !self.output_owner_has_error(&view.outputs.owner))
-        });
-        run.filter(|r| r.outputs.count > 0)
-            .map(|r| r.outputs.clone())
-            .or_else(|| self.cell_outputs.get(id).cloned())
+        self.current_cell_output_range(id)
     }
 
     pub(crate) fn result_status(&self, id: &str) -> &'static str {

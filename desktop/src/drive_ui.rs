@@ -809,6 +809,16 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let operation_id = self
+            .pending_destructive_pull
+            .as_ref()
+            .filter(|pending| Some(pending.id) == destructive_pull_id)
+            .map(|pending| pending.operation_id.clone())
+            .or_else(|| {
+                (self.active_drive_sync_id == drive_sync_id)
+                    .then(|| self.active_drive_sync_operation_id.clone())
+                    .flatten()
+            });
         match result {
             Ok(Reply::DriveSynced(outcome)) => {
                 self.clear_drive_sync(drive_sync_id);
@@ -845,7 +855,10 @@ impl Notebook {
                 }
                 if pull
                     && discard_local
-                    && !outcome.conflict
+                    && self.drive_pull_direct_reply_allows_discard(
+                        operation_id.as_deref(),
+                        outcome.conflict,
+                    )
                     && (destructive_pull_id.is_none() || cleared_guard)
                 {
                     self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
@@ -868,10 +881,16 @@ impl Notebook {
             Ok(Reply::DriveSyncCommittedWithError { outcome, message }) => {
                 self.clear_drive_sync(drive_sync_id);
                 let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
+                let allow_discard = pull
+                    && discard_local
+                    && self.drive_pull_direct_reply_allows_discard(
+                        operation_id.as_deref(),
+                        outcome.conflict,
+                    );
                 self.finish_drive_sync_committed_with_error(
                     outcome,
                     message,
-                    pull && discard_local,
+                    allow_discard,
                     expected_session_id,
                     destructive_pull_id,
                     cleared_guard,
@@ -934,6 +953,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let operation_id = self
+            .pending_destructive_pull
+            .as_ref()
+            .filter(|pending| Some(pending.id) == destructive_pull_id)
+            .map(|pending| pending.operation_id.clone());
         let cleared_guard =
             already_cleared_guard || self.clear_pending_destructive_drive_pull(destructive_pull_id);
         if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
@@ -965,7 +989,10 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if discarded_drafts && !outcome.conflict && (destructive_pull_id.is_none() || cleared_guard)
+        if discarded_drafts
+            && self
+                .drive_pull_direct_reply_allows_discard(operation_id.as_deref(), outcome.conflict)
+            && (destructive_pull_id.is_none() || cleared_guard)
         {
             self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
         } else if cleared_guard {
@@ -2997,7 +3024,7 @@ mod tests {
                     Some(crate::notebook::DriveSyncServerState {
                         in_flight: false,
                         operation_id: None,
-                        last_pull_outcome: Some((pull_op_id, true)),
+                        last_pull_outcome: Some((pull_op_id, true, true)),
                     }),
                     w,
                     cx,
@@ -3580,7 +3607,7 @@ mod tests {
                     Some(crate::notebook::DriveSyncServerState {
                         in_flight: false,
                         operation_id: None,
-                        last_pull_outcome: Some((op_id_1.clone(), false)),
+                        last_pull_outcome: Some((op_id_1.clone(), false, false)),
                     }),
                     w,
                     cx,
@@ -3593,7 +3620,8 @@ mod tests {
                 );
 
                 // 3. Unknown outcome (`last_pull_outcome: None`) OR mismatched operation_id
-                //    with `committed: true` MUST ALSO preserve Editor A's draft!
+                //    with `committed: true` MUST NOT release on an unconfirmed StreamEvent alone,
+                //    and once confirmed by an authoritative status probe MUST preserve Editor A's draft!
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
                 let op_id_2 = book
@@ -3624,8 +3652,25 @@ mod tests {
                     Some(crate::notebook::DriveSyncServerState {
                         in_flight: false,
                         operation_id: None,
-                        last_pull_outcome: Some(("unrelated-other-op".into(), true)),
+                        last_pull_outcome: Some(("unrelated-other-op".into(), true, true)),
                     }),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "intermediate stream event with mismatched operation_id must NOT release pending pull"
+                );
+                let snap_13 = book.state.clone().unwrap();
+                book.finish_resumed_snapshot_reply(
+                    "sess-op-id",
+                    snap_13,
+                    0,
+                    crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some(("unrelated-other-op".into(), true, true)),
+                    },
                     w,
                     cx,
                 );
@@ -3662,13 +3707,31 @@ mod tests {
                     w,
                     cx,
                 );
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "intermediate stream event with unknown outcome must NOT release pending pull"
+                );
+                let snap_14 = book.state.clone().unwrap();
+                book.finish_resumed_snapshot_reply(
+                    "sess-op-id",
+                    snap_14,
+                    0,
+                    crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: None,
+                    },
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "editor_a_unsaved_draft = 1",
                     "unknown pull outcome must preserve Editor A's draft"
                 );
 
-                // 5. Explicit matching `(op_id_4, true)` DOES discard captured draft!
+                // 5. Explicit matching `(op_id_4, true, true)` DOES discard captured draft!
                 let confirm4 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm4), w, cx);
                 let op_id_4 = book
@@ -3697,7 +3760,7 @@ mod tests {
                     Some(crate::notebook::DriveSyncServerState {
                         in_flight: false,
                         operation_id: None,
-                        last_pull_outcome: Some((op_id_4, true)),
+                        last_pull_outcome: Some((op_id_4, true, true)),
                     }),
                     w,
                     cx,
@@ -3887,7 +3950,7 @@ mod tests {
                     Some(crate::notebook::DriveSyncServerState {
                         in_flight: false,
                         operation_id: None,
-                        last_pull_outcome: Some((pull.operation_id.clone(), false)),
+                        last_pull_outcome: Some((pull.operation_id.clone(), false, false)),
                     }),
                     w,
                     cx,
@@ -3933,6 +3996,623 @@ mod tests {
                 assert_eq!(
                     book.fields["row-0"].input.read(cx).value(),
                     "local_draft = 1"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn drive_pull_conflict_committed_preserves_drafts_in_direct_reply_and_reconnect(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::DriveSyncOutcome;
+        use turbobook::protocol::{Cursor, Lifetime, SessionChange, SessionState};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict-discard-drafts.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let drive_conflict = DriveSyncMeta {
+            file_id: "file-c".into(),
+            name: "conflict.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Conflict,
+            message: None,
+        };
+
+        let make_state = |rev: u64, in_flight: bool| SessionState {
+            path: Some(path.clone()),
+            lifetime: Lifetime::Editor,
+            python: PathBuf::from("python3"),
+            revision: rev,
+            saved_revision: rev,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            drafts: Vec::new(),
+            editor_count: 1,
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            unknown_runs: Vec::new(),
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            backend: Default::default(),
+            drive: Some(drive_conflict.clone()),
+            draft_generation: 1,
+            kernel_generation: 0,
+            drive_sync_in_flight: in_flight,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
+        };
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-conflict".into();
+            snap.path = Some(path.clone());
+            snap.revision = 3;
+            snap.saved_revision = 3;
+            snap.event = 10;
+            snap.drive = Some(drive_conflict.clone());
+            snap.cells[0].source = "x = 'base'".into();
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("important_local_draft = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // 1. Direct reply (`DriveSyncCommittedWithError` with `outcome.conflict == true`):
+                //    MUST preserve pre-pull local draft!
+                let confirm1 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
+                let sync1 = book.active_drive_sync_id.expect("sync 1");
+                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                book.state.as_mut().unwrap().cells[0].source = "x = 'external_conflict'".into();
+                book.state.as_mut().unwrap().cells[0].revision = 4;
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-conflict"),
+                    Some(sync1),
+                    Some(pull1.id),
+                    &pull1.drafts,
+                    Ok(Reply::DriveSyncCommittedWithError {
+                        outcome: DriveSyncOutcome {
+                            action: "pulled".into(),
+                            conflict: true,
+                            local_path: path.clone(),
+                            drive: drive_conflict.clone(),
+                            remote: None,
+                        },
+                        message: "post-replace dir fsync failed after concurrent external write"
+                            .into(),
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "important_local_draft = 1",
+                    "direct DriveSyncCommittedWithError with conflict=true must preserve local draft"
+                );
+
+                // 2. Direct reply where server already broadcast `discard_drafts == false` for the
+                //    matching `operation_id` MUST ALSO preserve pre-pull local draft!
+                let confirm2 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
+                let sync2 = book.active_drive_sync_id.expect("sync 2");
+                let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-conflict".into(),
+                            sequence: 11,
+                        },
+                        kind: "drive_sync_failed".into(),
+                        actor: None,
+                        state: Some(make_state(4, false)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some((pull2.operation_id.clone(), true, false)),
+                    }),
+                    w,
+                    cx,
+                );
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-conflict"),
+                    Some(sync2),
+                    Some(pull2.id),
+                    &pull2.drafts,
+                    Ok(Reply::DriveSynced(DriveSyncOutcome {
+                        action: "pulled".into(),
+                        conflict: false,
+                        local_path: path.clone(),
+                        drive: drive_conflict.clone(),
+                        remote: None,
+                    })),
+                    w,
+                    cx,
+                );
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "important_local_draft = 1",
+                    "direct reply must honor matching server discard_drafts == false"
+                );
+
+                // 3. Lost reply / reconnect path: `committed == true` AND `discard_drafts == false`
+                //    (committed file replace + dir-fsync failure + concurrent external write!)
+                //    MUST release protection and PRESERVE captured local draft!
+                let confirm3 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm3), w, cx);
+                let sync3 = book.active_drive_sync_id.expect("sync 3");
+                let pull3 = book.pending_destructive_pull.clone().expect("pull 3");
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-conflict"),
+                    Some(sync3),
+                    Some(pull3.id),
+                    &pull3.drafts,
+                    Err(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "reply lost during dir-fsync conflict",
+                    ))),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_some());
+                let mut status_12 = book.state.clone().unwrap();
+                status_12.event = 12;
+                book.state.as_mut().unwrap().event = 12;
+                book.finish_resumed_snapshot_reply(
+                    "sess-conflict",
+                    status_12,
+                    0,
+                    crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some((pull3.operation_id.clone(), true, false)),
+                    },
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.active_drive_sync_id.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "important_local_draft = 1",
+                    "reconnect reconciliation with committed=true, discard_drafts=false MUST preserve captured draft"
+                );
+
+                // 4. Control: matching `(op_id, committed == true, discard_drafts == true)` DOES discard!
+                let confirm4 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm4), w, cx);
+                let pull4 = book.pending_destructive_pull.clone().expect("pull 4");
+                book.disconnect_session();
+                book.state.as_mut().unwrap().cells[0].source = "x = 'clean_pulled'".into();
+                book.state.as_mut().unwrap().cells[0].revision = 5;
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-conflict".into(),
+                            sequence: 13,
+                        },
+                        kind: "drive_synced".into(),
+                        actor: None,
+                        state: Some(make_state(5, false)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some((pull4.operation_id, true, true)),
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "x = 'clean_pulled'",
+                    "matching (op_id, committed=true, discard_drafts=true) must discard captured draft"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn earlier_queued_idle_event_cannot_release_transport_lost_drive_pull_before_or_after_status_probe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::protocol::{Cursor, Lifetime, SessionChange, SessionState};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued-idle-event-pull.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let drive_a = DriveSyncMeta {
+            file_id: "file-a".into(),
+            name: "queued.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: None,
+            state: DriveSyncState::Conflict,
+            message: None,
+        };
+
+        let make_state = |rev: u64, in_flight: bool, op_id: Option<String>| SessionState {
+            path: Some(path.clone()),
+            lifetime: Lifetime::Editor,
+            python: PathBuf::from("python3"),
+            revision: rev,
+            saved_revision: rev,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            drafts: Vec::new(),
+            editor_count: 2,
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            unknown_runs: Vec::new(),
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            backend: Default::default(),
+            drive: Some(drive_a.clone()),
+            draft_generation: 1,
+            kernel_generation: 0,
+            drive_sync_in_flight: in_flight,
+            drive_sync_operation_id: op_id,
+            last_drive_pull_outcome: None,
+        };
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-queued-idle".into();
+            snap.path = Some(path.clone());
+            snap.revision = 3;
+            snap.saved_revision = 3;
+            snap.event = 10;
+            snap.drive = Some(drive_a.clone());
+            snap.cells[0].source = "x = 0".into();
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("unsaved_during_pull = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                // === Case A: Queued idle event 11 arrives BEFORE status probe & event 12! ===
+                // Desktop at event 10 -> another editor attaches at event 11 (idle Drive state) ->
+                // destructive pull starts at event 12 -> request transport drops!
+                let confirm1 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
+                let sync1 = book.active_drive_sync_id.expect("sync 1");
+                let pull1 = book.pending_destructive_pull.clone().expect("pull 1");
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-queued-idle"),
+                    Some(sync1),
+                    Some(pull1.id),
+                    &pull1.drafts,
+                    Err(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "transport dropped mid-pull",
+                    ))),
+                    w,
+                    cx,
+                );
+                let probe_gen_1 = book.resume_generation;
+
+                // Event 11 (`editor_attached`, idle Drive state) arrives BEFORE status probe!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 11,
+                        },
+                        kind: "editor_attached".into(),
+                        actor: None,
+                        state: Some(make_state(3, false, None)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: None,
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "earlier queued idle event 11 MUST NOT release pending_destructive_pull before status probe"
+                );
+                assert_eq!(
+                    book.active_drive_sync_id,
+                    Some(sync1),
+                    "earlier queued idle event 11 MUST NOT clear active_drive_sync_id before status probe"
+                );
+                assert!(book.drive_sync_in_flight());
+
+                // Draft publication & Run MUST stay blocked while pull is active on the server!
+                book.test_sent_drafts.clear();
+                book.test_submitted_cells.clear();
+                book.note_draft_public(w, cx);
+                book.run_cell("row-0", w, cx);
+                assert!(book.test_sent_drafts.is_empty());
+                assert!(book.test_submitted_cells.is_empty());
+
+                // Authoritative status probe confirms pull1 IS active at event 12 -> STILL protected!
+                book.finish_resumed_status_reply(
+                    "sess-queued-idle",
+                    probe_gen_1,
+                    crate::notebook::NotebookStatusProbe {
+                        id: "sess-queued-idle".into(),
+                        path: Some(path.clone()),
+                        event: 12,
+                        kernel_generation: 0,
+                        drive_state: crate::notebook::DriveSyncServerState {
+                            in_flight: true,
+                            operation_id: Some(pull1.operation_id.clone()),
+                            last_pull_outcome: None,
+                        },
+                    },
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_some());
+                assert_eq!(book.active_drive_sync_id, Some(sync1));
+
+                // Event 12 (`drive_sync_started`) arrives -> STILL protected!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 12,
+                        },
+                        kind: "drive_sync_started".into(),
+                        actor: None,
+                        state: Some(make_state(3, true, Some(pull1.operation_id.clone()))),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: true,
+                        operation_id: Some(pull1.operation_id.clone()),
+                        last_pull_outcome: None,
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_some());
+                assert_eq!(book.active_drive_sync_id, Some(sync1));
+
+                // Event 13 delivers matching completion (`committed: false, discard_drafts: false`) ->
+                // releases BOTH guards and preserves draft!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 13,
+                        },
+                        kind: "drive_sync_failed".into(),
+                        actor: None,
+                        state: Some(make_state(3, false, None)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some((pull1.operation_id.clone(), false, false)),
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.active_drive_sync_id.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "unsaved_during_pull = 1"
+                );
+
+                // === Case B: Status probe confirms pull2 active at event 15 FIRST, THEN queued
+                //     idle event 14 arrives AFTER status probe! ===
+                let confirm2 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
+                let sync2 = book.active_drive_sync_id.expect("sync 2");
+                let pull2 = book.pending_destructive_pull.clone().expect("pull 2");
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-queued-idle"),
+                    Some(sync2),
+                    Some(pull2.id),
+                    &pull2.drafts,
+                    Err(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        "transport reset mid-pull",
+                    ))),
+                    w,
+                    cx,
+                );
+                let probe_gen_2 = book.resume_generation;
+
+                // Status probe returns FIRST: pull2 IS active at event 15 (desktop still at event 13)!
+                book.finish_resumed_status_reply(
+                    "sess-queued-idle",
+                    probe_gen_2,
+                    crate::notebook::NotebookStatusProbe {
+                        id: "sess-queued-idle".into(),
+                        path: Some(path.clone()),
+                        event: 15,
+                        kernel_generation: 0,
+                        drive_state: crate::notebook::DriveSyncServerState {
+                            in_flight: true,
+                            operation_id: Some(pull2.operation_id.clone()),
+                            last_pull_outcome: None,
+                        },
+                    },
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_some());
+                assert!(book.server_drive_sync_in_flight);
+
+                // Queued idle event 14 (`editor_attached`, `< status.event = 15`) arrives AFTER status probe!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 14,
+                        },
+                        kind: "editor_attached".into(),
+                        actor: None,
+                        state: Some(make_state(3, false, None)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: None,
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(
+                    book.pending_destructive_pull.is_some(),
+                    "earlier queued idle event 14 (< status.event 15) MUST NOT release pending_destructive_pull after status probe"
+                );
+                assert_eq!(
+                    book.active_drive_sync_id,
+                    Some(sync2),
+                    "earlier queued idle event 14 (< status.event 15) MUST NOT clear active_drive_sync_id"
+                );
+                assert!(
+                    book.server_drive_sync_in_flight,
+                    "earlier event < confirmed active event must NOT clobber server_drive_sync_in_flight"
+                );
+                book.test_sent_drafts.clear();
+                book.note_draft_public(w, cx);
+                assert!(book.test_sent_drafts.is_empty());
+
+                // Event 15 (`drive_sync_started`) arrives -> STILL protected until completion at 16!
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 15,
+                        },
+                        kind: "drive_sync_started".into(),
+                        actor: None,
+                        state: Some(make_state(3, true, Some(pull2.operation_id.clone()))),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: true,
+                        operation_id: Some(pull2.operation_id.clone()),
+                        last_pull_outcome: None,
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_some());
+
+                // Event 16 delivers matching completion (`committed: true, discard_drafts: true`) ->
+                // releases BOTH guards and discards pre-pull draft!
+                book.state.as_mut().unwrap().cells[0].source = "pulled_after_16 = 99".into();
+                book.state.as_mut().unwrap().cells[0].revision = 4;
+                book.apply_change_with_state_flags(
+                    SessionChange {
+                        cursor: Cursor {
+                            session: "sess-queued-idle".into(),
+                            sequence: 16,
+                        },
+                        kind: "drive_synced".into(),
+                        actor: None,
+                        state: Some(make_state(4, false, None)),
+                        cell: None,
+                        run: None,
+                        edit: None,
+                    },
+                    Some(0),
+                    Some(crate::notebook::DriveSyncServerState {
+                        in_flight: false,
+                        operation_id: None,
+                        last_pull_outcome: Some((pull2.operation_id, true, true)),
+                    }),
+                    w,
+                    cx,
+                );
+                assert!(book.pending_destructive_pull.is_none());
+                assert!(book.active_drive_sync_id.is_none());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "pulled_after_16 = 99"
                 );
             })
             .unwrap();

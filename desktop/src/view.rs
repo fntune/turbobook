@@ -3042,18 +3042,7 @@ impl Notebook {
             .flatten();
         let old_range = self.cell_outputs.get(&id).filter(|r| r.count > 0).cloned();
         let previous_result = running.is_some_and(|r| r.outputs.count == 0) && old_range.is_some();
-        let range = (!is_markdown)
-            .then(|| {
-                running
-                    .filter(|_| !previous_result)
-                    .or(matching_run.filter(|view| {
-                        running.is_none() && !self.is_run_output_expired(&view.run.id)
-                    }))
-                    .map(|run| &run.outputs)
-                    .or_else(|| self.cell_outputs.get(&id))
-                    .cloned()
-            })
-            .flatten();
+        let range = self.current_cell_output_range(&id);
         let stdin_prompt = running.and_then(|r| {
             self.state
                 .as_ref()
@@ -5697,8 +5686,13 @@ impl Render for Notebook {
                     .children(picker),
             );
         let disconnected = self.state.is_some() && !self.connected() && !self.connecting;
-        let notice = self.message.as_deref().or_else(|| self.saved_notice());
-        if disconnected || notice.is_some() {
+        let status_recovery_error = self.status_probe_recovery_error.as_deref();
+        let notice = self
+            .message
+            .as_deref()
+            .filter(|msg| status_recovery_error != Some(*msg))
+            .or_else(|| self.saved_notice());
+        if disconnected || status_recovery_error.is_some() || notice.is_some() {
             root = root.child(
                 column()
                     .gap_0()
@@ -5727,6 +5721,20 @@ impl Render for Notebook {
                                 )),
                         )
                     })
+                    .children(status_recovery_error.map(|detail| {
+                        row()
+                            .id("status-recovery-banner")
+                            .px(px(SPACE))
+                            .py_1()
+                            .bg(colors.warning.opacity(0.09))
+                            .child(label(detail.to_owned(), colors.warning).flex_1().min_w_0())
+                            .child(make_button(
+                                "retry-status-recovery",
+                                "Retry",
+                                |this, w, cx| this.retry_resumed_status_recovery(w, cx),
+                                cx,
+                            ))
+                    }))
                     .children(notice.map(|text| {
                         let color = if self.message.is_some() {
                             colors.danger

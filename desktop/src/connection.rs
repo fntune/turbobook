@@ -119,6 +119,22 @@ impl Connection {
     pub(crate) fn from_client(
         client: Client,
     ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
+        Self::from_client_with_resumed(client, false)
+    }
+
+    /// Open a fresh subscription (`cursor = None`, forcing a complete `Projection`
+    /// tagged `reconnected = true`) on the existing session client without dropping
+    /// the current attachment first (so `Lifetime::Editor` sessions never drop to 0 editors).
+    pub(crate) fn resubscribe_fresh(
+        client: Client,
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
+        Self::from_client_with_resumed(client, true)
+    }
+
+    fn from_client_with_resumed(
+        client: Client,
+        initial_resumed: bool,
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
         let attachment = client.attach_as(ActorKind::Mac)?;
         let actor = attachment.id().to_owned();
         let client = client.named(actor.clone());
@@ -137,6 +153,7 @@ impl Connection {
                     subscription_client,
                     attachment,
                     subscription,
+                    initial_resumed,
                     &reader_task,
                     &sender,
                 );
@@ -231,12 +248,13 @@ fn receive(
     client: Client,
     attachment: Attachment,
     mut subscription: SessionSubscription,
+    initial_resumed: bool,
     reader: &Mutex<Reader>,
     sender: &async_channel::Sender<Result<ReceivedFrame>>,
 ) {
     let mut attachment = Some(attachment);
     let mut cursor = None;
-    let mut resumed = false;
+    let mut resumed = initial_resumed;
     let mut limiter = ReconnectLimiter::new();
     loop {
         let failure = match subscription.recv() {

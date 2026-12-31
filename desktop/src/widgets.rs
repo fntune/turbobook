@@ -414,6 +414,13 @@ impl WidgetHost {
         self.widget_generations.get(widget_id).copied()
     }
 
+    pub(crate) fn has_live_widgets(&self) -> bool {
+        !self.values.is_empty()
+            || !self.widget_generations.is_empty()
+            || !self.inputs.is_empty()
+            || !self.sliders.is_empty()
+    }
+
     pub(crate) fn has_reconnect_work(&self) -> bool {
         self.needs_reconnect_flush
             || !self.pending_updates.is_empty()
@@ -1245,17 +1252,68 @@ impl Notebook {
         colors: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some((_, detail)) = self.widgets.failed_updates.get(widget_id) else {
+        let verification_error = self.widget_verification_error(widget_id);
+        let failed_update = self
+            .widgets
+            .failed_updates
+            .get(widget_id)
+            .map(|(_, detail)| detail.clone());
+        if verification_error.is_none() && failed_update.is_none() {
             return element;
-        };
-        let retry_id = widget_id.to_owned();
-        let message = format!("Update failed: {detail}");
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(element)
-            .child(
+        }
+        let mut container = div().flex().flex_col().gap(px(4.)).child(element);
+        if let Some(detail) = verification_error {
+            let retry_id = widget_id.to_owned();
+            let message = format!("Widget verification failed: {detail}");
+            container = container.child(
+                div()
+                    .id((
+                        ElementId::from("widget-verify-error"),
+                        SharedString::from(widget_id.to_owned()),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .px_3()
+                    .py(px(4.))
+                    .border_1()
+                    .border_color(colors.warning.opacity(0.45))
+                    .bg(colors.warning.opacity(0.08))
+                    .child(
+                        div()
+                            .id((
+                                ElementId::from("widget-verify-error-text"),
+                                SharedString::from(widget_id.to_owned()),
+                            ))
+                            .role(gpui_kit::Role::Label)
+                            .aria_label(message.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(colors.warning)
+                            .child(message),
+                    )
+                    .child(
+                        Button::new((
+                            ElementId::from("widget-verify-retry"),
+                            SharedString::from(widget_id.to_owned()),
+                        ))
+                        .xsmall()
+                        .ghost()
+                        .label("Retry")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.retry_unverified_widget_owners(&retry_id, window, cx);
+                            },
+                        )),
+                    ),
+            );
+        }
+        if let Some(detail) = failed_update {
+            let retry_id = widget_id.to_owned();
+            let message = format!("Update failed: {detail}");
+            container = container.child(
                 div()
                     .flex()
                     .items_center()
@@ -1288,8 +1346,9 @@ impl Notebook {
                             },
                         )),
                     ),
-            )
-            .into_any_element()
+            );
+        }
+        container.into_any_element()
     }
 
     pub(crate) fn render_static_widget_output(
