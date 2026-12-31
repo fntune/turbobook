@@ -21,7 +21,7 @@ use turbobook::{
     protocol::{Reply, Request},
 };
 
-use crate::{appearance::Colors, connection::request, notebook::Notebook};
+use crate::{appearance::Colors, notebook::Notebook};
 
 pub(crate) struct DriveModalState {
     pub url_input: Entity<InputState>,
@@ -579,15 +579,8 @@ impl Notebook {
             "Syncing with Google Drive…".into()
         });
         cx.notify();
-        // INTEGRATOR_WIRE: Once `Reply::DriveSyncCommittedWithError { .. }` lands from w6-core,
-        // `request(&client, drive_request)` calls `.checked()` which maps that variant to `Err`.
-        // Preserve it before `.checked()`:
-        //   move |client| match client.call(drive_request)? {
-        //       reply @ Reply::DriveSyncCommittedWithError { .. } => Ok(reply),
-        //       other => other.checked(),
-        //   }
         self.request_remote(
-            move |client| request(&client, drive_request),
+            move |client| check_drive_sync_reply(client.call(drive_request)?),
             move |this, result, window, cx| {
                 this.finish_drive_sync_reply(
                     pull,
@@ -638,22 +631,19 @@ impl Notebook {
                     format!("Google Drive: {} {}", outcome.action, outcome.drive.name)
                 });
             }
-            // INTEGRATOR_WIRE: Hook up `Reply::DriveSyncCommittedWithError { outcome, message }`
-            // from w6-core here in 3 lines:
-            // Ok(Reply::DriveSyncCommittedWithError { outcome, message }) => {
-            //     self.finish_drive_sync_committed_with_error(
-            //         outcome,
-            //         message,
-            //         pull && discard_local,
-            //         expected_session_id,
-            //         pre_pull_drafts,
-            //         window,
-            //         cx,
-            //     );
-            //     return;
-            // }
+            Ok(Reply::DriveSyncCommittedWithError { outcome, message }) => {
+                self.finish_drive_sync_committed_with_error(
+                    outcome,
+                    message,
+                    pull && discard_local,
+                    expected_session_id,
+                    pre_pull_drafts,
+                    window,
+                    cx,
+                );
+                return;
+            }
             Ok(_) => {
-                let _ = expected_session_id;
                 self.message = Some("Unexpected Drive sync response.".into());
             }
             Err(err) => {
@@ -665,7 +655,7 @@ impl Notebook {
 
     /// Reconcile a Drive pull that committed and reloaded on disk while manifest persistence
     /// or post-replace directory fsync failed (`Reply::DriveSyncCommittedWithError`).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_drive_sync_committed_with_error(
         &mut self,
         outcome: turbobook::drive::DriveSyncOutcome,
@@ -1254,6 +1244,13 @@ impl Notebook {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+fn check_drive_sync_reply(reply: Reply) -> anyhow::Result<Reply> {
+    match reply {
+        reply @ Reply::DriveSyncCommittedWithError { .. } => Ok(reply),
+        other => other.checked(),
     }
 }
 
@@ -1861,6 +1858,117 @@ mod tests {
                 assert_eq!(
                     book.message.as_deref(),
                     Some("Drive pull saved on disk, but manifest update failed.")
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn finish_drive_sync_reply_routes_committed_with_error_and_preserves_post_confirm_edits(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::DriveSyncOutcome;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path_a = dir.path().join("a.tb");
+        std::fs::write(&path_a, "{}").unwrap();
+
+        let outcome = DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: path_a.clone(),
+            drive: DriveSyncMeta {
+                file_id: "file-a".into(),
+                name: "a.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: DriveSyncState::Dirty,
+                message: Some("manifest write failed".into()),
+            },
+            remote: None,
+        };
+
+        // check_drive_sync_reply preserves DriveSyncCommittedWithError while rejecting Reply::Error.
+        let preserved = check_drive_sync_reply(Reply::DriveSyncCommittedWithError {
+            outcome: outcome.clone(),
+            message: "Manifest update failed after commit.".into(),
+        })
+        .expect("committed-with-error reply must be preserved for desktop reconciliation");
+        assert!(matches!(
+            preserved,
+            Reply::DriveSyncCommittedWithError { .. }
+        ));
+        assert!(
+            check_drive_sync_reply(Reply::Error {
+                code: "conflict".into(),
+                message: "plain error".into(),
+                cause: None,
+            })
+            .is_err()
+        );
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path_a.clone()), cx);
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-a".into();
+            snap.path = Some(path_a.clone());
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book.ensure_field("row-1", w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("draft_0_before_pull", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.fields["row-1"].input.update(cx, |i, cx| {
+                    i.set_value("draft_1_before_pull", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                let pre_pull = book.snapshot_local_drafts_for_pull(cx);
+                book.fields["row-1"].input.update(cx, |i, cx| {
+                    i.set_value("draft_1_typed_during_pull", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+                book.state.as_mut().unwrap().cells[0].revision = 2;
+                book.state.as_mut().unwrap().cells[0].source = "pulled_0 = 1".into();
+                book.state.as_mut().unwrap().cells[1].revision = 2;
+                book.state.as_mut().unwrap().cells[1].source = "pulled_1 = 2".into();
+
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-a"),
+                    &pre_pull,
+                    Ok(preserved),
+                    w,
+                    cx,
+                );
+                assert_eq!(book.fields["row-0"].input.read(cx).value(), "pulled_0 = 1");
+                assert_eq!(
+                    book.fields["row-1"].input.read(cx).value(),
+                    "draft_1_typed_during_pull"
+                );
+                assert_eq!(
+                    book.state.as_ref().unwrap().drive.as_ref().map(|d| d.state),
+                    Some(DriveSyncState::Dirty)
+                );
+                assert_eq!(
+                    book.message.as_deref(),
+                    Some("Manifest update failed after commit.")
                 );
             })
             .unwrap();
