@@ -437,6 +437,11 @@ impl Branch {
         self.active_point_ops.remove(id);
         self.unresolved_deletes.remove(id);
     }
+    fn clear_active_point_op_if_not_unresolved(&mut self, id: &str) {
+        if !self.unresolved_deletes.contains(id) {
+            self.active_point_ops.remove(id);
+        }
+    }
     fn mark_unresolved_delete(&mut self, id: &str) {
         self.active_point_ops
             .insert(id.to_owned(), PendingOpKind::Deleting);
@@ -445,17 +450,122 @@ impl Branch {
     fn is_unresolved_delete(&self, id: &str) -> bool {
         self.unresolved_deletes.contains(id)
     }
+    fn remote_capture_cleanups_path(&self) -> PathBuf {
+        self.dir.join("remote_capture_cleanups.json")
+    }
+    fn remote_capture_cleanups_lock_path(&self) -> PathBuf {
+        self.dir.join("remote_capture_cleanups.lock")
+    }
+    pub(super) fn load_remote_capture_cleanups(
+        &self,
+    ) -> Result<Vec<UnresolvedRemoteCaptureCleanup>> {
+        let path = self.remote_capture_cleanups_path();
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let _lock = storage::lock(&self.remote_capture_cleanups_lock_path())?;
+        let mut entries: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        for entry in &mut entries {
+            entry.runtime_name = crate::colab::normalize_runtime_name(&entry.runtime_name);
+        }
+        Ok(entries)
+    }
+    pub(super) fn upsert_remote_capture_cleanups(
+        &self,
+        entries: &[UnresolvedRemoteCaptureCleanup],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(root) = self.project().parent() {
+            if let Some(state) = root.parent() {
+                fs::create_dir_all(state)?;
+            }
+            storage::private_dir(root)?;
+        }
+        storage::private_dir(self.project())?;
+        storage::private_dir(&self.dir)?;
+        let path = self.remote_capture_cleanups_path();
+        let _lock = storage::lock(&self.remote_capture_cleanups_lock_path())?;
+        let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        for entry in entries {
+            let normalized = UnresolvedRemoteCaptureCleanup {
+                checkpoint_id: entry.checkpoint_id.clone(),
+                runtime_name: crate::colab::normalize_runtime_name(&entry.runtime_name),
+                manifest_sha256: entry.manifest_sha256.clone(),
+            };
+            if let Some(existing) = stored
+                .iter_mut()
+                .find(|item| item.checkpoint_id == normalized.checkpoint_id)
+            {
+                *existing = normalized;
+            } else {
+                stored.push(normalized);
+            }
+        }
+        storage::write_json(&path, &stored)
+    }
+    pub(super) fn remove_remote_capture_cleanup(
+        &self,
+        checkpoint_id: &str,
+        runtime_name: &str,
+        manifest_sha256: &str,
+    ) -> Result<()> {
+        let path = self.remote_capture_cleanups_path();
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let target_rt = crate::colab::normalize_runtime_name(runtime_name);
+        let _lock = storage::lock(&self.remote_capture_cleanups_lock_path())?;
+        let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        let before = stored.len();
+        stored.retain(|item| {
+            !(item.checkpoint_id == checkpoint_id
+                && crate::colab::normalize_runtime_name(&item.runtime_name) == target_rt
+                && item.manifest_sha256 == manifest_sha256)
+        });
+        if stored.len() == before {
+            return Ok(());
+        }
+        if stored.is_empty() {
+            storage::remove(&path)
+        } else {
+            storage::write_json(&path, &stored)
+        }
+    }
     /// Persist any in-memory `unresolved_deletes` entries to `family.json` as soon as catalog
     /// access succeeds, ensuring `pin`/`branch` remain blocked even across session restarts.
-    pub(super) fn reconcile_unresolved_deletes(&mut self, session_id: &str) {
+    pub(super) fn reconcile_unresolved_deletes(
+        &mut self,
+        session_id: &str,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if !self.enabled || self.unresolved_deletes.is_empty() {
-            return;
+            return Ok(());
         }
-        let Ok(_lock) = self.transaction() else {
-            return;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "timed out before acquiring catalog lock to reconcile unresolved deletes",
+            )
+            .into());
+        }
+        let _lock = match self.transaction_with_deadline(deadline) {
+            Ok(lock) => lock,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::TimedOut) =>
+            {
+                return Err(error);
+            }
+            Err(_) => return Ok(()),
         };
         let Ok(mut family) = self.read() else {
-            return;
+            return Ok(());
         };
         let mut changed = false;
         let mut removed_ids = Vec::new();
@@ -484,6 +594,7 @@ impl Branch {
                 self.clear_active_point_op(&id);
             }
         }
+        Ok(())
     }
     pub(super) fn restore_inputs_spec(&self) -> Result<Option<(PathBuf, String, String)>> {
         if !self.child() {
@@ -739,7 +850,9 @@ impl Session {
 
     pub(super) fn branch_action(&mut self, action: BranchRequest, actor: &str) -> Response {
         use BranchRequest::*;
-        self.branch.reconcile_unresolved_deletes(&self.config.id);
+        let _ = self
+            .branch
+            .reconcile_unresolved_deletes(&self.config.id, None);
         let managed = actor.starts_with("agent:");
         if matches!(action, ListCheckpoints | ListBranches) {
             return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
@@ -920,7 +1033,9 @@ impl Session {
 
 impl Session {
     fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
-        self.branch.reconcile_unresolved_deletes(&self.config.id);
+        let _ = self
+            .branch
+            .reconcile_unresolved_deletes(&self.config.id, None);
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),

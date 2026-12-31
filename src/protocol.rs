@@ -981,6 +981,10 @@ pub enum Request {
     WidgetUpdate {
         widget_id: String,
         value: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
     },
     Keep {
         id: String,

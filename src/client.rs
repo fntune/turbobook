@@ -692,7 +692,12 @@ impl Client {
 
     pub fn widget_update(&self, widget_id: String, value: serde_json::Value) -> Result<()> {
         let Reply::Ok = self
-            .call(Request::WidgetUpdate { widget_id, value })?
+            .call(Request::WidgetUpdate {
+                widget_id,
+                value,
+                client_id: None,
+                sequence: None,
+            })?
             .checked()?
         else {
             bail!("invalid widget update reply");
