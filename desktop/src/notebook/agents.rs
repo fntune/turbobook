@@ -863,24 +863,36 @@ impl Notebook {
                 .map(Project::unsaved_hosted_reply_versions)
                 .unwrap_or_default()
         });
+        let count = crate::agent_ui::UnsavedHostedReplyVersion::distinct_count(&confirmed);
+        let plural = count > 1;
         self.closing = true;
-        let detail = if copied {
-            "Copied the reply text to the clipboard. Try to save again, choose Discard & Close to drop the copied unsaved reply so this window can close, or keep this project open."
+        let title = if plural {
+            format!("Could not save {count} agent replies")
         } else {
-            "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, choose Discard & Close to drop the current unsaved reply so this window can close, or keep this project open."
+            "Could not save the agent reply".to_owned()
         };
-        let buttons: &[&str] = if copied {
-            &["Retry Save", "Discard & Close", "Keep Open"]
-        } else {
-            &["Retry Save", "Copy Reply", "Discard & Close", "Keep Open"]
+        let detail = match (copied, plural) {
+            (true, true) => format!(
+                "Copied all {count} replies to the clipboard. Try to save again, choose Discard All & Close to drop all {count} copied unsaved replies in this project so this window can close, or keep this project open."
+            ),
+            (true, false) => "Copied the reply text to the clipboard. Try to save again, choose Discard & Close to drop the copied unsaved reply so this window can close, or keep this project open.".to_owned(),
+            (false, true) => format!(
+                "Turbobook could not confirm {count} hosted agent replies in thread history. Try again, copy all {count} replies, choose Discard All & Close to drop all {count} unsaved replies in this project so this window can close, or keep this project open."
+            ),
+            (false, false) => "Turbobook could not confirm the hosted agent reply in thread history. Try again, copy the reply text, choose Discard & Close to drop the current unsaved reply so this window can close, or keep this project open.".to_owned(),
         };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            "Could not save the agent reply",
-            Some(detail),
-            buttons,
-            cx,
-        );
+        let buttons: &[&str] = match (copied, plural) {
+            (true, true) => &["Retry Save", "Discard All & Close", "Keep Open"],
+            (true, false) => &["Retry Save", "Discard & Close", "Keep Open"],
+            (false, true) => &[
+                "Retry Save",
+                "Copy All Replies",
+                "Discard All & Close",
+                "Keep Open",
+            ],
+            (false, false) => &["Retry Save", "Copy Reply", "Discard & Close", "Keep Open"],
+        };
+        let answer = window.prompt(PromptLevel::Warning, &title, Some(&detail), buttons, cx);
         cx.spawn_in(window, async move |weak, cx| {
             let answer = answer.await;
             let _ = weak.update_in(cx, |notebook, window, cx| {
@@ -899,7 +911,14 @@ impl Notebook {
                             .unwrap_or_default();
                         if replies.is_empty() {
                             notebook.cancel_pending_close(window, cx);
-                            notebook.message = Some("The agent reply is saved.".into());
+                            notebook.message = Some(
+                                if plural {
+                                    "The agent replies are saved."
+                                } else {
+                                    "The agent reply is saved."
+                                }
+                                .into(),
+                            );
                             cx.notify();
                         } else {
                             cx.write_to_clipboard(ClipboardItem::new_string(replies.join("\n\n")));
@@ -5105,5 +5124,210 @@ sys.stdout.flush()
         assert!(!cx.has_pending_prompt());
         assert!(cx.update(|cx| cx.windows()).is_empty());
         assert!(!project.read_with(cx, |p, _| p.has_unsaved_hosted_replies()));
+    }
+
+    #[gpui_kit::test]
+    fn close_guard_multiple_unsaved_hosted_replies_shows_plural_copy_and_discard_all(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.update(gpui_kit::init);
+        let make_row = |tid: &str, uid: &str, status: &str, resp: &str| {
+            serde_json::json!({
+                "id": tid,
+                "title": tid,
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": [{
+                    "id": uid,
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": resp,
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": status
+                }]
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_a = uuid::Uuid::new_v4().to_string();
+        let turn_a = uuid::Uuid::new_v4().to_string();
+        let thread_b = uuid::Uuid::new_v4().to_string();
+        let turn_b = uuid::Uuid::new_v4().to_string();
+        let thread_c = uuid::Uuid::new_v4().to_string();
+        let turn_c = uuid::Uuid::new_v4().to_string();
+
+        let running_a: crate::agent_runtime::AgentThread =
+            serde_json::from_value(make_row(&thread_a, &turn_a, "Running", "")).unwrap();
+        let running_b_json = make_row(&thread_b, &turn_b, "Running", "");
+        let running_b: crate::agent_runtime::AgentThread =
+            serde_json::from_value(running_b_json.clone()).unwrap();
+        let running_c: crate::agent_runtime::AgentThread =
+            serde_json::from_value(make_row(&thread_c, &turn_c, "Running", "")).unwrap();
+
+        // Thread A was remotely deleted; Thread B and C cannot be persisted by the host yet.
+        let helper = root.join("fake-close-plural-unsaved-helper");
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "RecoverReply":
+    sys.stdout.write(json.dumps({{"error": {{"message": "could not save reply"}}}}) + "\n")
+elif op == "ReadLatest":
+    tid = agent_req["ReadLatest"]["id"]
+    if tid == {thread_b:?}:
+        sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({running_b:?})}}}}) + "\n")
+    else:
+        sys.stdout.write(json.dumps({{"error": {{"message": "thread deleted remotely"}}}}) + "\n")
+elif op == "ListReadOnly":
+    sys.stdout.write(json.dumps({{"ok": {{"value": [json.loads({running_b:?})]}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"error": {{"message": "unexpected op"}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                thread_b = thread_b,
+                running_b = running_b_json.to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target_a = ThreadId(thread_a.clone());
+        let target_b = ThreadId(thread_b.clone());
+        let target_c = ThreadId(thread_c.clone());
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![running_a, running_b.clone()]);
+            for (target, uid, text) in [
+                (&target_a, &turn_a, "Unsaved reply A (remotely deleted)"),
+                (&target_b, &turn_b, "Unsaved reply B (host failed)"),
+            ] {
+                let mut live = crate::agent_ui::LiveTurn::fixture(uid, "Explore");
+                live.status = TurnStatus::Complete;
+                live.text = text.into();
+                live.unsaved = true;
+                p.live.insert(target.clone(), live);
+            }
+            p.error = Some(
+                crate::agent_runtime::HistoryWarning::SaveReply
+                    .message()
+                    .into(),
+            );
+            p.set_test_store(store);
+            p
+        });
+        // Mark Thread A as remotely deleted while preserving its unsaved reply alongside Thread B.
+        project.update(cx, |p, cx| {
+            let tok = p.begin_list_refresh();
+            assert!(p.reconcile_saved_threads_with_token(vec![running_b.clone()], &tok, cx));
+            assert!(p.thread(&thread_a).is_none());
+            assert!(p.is_thread_deleted(&thread_a));
+            assert_eq!(p.unsaved_hosted_replies().len(), 2);
+        });
+
+        let window = reply_window(project.clone(), cx);
+        cx.run_until_parked();
+
+        // Attempting to close with 2 unsaved replies MUST show plural count, Copy All Replies,
+        // and Discard All & Close.
+        cx.update(crate::close_all_windows);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        let (title, detail) = cx.pending_prompt().expect("plural close prompt");
+        assert_eq!(title, "Could not save 2 agent replies");
+        assert!(
+            detail.contains("2 hosted agent replies"),
+            "detail: {detail}"
+        );
+        assert!(
+            detail.contains("all 2 unsaved replies in this project"),
+            "detail: {detail}"
+        );
+        assert!(detail.contains("Discard All & Close"), "detail: {detail}");
+
+        // Copy All Replies copies BOTH replies and transitions to the plural post-copy prompt.
+        cx.simulate_prompt_answer("Copy All Replies");
+        cx.run_until_parked();
+        let copied_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("copied replies on clipboard");
+        let mut copied_parts: Vec<&str> = copied_text.split("\n\n").collect();
+        copied_parts.sort();
+        assert_eq!(
+            copied_parts,
+            vec![
+                "Unsaved reply A (remotely deleted)",
+                "Unsaved reply B (host failed)",
+            ]
+        );
+        let (copied_title, copied_detail) = cx.pending_prompt().expect("post-copy plural prompt");
+        assert_eq!(copied_title, "Could not save 2 agent replies");
+        assert!(
+            copied_detail.starts_with("Copied all 2 replies to the clipboard."),
+            "detail: {copied_detail}"
+        );
+        assert!(
+            copied_detail.contains("Discard All & Close"),
+            "detail: {copied_detail}"
+        );
+
+        // If a 3rd unsaved reply C arrives while the plural prompt is open, Discard All & Close
+        // clears ONLY the 2 confirmed replies (A and B), preserves Thread A's remote deletion,
+        // keeps the window open, and re-prompts with singular copy for Reply C.
+        project.update(cx, |p, _| {
+            p.threads.push(running_c);
+            let mut live_c = crate::agent_ui::LiveTurn::fixture(&turn_c, "Follow up");
+            live_c.status = TurnStatus::Complete;
+            live_c.text = "Unsaved reply C (arrived late)".into();
+            live_c.unsaved = true;
+            p.live.insert(target_c.clone(), live_c);
+        });
+
+        cx.simulate_prompt_answer("Discard All & Close");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows()), vec![*window]);
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a));
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["Unsaved reply C (arrived late)"]
+            );
+        });
+
+        let (singular_title, singular_detail) = cx
+            .pending_prompt()
+            .expect("singular prompt for late reply C");
+        assert_eq!(singular_title, "Could not save the agent reply");
+        assert!(
+            singular_detail.contains("Discard & Close"),
+            "detail: {singular_detail}"
+        );
+        cx.simulate_prompt_answer("Copy Reply");
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Unsaved reply C (arrived late)".into())
+        );
+        cx.simulate_prompt_answer("Discard & Close");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(cx.update(|cx| cx.windows()).is_empty());
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(!p.has_unsaved_hosted_replies());
+            assert!(p.thread(&thread_a).is_none() && p.is_thread_deleted(&thread_a));
+            assert!(p.error.is_none());
+        });
     }
 }

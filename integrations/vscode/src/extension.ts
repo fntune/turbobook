@@ -361,6 +361,7 @@ export async function executeCell(
   let confirmedOutcome: RunStateResult | undefined;
   let runExpired = false;
   let runTerminated = false;
+  let terminalRevisionError: CliError | undefined;
   let revisionErrorReported = false;
   let latestState: RunStateResult | undefined;
   let executionEnded = false;
@@ -444,6 +445,9 @@ export async function executeCell(
     if (confirmedOutcome) {
       return confirmedOutcome;
     }
+    if (terminalRevisionError) {
+      throw terminalRevisionError;
+    }
     if (activeRun && state.run.id !== activeRun.id) {
       throw new CliError("Could not confirm the result for this cell.", "other", state.run);
     }
@@ -454,15 +458,17 @@ export async function executeCell(
     // cell reached a confirmed terminal outcome at a different revision, untrack it
     // before rejecting with `source_changed` so subsequent refreshes do not loop forever.
     if (state.run.revision !== identity.data.revision) {
-      if (state.run.outcome !== null) {
-        runTerminated = true;
-        untrack();
-      }
-      throw new CliError(
+      const error = new CliError(
         "This cell changed in Turbobook. Refresh before running it.",
         "source_changed",
         state.run,
       );
+      if (state.run.outcome !== null) {
+        runTerminated = true;
+        terminalRevisionError ??= error;
+        untrack();
+      }
+      throw error;
     }
     latestState = state;
     if (state.run.outcome !== null) {
@@ -488,6 +494,9 @@ export async function executeCell(
           if (confirmedOutcome) {
             return confirmedOutcome;
           }
+          if (terminalRevisionError) {
+            throw terminalRevisionError;
+          }
           if (state.run.id === target.id) {
             activeRun = { id: state.run.id, started: state.run.started ?? target.started };
           }
@@ -496,6 +505,9 @@ export async function executeCell(
         .catch((error) => {
           if (confirmedOutcome) {
             return confirmedOutcome;
+          }
+          if (terminalRevisionError && error instanceof CliError && error.kind === "source_changed") {
+            throw terminalRevisionError;
           }
           if (error instanceof CliError && error.kind === "run_not_found") {
             const alreadyExpired = runExpired;
@@ -510,6 +522,7 @@ export async function executeCell(
             && hasTerminalRunOutcome(error.cause, target.id, identity.data.id)
           ) {
             runTerminated = true;
+            terminalRevisionError ??= error;
             untrack();
           }
           throw error;
@@ -551,9 +564,12 @@ export async function executeCell(
     return true;
   };
 
-  const observeForExecute = async (waitForStopOnError: boolean): Promise<RunStateResult> => {
+  const observeForExecute = async (waitForStopOnError: boolean): Promise<RunStateResult | undefined> => {
     if (confirmedOutcome) {
       return confirmedOutcome;
+    }
+    if (terminalRevisionError) {
+      return undefined;
     }
     if (!activeRun) {
       throw new CliError("No active run to observe.", "other");
@@ -569,7 +585,9 @@ export async function executeCell(
       if (confirmed) {
         return confirmed;
       }
-      claimAttemptError(observation, "execute", observeError);
+      if (!claimAttemptError(observation, "execute", observeError)) {
+        return undefined;
+      }
       throw observeError;
     }
   };
@@ -614,8 +632,8 @@ export async function executeCell(
             }
           } catch (recordError) {
             if (isTerminalRevisionError(recordError)) {
-              if (!observeInFlight?.executeAttached && claimTerminalRevisionError()) {
-                onStopError?.(recordError);
+              if (onStopError && claimTerminalRevisionError()) {
+                onStopError(recordError);
               }
             } else {
               onStopError?.(recordError);
@@ -628,7 +646,7 @@ export async function executeCell(
           const observation = startObserve("stop");
           try {
             const state = await observation.promise;
-            if (!runExpired && !observation.refreshAttached && !observation.executeAttached) {
+            if (!runExpired && !runTerminated && !observation.refreshAttached && !observation.executeAttached) {
               const status = state.pause
                 ? pauseLabel(state.pause.reason)
                 : state.run.outcome
@@ -639,8 +657,8 @@ export async function executeCell(
           } catch (waitError) {
             // Single-caller error reporting: if executeCell or Refresh is already
             // awaiting this shared observation, that caller owns reporting the error.
-            if (claimAttemptError(observation, "stop", waitError)) {
-              onStopError?.(waitError);
+            if (onStopError && claimAttemptError(observation, "stop", waitError)) {
+              onStopError(waitError);
             }
           }
         }
@@ -661,6 +679,12 @@ export async function executeCell(
     if (confirmedOutcome) {
       return confirmedOutcome;
     }
+    if (terminalRevisionError) {
+      if (claimTerminalRevisionError()) {
+        throw terminalRevisionError;
+      }
+      return undefined;
+    }
     if (!activeRun || runExpired || runTerminated) {
       return latestState;
     }
@@ -674,7 +698,7 @@ export async function executeCell(
       }
       return undefined;
     }
-    if (!runExpired) {
+    if (!runExpired && !runTerminated) {
       const status = state.pause
         ? pauseLabel(state.pause.reason)
         : state.run.outcome
@@ -706,7 +730,7 @@ export async function executeCell(
     const submitted = await cli.submit(session, identity.data);
     validateRunIdentity(submitted.run);
     activeRun = { id: submitted.run.id, started: submitted.run.started ?? false };
-    let finalState: RunStateResult = recordState(submitted);
+    let finalState: RunStateResult | undefined = recordState(submitted);
     if (!latchedOutcome()) {
       // Process pending cancellation immediately after receiving ANY non-terminal
       // run ID, including runs submitted onto a paused queue.
@@ -745,6 +769,15 @@ export async function executeCell(
       ) {
         finalState = await observeForExecute(false);
       }
+    }
+    if (terminalRevisionError) {
+      if (claimTerminalRevisionError()) {
+        throw terminalRevisionError;
+      }
+      return;
+    }
+    if (!finalState) {
+      return;
     }
     finalState = latchedOutcome() ?? recordState(finalState);
     const { run, pause } = finalState;

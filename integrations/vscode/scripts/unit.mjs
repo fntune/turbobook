@@ -1133,6 +1133,293 @@ process.exit(4);
     assert.equal(refreshErrors, 1, "independent transient wait error must still be reported separately");
     assert.equal(activeRuns.size, 0);
   }
+
+  // Case 10 (P3.1): Active non-paused executeCell at rev 3 + Stop returning confirmed rev-4
+  // cancellation FIRST + executeCell wait rejecting with an independent connection error ->
+  // MUST report BOTH `source_changed` AND the connection error, leaving 0 tracked runs!
+  {
+    let sharedWaitCalls = 0;
+    let stopErrors = 0;
+    let executeErrors = 0;
+    let resolveStop;
+    let rejectSharedWait;
+    const runId = "run-active-direct-cancel-vs-conn-err";
+
+    const execPromise = executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: {
+            id: runId,
+            cell: "cell-1",
+            revision: 3,
+            started: true,
+            outcome: null,
+            outputs: { count: 0 },
+          },
+          pause: null,
+        }),
+        wait: () => {
+          sharedWaitCalls += 1;
+          return new Promise((_, reject) => {
+            rejectSharedWait = reject;
+          });
+        },
+        stopRun: () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      (err) => {
+        assert.ok(err instanceof CliError && err.kind === "source_changed");
+        stopErrors += 1;
+      },
+    ).catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "other");
+      executeErrors += 1;
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(activeRuns.get(uri.toString())?.size, 1);
+    const [tracked] = [...activeRuns.get(uri.toString())];
+
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+
+    resolveStop({
+      kind: "canceled",
+      state: {
+        run: {
+          id: runId,
+          cell: "cell-1",
+          revision: 4,
+          started: true,
+          outcome: "canceled",
+          outputs: { count: 0 },
+        },
+        pause: null,
+      },
+    });
+    await stopPromise;
+    assert.equal(stopErrors, 1, "Stop must report confirmed rev-4 source_changed error");
+    assert.equal(activeRuns.size, 0, "Stop rev-4 cancellation must untrack immediately");
+
+    rejectSharedWait(new CliError("Socket disconnected", "other"));
+    await execPromise;
+    assert.equal(sharedWaitCalls, 1);
+    assert.equal(stopErrors, 1);
+    assert.equal(
+      executeErrors,
+      1,
+      "executeCell must still report independent wait connection error separately",
+    );
+    assert.equal(activeRuns.size, 0);
+  }
+
+  // Case 11 (P3.1): Active non-paused executeCell at rev 3 + Stop returning confirmed rev-4
+  // cancellation FIRST + executeCell wait resolving with a delayed rev-3 pause response ->
+  // MUST report `source_changed` ONCE (both with and without onStopError), never surface a
+  // stale pause status bar, and leave 0 tracked runs!
+  for (const withStopCallback of [true, false]) {
+    let sharedWaitCalls = 0;
+    let stopErrors = 0;
+    let executeErrors = 0;
+    let resolveStop;
+    let resolveSharedWait;
+    const runId = `run-active-direct-cancel-vs-delayed-pause-${withStopCallback}`;
+    const statusBefore = statusMessages.length;
+
+    const execPromise = executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: {
+            id: runId,
+            cell: "cell-1",
+            revision: 3,
+            started: false,
+            outcome: null,
+            outputs: { count: 0 },
+          },
+          pause: null,
+        }),
+        wait: () => {
+          sharedWaitCalls += 1;
+          return new Promise((resolve) => {
+            resolveSharedWait = resolve;
+          });
+        },
+        stopRun: () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+        preview: async () => {
+          previewCalled = true;
+          return { count: 1, outputs: [{ kind: "complete", output: { type: "stdout", text: "stale" } }] };
+        },
+      }),
+      withStopCallback
+        ? (err) => {
+            assert.ok(err instanceof CliError && err.kind === "source_changed");
+            stopErrors += 1;
+          }
+        : undefined,
+    ).catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "source_changed");
+      executeErrors += 1;
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(activeRuns.get(uri.toString())?.size, 1);
+    const [tracked] = [...activeRuns.get(uri.toString())];
+
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+
+    resolveStop({
+      kind: "canceled",
+      state: {
+        run: {
+          id: runId,
+          cell: "cell-1",
+          revision: 4,
+          started: false,
+          outcome: "canceled",
+          outputs: { count: 0 },
+        },
+        pause: null,
+      },
+    });
+    await stopPromise;
+    assert.equal(activeRuns.size, 0);
+
+    // Delayed rev-3 pause response arrives after Stop already confirmed rev-4 cancellation.
+    resolveSharedWait({
+      run: {
+        id: runId,
+        cell: "cell-1",
+        revision: 3,
+        started: false,
+        outcome: null,
+        outputs: { count: 0 },
+      },
+      pause: { id: "pause-stale-rev3", reason: "run_failed" },
+    });
+    await execPromise;
+    assert.equal(sharedWaitCalls, 1);
+    assert.equal(
+      stopErrors + executeErrors,
+      1,
+      `delayed rev-3 pause after Stop rev-4 cancel (withStopCallback=${withStopCallback}) must report source_changed ONCE`,
+    );
+    assert.equal(stopErrors, withStopCallback ? 1 : 0);
+    assert.equal(executeErrors, withStopCallback ? 0 : 1);
+    assert.equal(previewCalled, false);
+    assert.ok(
+      !statusMessages.slice(statusBefore).some((m) => m.includes("paused")),
+      "must not emit stale rev-3 pause status after confirmed rev-4 cancellation",
+    );
+    assert.equal(activeRuns.size, 0);
+  }
+
+  // Case 12 (P3.1): Active non-paused executeCell at rev 3 + Stop returning confirmed rev-4
+  // cancellation + executeCell wait ALSO returning rev-4 cancellation -> MUST report
+  // `source_changed` ONCE in BOTH response orders (`stop_first` and `wait_first`), 0 tracked runs!
+  for (const responseOrder of ["stop_first", "wait_first"]) {
+    let sharedWaitCalls = 0;
+    let stopErrors = 0;
+    let executeErrors = 0;
+    let resolveStop;
+    let resolveSharedWait;
+    const runId = `run-active-direct-cancel-both-rev4-${responseOrder}`;
+
+    const execPromise = executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: {
+            id: runId,
+            cell: "cell-1",
+            revision: 3,
+            started: true,
+            outcome: null,
+            outputs: { count: 0 },
+          },
+          pause: null,
+        }),
+        wait: () => {
+          sharedWaitCalls += 1;
+          return new Promise((resolve) => {
+            resolveSharedWait = resolve;
+          });
+        },
+        stopRun: () =>
+          new Promise((resolve) => {
+            resolveStop = resolve;
+          }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      (err) => {
+        assert.ok(err instanceof CliError && err.kind === "source_changed");
+        stopErrors += 1;
+      },
+    ).catch((err) => {
+      assert.ok(err instanceof CliError && err.kind === "source_changed");
+      executeErrors += 1;
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    const [tracked] = [...activeRuns.get(uri.toString())];
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const canceledRev4 = {
+      run: {
+        id: runId,
+        cell: "cell-1",
+        revision: 4,
+        started: true,
+        outcome: "canceled",
+        outputs: { count: 0 },
+      },
+      pause: null,
+    };
+
+    if (responseOrder === "stop_first") {
+      resolveStop({ kind: "canceled", state: canceledRev4 });
+      await stopPromise;
+      assert.equal(stopErrors, 1);
+      assert.equal(activeRuns.size, 0);
+      resolveSharedWait(canceledRev4);
+      await execPromise;
+      assert.equal(executeErrors, 0, "executeCell must not emit duplicate rev-4 error after Stop reported it");
+    } else {
+      resolveSharedWait(canceledRev4);
+      await new Promise((r) => setTimeout(r, 10));
+      resolveStop({ kind: "canceled", state: canceledRev4 });
+      await Promise.all([execPromise, stopPromise]);
+      assert.equal(executeErrors, 1);
+      assert.equal(stopErrors, 0, "late Stop must not emit duplicate rev-4 error after executeCell reported it");
+    }
+
+    assert.equal(sharedWaitCalls, 1);
+    assert.equal(
+      stopErrors + executeErrors,
+      1,
+      `active executeCell + Stop both observing rev-4 (${responseOrder}) must report source_changed ONCE`,
+    );
+    assert.equal(activeRuns.size, 0);
+  }
   files.dispose();
 }
 

@@ -264,6 +264,19 @@ pub(crate) struct UnsavedHostedReplyVersion {
     pub status: TurnStatus,
 }
 
+impl UnsavedHostedReplyVersion {
+    pub(crate) fn distinct_count(versions: &[Self]) -> usize {
+        let mut seen = HashSet::new();
+        for version in versions {
+            seen.insert((
+                version.thread_id.as_str(),
+                version.turn_id.as_deref().unwrap_or(""),
+            ));
+        }
+        seen.len()
+    }
+}
+
 fn saved_confirms_unsaved(
     saved: &crate::agent_runtime::TurnRecord,
     expected_text: &str,
@@ -8819,6 +8832,7 @@ sys.stdout.flush()
 
         let confirmed = project.read_with(cx, |p, _| p.unsaved_hosted_reply_versions());
         assert_eq!(confirmed.len(), 3);
+        assert_eq!(UnsavedHostedReplyVersion::distinct_count(&confirmed), 3);
 
         // While prompt is open:
         // 1) thread_updated receives more text and finishes Complete.
