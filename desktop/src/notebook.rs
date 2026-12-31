@@ -31,11 +31,21 @@ use turbobook::{
 
 use crate::{
     appearance::PaneTab,
-    connection::{Connection, request},
+    connection::{Connection, ReceivedFrame, request},
     output::{PresentedOutput, StreamChannel},
     preferences::EditingMode,
     transcript::Transcript,
 };
+
+fn state_kernel_generation(_state: &turbobook::protocol::SessionState) -> u64 {
+    // INTEGRATOR_WIRE: _state.kernel_generation
+    0
+}
+
+fn snapshot_kernel_generation(_snapshot: &Snapshot) -> u64 {
+    // INTEGRATOR_WIRE: _snapshot.kernel_generation
+    0
+}
 
 mod agents;
 mod branches;
@@ -338,6 +348,7 @@ pub(crate) struct Notebook {
     pub lsp: crate::completion::LspManager,
     pub widgets: crate::widgets::WidgetHost,
     pub(crate) widget_client_id: String,
+    pub(crate) kernel_generation: Option<u64>,
     pub plot_lightbox: Option<crate::output::Plot>,
     pub(crate) plot_lightbox_focus: FocusHandle,
     plot_lightbox_return_focus: Option<FocusHandle>,
@@ -351,6 +362,7 @@ pub(crate) struct Notebook {
     pub(crate) active_drive_sync_id: Option<u64>,
     next_destructive_pull_id: u64,
     pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
+    pub(crate) pending_local_drive_meta: Option<(PathBuf, turbobook::drive::DriveSyncMeta)>,
     pub(crate) local_draft_generation: u64,
     pub stdin_input: Option<(String, u64, Entity<InputState>)>,
     pub sql_into_edit: Option<SqlIntoEdit>,
@@ -402,11 +414,17 @@ pub(crate) struct Notebook {
     #[cfg(test)]
     pub(crate) test_connected_override: bool,
     #[cfg(test)]
+    pub(crate) test_hold_submitted_cells: bool,
+    #[cfg(test)]
+    test_pending_submit_finish: Option<CellAction>,
+    #[cfg(test)]
     pub(crate) test_submitted_cells: Vec<CellSubmission>,
     #[cfg(test)]
     pub(crate) test_sent_drafts: Vec<Option<Draft>>,
     #[cfg(test)]
     pub(crate) test_drive_sync_requests: Vec<Request>,
+    #[cfg(test)]
+    pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
 }
 
 impl Notebook {
@@ -546,6 +564,7 @@ impl Notebook {
             lsp: Default::default(),
             widgets: Default::default(),
             widget_client_id: uuid::Uuid::new_v4().to_string(),
+            kernel_generation: None,
             plot_lightbox: None,
             plot_lightbox_focus: cx.focus_handle(),
             plot_lightbox_return_focus: None,
@@ -559,6 +578,7 @@ impl Notebook {
             active_drive_sync_id: None,
             next_destructive_pull_id: 0,
             pending_destructive_pull: None,
+            pending_local_drive_meta: None,
             local_draft_generation: 0,
             stdin_input: None,
             sql_into_edit: None,
@@ -612,11 +632,17 @@ impl Notebook {
             #[cfg(test)]
             test_connected_override: false,
             #[cfg(test)]
+            test_hold_submitted_cells: false,
+            #[cfg(test)]
+            test_pending_submit_finish: None,
+            #[cfg(test)]
             test_submitted_cells: Vec::new(),
             #[cfg(test)]
             test_sent_drafts: Vec::new(),
             #[cfg(test)]
             test_drive_sync_requests: Vec::new(),
+            #[cfg(test)]
+            test_push_new_copy_paths: Vec::new(),
         }
     }
 
@@ -722,11 +748,15 @@ impl Notebook {
         self.colab_loading = false;
         self.pending_replacements.clear();
         self.reset_publish();
+        #[cfg(test)]
+        {
+            self.test_pending_submit_finish = None;
+        }
     }
 
     fn subscribe(
         &mut self,
-        frames: async_channel::Receiver<Result<StreamFrame>>,
+        frames: async_channel::Receiver<Result<ReceivedFrame>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -768,17 +798,26 @@ impl Notebook {
 
     fn stream_frame(
         &mut self,
-        frame: Result<StreamFrame>,
+        frame: Result<ReceivedFrame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
         match frame {
-            Ok(StreamFrame::Projection(projection)) => {
-                self.project(*projection, window, cx);
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Projection(projection),
+                reconnected,
+            }) => {
+                self.project_with_reconnect(*projection, reconnected, window, cx);
                 Some(true)
             }
-            Ok(StreamFrame::Change(change)) => Some(self.apply(*change, window, cx)),
-            Ok(StreamFrame::Resumed(_)) => {
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Change(change),
+                ..
+            }) => Some(self.apply(*change, window, cx)),
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Resumed(_),
+                ..
+            }) => {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
                 self.flush_pending_widget_updates(window, cx);
@@ -796,13 +835,93 @@ impl Notebook {
         }
     }
 
+    fn reset_kernel_widgets(&mut self) {
+        self.widgets.clear();
+        self.widget_owners.clear();
+        self.reset_widget_client_identity();
+    }
+
+    fn sync_kernel_generation(&mut self, next_generation: u64) -> bool {
+        let changed = self
+            .kernel_generation
+            .is_some_and(|prev| prev != next_generation);
+        self.kernel_generation = Some(next_generation);
+        if changed {
+            self.reset_kernel_widgets();
+        }
+        changed
+    }
+
+    fn reconcile_local_drive_meta(&mut self, state: &mut Snapshot) {
+        if self.remote.is_some() {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        let Some((pushed_path, pushed_meta)) = &self.pending_local_drive_meta else {
+            return;
+        };
+        if !crate::workspace::same_notebook_path(state.path.as_deref(), pushed_path) {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        if state
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.file_id == pushed_meta.file_id)
+        {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        let mut preserved = pushed_meta.clone();
+        if preserved.state == turbobook::drive::DriveSyncState::Synced
+            && (state.dirty() || self.has_draft())
+        {
+            preserved.state = turbobook::drive::DriveSyncState::Dirty;
+        }
+        state.drive = Some(preserved);
+    }
+
+    #[cfg(test)]
     fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_with_reconnect(projection, false, window, cx);
+    }
+
+    fn project_with_reconnect(
+        &mut self,
+        projection: Projection,
+        reconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_kernel_generation = state_kernel_generation(&projection.state);
+        self.apply_projection_with_kernel_generation(
+            projection,
+            next_kernel_generation,
+            reconnected,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_projection_with_kernel_generation(
+        &mut self,
+        projection: Projection,
+        next_kernel_generation: u64,
+        reconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let first = self.state.is_none();
         let switching_session = self
             .state
             .as_ref()
             .is_some_and(|old| old.id != projection.cursor.session);
         let new_session = first || switching_session;
+        let kernel_changed = !new_session
+            && self
+                .kernel_generation
+                .is_some_and(|prev| prev != next_kernel_generation);
+        self.kernel_generation = Some(next_kernel_generation);
         self.connecting = false;
         self.runs.clear();
         self.scratch_count = 0;
@@ -829,6 +948,7 @@ impl Notebook {
         if new_session {
             self.active_drive_sync_id = None;
             self.pending_destructive_pull = None;
+            self.pending_local_drive_meta = None;
             self.expired_run_outputs.clear();
             self.widgets.clear();
             if switching_session {
@@ -840,30 +960,34 @@ impl Notebook {
             self.controls = keys::Controls::default();
             self.variables_panel.reset();
         } else {
-            // Reconcile surviving widgets across same-session snapshots/reloads even if a
-            // cell's OutputOwner generation changed (e.g. structural undo), updating stored
-            // cell owners to their new generation while pruning widgets whose owners vanished.
-            self.widget_owners.retain(|_, owners| {
-                let mut updated = HashSet::with_capacity(owners.len());
-                for owner in owners.iter() {
-                    match owner {
-                        OutputOwner::Cell { id, .. } => {
-                            if let Some(current_owner) = live_cell_owners.get(id.as_str()) {
-                                updated.insert(current_owner.clone());
+            if kernel_changed {
+                self.reset_kernel_widgets();
+            } else {
+                // Reconcile surviving widgets across same-session snapshots/reloads even if a
+                // cell's OutputOwner generation changed (e.g. structural undo), updating stored
+                // cell owners to their new generation while pruning widgets whose owners vanished.
+                self.widget_owners.retain(|_, owners| {
+                    let mut updated = HashSet::with_capacity(owners.len());
+                    for owner in owners.iter() {
+                        match owner {
+                            OutputOwner::Cell { id, .. } => {
+                                if let Some(current_owner) = live_cell_owners.get(id.as_str()) {
+                                    updated.insert(current_owner.clone());
+                                }
                             }
-                        }
-                        OutputOwner::Run { .. } => {
-                            if live_run_owners.contains(owner) {
-                                updated.insert(owner.clone());
+                            OutputOwner::Run { .. } => {
+                                if live_run_owners.contains(owner) {
+                                    updated.insert(owner.clone());
+                                }
                             }
                         }
                     }
-                }
-                *owners = updated;
-                !owners.is_empty()
-            });
-            let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
-            self.widgets.retain_ids(&keep_widgets);
+                    *owners = updated;
+                    !owners.is_empty()
+                });
+                let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
+                self.widgets.retain_ids(&keep_widgets);
+            }
             let live_cells: HashSet<&str> =
                 projection.cells.iter().map(|c| c.id.as_str()).collect();
             if let Some(old_state) = &self.state {
@@ -890,12 +1014,18 @@ impl Notebook {
                 .insert(cell.id.clone(), cell.outputs.clone());
             cells.push(cell.into_cell(Vec::new()));
         }
-        self.receive(
+        self.receive_with_kernel_generation(
             projection.state.into_snapshot(&projection.cursor, cells),
+            next_kernel_generation,
             window,
             cx,
         );
-        if !new_session && self.widgets.take_needs_reconnect_flush() {
+        let needs_reconnect_flush = self.widgets.take_needs_reconnect_flush();
+        if !new_session && !kernel_changed && (reconnected || needs_reconnect_flush) {
+            if reconnected {
+                self.agent_ssh_reconnected(cx);
+                self.retry_failed_experiment_history(window, cx);
+            }
             self.flush_pending_widget_updates(window, cx);
         }
         self.refresh_experiment_history(window, cx);
@@ -931,6 +1061,17 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let next_kernel_generation = change.state.as_ref().map(state_kernel_generation);
+        self.apply_change_with_kernel_generation(change, next_kernel_generation, window, cx)
+    }
+
+    pub(crate) fn apply_change_with_kernel_generation(
+        &mut self,
+        change: SessionChange,
+        next_kernel_generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(mut state) = self.state.take() else {
             return false;
         };
@@ -940,14 +1081,21 @@ impl Notebook {
         }
         if matches!(
             change.kind.as_str(),
-            "review_requested" | "review_closed" | "kernel_restarted" | "worker_lost"
+            "review_requested"
+                | "review_closed"
+                | "kernel_restarted"
+                | "worker_lost"
+                | "backend_switched"
         ) {
             self.refresh_reviews(window, cx);
         }
-        if matches!(change.kind.as_str(), "kernel_restarted" | "worker_lost") {
-            self.widgets.clear();
-            self.widget_owners.clear();
-            self.reset_widget_client_identity();
+        if let Some(next_gen) = next_kernel_generation {
+            self.sync_kernel_generation(next_gen);
+        } else if matches!(
+            change.kind.as_str(),
+            "kernel_restarted" | "worker_lost" | "backend_switched"
+        ) {
+            self.reset_kernel_widgets();
         }
         if change.kind == turbobook::branches::CATALOG_CHANGED {
             self.refresh_branches(window, cx);
@@ -1086,6 +1234,11 @@ impl Notebook {
                 }
             }
             state = meta.into_snapshot(&change.cursor, state.cells);
+            if matches!(change.kind.as_str(), "drive_synced" | "notebook_saved") {
+                self.pending_local_drive_meta = None;
+            } else {
+                self.reconcile_local_drive_meta(&mut state);
+            }
         } else {
             state.event = change.cursor.sequence;
         }
@@ -2613,6 +2766,17 @@ impl Notebook {
     }
 
     pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let next_kernel_generation = snapshot_kernel_generation(&state);
+        self.receive_with_kernel_generation(state, next_kernel_generation, window, cx);
+    }
+
+    pub(crate) fn receive_with_kernel_generation(
+        &mut self,
+        mut state: Snapshot,
+        next_kernel_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .state
             .as_ref()
@@ -2620,6 +2784,15 @@ impl Notebook {
         {
             return;
         }
+        let switching_session = self.state.as_ref().is_some_and(|old| old.id != state.id);
+        if switching_session {
+            self.kernel_generation = Some(next_kernel_generation);
+            self.reset_kernel_widgets();
+            self.pending_local_drive_meta = None;
+        } else {
+            self.sync_kernel_generation(next_kernel_generation);
+        }
+        self.reconcile_local_drive_meta(&mut state);
         let source_changed = self.state.as_ref().is_none_or(|old| {
             old.id != state.id
                 || old.path != state.path
@@ -2908,21 +3081,12 @@ impl Notebook {
         cell_label_changed || !self.connected() || !self.state.as_ref().is_some_and(Snapshot::dirty)
     }
 
-    fn draft_suppressed_by_destructive_pull(&self, window: &mut Window, cx: &mut App) -> bool {
-        if self.pending_destructive_pull.is_none() {
-            return false;
-        }
-        match self.pending_draft.as_ref() {
-            Some(pending) => {
-                let cell_id = pending.cell.as_deref().unwrap_or(EMPTY_CELL);
-                self.field_confirmed_for_destructive_pull_discard(cell_id, window, cx)
-            }
-            None => true,
-        }
+    fn draft_suppressed_by_destructive_pull(&self) -> bool {
+        self.pending_destructive_pull.is_some()
     }
 
     fn schedule_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft_suppressed_by_destructive_pull(window, cx)
+        if self.draft_suppressed_by_destructive_pull()
             || self.pending_draft == self.draft_saved
             || self.sending_draft
             || !self.connected()
@@ -2953,7 +3117,7 @@ impl Notebook {
     }
 
     fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.draft_suppressed_by_destructive_pull(window, cx) {
+        if self.draft_suppressed_by_destructive_pull() {
             return;
         }
         let sent = self.pending_draft.clone();
@@ -3094,6 +3258,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("opening recovered edits", cx) {
+            return;
+        }
         if !self
             .state
             .as_ref()
@@ -3270,6 +3437,18 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destructive_pull.is_some() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
+            self.controls.advance = 0;
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before editing, running, or saving cells."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if self.publishing || !self.pending_replacements.is_empty() {
             if self.pending_close {
                 self.cancel_pending_close(window, cx);
@@ -3299,14 +3478,24 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destructive_pull.is_some() {
+            if run {
+                self.controls.advance = 0;
+                if self.pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message =
+                    Some("Wait for the Google Drive pull to finish before running a cell.".into());
+                cx.notify();
+            } else {
+                finish(self, window, cx);
+            }
+            return;
+        }
         if self.publishing || !self.pending_replacements.is_empty() {
             if self.pending_close {
                 self.cancel_pending_close(window, cx);
             }
-            return;
-        }
-        if !run && self.field_confirmed_for_destructive_pull_discard(&id, window, cx) {
-            finish(self, window, cx);
             return;
         }
         let Some(field) = self.fields.get(&id) else {
@@ -3396,16 +3585,36 @@ impl Notebook {
         );
     }
 
-    fn submit_cell(
+    pub(crate) fn submit_cell(
         &mut self,
         submission: CellSubmission,
         finish: CellAction,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destructive_pull.is_some() {
+            if self.pending_close {
+                self.cancel_pending_close_deferred(cx);
+            }
+            self.controls.advance = 0;
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before editing or running cells.".into(),
+            );
+            cx.notify();
+            return;
+        }
         #[cfg(test)]
         if self.connection.is_none() && self.test_connected_override {
             self.test_submitted_cells.push(submission);
+            if self.test_hold_submitted_cells {
+                self.publishing = true;
+                self.test_pending_submit_finish = Some(finish);
+            }
+            return;
+        }
+        if self.connection.is_none() {
+            self.message = Some("Reconnect to the notebook to continue.".into());
+            cx.notify();
             return;
         }
         self.publishing = true;
@@ -3415,6 +3624,29 @@ impl Notebook {
             window,
             cx,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_held_submit_cell_for_test(
+        &mut self,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finish = self
+            .test_pending_submit_finish
+            .take()
+            .unwrap_or_else(|| Box::new(|_, _, _, _| {}));
+        self.published(result, finish, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_published_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_published(window, cx);
     }
 
     fn published(
@@ -3655,6 +3887,9 @@ impl Notebook {
             return;
         }
         if !self.fields.contains_key(id) {
+            return;
+        }
+        if take_draft && self.block_if_destructive_drive_pull_active("keeping your edits", cx) {
             return;
         }
         if take_draft && !self.connected() {
@@ -4016,6 +4251,9 @@ impl Notebook {
             .get(id)
             .map(|field| field.input.read(cx).cursor())
             .unwrap_or(0);
+        if self.block_if_destructive_drive_pull_active("splitting a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before splitting a cell.".into());
             cx.notify();
@@ -4083,6 +4321,9 @@ impl Notebook {
                 && state.cells.get(row + 1).is_some()
         });
         if !has_below {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("merging cells", cx) {
             return;
         }
         if !self.connected() {
@@ -4318,8 +4559,9 @@ impl Notebook {
     }
 
     pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.widgets.clear();
-        self.reset_widget_client_identity();
+        if self.block_if_destructive_drive_pull_active("restarting and running all cells", cx) {
+            return;
+        }
         self.publish_all_unpublished(
             Box::new(|this, window, cx| {
                 this.command(Request::RestartAndRunAll, window, cx);
@@ -4409,8 +4651,6 @@ impl Notebook {
                         if !stale {
                             this.receive(snapshot, window, cx);
                         }
-                        this.widgets.clear();
-                        this.reset_widget_client_identity();
                         this.variables_panel.reset();
                         this.maybe_refresh_variables(window, cx);
                         this.message = Some(format!("Kernel switched to {label}"));
@@ -4496,6 +4736,9 @@ impl Notebook {
     }
 
     pub(crate) fn insert_mount_drive_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_if_destructive_drive_pull_active("inserting a cell", cx) {
+            return;
+        }
         let source = "from google.colab import drive\ndrive.mount('/content/drive')\n".to_owned();
         let index = self.positions_index_after_active();
         self.publish(
@@ -4596,6 +4839,9 @@ impl Notebook {
     }
 
     pub fn save_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_if_destructive_drive_pull_active("saving this notebook", cx) {
+            return;
+        }
         if !self.connected() || self.state.is_none() {
             self.message = Some("Reconnect to Python before saving this notebook.".into());
             cx.notify();
@@ -4704,13 +4950,51 @@ impl Notebook {
                     .get(&cell.id)
                     .map(|f| f.input.read(cx).value().to_string())
                     .unwrap_or_else(|| cell.source.clone());
+                let source_edited = source != cell.source;
+                let has_outputs = !cell.outputs.is_empty()
+                    || self
+                        .cell_outputs
+                        .get(&cell.id)
+                        .is_some_and(|range| range.count > 0);
                 let mut stored = StoredCell::new_with_kind(cell.kind, source);
                 stored.id.clone_from(&cell.id);
-                stored.set_source_revision(cell.revision);
-                if let (Some(result_rev), Some(actor)) =
-                    (cell.result_revision, cell.result_actor.as_ref())
+                let published_rev = cell.revision.max(1);
+                let has_existing_result = cell.result_revision.is_some() || has_outputs;
+                let (export_source_rev, export_result_rev) = if source_edited && has_existing_result
                 {
-                    stored.record_result(result_rev, actor);
+                    match published_rev.checked_add(1) {
+                        Some(bumped) => {
+                            let res = cell.result_revision.map(|rev| {
+                                if rev == bumped {
+                                    rev.saturating_sub(1)
+                                } else {
+                                    rev
+                                }
+                            });
+                            (bumped, res)
+                        }
+                        None => {
+                            let res = cell
+                                .result_revision
+                                .map(|rev| if rev == u64::MAX { u64::MAX - 1 } else { rev });
+                            (u64::MAX, res)
+                        }
+                    }
+                } else {
+                    (cell.revision, cell.result_revision)
+                };
+                stored.set_source_revision(export_source_rev);
+                if let Some(result_rev) = export_result_rev {
+                    if let Some(actor) = cell.result_actor.as_ref() {
+                        stored.record_result(result_rev, actor);
+                    } else {
+                        stored.set_result_revision(result_rev);
+                    }
+                } else if source_edited && has_outputs {
+                    // Imported/untracked outputs whose source was edited locally have no
+                    // `result_actor`, so mark `result_revision = 0 != source_revision` for
+                    // HTML stale-output warnings without fabricating an ipynb actor.
+                    stored.set_result_revision(0);
                 }
                 if let Some(exec_count) = cell.exec_count {
                     stored
@@ -5070,6 +5354,9 @@ impl Notebook {
             self.finish_markdown_edit(id, false, true, window, cx);
             return;
         }
+        if self.block_if_destructive_drive_pull_active("running a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before running a cell.".into());
             cx.notify();
@@ -5118,6 +5405,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if index.is_some_and(|row| row < self.inherited_count()) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("adding a cell", cx) {
             return;
         }
         self.pending_delete = false;
@@ -5187,6 +5477,9 @@ impl Notebook {
             return;
         }
         self.pending_delete = false;
+        if self.block_if_destructive_drive_pull_active("moving a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before moving a cell.".into());
             cx.notify();
@@ -5222,6 +5515,9 @@ impl Notebook {
 
     pub fn duplicate_cell(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = false;
+        if self.block_if_destructive_drive_pull_active("duplicating a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before duplicating a cell.".into());
             cx.notify();
@@ -5283,6 +5579,9 @@ impl Notebook {
             return;
         }
         if self.cell(id).is_some_and(|cell| cell.kind == kind) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("changing cell type", cx) {
             return;
         }
         if !self.connected() {
@@ -5352,6 +5651,9 @@ impl Notebook {
         if cell.as_deref().is_some_and(|id| self.inherited_cell(id)) {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("clearing outputs", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before clearing outputs.".into());
             cx.notify();
@@ -5367,6 +5669,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("running cells", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before running a cell.".into());
             cx.notify();
@@ -5406,8 +5711,6 @@ impl Notebook {
             }
             return;
         }
-        self.widgets.clear();
-        self.reset_widget_client_identity();
         self.command(Request::RestartKernel { python }, window, cx);
     }
 
@@ -5456,6 +5759,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if self.inherited_cell(&id) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("deleting a cell", cx) {
             return;
         }
         let answer = window.prompt(
@@ -5515,6 +5821,26 @@ impl Notebook {
             || self.after_publish.is_some()
             || !self.pending_replacements.is_empty()
             || self.sending_draft
+    }
+
+    pub(crate) fn has_pending_cell_submission(&self) -> bool {
+        self.publishing || self.after_publish.is_some() || !self.pending_replacements.is_empty()
+    }
+
+    pub(crate) fn block_if_destructive_drive_pull_active(
+        &mut self,
+        action_desc: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_destructive_pull.is_some() {
+            self.message = Some(format!(
+                "Wait for the Google Drive pull to finish before {action_desc}."
+            ));
+            cx.notify();
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn begin_drive_sync(&mut self) -> Option<u64> {
@@ -5598,6 +5924,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if self.inherited_cell(&id) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("deleting a cell", cx) {
             return;
         }
         self.pending_delete = false;
@@ -6490,6 +6819,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("saving this notebook", cx) {
+            return;
+        }
         if !self.connected() || self.state.is_none() {
             self.message = Some("Reconnect to Python before saving this notebook.".into());
             cx.notify();
@@ -6533,6 +6865,16 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let close_attempt = close.then(|| self.begin_close_attempt());
+        if self.pending_destructive_pull.is_some() {
+            if close_attempt.is_some() {
+                self.cancel_pending_close(window, cx);
+            }
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before saving this notebook.".into(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.connected() || self.state.is_none() {
             if close_attempt.is_some() {
                 self.cancel_pending_close(window, cx);
@@ -7885,12 +8227,20 @@ pub(crate) fn export_cells_html(title: &str, cells: &[StoredCell]) -> String {
                 body.push_str(&escape_html(&cell.source));
                 body.push_str("</code></pre>");
                 if !cell.outputs.is_empty() {
+                    let is_stale_output = cell
+                        .result_revision()
+                        .is_some_and(|res_rev| res_rev != cell.source_revision());
                     let mut rendered_outputs = String::new();
                     for out in &cell.outputs {
                         rendered_outputs.push_str(&render_output_html(out));
                     }
                     if !rendered_outputs.is_empty() {
-                        body.push_str("<div class=\"outputs\">\n");
+                        if is_stale_output {
+                            body.push_str("<div class=\"outputs stale\">\n");
+                            body.push_str("<div class=\"stale-warning\" role=\"note\">Stale output: cell source was edited after this output was produced.</div>\n");
+                        } else {
+                            body.push_str("<div class=\"outputs\">\n");
+                        }
                         body.push_str(&rendered_outputs);
                         body.push_str("</div>");
                     }
@@ -7900,7 +8250,7 @@ pub(crate) fn export_cells_html(title: &str, cells: &[StoredCell]) -> String {
         }
     }
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff;line-height:1.55}}.cell{{margin:0 0 14px;border:1px solid rgba(0,0,0,.1);border-radius:0}}.cell-meta{{padding:6px 12px;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#666;border-bottom:1px solid rgba(0,0,0,.08);background:#f2f2f4}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code>.source{{background:#f7f7f8}}.md-body{{padding:12px 16px}}.md-body h1,.md-body h2,.md-body h3{{margin:.6em 0 .35em}}.md-body p{{margin:.45em 0}}.md-body code{{background:#f2f2f4;padding:1px 4px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.md-body pre{{background:#f7f7f8;border:1px solid rgba(0,0,0,.08);margin:.5em 0}}.md-body blockquote{{margin:.5em 0;padding-left:12px;border-left:3px solid rgba(0,0,0,.18);color:#555}}.outputs{{border-top:1px solid rgba(0,0,0,.08);background:#fff}}.out{{padding:10px 12px;border-top:1px solid rgba(0,0,0,.05)}}.out:first-child{{border-top:none}}.out.stderr{{color:#8a4b00;background:#fffaf0}}.out.error{{color:#a81c1c;background:#fff5f5}}.out.image img{{max-width:100%;height:auto;display:block}}.out.table-wrap{{overflow:auto}}.out.table-wrap table{{border-collapse:collapse;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%}}.out.table-wrap th,.out.table-wrap td{{border:1px solid rgba(0,0,0,.1);padding:4px 8px;text-align:left}}.out.table-wrap th{{background:#f5f5f7}}.out-caption{{font-size:11px;color:#666;margin-top:6px}}.out.widget{{font-size:12.5px;color:#333;background:#f9f9fb}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff;line-height:1.55}}.cell{{margin:0 0 14px;border:1px solid rgba(0,0,0,.1);border-radius:0}}.cell-meta{{padding:6px 12px;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#666;border-bottom:1px solid rgba(0,0,0,.08);background:#f2f2f4}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code>.source{{background:#f7f7f8}}.md-body{{padding:12px 16px}}.md-body h1,.md-body h2,.md-body h3{{margin:.6em 0 .35em}}.md-body p{{margin:.45em 0}}.md-body code{{background:#f2f2f4;padding:1px 4px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.md-body pre{{background:#f7f7f8;border:1px solid rgba(0,0,0,.08);margin:.5em 0}}.md-body blockquote{{margin:.5em 0;padding-left:12px;border-left:3px solid rgba(0,0,0,.18);color:#555}}.outputs{{border-top:1px solid rgba(0,0,0,.08);background:#fff}}.stale-warning{{padding:6px 12px;font:11.5px/1.35 -apple-system,system-ui,sans-serif;color:#8a4b00;background:#fff8e6;border-bottom:1px solid rgba(138,75,0,.18)}}.out{{padding:10px 12px;border-top:1px solid rgba(0,0,0,.05)}}.out:first-child{{border-top:none}}.out.stderr{{color:#8a4b00;background:#fffaf0}}.out.error{{color:#a81c1c;background:#fff5f5}}.out.image img{{max-width:100%;height:auto;display:block}}.out.table-wrap{{overflow:auto}}.out.table-wrap table{{border-collapse:collapse;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%}}.out.table-wrap th,.out.table-wrap td{{border:1px solid rgba(0,0,0,.1);padding:4px 8px;text-align:left}}.out.table-wrap th{{background:#f5f5f7}}.out-caption{{font-size:11px;color:#666;margin-top:6px}}.out.widget{{font-size:12.5px;color:#333;background:#f9f9fb}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
         escape_html(title)
     )
 }

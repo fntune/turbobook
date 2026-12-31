@@ -117,6 +117,9 @@ impl Notebook {
         {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("changing cells", cx) {
+            return;
+        }
         if self.has_draft() {
             self.message = Some("Finish editing before changing the selection.".into());
             cx.notify();
@@ -241,6 +244,10 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if self.rows.is_empty() || self.controls.overlay.is_some() || self.inherited_selection() {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("running cells", cx) {
+            self.controls.advance = 0;
             return;
         }
         if self.publishing {

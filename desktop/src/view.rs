@@ -3268,20 +3268,25 @@ impl Notebook {
         }
         if !is_markdown && !deleted && !inherited {
             let run = id.clone();
+            let pull_blocking = interrupt.is_none() && self.pending_destructive_pull.is_some();
             let (icon, title) = if interrupt.is_some() {
                 (IconName::Square, "Interrupt cell")
+            } else if pull_blocking {
+                (IconName::Play, "Waiting for Google Drive pull to finish")
             } else {
                 (IconName::Play, "Run cell (⇧↩ or ⌘↩)")
             };
-            header_left = header_left.child(icon_button("run", icon, title).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if let Some(id) = &interrupt {
-                        this.command(Request::Interrupt { id: id.clone() }, window, cx);
-                    } else {
-                        this.run_cell(&run, window, cx);
-                    }
-                },
-            )));
+            header_left = header_left.child(
+                icon_button("run", icon, title)
+                    .disabled(pull_blocking)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(id) = &interrupt {
+                            this.command(Request::Interrupt { id: id.clone() }, window, cx);
+                        } else {
+                            this.run_cell(&run, window, cx);
+                        }
+                    })),
+            );
         }
         if is_sql && !inherited {
             let active_conn = sql_connection.clone().unwrap_or_else(|| "local".to_owned());
@@ -4517,7 +4522,11 @@ impl Notebook {
                             .child(text),
                     ),
             )
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, cx| {
+                let pull_active = weak
+                    .read_with(cx, |this, _| this.pending_destructive_pull.is_some())
+                    .unwrap_or(false);
+                let run_disabled = !connected || pull_active;
                 let w1 = weak.clone();
                 let w2 = weak.clone();
                 let w3 = weak.clone();
@@ -4529,16 +4538,18 @@ impl Notebook {
                 let below_cell = active_cell.clone();
                 let has_cell = active_cell.is_some();
                 let mut menu = menu
-                    .item(PopupMenuItem::new("Run All").disabled(!connected).on_click(
-                        move |_, window, cx| {
-                            let _ = w1.update(cx, |this, cx| {
-                                this.run_range(RunScope::All, None, window, cx)
-                            });
-                        },
-                    ))
+                    .item(
+                        PopupMenuItem::new("Run All")
+                            .disabled(run_disabled)
+                            .on_click(move |_, window, cx| {
+                                let _ = w1.update(cx, |this, cx| {
+                                    this.run_range(RunScope::All, None, window, cx)
+                                });
+                            }),
+                    )
                     .item(
                         PopupMenuItem::new("Run Above")
-                            .disabled(!connected || !has_cell)
+                            .disabled(run_disabled || !has_cell)
                             .on_click(move |_, window, cx| {
                                 let _ = w2.update(cx, |this, cx| {
                                     this.run_range(RunScope::Above, above_cell.clone(), window, cx)
@@ -4547,7 +4558,7 @@ impl Notebook {
                     )
                     .item(
                         PopupMenuItem::new("Run Below")
-                            .disabled(!connected || !has_cell)
+                            .disabled(run_disabled || !has_cell)
                             .on_click(move |_, window, cx| {
                                 let _ = w3.update(cx, |this, cx| {
                                     this.run_range(RunScope::Below, below_cell.clone(), window, cx)
@@ -4566,7 +4577,7 @@ impl Notebook {
                     .item({
                         let w_rra = weak.clone();
                         PopupMenuItem::new("Restart & Run All")
-                            .disabled(!connected)
+                            .disabled(run_disabled)
                             .on_click(move |_, window, cx| {
                                 let _ = w_rra
                                     .update(cx, |this, cx| this.restart_and_run_all(window, cx));

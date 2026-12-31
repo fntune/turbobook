@@ -638,6 +638,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("adding a SQL cell", cx) {
+            return;
+        }
         self.pending_delete = false;
         self.publish_and_run(
             false,
@@ -718,6 +721,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if !self.connected() {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
             return;
         }
         self.command(

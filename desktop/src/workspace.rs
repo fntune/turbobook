@@ -7,8 +7,8 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window, div,
+    App, AppContext as _, Context, Entity, Global, IntoElement, ParentElement as _, Render,
+    Styled as _, Subscription, Window, div,
 };
 
 use crate::{
@@ -78,15 +78,48 @@ struct CachedScan {
     outcome: ProjectScanOutcome,
 }
 
+/// Shared app-wide mapping of persisted `Preferences::project_folders` identities to their
+/// live resolved folder roots while bookmark migration has not yet persisted cleanly.
+/// Kept separate from each window's own `project_scopes` security-scoped access handles.
+#[derive(Default)]
+struct SharedResolvedProjectFolders(HashMap<PathBuf, PathBuf>);
+
+impl Global for SharedResolvedProjectFolders {}
+
+fn resolved_project_folder(pref_root: &Path, cx: &App) -> Option<PathBuf> {
+    cx.try_global::<SharedResolvedProjectFolders>()
+        .and_then(|shared| shared.0.get(pref_root).cloned())
+}
+
+fn with_shared_resolved_projects<R>(
+    cx: &mut App,
+    f: impl FnOnce(&mut HashMap<PathBuf, PathBuf>) -> R,
+) -> R {
+    if !cx.has_global::<SharedResolvedProjectFolders>() {
+        cx.set_global(SharedResolvedProjectFolders::default());
+    }
+    f(&mut cx.global_mut::<SharedResolvedProjectFolders>().0)
+}
+
+fn live_preference_project_roots(cx: &App) -> Vec<PathBuf> {
+    let shared = cx.try_global::<SharedResolvedProjectFolders>();
+    Preferences::current(cx)
+        .project_folders
+        .into_iter()
+        .map(|folder| {
+            shared
+                .and_then(|map| map.0.get(&folder).cloned())
+                .unwrap_or(folder)
+        })
+        .collect()
+}
+
 pub(crate) struct Workspace {
     tabs: Vec<TabEntry>,
     active: usize,
     active_project: Option<PathBuf>,
     last_tab_by_project: HashMap<Option<PathBuf>, u64>,
     collapsed_projects: HashSet<PathBuf>,
-    /// Live resolved project roots for remembered `Preferences::project_folders` whose
-    /// bookmark migration has not yet persisted cleanly (`persisted_pref_root -> live_root`).
-    resolved_project_folders: HashMap<PathBuf, PathBuf>,
     project_scopes: HashMap<PathBuf, ScopeGuard>,
     scan_cache: HashMap<PathBuf, CachedScan>,
     next_id: u64,
@@ -265,7 +298,6 @@ impl Workspace {
             active_project: project,
             last_tab_by_project,
             collapsed_projects,
-            resolved_project_folders: HashMap::new(),
             project_scopes: HashMap::new(),
             scan_cache: HashMap::new(),
             next_id: 2,
@@ -434,6 +466,13 @@ impl Workspace {
             } else {
                 any_migrated = true;
             }
+        }
+        if !initial_resolved_projects.is_empty() {
+            with_shared_resolved_projects(cx, |shared| {
+                for (pref_root, live_root) in initial_resolved_projects {
+                    shared.insert(pref_root, live_root);
+                }
+            });
         }
 
         for (tab_ix, saved) in state.open_tabs.iter().enumerate() {
@@ -781,7 +820,6 @@ impl Workspace {
             active_project,
             last_tab_by_project,
             collapsed_projects,
-            resolved_project_folders: initial_resolved_projects,
             project_scopes,
             scan_cache: HashMap::new(),
             next_id,
@@ -1098,20 +1136,25 @@ impl Workspace {
                     {
                         eprintln!("Turbobook project bookmark migration: {error:#}");
                         if in_prefs {
-                            self.resolved_project_folders
-                                .insert(raw_root.to_path_buf(), resolved.clone());
+                            with_shared_resolved_projects(cx, |shared| {
+                                shared.insert(raw_root.to_path_buf(), resolved.clone());
+                            });
                         }
                     } else {
-                        self.resolved_project_folders.remove(raw_root);
+                        with_shared_resolved_projects(cx, |shared| {
+                            shared.remove(raw_root);
+                        });
                         migrated = true;
                     }
                 } else if in_prefs {
-                    self.resolved_project_folders
-                        .insert(raw_root.to_path_buf(), resolved.clone());
+                    with_shared_resolved_projects(cx, |shared| {
+                        shared.insert(raw_root.to_path_buf(), resolved.clone());
+                    });
                 }
             } else if in_prefs {
-                self.resolved_project_folders
-                    .insert(raw_root.to_path_buf(), resolved.clone());
+                with_shared_resolved_projects(cx, |shared| {
+                    shared.insert(raw_root.to_path_buf(), resolved.clone());
+                });
             }
             if self.collapsed_projects.remove(raw_root) {
                 self.collapsed_projects.insert(resolved.clone());
@@ -1137,8 +1180,9 @@ impl Workspace {
 
     fn ensure_project_bookmarks(&mut self, cx: &mut App) -> bool {
         let pref_folders = Preferences::current(cx).project_folders;
-        self.resolved_project_folders
-            .retain(|pref_root, _| pref_folders.iter().any(|folder| folder == pref_root));
+        with_shared_resolved_projects(cx, |shared| {
+            shared.retain(|pref_root, _| pref_folders.iter().any(|folder| folder == pref_root));
+        });
 
         let mut live_roots = HashSet::new();
         let mut pref_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1146,7 +1190,7 @@ impl Workspace {
         let mut batch_items: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
 
         for pref_root in &pref_folders {
-            if let Some(live) = self.resolved_project_folders.get(pref_root).cloned() {
+            if let Some(live) = resolved_project_folder(pref_root, cx) {
                 if self.project_scopes.contains_key(&live) {
                     if live != *pref_root && crate::bookmarks::has_persisted_bookmark(&live, cx) {
                         pref_replacements.push((pref_root.clone(), live.clone()));
@@ -1198,10 +1242,13 @@ impl Workspace {
                         if crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
                             pref_replacements.push((pref_root.clone(), resolved.clone()));
                         }
-                        self.resolved_project_folders
-                            .insert(pref_root, resolved.clone());
+                        with_shared_resolved_projects(cx, |shared| {
+                            shared.insert(pref_root, resolved.clone());
+                        });
                     } else {
-                        self.resolved_project_folders.remove(&pref_root);
+                        with_shared_resolved_projects(cx, |shared| {
+                            shared.remove(&pref_root);
+                        });
                     }
                 }
                 live_roots.insert(resolved);
@@ -1215,9 +1262,11 @@ impl Workspace {
                 eprintln!("Turbobook project bookmark migration: {error:#}");
             } else {
                 migrated = true;
-                for (old_pref, _) in &pref_replacements {
-                    self.resolved_project_folders.remove(old_pref);
-                }
+                with_shared_resolved_projects(cx, |shared| {
+                    for (old_pref, _) in &pref_replacements {
+                        shared.remove(old_pref);
+                    }
+                });
             }
         }
         if !relocated_pairs.is_empty() {
@@ -1252,10 +1301,7 @@ impl Workspace {
     pub(crate) fn projects(&self, cx: &App) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         for folder in Preferences::current(cx).project_folders {
-            let folder = self
-                .resolved_project_folders
-                .get(&folder)
-                .cloned()
+            let folder = resolved_project_folder(&folder, cx)
                 .unwrap_or_else(|| crate::bookmarks::remap(&folder, cx));
             if !roots.iter().any(|existing| existing == &folder) {
                 roots.push(folder);
@@ -1968,12 +2014,17 @@ impl Workspace {
     }
 
     pub(crate) fn remove_project_folder(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let persisted_keys: Vec<PathBuf> = self
-            .resolved_project_folders
-            .iter()
-            .filter(|(_, live_root)| **live_root == root)
-            .map(|(pref_key, _)| pref_key.clone())
-            .collect();
+        let persisted_keys: Vec<PathBuf> = cx
+            .try_global::<SharedResolvedProjectFolders>()
+            .map(|shared| {
+                shared
+                    .0
+                    .iter()
+                    .filter(|(_, live_root)| **live_root == root)
+                    .map(|(pref_key, _)| pref_key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         if persisted_keys.is_empty() {
             if let Err(error) = Preferences::current(cx).forget_project(&root, cx) {
                 eprintln!("Turbobook remove project: {error:#}");
@@ -1983,7 +2034,9 @@ impl Workspace {
                 if let Err(error) = Preferences::current(cx).forget_project(&pref_key, cx) {
                     eprintln!("Turbobook remove project: {error:#}");
                 }
-                self.resolved_project_folders.remove(&pref_key);
+                with_shared_resolved_projects(cx, |shared| {
+                    shared.remove(&pref_key);
+                });
             }
         }
         self.collapsed_projects.remove(&root);
@@ -2285,6 +2338,18 @@ fn resolve_project_with_roots(
 }
 
 fn resolve_project(path: &Path, explicit: Option<&Path>, cx: &App) -> Option<PathBuf> {
+    if explicit.is_none() {
+        let live_roots = live_preference_project_roots(cx);
+        if let Some(selected) = live_roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+            && let Ok(root) = project_for_notebook(path, Some(selected))
+        {
+            return Some(root);
+        }
+    }
     if let Ok(root) = Preferences::current(cx).project_root(path, explicit) {
         return Some(root);
     }
@@ -3599,19 +3664,82 @@ mod tests {
             let snap = ws.snapshot_state(cx);
             assert_eq!(snap.active_project, Some(proj_b.clone()));
             assert_eq!(snap.open_tabs[0].path, Some(proj_b.join("from_b_now_c.tb")));
+        })
+        .unwrap();
 
-            // Once bookmark persistence recovers and both B and C are recorded, migration persists
-            // Preferences cleanly to [B, C] while keeping both folders live!
+        // Open a SECOND window (Cmd-N -> `Workspace::new_offline(None, ...)`) while bookmark
+        // persistence is STILL failing! Window 2 MUST share the persisted->live project mapping,
+        // expose BOTH B and C, find notebooks in BOTH B and C, and hold its own independent
+        // security-scoped access handles for BOTH B and C!
+        let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_offline(None, w, cx)
+        });
+        win2.update(cx, |ws2, w, cx| {
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_a.clone(), proj_b.clone()]
+            );
+            assert_eq!(
+                ws2.projects(cx),
+                vec![proj_b.clone(), proj_c.clone()],
+                "second window must expose BOTH renamed folders B and C (never collapsing both to B)"
+            );
+            assert!(
+                ws2.project_scopes.contains_key(&proj_b) && ws2.project_scopes.contains_key(&proj_c),
+                "second window must acquire its own security-scoped handles for BOTH B and C"
+            );
+
+            let discovered_win2 = ws2.all_discovered_files(cx);
+            assert!(
+                discovered_win2
+                    .iter()
+                    .any(|(r, p)| r == &proj_b && same_notebook_path(Some(p.as_path()), &nb_b)),
+                "second window must discover notebook in proj_b, got {discovered_win2:?}"
+            );
+            assert!(
+                discovered_win2
+                    .iter()
+                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
+                "second window must discover notebook in proj_c (must not be hidden!), got {discovered_win2:?}"
+            );
+
+            // Opening a file inside C from Window 2 also binds its live project root to C!
+            ws2.open_path_in_tab(nb_c.clone(), None, w, cx);
+            assert_eq!(ws2.active_project.as_deref(), Some(proj_c.as_path()));
+        })
+        .unwrap();
+
+        // Dropping Window 1's own security-scoped handles must NOT drop Window 2's handles:
+        // both B and C remain live and active via Window 2's separate ScopeGuards!
+        win.update(cx, |ws1, _, cx| {
+            ws1.project_scopes.clear();
+            ws1.tabs.clear();
+            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            assert_eq!(
+                harness.active_scope_count(),
+                2,
+                "Window 2 must still hold live scopes for BOTH B and C after Window 1 releases its scopes"
+            );
+            assert!(
+                harness.stops.lock().unwrap().is_empty(),
+                "neither B nor C may stop while Window 2 still holds its own ScopeGuards"
+            );
+        })
+        .unwrap();
+
+        // Once bookmark persistence recovers and both B and C are recorded, migration persists
+        // Preferences cleanly to [B, C] across windows while keeping both folders live!
+        win2.update(cx, |ws2, _, cx| {
             cx.global_mut::<crate::bookmarks::TestBookmarkHarness>()
                 .set_fail_persist(false);
             crate::bookmarks::record(&proj_b, cx);
             crate::bookmarks::record(&proj_c, cx);
-            let discovered_after = ws.all_discovered_files(cx);
+            let discovered_after = ws2.all_discovered_files(cx);
             assert_eq!(
                 Preferences::current(cx).project_folders,
                 vec![proj_b.clone(), proj_c.clone()]
             );
-            assert_eq!(ws.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
+            assert_eq!(ws2.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
             assert!(
                 discovered_after
                     .iter()

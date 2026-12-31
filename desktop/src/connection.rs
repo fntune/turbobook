@@ -11,8 +11,32 @@ use turbobook::{
     branches::{BranchInfo, BranchRequest},
     client::{Attachment, Client, SessionSubscription},
     hosting::SshConnection,
-    protocol::{ActorKind, Lifetime, Reply, Request, StreamFrame},
+    protocol::{ActorKind, Cursor, Lifetime, Reply, Request, StreamFrame},
 };
+
+#[derive(Debug)]
+pub(crate) struct ReceivedFrame {
+    pub frame: StreamFrame,
+    pub reconnected: bool,
+}
+
+impl ReceivedFrame {
+    #[cfg(test)]
+    pub(crate) fn new(frame: StreamFrame) -> Self {
+        Self {
+            frame,
+            reconnected: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reconnected(frame: StreamFrame) -> Self {
+        Self {
+            frame,
+            reconnected: true,
+        }
+    }
+}
 
 pub(crate) struct Connection {
     client: Client,
@@ -29,7 +53,7 @@ impl Connection {
     pub fn open(
         path: Option<&Path>,
         python: Option<&Path>,
-    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
         let executable = std::env::current_exe()?;
         let helper = executable
             .parent()
@@ -50,7 +74,7 @@ impl Connection {
         path: Option<&Path>,
         python: Option<&Path>,
         session: Option<&str>,
-    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
         let client = match session {
             Some(id) => Client::connect_remote(connection, id)?,
             None => Client::open_remote(connection, path, python)?,
@@ -61,7 +85,7 @@ impl Connection {
     pub fn open_branch(
         branch: &BranchInfo,
         remote: Option<&SshConnection>,
-    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
         let path = branch.path.as_deref().context("Missing branch path")?;
         let session = branch
             .session
@@ -94,7 +118,7 @@ impl Connection {
 
     pub(crate) fn from_client(
         client: Client,
-    ) -> Result<(Self, async_channel::Receiver<Result<StreamFrame>>)> {
+    ) -> Result<(Self, async_channel::Receiver<Result<ReceivedFrame>>)> {
         let attachment = client.attach_as(ActorKind::Mac)?;
         let actor = attachment.id().to_owned();
         let client = client.named(actor.clone());
@@ -181,12 +205,34 @@ impl ReconnectLimiter {
     }
 }
 
+fn next_received_frame(
+    frame: StreamFrame,
+    cursor: &mut Option<Cursor>,
+    resumed: &mut bool,
+) -> ReceivedFrame {
+    let reconnected = *resumed;
+    match &frame {
+        StreamFrame::Projection(projection) => {
+            *cursor = Some(projection.cursor.clone());
+            *resumed = false;
+        }
+        StreamFrame::Change(change) => {
+            *cursor = Some(change.cursor.clone());
+            *resumed = false;
+        }
+        StreamFrame::Resumed(_) => {
+            *resumed = false;
+        }
+    }
+    ReceivedFrame { frame, reconnected }
+}
+
 fn receive(
     client: Client,
     attachment: Attachment,
     mut subscription: SessionSubscription,
     reader: &Mutex<Reader>,
-    sender: &async_channel::Sender<Result<StreamFrame>>,
+    sender: &async_channel::Sender<Result<ReceivedFrame>>,
 ) {
     let mut attachment = Some(attachment);
     let mut cursor = None;
@@ -195,20 +241,8 @@ fn receive(
     loop {
         let failure = match subscription.recv() {
             Ok(Some(frame)) => {
-                match &frame {
-                    StreamFrame::Projection(projection) => {
-                        cursor = Some(projection.cursor.clone());
-                        resumed = false;
-                    }
-                    StreamFrame::Change(change) => {
-                        cursor = Some(change.cursor.clone());
-                        resumed = false;
-                    }
-                    StreamFrame::Resumed(_) => {
-                        resumed = false;
-                    }
-                }
-                if sender.send_blocking(Ok(frame)).is_err() {
+                let received = next_received_frame(frame, &mut cursor, &mut resumed);
+                if sender.send_blocking(Ok(received)).is_err() {
                     return;
                 }
                 continue;
@@ -281,5 +315,71 @@ mod tests {
         assert!(limiter.allow(t0 + std::time::Duration::from_millis(200)));
         assert!(!limiter.allow(t0 + std::time::Duration::from_millis(300)));
         assert!(limiter.allow(t0 + RECONNECT_BURST_WINDOW + std::time::Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn next_received_frame_tags_only_first_frame_after_reconnect() {
+        use std::path::PathBuf;
+        use turbobook::protocol::{Projection, SessionState};
+
+        let make_projection = |seq: u64| {
+            StreamFrame::Projection(Box::new(Projection {
+                cursor: Cursor {
+                    session: "sess-1".into(),
+                    sequence: seq,
+                },
+                state: SessionState {
+                    path: None,
+                    python: PathBuf::from("python3"),
+                    lifetime: Lifetime::Editor,
+                    revision: 1,
+                    saved_revision: 1,
+                    drafts: Vec::new(),
+                    editor_count: 1,
+                    active: None,
+                    pending: Vec::new(),
+                    pause: None,
+                    unknown_runs: Vec::new(),
+                    recovery_available: false,
+                    recovered_drafts: Vec::new(),
+                    backend: Default::default(),
+                    kernel_pid: None,
+                    kernel_rss_bytes: None,
+                    python_version: None,
+                    vars_generation: 0,
+                    stdin_prompt: None,
+                    drive: None,
+                    draft_generation: 0,
+                    // INTEGRATOR_WIRE: kernel_generation: 0,
+                },
+                cells: Vec::new(),
+                runs: Vec::new(),
+            }))
+        };
+
+        let mut cursor = None;
+        let mut resumed = false;
+
+        // 1. Initial connect snapshot is NOT marked reconnected.
+        let initial = next_received_frame(make_projection(1), &mut cursor, &mut resumed);
+        assert!(!initial.reconnected);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(1));
+
+        // 2. Ordinary mid-stream snapshot is NOT marked reconnected.
+        let ordinary = next_received_frame(make_projection(2), &mut cursor, &mut resumed);
+        assert!(!ordinary.reconnected);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(2));
+
+        // 3. Automatic subscription reconnect delivering a full snapshot IS tagged
+        //    `reconnected = true` on that first frame, then clears `resumed` for the next.
+        resumed = true;
+        let after_reconnect = next_received_frame(make_projection(5), &mut cursor, &mut resumed);
+        assert!(after_reconnect.reconnected);
+        assert!(!resumed);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(5));
+
+        let subsequent = next_received_frame(make_projection(6), &mut cursor, &mut resumed);
+        assert!(!subsequent.reconnected);
+        assert_eq!(cursor.as_ref().map(|c| c.sequence), Some(6));
     }
 }

@@ -264,12 +264,16 @@ pub(crate) fn widget_update_request(
     value: Value,
     client_id: Option<String>,
     sequence: Option<u64>,
+    kernel_generation: Option<u64>,
 ) -> Request {
+    // INTEGRATOR_WIRE: remove `let _ = kernel_generation;` and uncomment `kernel_generation,` below
+    let _ = kernel_generation;
     Request::WidgetUpdate {
         widget_id: widget_id.into(),
         value,
         client_id,
         sequence,
+        // INTEGRATOR_WIRE: kernel_generation,
     }
 }
 
@@ -351,6 +355,8 @@ pub(crate) struct WidgetHost {
     pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
     #[cfg(test)]
     pub(crate) test_dispatched_requests: Vec<(String, Value, String, u64)>,
+    #[cfg(test)]
+    pub(crate) test_dispatched_kernel_generations: Vec<Option<u64>>,
     #[cfg(test)]
     pub(crate) test_next_dispatch_errors: std::collections::VecDeque<anyhow::Error>,
     #[cfg(test)]
@@ -639,13 +645,19 @@ impl Notebook {
         // WIDGET_RETRY_MAX_ATTEMPTS total transmissions (1 initial + 2 backoff retries).
         update.attempts = update.attempts.saturating_add(1);
         let client_id = self.widget_client_id.clone();
+        let kernel_generation = self.kernel_generation;
         #[cfg(test)]
-        self.widgets.test_dispatched_requests.push((
-            widget_id.clone(),
-            update.value.clone(),
-            client_id.clone(),
-            update.seq,
-        ));
+        {
+            self.widgets.test_dispatched_requests.push((
+                widget_id.clone(),
+                update.value.clone(),
+                client_id.clone(),
+                update.seq,
+            ));
+            self.widgets
+                .test_dispatched_kernel_generations
+                .push(kernel_generation);
+        }
         let dispatch_epoch = self.widgets.resume_epoch;
         self.widgets.retry_tasks.remove(&widget_id);
         self.widgets.in_flight_updates.insert(
@@ -671,6 +683,7 @@ impl Notebook {
                         update.value.clone(),
                         Some(client_id),
                         Some(update.seq),
+                        kernel_generation,
                     ));
                     self.finish_widget_update_with_action(
                         widget_id,
@@ -703,6 +716,7 @@ impl Notebook {
                 update.value.clone(),
                 Some(client_id),
                 Some(update.seq),
+                kernel_generation,
             ));
             self.finish_widget_update_with_action(
                 widget_id,
@@ -721,6 +735,7 @@ impl Notebook {
             update.value.clone(),
             Some(client_id),
             Some(update.seq),
+            kernel_generation,
         );
         let action = turbobook::feedback::Action::for_request(&req);
         self.request_remote(
@@ -772,6 +787,7 @@ impl Notebook {
             update.value.clone(),
             Some(self.widget_client_id.clone()),
             Some(update.seq),
+            self.kernel_generation,
         ));
         self.finish_widget_update_with_action(
             widget_id,
@@ -1805,12 +1821,19 @@ mod tests {
             }
         );
         assert_eq!(
-            widget_update_request("w_1", json!("Bob"), Some("client-1".into()), Some(1)),
+            widget_update_request(
+                "w_1",
+                json!("Bob"),
+                Some("client-1".into()),
+                Some(1),
+                Some(2),
+            ),
             Request::WidgetUpdate {
                 widget_id: "w_1".into(),
                 value: json!("Bob"),
                 client_id: Some("client-1".into()),
                 sequence: Some(1),
+                // INTEGRATOR_WIRE: kernel_generation: Some(2),
             }
         );
 
