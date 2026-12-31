@@ -93,11 +93,10 @@ def _chk_dl(): _remaining_timeout(15.0)
 def _pos_float(x, d): return float(x) if _is(x, (int, float)) and not _is(x, bool) and x > 0 else d
 def _dl_end(default_s=30.0):
  return None if (end := _dl_mono()) is None else min(end, _now() + _pos_float(default_s, 30.0))
-def _insp_dl(cmd, default_s):
- tms, now = cmd.get("timeout_ms"), _now()
- if _is(tms, (int, float)) and not _is(tms, bool) and tms == tms:
-  return now + (0.0 if tms <= 0 else min(default_s, float(tms) / 1000.0))
- return now + default_s
+def _insp_dl(c, d, t0=None):
+ t, o, n = c.get("timeout_ms"), c.get("deadline_offset_ms"), _now()
+ dl = n + (min(d, max(0.0, t / 1e3)) if type(t) in (int, float) and abs(t) < 1e308 else d)
+ return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and type(o) in (int, float) and abs(o) < 1e308 else dl
 def _clamp_timeout(t, default_s):
  if _is(t, tuple) and len(t) == 2:
   rem = _remaining_timeout(default_s)
@@ -1404,7 +1403,7 @@ class _ColabKernelBridge:
   self.snapshot_codec, self.chart_formatter, self.exploration = snapshot_codec, chart_formatter, exploration
   self.personal = self.branch = self._unconfirmed_exploration_creation = False
   self._kernel_creation_done, self._exploration_kernels, self.explorations = threading.Event(), set(), {}
-  self.exploration_enabled = bool(snapshot_codec) and os.environ.get("TURBOBOOK_COLAB_EXPLORE") == "1"
+  self.exploration_enabled = bool(snapshot_codec) and os.environ.get("TURBOBOOK_COLAB_EXPLORE") == "1"; self._t0 = _now()
  def _proxy_conn(self):
   with self._conn_lock: return self._conn_state[0]
  def _set_proxy_conn(self, url, token, expire_ts):
@@ -1576,7 +1575,7 @@ class _ColabKernelBridge:
    except _TE:
     if _env_dl() is not None: raise
    except _EX: pass
-   self._last_rss = info.get("rss_bytes")
+   self._last_rss = info.get("rss_bytes"); self._t0 = _now()
    self._emit({"event": "ready", "version": 2, "pid": info.get("pid"), "python_version": info.get("python_version"), "rss_bytes": self._last_rss, "kernel_id": self.kernel_id})
   finally: os.environ.pop("TB_DEADLINE_EPOCH_MS", None); _env_dl()
  def _consume_pending_interrupt(self, run):
@@ -2054,15 +2053,15 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
      if (t := self._prepare_interrupt(cmd["run"])) is not None: _bg(t._finish_scheduled_interrupt, cmd["run"])
     elif k == "stdin_reply": self._handle_stdin_reply(cmd.get("text"), cmd.get("run"))
     elif k == "inspect_vars":
-     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, INSPECT_VARS_TIMEOUT)
+     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, INSPECT_VARS_TIMEOUT, self._t0)
      if dl > _now() and self._try_reserve_inspection(): _bg(self._handle_inspect_vars, rid, dl, True)
      else: self._emit({"event": "variables", "request_id": rid, "variables": []})
     elif k == "complete":
-     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, COMPLETE_TIMEOUT)
+     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, COMPLETE_TIMEOUT, self._t0)
      if dl > _now() and self._try_reserve_inspection(): _bg(self._handle_complete, rid, str(cmd.get("code", "")), int(cmd.get("line", 0)), int(cmd.get("col", 0)), dl, True)
      else: self._emit({"event": "completions", "request_id": rid, "items": []})
     elif k == "introspect_schema":
-     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, SCHEMA_TIMEOUT)
+     rid, dl = str(cmd["request_id"]), _insp_dl(cmd, SCHEMA_TIMEOUT, self._t0)
      if dl <= _now(): self._emit({"event": "schema", "request_id": rid, "tables": [], "error": "Kernel inspection expired."})
      elif self._try_reserve_inspection(): _bg(self._handle_introspect_schema, rid, cmd.get("connection"), dl, True)
      else: self._emit({"event": "schema", "request_id": rid, "tables": [], "error": "Colab kernel is busy; schema inspection skipped."})

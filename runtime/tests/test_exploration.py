@@ -839,3 +839,326 @@ def test_container_worker_utf8_rewrite_and_oversized_rewritten_frame_expiry() ->
         worker_thread.join(timeout=5.0)
         worker_end.close()
         peer_host_end.close()
+
+
+def test_container_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+    import threading
+    from worker_source import WORKER_SOURCE
+
+    db_path = tmp_path / "astra_proxy.sqlite"
+    with sqlite3.connect(db_path) as con:
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        con.commit()
+    sqlite_conn = {"id": "proxy-spy-db", "type": "sqlite", "path": str(db_path)}
+
+    ext: dict[str, Any] = {"__name__": "_tb_explore_host_offset"}
+    exec(
+        compile(
+            (RUNTIME / "exploration_state.py").read_text()
+            + "\n"
+            + (RUNTIME / "checkpoints.py").read_text()
+            + "\n"
+            + (RUNTIME / "exploration.py").read_text(),
+            "<explore_host_offset>",
+            "exec",
+        ),
+        ext,
+    )
+
+    host_end, worker_end = socket.socketpair()
+    peer_host_end, peer_worker_end = socket.socketpair()
+    for s in (host_end, peer_host_end):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+    for s in (worker_end, peer_worker_end):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+    host_end.settimeout(15.0)
+
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", WORKER_SOURCE, str(peer_worker_end.fileno())],
+        cwd=tmp_path,
+        pass_fds=(peer_worker_end.fileno(),),
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    peer_worker_end.close()
+
+    real_peer = ext["_Peer"](proc, peer_host_end)
+    ext["_container_peer"] = lambda _launch, *, experiment=False: real_peer
+
+    proxy_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(worker_end, ("", "", "")),
+        daemon=True,
+    )
+    proxy_thread.start()
+
+    host_reader = host_end.makefile("rb")
+    try:
+        def encode(msg: dict[str, Any]) -> bytes:
+            return (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+
+        def host_send(msg: dict[str, Any]) -> None:
+            host_end.sendall(encode(msg))
+
+        def host_recv() -> dict[str, Any]:
+            line = host_reader.readline()
+            assert line, "container proxy disconnected"
+            return json.loads(line.decode("utf-8"))
+
+        def host_run(run: str, source: str) -> tuple[list[dict[str, Any]], str]:
+            host_send({"command": "execute", "run": run, "source": source})
+            outs: list[dict[str, Any]] = []
+            while True:
+                ev = host_recv()
+                assert ev.get("run") == run, ev
+                if ev["event"] == "finished":
+                    return outs, ev["outcome"]
+                assert ev["event"] == "output", ev
+                outs.append(ev["output"])
+
+        ready = host_recv()
+        assert ready["event"] == "ready", ready
+        host_ready_at = time.monotonic()
+
+        outs, outcome = host_run(
+            "setup-spy",
+            (
+                "import sqlite3, time\n"
+                "repr_hits = 0\n"
+                "dir_hits = 0\n"
+                "sql_hits = 0\n"
+                "_orig_connect = sqlite3.connect\n"
+                "def _counted_connect(*a, **kw):\n"
+                "    global sql_hits\n"
+                "    sql_hits += 1\n"
+                "    return _orig_connect(*a, **kw)\n"
+                "sqlite3.connect = _counted_connect\n"
+                "class Spy:\n"
+                "    def __repr__(self):\n"
+                "        global repr_hits\n"
+                "        repr_hits += 1\n"
+                "        return f'spy-{repr_hits}'\n"
+                "    def __dir__(self):\n"
+                "        global dir_hits\n"
+                "        dir_hits += 1\n"
+                "        return ['alpha_attr']\n"
+                "spy = Spy()\n"
+            ),
+        )
+        assert outcome == "succeeded", outs
+
+        big_reply = "A" * (384 * 1024)
+
+        # Round 1: Block on input(), then run ~320ms CPU sum(range(...)); immediately push
+        # 384 KiB stdin_reply + 3 inspections (timeout_ms=120 + host-anchored deadline_offset_ms)
+        # through the 16 KiB send buffer.
+        host_send(
+            {
+                "command": "execute",
+                "run": "r-cpu",
+                "source": (
+                    "answer = input('prompt: ')\n"
+                    "_end = time.monotonic() + 0.32\n"
+                    "_acc = 0\n"
+                    "while time.monotonic() < _end:\n"
+                    "    _acc += sum(range(2_000_000))\n"
+                ),
+            }
+        )
+        ev = host_recv()
+        assert ev["event"] == "stdin_request" and ev["run"] == "r-cpu"
+
+        dl1 = time.monotonic() + 0.12
+        off1 = round((dl1 - host_ready_at) * 1000.0, 3)
+        batch1 = (
+            encode({"command": "stdin_reply", "run": "r-cpu", "text": big_reply})
+            + encode({"command": "inspect_vars", "request_id": "p1-v", "timeout_ms": 120, "deadline_offset_ms": off1})
+            + encode({"command": "complete", "request_id": "p1-c", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 120, "deadline_offset_ms": off1})
+            + encode({"command": "introspect_schema", "request_id": "p1-s", "connection": sqlite_conn, "timeout_ms": 120, "deadline_offset_ms": off1})
+        )
+        host_end.sendall(batch1)
+
+        got1: dict[str, dict[str, Any]] = {}
+        fin1 = False
+        while not fin1 or len(got1) < 3:
+            msg = host_recv()
+            if msg["event"] == "finished" and msg.get("run") == "r-cpu":
+                assert msg["outcome"] == "succeeded"
+                fin1 = True
+            elif msg.get("request_id") in ("p1-v", "p1-c", "p1-s"):
+                got1[msg["request_id"]] = msg
+
+        assert got1["p1-v"] == {"event": "variables", "request_id": "p1-v", "variables": []}
+        assert got1["p1-c"] == {"event": "completions", "request_id": "p1-c", "items": []}
+        assert got1["p1-s"]["event"] == "schema" and got1["p1-s"]["tables"] == []
+        assert "timed out" in got1["p1-s"].get("error", "").lower()
+
+        outs, outcome = host_run("chk-1", "(len(answer), repr_hits, dir_hits, sql_hits)")
+        assert outcome == "succeeded" and outs[0]["text"] == f"({384 * 1024}, 0, 0, 0)"
+
+        # Round 2: Delayed 384 KiB stdin_reply delivery (~170ms across 16 KiB buffer) followed
+        # by short CPU sum(range(100_000)): if exploration.py ignored incoming deadline_offset_ms
+        # and minted a fresh 120ms deadline at proxy receipt, all 3 inspections would execute!
+        host_send(
+            {
+                "command": "execute",
+                "run": "r-stall",
+                "source": "answer2 = input('prompt2: ')\n_acc2 = sum(range(100_000))\n",
+            }
+        )
+        ev2 = host_recv()
+        assert ev2["event"] == "stdin_request" and ev2["run"] == "r-stall"
+
+        dl2 = time.monotonic() + 0.12
+        off2 = round((dl2 - host_ready_at) * 1000.0, 3)
+        reply_bytes = encode({"command": "stdin_reply", "run": "r-stall", "text": big_reply})
+        chunk_sz = 16384
+        for i in range(0, len(reply_bytes), chunk_sz):
+            host_end.sendall(reply_bytes[i : i + chunk_sz])
+            if i == 0:
+                time.sleep(0.17)
+        host_end.sendall(
+            encode({"command": "inspect_vars", "request_id": "p2-v", "timeout_ms": 120, "deadline_offset_ms": off2})
+            + encode({"command": "complete", "request_id": "p2-c", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 120, "deadline_offset_ms": off2})
+            + encode({"command": "introspect_schema", "request_id": "p2-s", "connection": sqlite_conn, "timeout_ms": 120, "deadline_offset_ms": off2})
+        )
+
+        got2: dict[str, dict[str, Any]] = {}
+        fin2 = False
+        while not fin2 or len(got2) < 3:
+            msg = host_recv()
+            if msg["event"] == "finished" and msg.get("run") == "r-stall":
+                assert msg["outcome"] == "succeeded"
+                fin2 = True
+            elif msg.get("request_id") in ("p2-v", "p2-c", "p2-s"):
+                got2[msg["request_id"]] = msg
+
+        assert got2["p2-v"] == {"event": "variables", "request_id": "p2-v", "variables": []}
+        assert got2["p2-c"] == {"event": "completions", "request_id": "p2-c", "items": []}
+        assert got2["p2-s"]["event"] == "schema" and got2["p2-s"]["tables"] == []
+        assert "timed out" in got2["p2-s"].get("error", "").lower()
+
+        outs, outcome = host_run("chk-2", "(len(answer2), repr_hits, dir_hits, sql_hits)")
+        assert outcome == "succeeded" and outs[0]["text"] == f"({384 * 1024}, 0, 0, 0)"
+
+        # Verify fresh non-expired inspections still execute and trigger all 3 spies.
+        ok_off = round((time.monotonic() + 5.0 - host_ready_at) * 1000.0, 3)
+        host_send({"command": "inspect_vars", "request_id": "p-ok-v", "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+        assert any(v["name"] == "spy" for v in host_recv()["variables"])
+        host_send({"command": "complete", "request_id": "p-ok-c", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+        assert any(i["label"] == "alpha_attr" for i in host_recv()["items"])
+        host_send({"command": "introspect_schema", "request_id": "p-ok-s", "connection": sqlite_conn, "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+        assert [t["table"] for t in host_recv()["tables"]] == ["items"]
+
+        outs, outcome = host_run("chk-3", "(repr_hits >= 1, dir_hits >= 1, sql_hits >= 1)")
+        assert outcome == "succeeded" and outs[0]["text"] == "(True, True, True)"
+    finally:
+        host_reader.close()
+        host_end.close()
+        proxy_thread.join(timeout=5.0)
+        worker_end.close()
+        real_peer.close()
+
+
+def test_container_worker_honors_and_preserves_host_deadline_offset_ms() -> None:
+    import threading
+    from types import SimpleNamespace
+
+    ext: dict[str, Any] = {"__name__": "_tb_explore_preserve_off"}
+    exec(
+        compile(
+            (RUNTIME / "exploration_state.py").read_text()
+            + "\n"
+            + (RUNTIME / "checkpoints.py").read_text()
+            + "\n"
+            + (RUNTIME / "exploration.py").read_text(),
+            "<explore_preserve_off>",
+            "exec",
+        ),
+        ext,
+    )
+
+    # Unit check invalid / non-finite deadline_offset_ms values do not crash or falsely expire.
+    insp_dl = ext["_inspection_deadline"]
+    t0 = time.monotonic() - 1.0
+    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400):
+        dl = insp_dl({"timeout_ms": 500, "deadline_offset_ms": bad}, 8.0, t0)
+        assert dl > time.monotonic() + 0.35
+    for expired in (0, -1, -250.5):
+        dl = insp_dl({"timeout_ms": 5000, "deadline_offset_ms": expired}, 8.0, t0)
+        assert dl <= time.monotonic()
+
+    host_end, worker_end = socket.socketpair()
+    peer_host_end, peer_container_end = socket.socketpair()
+    host_end.settimeout(15.0)
+    peer_container_end.settimeout(15.0)
+
+    fake_proc = SimpleNamespace(pid=0, kill=lambda: None, wait=lambda: 0)
+    fake_peer = ext["_Peer"](fake_proc, peer_host_end)
+    ext["_container_peer"] = lambda _launch, *, experiment=False: fake_peer
+
+    worker_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(worker_end, ("", "", "")),
+        daemon=True,
+    )
+    worker_thread.start()
+
+    host_reader = host_end.makefile("rb")
+    peer_reader = peer_container_end.makefile("rb")
+    try:
+        def host_send(msg: dict[str, Any]) -> None:
+            host_end.sendall((json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8"))
+
+        def host_recv() -> dict[str, Any]:
+            line = host_reader.readline()
+            assert line
+            return json.loads(line.decode("utf-8"))
+
+        peer_container_end.sendall(
+            (json.dumps({"event": "ready", "version": 1, "pid": 789, "python_version": "3.12.0", "rss_bytes": 1024}) + "\n").encode("utf-8")
+        )
+        assert host_recv()["event"] == "ready"
+        host_ready_at = time.monotonic()
+        time.sleep(0.08)
+
+        # 1. Zero, negative, and already-elapsed host deadline_offset_ms expire immediately
+        #    at proxy receipt without ever reaching peer.
+        for suffix, off in (("zero", 0), ("neg", -15), ("past", 10)):
+            host_send({"command": "inspect_vars", "request_id": f"ex-v-{suffix}", "timeout_ms": 5000, "deadline_offset_ms": off})
+            assert host_recv() == {"event": "variables", "request_id": f"ex-v-{suffix}", "variables": []}
+            host_send({"command": "complete", "request_id": f"ex-c-{suffix}", "code": "x", "line": 0, "col": 1, "timeout_ms": 5000, "deadline_offset_ms": off})
+            assert host_recv() == {"event": "completions", "request_id": f"ex-c-{suffix}", "items": []}
+            host_send({"command": "introspect_schema", "request_id": f"ex-s-{suffix}", "connection": None, "timeout_ms": 5000, "deadline_offset_ms": off})
+            sev = host_recv()
+            assert sev["event"] == "schema" and sev["request_id"] == f"ex-s-{suffix}" and sev["tables"] == []
+
+        # 2. Earlier incoming host deadline_offset_ms (< local timeout_ms) is preserved across
+        #    write_lock contention in BOTH forwarded timeout_ms AND forwarded deadline_offset_ms!
+        with fake_peer.write_lock:
+            target_off = round((time.monotonic() + 0.35 - host_ready_at) * 1000.0, 3)
+            host_send(
+                {
+                    "command": "inspect_vars",
+                    "request_id": "keep-earlier",
+                    "timeout_ms": 5000,
+                    "deadline_offset_ms": target_off,
+                }
+            )
+            time.sleep(0.15)
+
+        forwarded = json.loads(peer_reader.readline().decode("utf-8"))
+        assert forwarded["command"] == "inspect_vars" and forwarded["request_id"] == "keep-earlier"
+        assert forwarded["deadline_offset_ms"] == pytest.approx(target_off, abs=15.0)
+        assert 0 < forwarded["timeout_ms"] < 260, f"Expected remaining budget ~200ms, got {forwarded['timeout_ms']}"
+    finally:
+        host_reader.close()
+        peer_reader.close()
+        host_end.close()
+        peer_container_end.close()
+        worker_thread.join(timeout=5.0)
+        worker_end.close()
+        peer_host_end.close()

@@ -5118,5 +5118,420 @@ def test_slow_macos_keychain_lookup_blocks_late_modify_delete_and_cli_file_fallb
         read_spy.assert_not_called()
 
 
+def test_ws_send_frame_deterministic_clock_select_budgets_and_zero_late_sends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl as _ssl
+
+    class _FakeSocket(socket.socket):
+        def __init__(self) -> None:
+            self._timeout: float | None = None
+            self.send_calls: list[tuple[int, float | None, float]] = []
+            self.shutdowns: list[int] = []
+            self._send_script: list[Any] = []
+
+        def gettimeout(self) -> float | None:
+            return self._timeout
+
+        def settimeout(self, value: float | None) -> None:
+            self._timeout = value
+
+        def send(self, data: Any, flags: int = 0) -> int:
+            del flags
+            self.send_calls.append((len(data), self._timeout, clock["t"]))
+            action = self._send_script.pop(0)
+            return action(data)
+
+        def shutdown(self, how: int) -> None:
+            self.shutdowns.append(how)
+
+        def close(self) -> None:
+            pass
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(colab_worker, "_now", lambda: clock["t"])
+
+    def make_ws(sock: _FakeSocket) -> Any:
+        ws = object.__new__(colab_worker._WebSocketClient)
+        ws._sock, ws._send_lock, ws._closed, ws._leftover = sock, threading.Lock(), False, b""
+        return ws
+
+    def make_sock() -> _FakeSocket:
+        sk = socket.socket.__new__(_FakeSocket)
+        _FakeSocket.__init__(sk)
+        return sk
+
+    # 1. Multi-iteration partial send: exact remaining select wait budgets on every iteration
+    #    and ZERO send() call once monotonic clock reaches deadline during select (even if
+    #    select still reports the socket writable!).
+    sk1 = make_sock()
+    ws1 = make_ws(sk1)
+    select_calls1: list[tuple[list[Any], list[Any], float]] = []
+    select_steps1 = [
+        (1000.050, True),  # 1000.000 -> 1000.050 (rem passed: 0.180)
+        (1000.130, True),  # 1000.070 -> 1000.130 (rem passed: 0.110)
+        (1000.180, True),  # 1000.150 -> 1000.180 == exact deadline (rem passed: 0.030), writable!
+    ]
+
+    def fake_select1(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+        del xlist
+        select_calls1.append((list(rlist), list(wlist), timeout))
+        next_t, ready = select_steps1.pop(0)
+        clock["t"] = next_t
+        return (list(rlist) if ready else [], list(wlist) if ready else [], [])
+
+    def send_chunk(next_t: float, nbytes: int) -> Any:
+        def _do(_data: Any) -> int:
+            clock["t"] = next_t
+            return nbytes
+        return _do
+
+    sk1._send_script = [
+        send_chunk(1000.070, 4096),  # 1000.050 -> 1000.070
+        send_chunk(1000.150, 4096),  # 1000.130 -> 1000.150
+        lambda _d: (_ for _ in ()).throw(AssertionError("send() MUST NOT run once clock >= deadline")),
+    ]
+    monkeypatch.setattr(colab_worker.select, "select", fake_select1)
+
+    with pytest.raises(TimeoutError, match="WebSocket send timed out"):
+        ws1._send_frame(0x1, b"x" * 20_000, deadline=1000.180)
+
+    assert len(select_calls1) == 3
+    assert [c[0] for c in select_calls1] == [[], [], []]
+    assert [c[1] for c in select_calls1] == [[sk1], [sk1], [sk1]]
+    assert [c[2] for c in select_calls1] == [
+        pytest.approx(0.180),
+        pytest.approx(0.110),
+        pytest.approx(0.030),
+    ]
+    assert len(sk1.send_calls) == 2
+    assert all(sz <= 8192 and to == 0.0 and ts < 1000.180 for sz, to, ts in sk1.send_calls)
+    assert sk1.gettimeout() is None
+    assert ws1._closed is True and sk1.shutdowns == [socket.SHUT_RDWR]
+
+    # 2. Clock already at or past deadline on entry: 0 select calls, 0 send() calls, intact WS.
+    for start_t in (2000.0, 2000.05):
+        clock["t"] = start_t
+        sk2 = make_sock()
+        ws2 = make_ws(sk2)
+        called_select = False
+
+        def fail_select(*_a: Any) -> Any:
+            nonlocal called_select
+            called_select = True
+            raise AssertionError("select() must not run when already expired")
+
+        monkeypatch.setattr(colab_worker.select, "select", fail_select)
+        with pytest.raises(TimeoutError):
+            ws2._send_frame(0x1, b"hi", deadline=2000.0)
+        assert not called_select and sk2.send_calls == [] and ws2._closed is False
+
+    # 3. Clock reaches deadline during first select (even when writable): 0 send() calls, intact WS.
+    clock["t"] = 3000.0
+    sk3 = make_sock()
+    ws3 = make_ws(sk3)
+    seen3: list[float] = []
+
+    def fake_select3(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+        del rlist, xlist
+        seen3.append(timeout)
+        clock["t"] = 3000.050  # exactly deadline
+        return ([], list(wlist), [])
+
+    monkeypatch.setattr(colab_worker.select, "select", fake_select3)
+    with pytest.raises(TimeoutError):
+        ws3._send_frame(0x1, b"zero-send", deadline=3000.050)
+    assert seen3 == [pytest.approx(0.050)]
+    assert sk3.send_calls == [] and ws3._closed is False and sk3.shutdowns == []
+
+    # 4. select times out returning empty ready lists: 0 send() calls, intact WS.
+    clock["t"] = 3500.0
+    sk4 = make_sock()
+    ws4 = make_ws(sk4)
+    seen4: list[float] = []
+
+    def fake_select4(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+        del rlist, wlist, xlist
+        seen4.append(timeout)
+        return ([], [], [])
+
+    monkeypatch.setattr(colab_worker.select, "select", fake_select4)
+    with pytest.raises(TimeoutError):
+        ws4._send_frame(0x1, b"empty-select", deadline=3500.075)
+    assert seen4 == [pytest.approx(0.075)]
+    assert sk4.send_calls == [] and ws4._closed is False
+
+    # 5. SSLWantReadError switches select from write-list to read-list with exact remaining budget;
+    #    clock exceeds deadline during read-list select -> ZERO post-deadline send() calls & dirty close.
+    clock["t"] = 4000.0
+    sk5 = make_sock()
+    ws5 = make_ws(sk5)
+    select_calls5: list[tuple[list[Any], list[Any], float]] = []
+
+    def fake_select5(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+        del xlist
+        select_calls5.append((list(rlist), list(wlist), timeout))
+        if len(select_calls5) == 1:
+            clock["t"] += 0.020  # 4000.000 -> 4000.020
+            return ([], list(wlist), [])
+        clock["t"] += 0.065  # 4000.040 -> 4000.105 (> 4000.100 deadline)
+        return (list(rlist), [], [])
+
+    def raise_want_read(_data: Any) -> int:
+        clock["t"] += 0.020  # 4000.020 -> 4000.040
+        raise _ssl.SSLWantReadError("want read")
+
+    sk5._send_script = [
+        raise_want_read,
+        lambda _d: (_ for _ in ()).throw(AssertionError("send() MUST NOT run after deadline")),
+    ]
+    monkeypatch.setattr(colab_worker.select, "select", fake_select5)
+
+    with pytest.raises(TimeoutError):
+        ws5._send_frame(0x1, b"tls-reneg", deadline=4000.100)
+
+    assert len(select_calls5) == 2
+    assert select_calls5[0] == ([], [sk5], pytest.approx(0.100))
+    assert select_calls5[1] == ([sk5], [], pytest.approx(0.060))
+    assert len(sk5.send_calls) == 1 and sk5.send_calls[0][2] < 4000.100
+    assert sk5.gettimeout() is None
+    assert ws5._closed is True and sk5.shutdowns == [socket.SHUT_RDWR]
+
+
+def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "astra_colab.sqlite"
+    with sqlite3.connect(db_path) as con:
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+        con.commit()
+    sqlite_conn = {"type": "sqlite", "path": str(db_path)}
+
+    # Unit check _insp_dl invalid / non-finite / expired deadline_offset_ms values.
+    t0 = time.monotonic() - 1.0
+    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400):
+        dl = colab_worker._insp_dl({"timeout_ms": 500, "deadline_offset_ms": bad}, 8.0, t0)
+        assert dl > time.monotonic() + 0.35
+    for expired in (0, -1, -250.5):
+        dl = colab_worker._insp_dl({"timeout_ms": 5000, "deadline_offset_ms": expired}, 8.0, t0)
+        assert dl <= time.monotonic()
+
+    with closing(MockColabServer()) as server:
+        host_end, child_end = socket.socketpair()
+        host_end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
+        child_end.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+        host_end.settimeout(15.0)
+
+        bridge = colab_worker._ColabKernelBridge(child_end)
+        sent_inspections: list[str] = []
+        orig_send_jupyter = bridge._send_jupyter
+
+        def _spy_send_jupyter(channel: str, msg_type: str, content: dict[str, Any], **kw: Any) -> str:
+            if msg_type == "complete_request":
+                sent_inspections.append("complete")
+            elif msg_type == "execute_request":
+                code = str(content.get("code", ""))
+                if "__TB_VARS__" in code:
+                    sent_inspections.append("inspect_vars")
+                elif "__TB_SCHEMA__" in code:
+                    sent_inspections.append("introspect_schema")
+            return orig_send_jupyter(channel, msg_type, content, **kw)
+
+        bridge._send_jupyter = _spy_send_jupyter  # type: ignore[method-assign]
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host_end.makefile("rb")
+        try:
+            def encode(msg: dict[str, Any]) -> bytes:
+                return (json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8")
+
+            def send_msg(msg: dict[str, Any]) -> None:
+                host_end.sendall(encode(msg))
+
+            def recv_msg() -> dict[str, Any]:
+                line = reader.readline()
+                assert line, "colab bridge disconnected"
+                return json.loads(line.decode("utf-8"))
+
+            def run_cell(run: str, source: str) -> tuple[list[dict[str, Any]], str]:
+                send_msg({"command": "execute", "run": run, "source": source})
+                outs: list[dict[str, Any]] = []
+                while True:
+                    ev = recv_msg()
+                    assert ev.get("run") == run, ev
+                    if ev["event"] == "finished":
+                        return outs, ev["outcome"]
+                    assert ev["event"] == "output", ev
+                    outs.append(ev["output"])
+
+            rt = server.create_runtime_record(
+                {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+            )
+            conn_info = rt["connectionInfo"]
+            send_msg(
+                {
+                    "command": "connect",
+                    "access_token": server.expected_token,
+                    "proxy_url": conn_info["url"],
+                    "proxy_token": conn_info["token"],
+                }
+            )
+            ready = recv_msg()
+            assert ready["event"] == "ready", ready
+            host_ready_at = time.monotonic()
+            assert bridge._t0 <= host_ready_at
+
+            outs, outcome = run_cell(
+                "setup-spy",
+                (
+                    "import sqlite3, time\n"
+                    "repr_hits = 0\n"
+                    "dir_hits = 0\n"
+                    "sql_hits = 0\n"
+                    "_orig_connect = sqlite3.connect\n"
+                    "def _counted_connect(*a, **kw):\n"
+                    "    global sql_hits\n"
+                    "    sql_hits += 1\n"
+                    "    return _orig_connect(*a, **kw)\n"
+                    "sqlite3.connect = _counted_connect\n"
+                    "class Spy:\n"
+                    "    def __repr__(self):\n"
+                    "        global repr_hits\n"
+                    "        repr_hits += 1\n"
+                    "        return f'spy-{repr_hits}'\n"
+                    "    def __dir__(self):\n"
+                    "        global dir_hits\n"
+                    "        dir_hits += 1\n"
+                    "        return ['alpha_attr']\n"
+                    "spy = Spy()\n"
+                ),
+            )
+            assert outcome == "succeeded", outs
+            big_reply = "C" * (384 * 1024)
+
+            # Round 1: Block on input(), then run ~320ms CPU sum(range(...)); immediately push
+            # 384 KiB stdin_reply + 3 inspections (timeout_ms=120 + host-anchored deadline_offset_ms)
+            # over the 16 KiB send buffer.
+            send_msg(
+                {
+                    "command": "execute",
+                    "run": "c-cpu",
+                    "source": (
+                        "answer = input('prompt: ')\n"
+                        "_end = time.monotonic() + 0.32\n"
+                        "_acc = 0\n"
+                        "while time.monotonic() < _end:\n"
+                        "    _acc += sum(range(2_000_000))\n"
+                    ),
+                }
+            )
+            ev = recv_msg()
+            assert ev["event"] == "stdin_request" and ev["run"] == "c-cpu"
+
+            dl1 = time.monotonic() + 0.12
+            off1 = round((dl1 - host_ready_at) * 1000.0, 3)
+            host_end.sendall(
+                encode({"command": "stdin_reply", "run": "c-cpu", "text": big_reply})
+                + encode({"command": "inspect_vars", "request_id": "c1-v", "timeout_ms": 120, "deadline_offset_ms": off1})
+                + encode({"command": "complete", "request_id": "c1-c", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 120, "deadline_offset_ms": off1})
+                + encode({"command": "introspect_schema", "request_id": "c1-s", "connection": sqlite_conn, "timeout_ms": 120, "deadline_offset_ms": off1})
+            )
+
+            got1: dict[str, dict[str, Any]] = {}
+            fin1 = False
+            while not fin1 or len(got1) < 3:
+                msg = recv_msg()
+                if msg["event"] == "finished" and msg.get("run") == "c-cpu":
+                    assert msg["outcome"] == "succeeded"
+                    fin1 = True
+                elif msg.get("request_id") in ("c1-v", "c1-c", "c1-s"):
+                    got1[msg["request_id"]] = msg
+
+            assert got1["c1-v"] == {"event": "variables", "request_id": "c1-v", "variables": []}
+            assert got1["c1-c"] == {"event": "completions", "request_id": "c1-c", "items": []}
+            assert got1["c1-s"]["event"] == "schema" and got1["c1-s"]["tables"] == []
+            assert got1["c1-s"].get("error")
+            assert sent_inspections == []
+
+            outs, outcome = run_cell("chk-1", "(len(answer), repr_hits, dir_hits, sql_hits)")
+            assert outcome == "succeeded" and outs[0]["text"] == f"({384 * 1024}, 0, 0, 0)"
+
+            # Round 2: Slow-drained 384 KiB stdin_reply (~170ms across 16 KiB buffer) + short CPU
+            # sum(range(100_000)): if colab_worker.py ignored deadline_offset_ms and only used
+            # timeout_ms=120 at serve() receipt, all 3 inspections would execute on the kernel!
+            send_msg(
+                {
+                    "command": "execute",
+                    "run": "c-stall",
+                    "source": "answer2 = input('prompt2: ')\n_acc2 = sum(range(100_000))\n",
+                }
+            )
+            ev2 = recv_msg()
+            assert ev2["event"] == "stdin_request" and ev2["run"] == "c-stall"
+
+            dl2 = time.monotonic() + 0.12
+            off2 = round((dl2 - host_ready_at) * 1000.0, 3)
+            reply_bytes = encode({"command": "stdin_reply", "run": "c-stall", "text": big_reply})
+            for i in range(0, len(reply_bytes), 16384):
+                host_end.sendall(reply_bytes[i : i + 16384])
+                if i == 0:
+                    time.sleep(0.17)
+            host_end.sendall(
+                encode({"command": "inspect_vars", "request_id": "c2-v", "timeout_ms": 120, "deadline_offset_ms": off2})
+                + encode({"command": "complete", "request_id": "c2-c", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 120, "deadline_offset_ms": off2})
+                + encode({"command": "introspect_schema", "request_id": "c2-s", "connection": sqlite_conn, "timeout_ms": 120, "deadline_offset_ms": off2})
+            )
+
+            got2: dict[str, dict[str, Any]] = {}
+            fin2 = False
+            while not fin2 or len(got2) < 3:
+                msg = recv_msg()
+                if msg["event"] == "finished" and msg.get("run") == "c-stall":
+                    assert msg["outcome"] == "succeeded"
+                    fin2 = True
+                elif msg.get("request_id") in ("c2-v", "c2-c", "c2-s"):
+                    got2[msg["request_id"]] = msg
+
+            assert got2["c2-v"] == {"event": "variables", "request_id": "c2-v", "variables": []}
+            assert got2["c2-c"] == {"event": "completions", "request_id": "c2-c", "items": []}
+            assert got2["c2-s"]["event"] == "schema" and got2["c2-s"]["tables"] == []
+            assert "expired" in got2["c2-s"].get("error", "").lower() or "timed out" in got2["c2-s"].get("error", "").lower()
+            assert sent_inspections == []
+
+            # Round 3: Zero, negative, and already-elapsed offsets expire immediately even with timeout_ms=5000.
+            for suffix, off in (("zero", 0), ("neg", -25), ("past", 10)):
+                send_msg({"command": "inspect_vars", "request_id": f"c3-v-{suffix}", "timeout_ms": 5000, "deadline_offset_ms": off})
+                assert recv_msg() == {"event": "variables", "request_id": f"c3-v-{suffix}", "variables": []}
+                send_msg({"command": "complete", "request_id": f"c3-c-{suffix}", "code": "spy", "line": 0, "col": 3, "timeout_ms": 5000, "deadline_offset_ms": off})
+                assert recv_msg() == {"event": "completions", "request_id": f"c3-c-{suffix}", "items": []}
+                send_msg({"command": "introspect_schema", "request_id": f"c3-s-{suffix}", "connection": sqlite_conn, "timeout_ms": 5000, "deadline_offset_ms": off})
+                sev = recv_msg()
+                assert sev["event"] == "schema" and sev["tables"] == [] and "expired" in sev.get("error", "").lower()
+            assert sent_inspections == []
+
+            outs, outcome = run_cell("chk-2", "(len(answer2), repr_hits, dir_hits, sql_hits)")
+            assert outcome == "succeeded" and outs[0]["text"] == f"({384 * 1024}, 0, 0, 0)"
+
+            # Fresh non-expired inspections still succeed cleanly and invoke the remote kernel.
+            ok_off = round((time.monotonic() + 5.0 - host_ready_at) * 1000.0, 3)
+            send_msg({"command": "inspect_vars", "request_id": "c-ok-v", "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+            assert any(v["name"] == "spy" for v in recv_msg()["variables"])
+            send_msg({"command": "complete", "request_id": "c-ok-c", "code": "spy", "line": 0, "col": 3, "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+            assert any(i["label"] == "spy" for i in recv_msg()["items"])
+            send_msg({"command": "introspect_schema", "request_id": "c-ok-s", "connection": sqlite_conn, "timeout_ms": 5000, "deadline_offset_ms": ok_off})
+            assert [t["table"] for t in recv_msg()["tables"]] == ["items"]
+            assert sorted(sent_inspections) == ["complete", "inspect_vars", "introspect_schema"]
+
+            outs, outcome = run_cell("chk-3", "(repr_hits >= 1, sql_hits >= 1)")
+            assert outcome == "succeeded" and outs[0]["text"] == "(True, True)"
+        finally:
+            reader.close()
+            host_end.close()
+            serve_thread.join(timeout=5.0)
+            child_end.close()
+
+
 if __name__ == "__main__":
     unittest.main()

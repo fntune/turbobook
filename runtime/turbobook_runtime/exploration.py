@@ -1,6 +1,7 @@
 """Run exploration code in a separate interpreter with selected inputs."""
 
 import contextlib
+import math
 import os
 import queue
 import select
@@ -403,12 +404,28 @@ _SPECIAL_FRAME_TOKENS = (
 )
 
 
-def _inspection_deadline(message: dict[str, Any], default_s: float) -> float:
-    tms = message.get("timeout_ms")
+def _finite_num(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            fv = float(value)
+        except OverflowError:
+            return None
+        if math.isfinite(fv):
+            return fv
+    return None
+
+
+def _inspection_deadline(
+    message: dict[str, Any], default_s: float, anchor_t0: float | None = None
+) -> float:
     now = time.monotonic()
-    if isinstance(tms, (int, float)) and not isinstance(tms, bool) and tms == tms:
-        return now + min(default_s, max(0.0, float(tms) / 1000.0))
-    return now + default_s
+    tms = _finite_num(message.get("timeout_ms"))
+    dl = now + (min(default_s, max(0.0, tms / 1000.0)) if tms is not None else default_s)
+    offset = _finite_num(message.get("deadline_offset_ms"))
+    if anchor_t0 is not None and offset is not None:
+        incoming_dl = now if offset <= 0 else anchor_t0 + offset / 1000.0
+        dl = min(dl, incoming_dl)
+    return dl
 
 
 def _utf8_json_bytes(value: object) -> bytes:
@@ -540,7 +557,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                             peer.send_raw(frame, deadline=time.monotonic() + _DISCARD_TIMEOUT)
                             continue
                         if cmd in _INSPECTION_TIMEOUTS:
-                            dl = _inspection_deadline(message, _INSPECTION_TIMEOUTS[cmd])
+                            dl = _inspection_deadline(message, _INSPECTION_TIMEOUTS[cmd], proxy_t0)
                             if time.monotonic() >= dl:
                                 send(_json_bytes(_expired_inspection_event(cmd, message.get("request_id", ""))) + b"\n")
                                 continue
