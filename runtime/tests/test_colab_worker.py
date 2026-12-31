@@ -3307,5 +3307,483 @@ def test_api_delete_runtime_rejects_empty_error_object_and_verifies_done_lro(
         srv.server_close()
 
 
+def test_incomplete_http_body_content_length_and_chunked_preserves_existing_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import http.client
+
+    stop_srv = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    def handle_conn(conn: socket.socket) -> None:
+        try:
+            conn.settimeout(2.0)
+            req = conn.recv(4096)
+            first = req.split(b"\r\n", 1)[0].decode("latin-1")
+            path = first.split(" ")[1] if len(first.split(" ")) >= 2 else "/"
+            if path.startswith("/v1beta/runtimes/rt-dl"):
+                body = json.dumps({
+                    "name": "runtimes/rt-dl",
+                    "connectionInfo": {"url": f"http://127.0.0.1:{port}", "token": "ptok"},
+                }).encode("utf-8")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+            elif path.startswith("/drive/v3/files/fid1?fields="):
+                body = json.dumps({"id": "fid1", "name": "nb.ipynb"}).encode("utf-8")
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body
+                )
+            elif path in ("/files/trunc.bin", "/drive/v3/files/fid1?alt=media", "/trunc-bin"):
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nabc")
+            elif path == "/files/trunc-chunk.bin":
+                conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+            elif path == "/trunc-json":
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{"ok":true}')
+            else:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve() -> None:
+        while not stop_srv.is_set():
+            try:
+                c, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_conn, args=(c,), daemon=True).start()
+
+    t_srv = threading.Thread(target=serve, daemon=True)
+    t_srv.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_DRIVE_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-trunc")
+
+        dest = tmp_path / "existing.bin"
+        dest.write_bytes(b"original-intact-content")
+
+        for with_deadline in (True, False):
+            if with_deadline:
+                monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 10.0) * 1000)))
+            else:
+                monkeypatch.delenv("TB_DEADLINE_EPOCH_MS", raising=False)
+
+            # Direct _read_deadline_body raises IncompleteRead and closes response.
+            resp = colab_worker.urllib.request.urlopen(f"{base}/trunc-bin", timeout=5.0)
+            with pytest.raises(http.client.IncompleteRead):
+                colab_worker._read_deadline_body(resp, 5.0)
+            assert resp.isclosed()
+
+            # Binary runtime download rejects truncated Content-Length and truncated chunked body; existing file untouched!
+            with pytest.raises(RuntimeError):
+                colab_worker.api_download_file({"runtime_name": "rt-dl", "remote_path": "trunc.bin", "local_path": str(dest)})
+            assert dest.read_bytes() == b"original-intact-content"
+
+            with pytest.raises(RuntimeError):
+                colab_worker.api_download_file({"runtime_name": "rt-dl", "remote_path": "trunc-chunk.bin", "local_path": str(dest)})
+            assert dest.read_bytes() == b"original-intact-content"
+
+            # Drive download rejects truncated Content-Length; existing file untouched!
+            with pytest.raises(RuntimeError):
+                colab_worker.api_drive_download({"file_id": "fid1", "local_path": str(dest)})
+            assert dest.read_bytes() == b"original-intact-content"
+
+            # JSON response truncated after valid prefix {"ok":true} MUST also fail!
+            with pytest.raises(colab_worker._HttpRequestError):
+                colab_worker._http_json("GET", f"{base}/trunc-json")
+    finally:
+        stop_srv.set()
+        srv.close()
+        t_srv.join(timeout=2)
+
+
+def test_inspection_serialized_with_execution_blocks_after_interrupt_failure_toctou(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # 1. Inspection requested while waiting cell is running + interrupt fails -> zero inspection code runs on tainted kernel!
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+        interrupt_started = threading.Event()
+        release_interrupt = threading.Event()
+        orig_http_json = colab_worker._http_json
+
+        def failing_interrupt(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "POST" and url.endswith("/interrupt"):
+                interrupt_started.set()
+                release_interrupt.wait(timeout=5.0)
+                raise colab_worker._HttpRequestError("interrupt failed", status=500)
+            return orig_http_json(method, url, *args, **kwargs)
+
+        monkeypatch.setattr(colab_worker, "_http_json", failing_interrupt)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        bridge = colab_worker._ColabKernelBridge(child_sock)
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = recv()
+            assert ready["event"] == "ready"
+            kid = ready["kernel_id"]
+
+            send({
+                "command": "execute",
+                "run": "setup",
+                "source": (
+                    "repr_hits = 0\n"
+                    "class CounterObj:\n"
+                    "    def __repr__(self):\n"
+                    "        global repr_hits\n"
+                    "        repr_hits += 1\n"
+                    "        return f'hit-{repr_hits}'\n"
+                    "obj = CounterObj()\n"
+                ),
+            })
+            while recv()["event"] != "finished":
+                pass
+
+            # Track every WS frame sent from now on.
+            ws_sent: list[dict[str, Any]] = []
+            orig_send_text = bridge.ws.send_text  # type: ignore[union-attr]
+
+            def record_ws(text: str) -> None:
+                ws_sent.append(json.loads(text))
+                orig_send_text(text)
+
+            bridge.ws.send_text = record_ws  # type: ignore[union-attr,method-assign]
+
+            gate = tmp_path / "release_cell"
+            send({
+                "command": "execute",
+                "run": "wait-run",
+                "source": (
+                    f"import pathlib, time\n"
+                    f"display('CELL_STARTED')\n"
+                    f"_end = time.monotonic() + 5.0\n"
+                    f"while not pathlib.Path({str(gate)!r}).exists() and time.monotonic() < _end:\n"
+                    f"    time.sleep(0.01)\n"
+                    f"print('CELL_DONE', flush=True)\n"
+                ),
+            })
+            while True:
+                ev = recv()
+                if ev.get("event") == "output" and "CELL_STARTED" in (ev.get("output", {}).get("text") or ""):
+                    break
+
+            # Request variable inspection, schema inspection, and completions WHILE the cell is still running!
+            send({"command": "inspect_vars", "request_id": "v-race"})
+            send({"command": "introspect_schema", "request_id": "s-race", "connection": {"type": "sqlite", "path": ":memory:"}})
+            send({"command": "complete", "request_id": "c-race", "code": "obj", "line": 0, "col": 3})
+            time.sleep(0.08)
+
+            # Trigger failing interrupt, finish cell while interrupt is in flight, then fail interrupt.
+            send({"command": "interrupt", "run": "wait-run"})
+            assert interrupt_started.wait(timeout=5.0)
+            gate.touch()
+            time.sleep(0.05)
+            release_interrupt.set()
+
+            got: dict[str, dict[str, Any]] = {}
+            while len(got) < 4:
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "wait-run":
+                    got["finished"] = ev
+                elif ev.get("event") == "variables" and ev.get("request_id") == "v-race":
+                    got["vars"] = ev
+                elif ev.get("event") == "schema" and ev.get("request_id") == "s-race":
+                    got["schema"] = ev
+                elif ev.get("event") == "completions" and ev.get("request_id") == "c-race":
+                    got["comp"] = ev
+
+            assert got["vars"] == {"event": "variables", "request_id": "v-race", "variables": []}
+            assert got["schema"]["tables"] == [] and "unconfirmed interrupt" in (got["schema"].get("error") or "")
+            assert got["comp"] == {"event": "completions", "request_id": "c-race", "items": []}
+            assert server.kernels[kid].globals["repr_hits"] == 0
+            assert "__turbobook_sql_conns__" not in server.kernels[kid].globals
+            # Only the initial wait-run execute_request was ever written to WS (no inspection/complete frames!).
+            assert [m["header"]["msg_type"] for m in ws_sent] == ["execute_request"]
+            reader.close()
+        finally:
+            gate.touch()
+            release_interrupt.set()
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+    # 2. Delayed WS write during cell execution + concurrent inspect_vars + interrupt failure -> inspection never runs!
+    monkeypatch.undo()
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child_sock = socket.socketpair()
+        host.settimeout(15)
+
+        def fail_int(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            if method == "POST" and url.endswith("/interrupt"):
+                raise colab_worker._HttpRequestError("boom", status=502)
+            return orig_http_json(method, url, *args, **kwargs)
+
+        monkeypatch.setattr(colab_worker, "_http_json", fail_int)
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", server.base_url)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", server.expected_token)
+
+        bridge = colab_worker._ColabKernelBridge(child_sock)
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv() -> dict[str, Any]:
+                line = reader.readline()
+                assert line
+                return json.loads(line.decode("utf-8"))
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = recv()
+            assert ready["event"] == "ready"
+            kid = ready["kernel_id"]
+
+            send({"command": "execute", "run": "s0", "source": "hits = 0\nclass C:\n def __repr__(self):\n  global hits; hits += 1; return 'x'\nc = C()\n"})
+            while recv()["event"] != "finished":
+                pass
+
+            ws_write_entered = threading.Event()
+            release_ws_write = threading.Event()
+            ws_types: list[str] = []
+            orig_send_text = bridge.ws.send_text  # type: ignore[union-attr]
+
+            def delayed_ws(text: str) -> None:
+                msg = json.loads(text)
+                ws_types.append(msg["header"]["msg_type"])
+                if "SLOW_WRITE_CELL" in (msg.get("content") or {}).get("code", ""):
+                    ws_write_entered.set()
+                    release_ws_write.wait(timeout=5.0)
+                orig_send_text(text)
+
+            bridge.ws.send_text = delayed_ws  # type: ignore[union-attr,method-assign]
+
+            send({"command": "execute", "run": "r-delay", "source": "print('SLOW_WRITE_CELL')"})
+            assert ws_write_entered.wait(timeout=5.0)
+            send({"command": "inspect_vars", "request_id": "v-delayed-ws"})
+            send({"command": "interrupt", "run": "r-delay"})
+            time.sleep(0.05)
+            release_ws_write.set()
+
+            got_fin = got_vars = False
+            while not (got_fin and got_vars):
+                ev = recv()
+                if ev.get("event") == "finished" and ev.get("run") == "r-delay":
+                    got_fin = True
+                elif ev.get("event") == "variables" and ev.get("request_id") == "v-delayed-ws":
+                    assert ev["variables"] == []
+                    got_vars = True
+
+            assert server.kernels[kid].globals["hits"] == 0
+            assert ws_types == ["execute_request"]
+            reader.close()
+        finally:
+            host.close()
+            serve_thread.join(timeout=5)
+            child_sock.close()
+
+
+def test_inspect_vars_isolated_globals_shadowed_str_and_unpaired_surrogates() -> None:
+    import re
+
+    with closing(MockColabServer()) as server:
+        rt = server.create_runtime_record({"variant": "VARIANT_CPU"})
+        host, child = socket.socketpair()
+        host.settimeout(15)
+        proc = subprocess.Popen(
+            [sys.executable, "-u", str(WORKER), str(child.fileno())],
+            pass_fds=(child.fileno(),),
+            env={**os.environ, **server.env_vars()},
+        )
+        child.close()
+        reader = host.makefile("rb")
+        try:
+            def send(obj: dict[str, Any]) -> None:
+                host.sendall((json.dumps(obj) + "\n").encode("utf-8"))
+
+            def recv_raw() -> bytes:
+                line = reader.readline()
+                assert line, "Colab worker disconnected"
+                return line
+
+            send({"command": "connect", "runtime_name": rt["name"]})
+            ready = json.loads(recv_raw().decode("utf-8"))
+            assert ready["event"] == "ready"
+            kid = ready["kernel_id"]
+
+            send({
+                "command": "execute",
+                "run": "setup-vars",
+                "source": (
+                    '_e = "my value"\n'
+                    "_m = 97\n"
+                    'str = "label"\n'
+                    "list = 10\n"
+                    "dict = 20\n"
+                    "len = 30\n"
+                    "x = 42\n"
+                    'uni = "café 🚀"\n'
+                    'obj = type("X", (), {"__module__": chr(0xdcff), "__repr__": lambda self: "pre_" + chr(0xdcff)})()\n'
+                    "class FakeDF:\n"
+                    '    columns = ["ok", "bad_" + chr(0xdcff)]\n'
+                    '    dtypes = ["int64", "dt_" + chr(0xdcff)]\n'
+                    "    shape = (2, 2)\n"
+                    "df = FakeDF()\n"
+                ),
+            })
+            while json.loads(recv_raw().decode("utf-8"))["event"] != "finished":
+                pass
+
+            before_keys = set(server.kernels[kid].globals.keys())
+            send({"command": "inspect_vars", "request_id": "v-iso-surr"})
+            raw_frame = recv_raw()
+            raw_text = raw_frame.decode("utf-8")
+            assert re.search(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}", raw_text) is None, raw_text
+            ev = json.loads(raw_text)
+            assert ev["event"] == "variables" and ev["request_id"] == "v-iso-surr"
+            by_name = {v["name"]: v for v in ev["variables"]}
+            assert by_name["x"]["preview"] == "42"
+            assert by_name["str"]["type_name"] == "str" and by_name["str"]["preview"] == "'label'"
+            assert by_name["uni"]["preview"] == "'café 🚀'"
+            assert by_name["obj"]["type_name"] == "X"
+            assert chr(0xDCFF) not in (by_name["obj"]["module"] or "")
+            assert chr(0xDCFF) not in by_name["obj"]["preview"]
+            assert by_name["df"]["columns"][0] == ["ok", "int64"]
+            assert chr(0xDCFF) not in by_name["df"]["columns"][1][0]
+            assert chr(0xDCFF) not in by_name["df"]["columns"][1][1]
+
+            # Notebook globals _e and _m must be untouched and zero helper keys leaked!
+            assert server.kernels[kid].globals["_e"] == "my value"
+            assert server.kernels[kid].globals["_m"] == 97
+            assert set(server.kernels[kid].globals.keys()) == before_keys
+        finally:
+            reader.close()
+            host.close()
+            proc.wait(timeout=5)
+
+    # Event serializer also sanitizes surrogates in arbitrary output/error events.
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(conn)
+        frame = bridge._encode_event_frame({
+            "event": "output",
+            "run": "r-surr",
+            "output": {"type": "stdout", "text": f"hello {chr(0xdcff)} café 🚀"},
+        })
+        assert frame is not None
+        decoded = frame.decode("utf-8")
+        assert re.search(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}", decoded) is None, decoded
+        parsed = json.loads(decoded)
+        assert "café 🚀" in parsed["output"]["text"] and chr(0xDCFF) not in parsed["output"]["text"]
+
+
+def test_api_delete_runtime_empty_json_object_requires_get_and_poll_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+
+    monkeypatch.setattr(colab_worker, "DELETE_POLL_TIMEOUT", 0.4)
+    get_hits: dict[str, int] = {}
+
+    class EmptyObjDeleteHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(body)
+            except OSError:
+                pass
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            if self.path in ("/v1beta/runtimes/rt-2b-alive", "/v1beta/runtimes/rt-2b-gone"):
+                self._send(200, b"{}")
+            elif self.path == "/v1beta/runtimes/rt-0b":
+                self._send(200, b"")
+            elif self.path == "/v1beta/runtimes/rt-slow-poll":
+                self._send(202, b"{}")
+            else:
+                self._send(404, b'{"error":"missing"}')
+
+        def do_GET(self) -> None:  # noqa: N802
+            get_hits[self.path] = get_hits.get(self.path, 0) + 1
+            if self.path == "/v1beta/runtimes/rt-2b-alive":
+                self._send(200, b'{"name":"runtimes/rt-2b-alive"}')
+            elif self.path == "/v1beta/runtimes/rt-2b-gone":
+                self._send(404, b'{"error":"gone"}')
+            elif self.path == "/v1beta/runtimes/rt-slow-poll":
+                time.sleep(1.1)
+                self._send(404, b'{"error":"gone"}')
+            else:
+                self._send(404, b'{"error":"missing"}')
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), EmptyObjDeleteHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        monkeypatch.setenv("TURBOBOOK_COLAB_API_BASE", base)
+        monkeypatch.setenv("TURBOBOOK_COLAB_TOKEN", "tok-2b")
+
+        # 2-byte `{}` body while runtime stays alive on GET MUST fail after issuing GET!
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-2b-alive"})
+        assert get_hits.get("/v1beta/runtimes/rt-2b-alive", 0) >= 1
+
+        # 2-byte `{}` body once GET returns 404 confirms deletion via GET!
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-2b-gone"}) == {"deleted": "runtimes/rt-2b-gone"}
+        assert get_hits.get("/v1beta/runtimes/rt-2b-gone", 0) == 1
+
+        # Truly empty 0-byte 200 body confirms without issuing GET.
+        assert colab_worker.api_delete_runtime({"runtime_name": "rt-0b"}) == {"deleted": "runtimes/rt-0b"}
+        assert get_hits.get("/v1beta/runtimes/rt-0b", 0) == 0
+
+        # Slow GET during deletion poll aborts within DELETE_POLL_TIMEOUT instead of waiting 1.1s!
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            colab_worker.api_delete_runtime({"runtime_name": "rt-slow-poll"})
+        assert time.monotonic() - t0 < 0.9
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

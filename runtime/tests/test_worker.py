@@ -551,3 +551,50 @@ def test_colab_table_preserves_multilevel_index_and_bounds() -> None:
     assert data[TABLE_MIME]["omitted_columns"] == 5
     assert "Label smoothing" in data["text/plain"]
     assert frame.shape == (2, 35)
+
+
+def test_inspect_vars_preserves_globals_handles_shadowed_str_and_sanitizes_surrogates(
+    session: Session,
+) -> None:
+    import re
+
+    source = (
+        '_e = "my value"\n'
+        "_m = 97\n"
+        'str = "label"\n'
+        "x = 42\n"
+        'uni = "café 🚀"\n'
+        'obj = type("X", (), {"__module__": chr(0xdcff), "__repr__": lambda self: "pre_" + chr(0xdcff)})()\n'
+    )
+    if _can_import("pandas"):
+        source += 'import pandas as pd\ndf = pd.DataFrame([[1, 2]], columns=pd.Index(["ok", f"col_{chr(0xdcff)}"], dtype=object))\n'
+    session.send("execute", "setup-edge", source=source)
+    _outputs, outcome = session.collect("setup-edge")
+    assert outcome == "succeeded", _outputs
+
+    session.connection.sendall(
+        (json.dumps({"command": "inspect_vars", "request_id": "v-edge"}) + "\n").encode("utf-8")
+    )
+    raw = session.reader.readline()
+    assert raw, "worker disconnected"
+    raw_text = raw.decode("utf-8")
+    assert re.search(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}", raw_text) is None, raw_text
+    ev = json.loads(raw_text)
+    assert ev["event"] == "variables" and ev["request_id"] == "v-edge"
+    by_name = {v["name"]: v for v in ev["variables"]}
+    assert by_name["x"]["preview"] == "42"
+    assert by_name["str"]["type_name"] == "str" and by_name["str"]["preview"] == "'label'"
+    assert by_name["uni"]["preview"] == "'café 🚀'"
+    assert by_name["obj"]["type_name"] == "X"
+    assert chr(0xDCFF) not in (by_name["obj"]["module"] or "")
+    assert chr(0xDCFF) not in by_name["obj"]["preview"]
+    if _can_import("pandas"):
+        assert "df" in by_name and len(by_name["df"]["columns"]) == 2
+        assert by_name["df"]["columns"][0][0] == "ok"
+        assert chr(0xDCFF) not in by_name["df"]["columns"][1][0]
+
+    # Notebook globals _e and _m remain completely untouched.
+    session.send("execute", "check-globals", source="(_e, _m)")
+    outputs, outcome = session.collect("check-globals")
+    assert outcome == "succeeded"
+    assert outputs[0]["text"] == "('my value', 97)"

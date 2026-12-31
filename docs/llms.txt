@@ -37,7 +37,7 @@ turbobook [GLOBAL_FLAGS] <SUBCOMMAND> [ARGS...]      # structured JSON agent CLI
 | --- | --- |
 | `0` | Success, accepted request, or `verify` passed. |
 | `1` | Waited Python run ended in `failed`, `interrupted`, or `canceled`, or `verify` failed. |
-| `2` | Request rejected: invalid arguments, stale revision, conflict, not found, or policy refusal. |
+| `2` | Request rejected (invalid arguments, stale revision, conflict, not found, or policy refusal), or incomplete post-commit sync (`drive_sync_incomplete`, where a local notebook replacement already committed — inspect `.data.outcome` and current notebook state before retrying rather than assuming the file is unchanged). |
 | `3` | Waited run returned while the execution queue is paused (`outcome` is `null`). |
 | `4` | Client/connection failure, daemon error, or `unknown` execution outcome. |
 
@@ -199,7 +199,7 @@ turbobook --notebook FILE drive sync [--pull|--force]
 
 Use `--colab` for a new CPU runtime, `--gpu MODEL` or `--tpu MODEL` for a new accelerator runtime, and `--runtime ID` for an existing runtime. Use `--high-mem` when the new runtime needs the high-memory configuration. Changing the attached kernel starts a different Python session and its own variables. Switching to local Python leaves the remote runtime running. Stop the remote runtime explicitly to end its quota usage.
 
-`drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes.
+`drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes. If `drive sync` exits with code `2` and `.data.code == "drive_sync_incomplete"`, the local notebook replacement has already committed, but updating synchronization metadata or another post-commit step did not complete; inspect `.data.outcome` and current notebook state before retrying rather than assuming the file is unchanged.
 
 ### Analytics (v0.3.0-beta.22)
 

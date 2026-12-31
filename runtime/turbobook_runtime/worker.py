@@ -221,8 +221,9 @@ def _representation(value: Any) -> dict[str, str]:
                 encoded_json = json.dumps(
                     json_repr, ensure_ascii=False, separators=(",", ":"), default=str
                 )
-            if len(encoded_json.encode("utf-8", errors="replace")) <= MAX_JSON_BYTES:
-                data["application/json"] = encoded_json
+            enc_json = encoded_json.encode("utf-8", errors="replace")
+            if len(enc_json) <= MAX_JSON_BYTES:
+                data["application/json"] = enc_json.decode("utf-8")
         except Exception:
             pass
 
@@ -1194,11 +1195,12 @@ def _inspect_variables(namespace: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
         val_type = type(value)
         module_name = getattr(val_type, "__module__", None)
+        u = lambda s: s.encode("utf-8", "replace").decode("utf-8")
         result.append(
             {
-                "name": name,
-                "type_name": val_type.__name__,
-                "module": str(module_name) if module_name else None,
+                "name": u(name),
+                "type_name": u(val_type.__name__),
+                "module": u(str(module_name)) if module_name else None,
                 "shape": _var_shape(value),
                 "size_bytes": _var_size_bytes(value),
                 "preview": _safe_preview(value),

@@ -60,14 +60,16 @@ Run the Python suite at the repository root. Set `TURBOBOOK_TEST_BINARY` to sele
 # Full Python worker + CLI/session/stream/MCP/terminal suite via uv
 export TURBOBOOK_TEST_BINARY="$PWD/target/release/turbobook"
 uv run --no-project \
-  --with pytest --with pandas --with polars --with matplotlib --with duckdb --with pyarrow --with ipython \
+  --with pytest==9.2.0 --with pandas==3.1.2 --with polars==2.2.0 --with matplotlib==3.11.2 \
+  --with duckdb==2.0.1 --with pyarrow==27.0.0 --with ipython==9.19.1 \
+  --with requests==2.32.5 --with google-auth==2.41.1 \
   python -m pytest
 
 # Fast worker-only unit tests
 uv run --no-project --with pytest --with matplotlib --with ipython python -m pytest runtime/tests/test_worker.py
 ```
 
-If your active environment has the packages above, use `python -m pytest` (or bare `pytest`, since `pyproject.toml` sets `pythonpath = ["."]`). DuckDB requires PyArrow to read the Polars table in the SQL integration test, and IPython exercises the Colab/IPython chart and table formatters.
+If your active environment has the packages above, use `python -m pytest` (or bare `pytest`, since `pyproject.toml` sets `pythonpath = ["."]`). DuckDB requires PyArrow to read the Polars table in the SQL integration test, IPython exercises the Colab/IPython chart and table formatters, and `requests` + `google-auth` exercise the personal Colab CLI HTTP and auth tests.
 
 ### Native macOS GPUI app (macOS)
 
