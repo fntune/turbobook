@@ -80,8 +80,10 @@ def keyring(auth_worker: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 @pytest.fixture
 def cli(worker: ModuleType, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    active = [_assignment("session-extra"), _assignment("session")]
     client = Mock(spec=["list_assignments", "assign", "unassign"])
-    client.list_assignments.return_value = [_assignment("session-extra"), _assignment("session")]
+    client.list_assignments.side_effect = lambda: list(active)
+    client.unassign.side_effect = lambda ep: active[:] if not any(a.endpoint == ep for a in active) else active.__setitem__(slice(None), [a for a in active if a.endpoint != ep])
     client.assign.return_value = _assignment("t4", Variant.GPU, Accelerator.T4, MachineShape.HIGH_RAM)
     fake_cli = SimpleNamespace(
         Client=Mock(return_value=client),
@@ -609,6 +611,254 @@ def test_personal_cli_real_http_307_redirects_abort_before_tb_deadline_epoch_ms(
         elapsed_refresh = time.monotonic() - t0
         assert elapsed_refresh < 2.5, f"Credential refresh exceeded 2.5s deadline: {elapsed_refresh:.2f}s"
         assert "/hop0" in seen_paths and "/hop3" not in seen_paths, f"Should have aborted before /hop3: {seen_paths}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_personal_cli_slow_chunked_bodies_after_redirect_abort_before_tb_deadline_epoch_ms(
+    auth_worker: ModuleType, keyring: Mock, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+    import threading
+    import time
+
+    pytest.importorskip("requests")
+    google_requests = pytest.importorskip("google.auth.transport.requests")
+    google_creds = pytest.importorskip("google.oauth2.credentials")
+    google_exc = pytest.importorskip("google.auth.exceptions")
+
+    chunks_payload = [b'{"access_token":', b'"late-tok",', b'"expires_in":', b'3600,', b'"assignments":', b'[]}']
+
+    class SlowChunkedHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def _handle(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                self.rfile.read(length)
+            if self.path == "/redir-302":
+                self.send_response(302)
+                self.send_header("Location", "/slow-chunks")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/redir-307":
+                self.send_response(307)
+                self.send_header("Location", "/slow-chunks")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/fast-chunks":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in chunks_payload:
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            try:
+                for part in chunks_payload:
+                    time.sleep(0.4)
+                    self.wfile.write(f"{len(part):x}\r\n".encode("ascii") + part + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except OSError:
+                pass
+
+        do_GET = _handle  # noqa: N815
+        do_POST = _handle  # noqa: N815
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), SlowChunkedHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 1. Assignment listing via AuthorizedSession + 302 redirect + 6x400ms chunks aborts < 2.0s deadline.
+        def fake_client(_env: object, session: object) -> object:
+            return SimpleNamespace(list_assignments=lambda: session.get(f"{base}/redir-302").json()["assignments"])  # type: ignore[attr-defined]
+
+        monkeypatch.setattr(auth_worker, "google_colab", SimpleNamespace(Client=fake_client, Prod=lambda: sentinel.prod))
+        monkeypatch.setattr(auth_worker, "Credentials", google_creds.Credentials, raising=False)
+        monkeypatch.setattr(auth_worker, "AuthorizedSession", google_requests.AuthorizedSession, raising=False)
+        monkeypatch.setattr(auth_worker, "resolve_access_token", Mock(return_value=("tok", {"source": auth_worker.COLAB_CLI_SOURCE})))
+
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker.api_list_runtimes({})
+        elapsed_list = time.monotonic() - t0
+        assert elapsed_list < 2.0, f"Slow chunked assignment listing exceeded 2.0s deadline: {elapsed_list:.2f}s"
+
+        # Fast chunked response succeeds within a 2.0s deadline.
+        def fake_fast_client(_env: object, session: object) -> object:
+            return SimpleNamespace(list_assignments=lambda: session.get(f"{base}/fast-chunks").json()["assignments"])  # type: ignore[attr-defined]
+
+        monkeypatch.setattr(auth_worker, "google_colab", SimpleNamespace(Client=fake_fast_client, Prod=lambda: sentinel.prod))
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+        assert auth_worker.api_list_runtimes({}) == {"runtimes": []}
+
+        # 2. Credential refresh via _DeadlineTransport + 307 redirect + 6x400ms chunks aborts < 2.0s and never saves token.
+        monkeypatch.undo()
+        local_creds = google_creds.Credentials(
+            token=None,
+            refresh_token="rtok",
+            token_uri=f"{base}/redir-307",
+            client_id="cid",
+            client_secret="csec",
+        )
+        creds_cls = SimpleNamespace(from_authorized_user_info=lambda _info: local_creds)
+        monkeypatch.setattr(auth_worker, "google_colab", sentinel.installed_cli)
+        monkeypatch.setattr(auth_worker, "keyring", keyring, raising=False)
+        monkeypatch.setattr(auth_worker, "NoKeyringError", MissingKeyring, raising=False)
+        monkeypatch.setattr(auth_worker, "Credentials", creds_cls, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleRequest", google_requests.Request, raising=False)
+        monkeypatch.setattr(auth_worker, "GoogleAuthError", google_exc.GoogleAuthError, raising=False)
+        keyring.get_password.return_value = json.dumps({
+            "client_id": "cid", "client_secret": "csec", "refresh_token": "rtok",
+        })
+        keyring.set_password.reset_mock()
+
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker._resolve_colab_cli_token()
+        elapsed_refresh = time.monotonic() - t0
+        assert elapsed_refresh < 2.0, f"Slow chunked credential refresh exceeded 2.0s deadline: {elapsed_refresh:.2f}s"
+        keyring.set_password.assert_not_called()
+
+        # 3. Direct urllib helpers (_http_json and _http_bytes) also abort slow chunked bodies < 2.0s.
+        monkeypatch.undo()
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker._http_json("GET", f"{base}/redir-302")
+        assert time.monotonic() - t0 < 2.0
+
+        monkeypatch.setenv("TB_DEADLINE_EPOCH_MS", str(int((time.time() + 2.0) * 1000)))
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline"):
+            auth_worker._http_bytes("GET", f"{base}/redir-302")
+        assert time.monotonic() - t0 < 2.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_personal_cli_delete_verifies_absence_from_assignments_after_202(
+    worker: ModuleType, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import socketserver
+    import threading
+
+    requests = pytest.importorskip("requests")
+    monkeypatch.setattr(worker, "DELETE_POLL_TIMEOUT", 0.35)
+
+    state = {"endpoints": ["rt", "other"], "drop_on_poll": None, "polls_after_unassign": 0, "unassigned": 0, "malformed": False}
+
+    class PersonalCliHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/assignments":
+                if state["unassigned"] > 0:
+                    state["polls_after_unassign"] += 1
+                    if state["drop_on_poll"] is not None and state["polls_after_unassign"] >= state["drop_on_poll"]:
+                        state["endpoints"] = [e for e in state["endpoints"] if e != "rt"]
+                if state["malformed"]:
+                    body = b'{"bad": true}'
+                else:
+                    body = json.dumps([{"endpoint": ep} for ep in state["endpoints"]]).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path == "/unassign/rt":
+                state["unassigned"] += 1
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+
+    srv = _Srv(("127.0.0.1", 0), PersonalCliHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        class LocalPersonalClient:
+            def __init__(self, _env: object, session: object) -> None:
+                self._session = session
+
+            def list_assignments(self) -> object:
+                data = self._session.get(f"{base}/assignments").json()  # type: ignore[attr-defined]
+                if not isinstance(data, list):
+                    return data
+                return [_assignment(item["endpoint"]) for item in data]
+
+            def unassign(self, endpoint: str) -> None:
+                resp = self._session.post(f"{base}/unassign/{endpoint}")  # type: ignore[attr-defined]
+                assert resp.status_code == 202 and resp.content == b""
+
+        monkeypatch.setattr(worker, "google_colab", SimpleNamespace(Client=LocalPersonalClient, Prod=lambda: sentinel.prod))
+        monkeypatch.setattr(worker, "Credentials", Mock(return_value=sentinel.cred), raising=False)
+        monkeypatch.setattr(worker, "AuthorizedSession", lambda _cred: requests.Session(), raising=False)
+
+        # 1. HTTP 202 empty body while `runtimes/rt` stays in assignments MUST raise (never return deleted).
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            worker.api_delete_runtime({"runtime_name": "runtimes/rt"})
+        assert state["unassigned"] == 1
+        assert state["polls_after_unassign"] >= 1
+        assert "rt" in state["endpoints"]
+
+        # 2. Malformed assignment response during verification MUST raise rather than falsely confirming deletion.
+        state["unassigned"] = 0
+        state["polls_after_unassign"] = 0
+
+        class MalformedAfterUnassignClient(LocalPersonalClient):
+            def unassign(self, endpoint: str) -> None:
+                super().unassign(endpoint)
+                state["malformed"] = True
+
+        monkeypatch.setattr(worker, "google_colab", SimpleNamespace(Client=MalformedAfterUnassignClient, Prod=lambda: sentinel.prod))
+        with pytest.raises(RuntimeError, match="did not confirm deletion"):
+            worker.api_delete_runtime({"runtime_name": "runtimes/rt"})
+
+        # 3. Once `runtimes/rt` disappears from assignments on poll 2, api_delete_runtime confirms deletion!
+        state["malformed"] = False
+        state["unassigned"] = 0
+        state["polls_after_unassign"] = 0
+        state["drop_on_poll"] = 2
+        monkeypatch.setattr(worker, "google_colab", SimpleNamespace(Client=LocalPersonalClient, Prod=lambda: sentinel.prod))
+        assert worker.api_delete_runtime({"runtime_name": "runtimes/rt"}) == {"deleted": "runtimes/rt"}
+        assert state["polls_after_unassign"] == 2
+        assert "rt" not in state["endpoints"]
     finally:
         srv.shutdown()
         srv.server_close()
