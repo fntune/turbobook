@@ -126,7 +126,9 @@ class _Peer:
             raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
         self.send_raw(frame, deadline=deadline)
 
-    def send_raw(self, frame: bytes, *, deadline: float | None = None) -> None:
+    def send_raw(
+        self, frame: bytes | Callable[[], bytes], *, deadline: float | None = None
+    ) -> None:
         if deadline is None:
             acquired = self.write_lock.acquire()
         else:
@@ -137,10 +139,14 @@ class _Peer:
         if not acquired:
             raise TimeoutError("The Explore operation timed out.")
         sent = 0
-        view = memoryview(frame)
+        view = memoryview(b"")
         try:
             if self._broken or self.closed:
                 raise ConnectionError("The Explore runtime disconnected.")
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                raise TimeoutError("The Explore operation timed out.")
+            raw = frame() if callable(frame) else frame
+            view = memoryview(raw)
             while sent < len(view):
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -405,6 +411,15 @@ def _inspection_deadline(message: dict[str, Any], default_s: float) -> float:
     return now + default_s
 
 
+def _utf8_json_bytes(value: object) -> bytes:
+    try:
+        return json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        return _json_bytes(value)
+
+
 def _expired_inspection_event(cmd: str, request_id: str) -> dict[str, Any]:
     if cmd == "inspect_vars":
         return {"event": "variables", "request_id": request_id, "variables": []}
@@ -425,6 +440,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
     work_queue: queue.SimpleQueue[tuple[bytes, dict[str, Any] | None, float | None] | None] = queue.SimpleQueue()
     send_lock = threading.Lock()
     peer_closed = threading.Event()
+    proxy_t0 = 0.0
 
     def send(frame: bytes) -> None:
         with send_lock:
@@ -473,18 +489,24 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
                     if cmd in _INSPECTION_TIMEOUTS:
                         rid = message.get("request_id", "")
                         assert deadline is not None
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            send(_json_bytes(_expired_inspection_event(cmd, rid)) + b"\n")
-                            continue
-                        forwarded = dict(message)
-                        forwarded["timeout_ms"] = round(remaining * 1000.0, 3)
-                        out_frame = _json_bytes(forwarded) + b"\n"
-                        if len(out_frame) > MAX_FRAME_BYTES:
-                            out_frame = frame
+
+                        def _build_inspection(
+                            m: dict[str, Any] = message, dl: float = deadline
+                        ) -> bytes:
+                            remaining = dl - time.monotonic()
+                            if remaining <= 0:
+                                raise TimeoutError("The Explore operation timed out.")
+                            forwarded = dict(m)
+                            forwarded["timeout_ms"] = round(remaining * 1000.0, 3)
+                            forwarded["deadline_offset_ms"] = round((dl - proxy_t0) * 1000.0, 3)
+                            out_frame = _utf8_json_bytes(forwarded) + b"\n"
+                            if len(out_frame) > MAX_FRAME_BYTES:
+                                raise ValueError("The Explore request exceeds the 8 MiB frame limit.")
+                            return out_frame
+
                         try:
-                            peer.send_raw(out_frame, deadline=deadline)
-                        except TimeoutError:
+                            peer.send_raw(_build_inspection, deadline=deadline)
+                        except (TimeoutError, ValueError):
                             send(_json_bytes(_expired_inspection_event(cmd, rid)) + b"\n")
                             if peer._broken:
                                 return
@@ -539,6 +561,7 @@ def run_container_worker(connection: socket.socket, launch: tuple[str, str, str]
     try:
         try:
             ready = peer.read(time.monotonic() + 14)
+            proxy_t0 = time.monotonic()
         except (OSError, ValueError):
             ready = {
                 "event": "startup_error",

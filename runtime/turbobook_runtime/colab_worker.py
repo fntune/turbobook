@@ -783,20 +783,18 @@ class _WebSocketClient:
    if dl is None: sk.sendall(data); return
    if (rem := dl - _now()) <= 0: raise _TE("WebSocket send timed out.")
    if _is(sk, socket.socket):
-    v, sent, dirty, is_ssl, nb, wr = memoryview(data), 0, False, _is(sk, ssl.SSLSocket), _ga(socket, "MSG_DONTWAIT", 0), False
+    v, sent, dirty, wr = memoryview(data), 0, False, False
     while v:
      if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or (rem := dl - _now()) <= 0: break
-     wr, use_nb = False, not is_ssl and nb
-     if not use_nb: prev = sk.gettimeout(); sk.settimeout(0.0)
+     wr, prev = False, sk.gettimeout(); sk.settimeout(0.0)
      try:
-      if (k := sk.send(v, nb) if use_nb else sk.send(v[:8192] if is_ssl else v)) <= 0: raise _OE("WebSocket send closed")
+      if (k := sk.send(v[:8192])) <= 0: raise _OE("WebSocket send closed")
       sent += k; v = v[k:]
      except ssl.SSLWantReadError: dirty = wr = True
      except ssl.SSLWantWriteError: dirty = True
      except BlockingIOError: pass
      finally:
-      if not use_nb:
-       with _SE: sk.settimeout(prev)
+      with _SE: sk.settimeout(prev)
     if v:
      if sent or dirty: self._closed = True; _shut_socks([sk])
      raise _TE("WebSocket send timed out.")

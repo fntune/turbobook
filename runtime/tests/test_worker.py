@@ -691,3 +691,55 @@ def test_expired_inspections_queued_during_input_never_execute_user_code_or_sql(
     s_ok = session.read()
     assert s_ok["event"] == "schema" and s_ok["request_id"] == "s-ok"
     assert [t["table"] for t in s_ok["tables"]] == ["items"]
+
+
+def test_worker_deadline_offset_ms_clamps_expired_and_past_offsets(
+    session: Session, tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "offset.sqlite"
+    with sqlite3.connect(db_path) as con:
+        con.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+        con.commit()
+    sqlite_conn = {"id": "off-db", "type": "sqlite", "path": str(db_path)}
+
+    def send_raw(payload: dict[str, Any]) -> None:
+        session.connection.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+
+    session.send(
+        "execute",
+        "setup",
+        source=(
+            "hits = []\n"
+            "class Spy:\n"
+            "    def __repr__(self):\n"
+            "        hits.append('repr'); return 's'\n"
+            "    def __dir__(self):\n"
+            "        hits.append('dir'); return ['ok_attr']\n"
+            "spy = Spy()\n"
+        ),
+    )
+    _, outcome = session.collect("setup")
+    assert outcome == "succeeded"
+
+    # Wait 80ms after startup so deadline_offset_ms=10 is strictly in the past relative to ready t0.
+    time.sleep(0.08)
+
+    # Even with generous timeout_ms=5000, non-positive or already-elapsed deadline_offset_ms
+    # MUST expire immediately without executing user code or SQLite introspection.
+    for suffix, offset in (("zero", 0), ("neg", -25), ("past", 10)):
+        send_raw({"command": "inspect_vars", "request_id": f"v-{suffix}", "timeout_ms": 5000, "deadline_offset_ms": offset})
+        assert session.read() == {"event": "variables", "request_id": f"v-{suffix}", "variables": []}
+
+        send_raw({"command": "complete", "request_id": f"c-{suffix}", "code": "spy.", "line": 0, "col": 4, "timeout_ms": 5000, "deadline_offset_ms": offset})
+        assert session.read() == {"event": "completions", "request_id": f"c-{suffix}", "items": []}
+
+        send_raw({"command": "introspect_schema", "request_id": f"s-{suffix}", "connection": sqlite_conn, "timeout_ms": 5000, "deadline_offset_ms": offset})
+        s_ev = session.read()
+        assert s_ev["event"] == "schema" and s_ev["request_id"] == f"s-{suffix}"
+        assert s_ev["tables"] == [] and "timed out" in s_ev.get("error", "").lower()
+
+    session.send("execute", "check", source="hits")
+    outputs, outcome = session.collect("check")
+    assert outcome == "succeeded" and outputs[0]["text"] == "[]"

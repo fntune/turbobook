@@ -4906,6 +4906,135 @@ def test_ws_tls_large_write_aborts_at_deadline_and_preserves_unwritten_reader(
         srv2.close()
 
 
+def test_ws_plain_tcp_large_write_aborts_at_deadline_and_preserves_unwritten_reader() -> None:
+    import select
+
+    def make_tcp_pair(bufsize: int = 16384) -> tuple[socket.socket, socket.socket]:
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(1)
+        port = ls.getsockname()[1]
+        accepted: list[socket.socket] = []
+
+        def _accept() -> None:
+            c, _ = ls.accept()
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+            accepted.append(c)
+
+        t = threading.Thread(target=_accept, daemon=True)
+        t.start()
+        cli = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        cli.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, bufsize)
+        cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, bufsize)
+        cli.connect(("127.0.0.1", port))
+        t.join(timeout=5.0)
+        ls.close()
+        assert len(accepted) == 1
+        return cli, accepted[0]
+
+    # 1. Full _ColabKernelBridge._handle_complete with 384 KiB source over loopback plain TCP
+    #    (ws://), 16 KiB socket buffers, slow reader (16 KiB / 35ms) under a 180ms deadline:
+    #    MUST abort near 180ms (not ~664ms when macOS ignores MSG_DONTWAIT) and close socket!
+    cli, srv = make_tcp_pair(16384)
+    stop_slow = threading.Event()
+    srv_read_bytes = 0
+
+    def _slow_reader() -> None:
+        nonlocal srv_read_bytes
+        try:
+            while not stop_slow.is_set():
+                chunk = srv.recv(16384)
+                if not chunk:
+                    break
+                srv_read_bytes += len(chunk)
+                time.sleep(0.035)
+        except OSError:
+            pass
+
+    slow_thr = threading.Thread(target=_slow_reader, daemon=True)
+    slow_thr.start()
+    host, child = socket.socketpair()
+    try:
+        ws = object.__new__(colab_worker._WebSocketClient)
+        ws._sock, ws._send_lock, ws._closed, ws._leftover = cli, threading.Lock(), False, b""
+        bridge = colab_worker._ColabKernelBridge(child)
+        bridge.ws = ws
+        reader_thr = threading.Thread(target=bridge._ws_reader_loop, daemon=True)
+        reader_thr.start()
+        time.sleep(0.02)
+
+        big_source = "x" * (384 * 1024)
+        t0 = time.monotonic()
+        bridge._handle_complete("c-tcp-384k", big_source, 0, len(big_source), deadline=t0 + 0.18)
+        elapsed = time.monotonic() - t0
+        comp_ev = None
+        for _ in range(4):
+            ev = bridge.events.get(timeout=2.0)
+            if ev.get("event") == "completions":
+                comp_ev = ev
+                break
+        assert comp_ev == {"event": "completions", "request_id": "c-tcp-384k", "items": []}
+        assert elapsed < 0.35, f"Plain TCP 384 KiB completion write overran 180ms deadline: {elapsed:.3f}s"
+        assert ws._closed is True, "Partially written plain TCP WS frame must close socket on timeout"
+        assert srv_read_bytes < len(big_source), f"Expected partial abort, server read {srv_read_bytes} B"
+        bridge.stop_event.set()
+        reader_thr.join(timeout=2.0)
+    finally:
+        stop_slow.set()
+        cli.close()
+        srv.close()
+        slow_thr.join(timeout=2.0)
+        host.close()
+        child.close()
+
+    # 2. Zero-byte blocked plain TCP write (buffer already full before send) leaves plain TCP
+    #    socket & concurrent reader completely intact and raises TimeoutError at deadline!
+    cli2, srv2 = make_tcp_pair(16384)
+    try:
+        cli2.settimeout(0.0)
+        while select.select([], [cli2], [], 0.25)[1]:
+            try:
+                cli2.send(b"Z" * 1024)
+            except BlockingIOError:
+                break
+        cli2.settimeout(None)
+        assert not select.select([], [cli2], [], 0.05)[1], "Send buffer must be full before test"
+
+        ws2 = object.__new__(colab_worker._WebSocketClient)
+        ws2._sock, ws2._send_lock, ws2._closed, ws2._leftover = cli2, threading.Lock(), False, b""
+
+        recv_got: list[str | None] = []
+        recv_err: list[Exception] = []
+
+        def _ws_reader() -> None:
+            try:
+                recv_got.append(ws2.recv_text())
+            except Exception as err:
+                recv_err.append(err)
+
+        rthr = threading.Thread(target=_ws_reader, daemon=True)
+        rthr.start()
+        time.sleep(0.02)
+
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            ws2.send_text("blocked-tcp-zero", deadline=t1 + 0.12)
+        assert time.monotonic() - t1 < 0.35
+        assert ws2._closed is False, "Zero-byte blocked plain TCP write must leave WS connection intact"
+        assert cli2.gettimeout() is None, "Original blocking timeout must remain intact"
+
+        srv2.sendall(b"\x81\x04PONG")
+        rthr.join(timeout=2.0)
+        assert recv_err == [] and recv_got == ["PONG"]
+    finally:
+        cli2.close()
+        srv2.close()
+
+
 def test_slow_macos_keychain_lookup_blocks_late_modify_delete_and_cli_file_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

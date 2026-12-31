@@ -27,9 +27,10 @@ MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
 MAX_VARS, MAX_COMPLETIONS, MAX_WIDGETS, MAX_STDIN_PROMPT_BYTES = 200, 100, 256, 4096
 _INSP_TTL = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
-def _insp_dl(m: dict[str, Any], d: float) -> float:
-    t, n = m.get("timeout_ms"), time.monotonic()
-    return n + (min(d, max(0.0, float(t) / 1000.0)) if isinstance(t, (int, float)) and not isinstance(t, bool) and t == t else d)
+def _insp_dl(m: dict[str, Any], d: float, t0: float | None = None) -> float:
+    t, o, n = m.get("timeout_ms"), m.get("deadline_offset_ms"), time.monotonic()
+    dl = n + (min(d, max(0.0, t / 1e3)) if type(t) in (int, float) and t == t else d)
+    return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and type(o) in (int, float) and o == o else dl
 def _insp_exp(c: str, r: str) -> dict[str, Any]:
     return {"event": "variables", "request_id": r, "variables": []} if c == "inspect_vars" else ({"event": "completions", "request_id": r, "items": []} if c == "complete" else {"event": "schema", "request_id": r, "tables": [], "error": "Kernel inspection timed out."})
 WIDGET_MIME = "application/vnd.turbobook.widget+json"
@@ -2419,12 +2420,7 @@ class _Worker:
         self.experiment = mode == "--experiment"
         self.runtime_kind = "docker" if mode == "--sandbox-worker" else "local"
         self.extension = extension
-        self.explorer = (
-            extension["Explorer"](
-                self.namespace, self.events.put, launch, inside_sandbox=mode == "--sandbox-worker"
-            )
-            if launch is not None and not self.experiment else None
-        )
+        self.explorer = extension["Explorer"](self.namespace, self.events.put, launch, inside_sandbox=mode == "--sandbox-worker") if launch is not None and not self.experiment else None
 
         self.active_run: str | None = None
         self.pending_interrupt: tuple[str, int] = ("", 0)
@@ -2437,6 +2433,7 @@ class _Worker:
         self._stdin_waiting_run: str | None = None
         self._stdin_reply_text: str | None = None
         self._stdin_interrupted = False
+        self._t0 = time.monotonic()
 
     def _remember_widget(self, widget: _Widget) -> None:
         with self._widgets_lock:
@@ -2549,10 +2546,9 @@ class _Worker:
         builtins.input = self._stdin_input
         getpass.getpass = self._stdin_getpass
         self._install_pyplot_hook()
-        threading.Thread(
-            target=self._receive, args=(main_thread,), daemon=True, name="turbobook-commands"
-        ).start()
+        threading.Thread(target=self._receive, args=(main_thread,), daemon=True, name="turbobook-commands").start()
         threading.Thread(target=self._send, daemon=True, name="turbobook-events").start()
+        self._t0 = time.monotonic()
         self.events.put({"event": "ready", "version": 1, **_telemetry()})
         while True:
             message = self.commands.get()
@@ -2580,10 +2576,7 @@ class _Worker:
                 self.explorer.request(message["request_id"], message["action"])
             elif cmd == "execute_experiment" and self.explorer is not None:
                 run = message["run"]
-                self.explorer.execute(
-                    run, message["exploration"], message["source"], message["names"],
-                    lambda: self.pending_interrupt[0] == run,
-                )
+                self.explorer.execute(run, message["exploration"], message["source"], message["names"], lambda: self.pending_interrupt[0] == run)
             elif cmd == "install_snapshot" and self.experiment:
                 result = self.extension["install_snapshot"](self.namespace, message["values"])
                 self.events.put({"event": "snapshot_installed", **result})
@@ -2653,7 +2646,7 @@ class _Worker:
                         "checkpoint_discard",
                     ):
                         if cmd in _INSP_TTL:
-                            dl = _insp_dl(message, _INSP_TTL[cmd])
+                            dl = _insp_dl(message, _INSP_TTL[cmd], self._t0)
                             if time.monotonic() >= dl:
                                 self.events.put(_insp_exp(cmd, message.get("request_id", "")))
                                 continue
