@@ -1134,18 +1134,69 @@ impl Drop for OwnedColabAllocation {
     }
 }
 
+pub(crate) struct AllocateRuntimeError {
+    pub(crate) error: anyhow::Error,
+    pub(crate) allocation: Option<OwnedColabAllocation>,
+}
+
+pub(crate) fn parse_allocated_runtime(
+    data: &Value,
+    current_runtime: Option<&str>,
+    python: Option<&Path>,
+) -> std::result::Result<(ColabRuntime, RuntimeAllocation), AllocateRuntimeError> {
+    let runtime = data.get("runtime").unwrap_or(&Value::Null);
+    let name = match runtime
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(allocation_name)
+        .context("Colab returned no usable runtime ID. Run `turbobook colab runtimes` to find it. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")
+    {
+        Ok(name) => name,
+        Err(error) => {
+            return Err(AllocateRuntimeError {
+                error,
+                allocation: None,
+            });
+        }
+    };
+    let created = data.get("created").and_then(Value::as_bool) == Some(true)
+        && current_runtime != Some(name.as_str());
+    let allocation = RuntimeAllocation {
+        name,
+        created,
+        #[cfg(test)]
+        release_hook: None,
+    };
+    match serde_json::from_value(runtime.clone()).context("Colab returned invalid runtime details")
+    {
+        Ok(runtime) => Ok((runtime, allocation)),
+        Err(error) => Err(AllocateRuntimeError {
+            error,
+            allocation: Some(OwnedColabAllocation::new(
+                allocation,
+                python.map(Path::to_path_buf),
+            )),
+        }),
+    }
+}
+
 pub(crate) fn allocate_runtime(
     python: Option<&Path>,
     spec: &ColabRuntimeSpec,
     current_runtime: Option<&str>,
 ) -> Result<(ColabRuntime, RuntimeAllocation)> {
+    let deadline = Instant::now() + COLAB_DEFAULT_API_TIMEOUT;
     allocate_runtime_with_deadline(
         python,
         spec,
         current_runtime,
-        Instant::now() + COLAB_DEFAULT_API_TIMEOUT,
+        deadline,
         COLAB_DEFAULT_API_TIMEOUT,
     )
+    .map_err(|err| match err.allocation {
+        Some(owned) => owned.startup_failed_with_deadline(err.error, deadline),
+        None => err.error,
+    })
 }
 
 pub(crate) fn allocate_runtime_with_deadline(
@@ -1154,8 +1205,8 @@ pub(crate) fn allocate_runtime_with_deadline(
     current_runtime: Option<&str>,
     deadline: Instant,
     timeout: Duration,
-) -> Result<(ColabRuntime, RuntimeAllocation)> {
-    let data = call_colab_api_with_deadline(
+) -> std::result::Result<(ColabRuntime, RuntimeAllocation), AllocateRuntimeError> {
+    let data = match call_colab_api_with_deadline(
         python,
         "create_runtime",
         json!({
@@ -1166,25 +1217,17 @@ pub(crate) fn allocate_runtime_with_deadline(
         deadline,
         timeout,
     )
-    .context("Colab allocation failed. To check for an active runtime, run `turbobook colab runtimes`. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
-    let runtime = data.get("runtime").unwrap_or(&Value::Null);
-    let name = runtime
-        .get("name")
-        .and_then(Value::as_str)
-        .and_then(allocation_name)
-        .context("Colab returned no usable runtime ID. Run `turbobook colab runtimes` to find it. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")?;
-    let created = data.get("created").and_then(Value::as_bool) == Some(true)
-        && current_runtime != Some(name.as_str());
-    let mut allocation = RuntimeAllocation {
-        name,
-        created,
-        #[cfg(test)]
-        release_hook: None,
+    .context("Colab allocation failed. To check for an active runtime, run `turbobook colab runtimes`. To stop a runtime you own, run `turbobook colab stop RUNTIME_ID`.")
+    {
+        Ok(data) => data,
+        Err(error) => {
+            return Err(AllocateRuntimeError {
+                error,
+                allocation: None,
+            });
+        }
     };
-    let runtime = serde_json::from_value(runtime.clone())
-        .context("Colab returned invalid runtime details")
-        .map_err(|error| allocation.startup_failed_with_deadline(python, error, deadline))?;
-    Ok((runtime, allocation))
+    parse_allocated_runtime(&data, current_runtime, python)
 }
 
 fn allocation_name(name: &str) -> Option<String> {
@@ -2009,5 +2052,63 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{mismatch:#}").contains("mismatch"), "{mismatch:#}");
+    }
+
+    #[test]
+    fn parse_allocated_runtime_malformed_details_preserves_owned_allocation_state() {
+        // Malformed `version` (integer instead of string) with `created: false`.
+        let err_unconfirmed = parse_allocated_runtime(
+            &json!({
+                "runtime": {
+                    "name": "runtimes/malformed-unconfirmed",
+                    "version": 1
+                },
+                "created": false
+            }),
+            None,
+            None,
+        )
+        .err()
+        .expect("malformed runtime details must fail");
+        assert!(
+            format!("{:#}", err_unconfirmed.error).contains("invalid runtime details"),
+            "{:#}",
+            err_unconfirmed.error
+        );
+        let mut owned_unconfirmed = err_unconfirmed
+            .allocation
+            .expect("must preserve OwnedColabAllocation for malformed details");
+        assert_eq!(
+            owned_unconfirmed.runtime_name(),
+            Some("runtimes/malformed-unconfirmed")
+        );
+        assert!(!owned_unconfirmed.is_created());
+        owned_unconfirmed.disarm();
+
+        // Malformed `runtimeSpec.variant` (integer instead of string) with `created: true`.
+        let err_created = parse_allocated_runtime(
+            &json!({
+                "runtime": {
+                    "name": "runtimes/malformed-created",
+                    "runtimeSpec": {
+                        "variant": 42
+                    }
+                },
+                "created": true
+            }),
+            None,
+            None,
+        )
+        .err()
+        .expect("malformed runtime details must fail");
+        let mut owned_created = err_created
+            .allocation
+            .expect("must preserve OwnedColabAllocation for malformed created runtime");
+        assert_eq!(
+            owned_created.runtime_name(),
+            Some("runtimes/malformed-created")
+        );
+        assert!(owned_created.is_created());
+        owned_created.disarm();
     }
 }

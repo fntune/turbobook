@@ -939,22 +939,34 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             patches.push(None);
         }
     }
-    let (written_sha256, durability_error) = apply_staged_pull_with_revisions(
-        &staged.staged_ipynb,
-        &mut staged.parsed_notebook,
-        &staged.abs_path,
-        &patches,
-    )?;
+    let (written_sha256, durability_error, external_write_conflict) =
+        apply_staged_pull_with_revisions(
+            &staged.staged_ipynb,
+            &mut staged.parsed_notebook,
+            &staged.abs_path,
+            &patches,
+        )?;
     if let Some(durability_err) = durability_error {
-        let drive = unsynced_drive_meta(
+        let mut drive = unsynced_drive_meta(
             &staged.abs_path,
             &previous_manifest,
-            format!("Drive pull committed to disk, but directory sync failed: {durability_err:#}"),
+            if external_write_conflict {
+                format!(
+                    "Drive pull replaced the file before directory sync failed, and an external concurrent write modified it: {durability_err:#}"
+                )
+            } else {
+                format!(
+                    "Drive pull committed to disk, but directory sync failed: {durability_err:#}"
+                )
+            },
         );
+        if external_write_conflict {
+            drive.state = DriveSyncState::Conflict;
+        }
         return Ok(CommittedDrivePull {
             outcome: DriveSyncOutcome {
                 action: "pulled".into(),
-                conflict: false,
+                conflict: external_write_conflict,
                 local_path: staged.abs_path,
                 drive,
                 remote: Some(staged.remote),
@@ -1076,12 +1088,72 @@ fn patch_ipynb_cells(
     Ok(Some(bytes))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static POST_REPLACE_VERIFY_READ_FAULT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+    static POST_REPLACE_EXTERNAL_WRITE: std::cell::RefCell<Option<(PathBuf, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_post_replace_verify_read_fault(path: PathBuf) {
+    POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some(path);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn inject_post_replace_external_write(path: PathBuf, bytes: Vec<u8>) {
+    POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
+        *slot.borrow_mut() = Some((path, bytes));
+    });
+}
+
+#[cfg(test)]
+fn take_post_replace_verify_read_fault(path: &Path) -> Option<anyhow::Error> {
+    POST_REPLACE_VERIFY_READ_FAULT.with(|slot| {
+        if slot.borrow().as_deref() == Some(path) {
+            slot.borrow_mut().take();
+            Some(anyhow::anyhow!(
+                "simulated verification read I/O failure for {}",
+                path.display()
+            ))
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+fn apply_post_replace_external_write_if_injected(path: &Path) {
+    POST_REPLACE_EXTERNAL_WRITE.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
+        if matches && let Some((_, bytes)) = slot.borrow_mut().take() {
+            let _ = fs::write(path, bytes);
+        }
+    });
+}
+
+fn read_post_replace_verification_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(err) = take_post_replace_verify_read_fault(path) {
+        return Err(err);
+    }
+    #[cfg(test)]
+    apply_post_replace_external_write_if_injected(path);
+    fs::read(path).with_context(|| format!("verify replaced notebook {}", path.display()))
+}
+
 fn apply_staged_pull_with_revisions(
     staged_ipynb: &Path,
     parsed_notebook: &mut storage::Notebook,
     abs_path: &Path,
     patches: &[Option<DrivePullCellPatch>],
-) -> Result<(String, Option<anyhow::Error>)> {
+) -> Result<(String, Option<anyhow::Error>, bool)> {
     let bytes = if storage::is_ipynb_path(abs_path) {
         let raw = fs::read(staged_ipynb)
             .with_context(|| format!("read staged notebook {}", staged_ipynb.display()))?;
@@ -1094,21 +1166,50 @@ fn apply_staged_pull_with_revisions(
     };
     let expected_sha = storage::digest(&bytes);
     match storage::write_atomic_checked(abs_path, &bytes) {
-        Ok(()) => Ok((expected_sha, None)),
+        Ok(()) => Ok((expected_sha, None, false)),
         Err(write_err) => {
-            // Only classify as a post-replacement durability error when `write_atomic_checked`
-            // explicitly reports `replaced == true` (after `persist(path)` succeeded) AND disk
-            // bytes match `expected_sha`; NEVER misclassify a pre-replace failure on identical
-            // existing bytes as a completed replacement.
-            if write_err.replaced {
-                let committed_on_disk = fs::read(abs_path)
-                    .ok()
-                    .is_some_and(|disk_bytes| storage::digest(&disk_bytes) == expected_sha);
-                if committed_on_disk {
-                    return Ok((expected_sha, Some(write_err.source)));
+            if !write_err.replaced {
+                return Err(write_err.source);
+            }
+            // `write_atomic_checked` confirmed `persist(abs_path)` atomically replaced the
+            // destination with `bytes` (`expected_sha`) BEFORE parent-dir `sync_all` failed.
+            // Verify on-disk contents if readable, but NEVER discard the committed replacement
+            // just because a second I/O error makes verification unreadable.
+            match read_post_replace_verification_bytes(abs_path) {
+                Ok(disk_bytes) => {
+                    let actual_sha = storage::digest(&disk_bytes);
+                    if actual_sha == expected_sha {
+                        Ok((expected_sha, Some(write_err.source), false))
+                    } else {
+                        match storage::decode_notebook_bytes_for_path(abs_path, &disk_bytes) {
+                            Ok(disk_notebook) => {
+                                *parsed_notebook = disk_notebook;
+                                let conflict_err = anyhow::anyhow!(
+                                    "{:#}; external concurrent write modified {} after atomic replace; resynchronized session to latest on-disk notebook",
+                                    write_err.source,
+                                    abs_path.display()
+                                );
+                                Ok((actual_sha, Some(conflict_err), true))
+                            }
+                            Err(parse_err) => {
+                                let conflict_err = anyhow::anyhow!(
+                                    "{:#}; external concurrent write modified {} after atomic replace (latest on-disk bytes could not be parsed: {parse_err:#})",
+                                    write_err.source,
+                                    abs_path.display()
+                                );
+                                Ok((expected_sha, Some(conflict_err), true))
+                            }
+                        }
+                    }
+                }
+                Err(read_err) => {
+                    let combined = anyhow::anyhow!(
+                        "{:#}; verification read after atomic replace also failed: {read_err:#}",
+                        write_err.source
+                    );
+                    Ok((expected_sha, Some(combined), false))
                 }
             }
-            Err(write_err.source)
         }
     }
 }

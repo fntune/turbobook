@@ -1211,6 +1211,10 @@ impl Notebook {
     }
 
     fn drain_stream(&mut self, screen: &mut InlineScreen) -> Result<bool> {
+        self.drain_stream_opt(Some(screen))
+    }
+
+    fn drain_stream_opt(&mut self, screen: Option<&mut InlineScreen>) -> Result<bool> {
         let mut lines = Vec::new();
         let mut changed = false;
         while let Some(frame) = self.stream.try_recv()? {
@@ -1218,8 +1222,10 @@ impl Notebook {
         }
         if changed {
             analyze_focus(self);
-            self.emit_lines(screen, lines)?;
-            self.review_pause(screen)?;
+            if let Some(screen) = screen {
+                self.emit_lines(screen, lines)?;
+                self.review_pause(screen)?;
+            }
         }
         Ok(changed)
     }
@@ -1227,6 +1233,18 @@ impl Notebook {
     fn sync_stream_until<F>(
         &mut self,
         screen: &mut InlineScreen,
+        timeout: Duration,
+        ready: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&Self) -> bool,
+    {
+        self.sync_stream_until_opt(Some(screen), timeout, ready)
+    }
+
+    fn sync_stream_until_opt<F>(
+        &mut self,
+        screen: Option<&mut InlineScreen>,
         timeout: Duration,
         mut ready: F,
     ) -> Result<()>
@@ -1250,8 +1268,10 @@ impl Notebook {
         }
         if changed {
             analyze_focus(self);
-            self.emit_lines(screen, lines)?;
-            self.review_pause(screen)?;
+            if let Some(screen) = screen {
+                self.emit_lines(screen, lines)?;
+                self.review_pause(screen)?;
+            }
         }
         Ok(())
     }
@@ -1629,6 +1649,7 @@ impl Notebook {
     ) -> Result<()> {
         if published.revision != target.revision {
             let has_pending_sql = self.pending_sql_connections.contains_key(&target.id);
+            let has_conflict = self.conflict.as_ref().is_some_and(|c| c.id == target.id);
             // Check kind divergence BEFORE any automatic merge or adoption!
             if published.kind != target.kind {
                 if published.kind != CellKind::Sql {
@@ -1640,10 +1661,11 @@ impl Notebook {
                 );
             }
             // If source diverged on the server, never silently auto-adopt or auto-execute
-            // another editor's source (nor auto-merge across a pending SQL connection retry).
+            // another editor's source (nor auto-merge across a pending SQL connection retry
+            // or an unresolved concurrent conflict).
             if published.base != target.base {
                 if *source == target.base {
-                    if run || has_pending_sql {
+                    if run || has_pending_sql || has_conflict {
                         self.conflict = Some(published);
                         bail!(
                             "Cell changed in another editor. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
@@ -1654,6 +1676,11 @@ impl Notebook {
                     self.conflict = Some(published);
                     bail!(
                         "This SQL cell changed in another editor before its SQL connection could be applied. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
+                    );
+                } else if has_conflict {
+                    self.conflict = Some(published);
+                    bail!(
+                        "Cell changed in another editor. Choose :ours for your edits, :theirs for the latest code, or :keep for a new cell."
                     );
                 } else {
                     *source = match merge_sources(&target.base, source, &published.base) {
@@ -1733,6 +1760,7 @@ impl Notebook {
                         )?;
                         let id = updated.id.clone();
                         let rev = updated.revision;
+                        self.target = Some(Target::from(&updated));
                         break PublishOutcome {
                             id: Some(id.clone()),
                             expect_cell_rev: Some((id, rev)),
@@ -1875,20 +1903,66 @@ impl Notebook {
         self.submit_publish_requests(run, &mut source, screen)
     }
 
+    fn reconcile_target_after_publish_stream(&mut self, id: Option<&str>) {
+        let Some(cid) = id else {
+            return;
+        };
+        let Some(cell) = self.cells.iter().find(|cell| cell.id == cid).cloned() else {
+            return;
+        };
+        match self.target.as_ref() {
+            Some(target) if target.id == cid => {
+                if cell.revision <= target.revision {
+                    // Retain the exact validated revision and base from our RPC reply
+                    // (never regress if stream lagged behind).
+                    return;
+                }
+                // Stream delivered a newer revision (`cell.revision > target.revision`) from a
+                // concurrent mutation (e.g., another editor merged or edited this cell) before
+                // post-publish stream sync completed.
+                if cell.source == target.base && cell.kind == target.kind {
+                    if !self.pending_sql_connections.contains_key(cid) {
+                        self.target = Some(Target::from(&cell));
+                    }
+                    return;
+                }
+                // Source or kind changed concurrently! NEVER blindly bump `target.revision`
+                // while retaining the old editor buffer text (the next save would send an Edit
+                // at the newer revision and erase the concurrent edit/merge!). Retain the exact
+                // validated target revision/base and record the conflict for explicit resolution.
+                self.conflict = Some(Target::from(&cell));
+            }
+            Some(_) => {}
+            None => {
+                if self.editor.source() == cell.source {
+                    self.target = Some(Target::from(&cell));
+                }
+            }
+        }
+    }
+
     fn publish(&mut self, run: bool, screen: &mut InlineScreen) -> Result<Option<String>> {
-        self.drain_stream(screen)?;
+        self.publish_with_screen(run, Some(screen))
+    }
+
+    fn publish_with_screen(
+        &mut self,
+        run: bool,
+        mut screen: Option<&mut InlineScreen>,
+    ) -> Result<Option<String>> {
+        self.drain_stream_opt(screen.as_deref_mut())?;
         let Some(PublishOutcome {
             id,
             expect_cell_rev,
             mutated_seq,
             is_markdown_submit,
-        }) = self.prepare_and_submit_publish(run, Some(screen))?
+        }) = self.prepare_and_submit_publish(run, screen.as_deref_mut())?
         else {
             return Ok(None);
         };
 
         if let Some(before_seq) = mutated_seq {
-            self.sync_stream_until(screen, Duration::from_millis(250), |nb| {
+            self.sync_stream_until_opt(screen.as_deref_mut(), Duration::from_millis(250), |nb| {
                 if nb.cursor.sequence <= before_seq {
                     return false;
                 }
@@ -1901,14 +1975,13 @@ impl Notebook {
                 }
             })?;
         }
-        if let Some(ref cid) = id
-            && let Some(cell) = self.cells.iter().find(|cell| cell.id == *cid)
-        {
-            self.target = Some(Target::from(cell));
-        }
+        self.reconcile_target_after_publish_stream(id.as_deref());
         self.send_draft()?;
 
-        if is_markdown_submit && let Some(ref cid) = id {
+        if is_markdown_submit
+            && let Some(ref cid) = id
+            && let Some(screen) = screen
+        {
             self.print_markdown_cell(cid, screen)?;
         }
         Ok(id)
@@ -2214,6 +2287,7 @@ impl Notebook {
                         nb.cursor.sequence > before_seq
                     })?;
                 }
+                self.reconcile_target_after_publish_stream(Some(&target.id));
             }
         } else {
             self.default_sql_connection = name.to_owned();
@@ -7011,6 +7085,296 @@ mod tests {
         assert_eq!(notebook.target.as_ref().unwrap().revision, 1);
         assert_eq!(notebook.target.as_ref().unwrap().base, "SELECT 1");
         assert_eq!(notebook.conflict.as_ref().unwrap().base, "SELECT 999");
+
+        drop(notebook);
+        done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn second_save_after_sql_connect_retry_preserves_concurrent_sql_cell_merge() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        fn send_json(stream: &mut UnixStream, value: &impl serde::Serialize) {
+            let mut bytes = serde_json::to_vec(value).unwrap();
+            bytes.push(b'\n');
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+
+        let make_session_state = |rev: u64| SessionState {
+            path: None,
+            lifetime: Lifetime::Editor,
+            python: PathBuf::from("/usr/bin/python3"),
+            revision: rev,
+            saved_revision: 0,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            drafts: Vec::new(),
+            editor_count: 2,
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            unknown_runs: Vec::new(),
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            backend: turbobook::colab::KernelBackend::Local,
+            drive: None,
+            draft_generation: 0,
+        };
+
+        let make_sql_state = |id: &str, rev: u64, source: &str, conn: Option<&str>| CellState {
+            id: id.into(),
+            kind: CellKind::Sql,
+            source: source.into(),
+            revision: rev,
+            outputs: OutputRange {
+                owner: turbobook::protocol::OutputOwner::Cell {
+                    id: id.into(),
+                    generation: rev,
+                },
+                count: 0,
+            },
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: conn.map(str::to_owned),
+            sql_into: None,
+            cell_view: None,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "ffffffffffffffffffffffffffffffff".to_owned();
+        let sock_path = dir.path().join(format!("{session_id}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let server_received = received.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let sid_srv = session_id.clone();
+        let (push_merged_tx, push_merged_rx) = std::sync::mpsc::channel::<StreamFrame>();
+        let push_merged_rx = Arc::new(Mutex::new(Some(push_merged_rx)));
+        let push_merged_tx = Arc::new(Mutex::new(push_merged_tx));
+
+        let server = std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                if server_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let sid = sid_srv.clone();
+                let recorded = server_received.clone();
+                let stream_done = server_done.clone();
+                let merged_rx_slot = push_merged_rx.clone();
+                let merged_tx = push_merged_tx.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_value::<Request>(val["request"].clone()) else {
+                        return;
+                    };
+                    match req {
+                        Request::AttachAs { .. } => {
+                            send_json(reader.get_mut(), &Reply::Ok);
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::Subscribe { .. } => {
+                            let initial_proj = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid,
+                                    sequence: 1,
+                                },
+                                state: make_session_state(1),
+                                cells: vec![
+                                    make_sql_state("sql-c", 1, "SELECT 1;", None),
+                                    make_sql_state("sql-d", 1, "SELECT 2;", None),
+                                ],
+                                runs: Vec::new(),
+                            }));
+                            send_json(reader.get_mut(), &initial_proj);
+                            let rx = merged_rx_slot.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                while !stream_done.load(Ordering::SeqCst) {
+                                    if let Ok(frame) = rx.recv_timeout(Duration::from_millis(10)) {
+                                        send_json(reader.get_mut(), &frame);
+                                    }
+                                }
+                            }
+                        }
+                        Request::SetSqlMeta {
+                            id,
+                            connection,
+                            into,
+                            expected_revision,
+                        } => {
+                            assert_eq!(id, "sql-c");
+                            assert_eq!(expected_revision, Some(1));
+                            recorded.lock().unwrap().push(Request::SetSqlMeta {
+                                id: id.clone(),
+                                connection: connection.clone(),
+                                into: into.clone(),
+                                expected_revision,
+                            });
+                            // Metadata update succeeds at rev 2 ("SELECT 1;").
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Cell(Cell {
+                                    id: id.clone(),
+                                    kind: CellKind::Sql,
+                                    source: "SELECT 1;".into(),
+                                    revision: 2,
+                                    outputs: Vec::new(),
+                                    result_revision: None,
+                                    result_actor: None,
+                                    previous_session: false,
+                                    exec_count: None,
+                                    exec_ms: None,
+                                    collapsed: false,
+                                    output_collapsed: false,
+                                    sql_connection: connection.clone(),
+                                    sql_into: into,
+                                    cell_view: None,
+                                }),
+                            );
+                            // Before stream delivers rev 2, another editor merges adjacent SQL cell
+                            // D ("SELECT 2;") into C -> rev 3 ("SELECT 1;\n\nSELECT 2;")!
+                            let merged_proj = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid,
+                                    sequence: 2,
+                                },
+                                state: make_session_state(3),
+                                cells: vec![make_sql_state(
+                                    "sql-c",
+                                    3,
+                                    "SELECT 1;\n\nSELECT 2;",
+                                    connection.as_deref(),
+                                )],
+                                runs: Vec::new(),
+                            }));
+                            let _ = merged_tx.lock().unwrap().send(merged_proj);
+                        }
+                        other => {
+                            recorded.lock().unwrap().push(other);
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                    }
+                });
+            }
+        });
+
+        let test_client = Client::connect_in(dir.path().to_path_buf(), &session_id).unwrap();
+        let attachment = test_client.attach_as(ActorKind::Terminal).unwrap();
+        let named = test_client.named(attachment.id().to_owned());
+        let (stream, projection) = StreamReader::open(named.clone()).unwrap();
+        let mut notebook = Notebook {
+            client: named,
+            attachment,
+            stream,
+            cursor: projection.cursor.clone(),
+            state: projection.state.clone(),
+            cells: projection.cells.clone(),
+            cell_previews: HashMap::new(),
+            runs: HashMap::new(),
+            run_order: Vec::new(),
+            fetched_run_outputs: HashMap::new(),
+            editor: Editor::new("SELECT 1;", false),
+            target: Some(Target {
+                id: "sql-c".into(),
+                kind: CellKind::Sql,
+                revision: 1,
+                base: "SELECT 1;".into(),
+            }),
+            draft_kind: CellKind::Sql,
+            insert_at: None,
+            focus: Focus::Input,
+            notice: String::new(),
+            last_draft: None,
+            conflict: None,
+            reviewed_pause: None,
+            started: HashSet::new(),
+            finished_runs: HashSet::new(),
+            streams: BTreeMap::new(),
+            has_scrollback: false,
+            spinner_index: 0,
+            last_spin: Instant::now(),
+            draft_dirty_since: None,
+            view_mode: ViewMode::Repl,
+            overview_scroll: 0,
+            overview_output: Vec::new(),
+            pending_scrollback: Vec::new(),
+            default_sql_connection: "warehouse".into(),
+            pending_sql_connections: HashMap::from([("sql-c".to_owned(), "warehouse".to_owned())]),
+        };
+
+        // First `:w` retries pending SQL connection -> SetSqlMeta returns rev 2, and stream
+        // delivers merged rev 3 ("SELECT 1;\n\nSELECT 2;") before first save completes!
+        let published_id = notebook.publish_with_screen(false, None).unwrap();
+        assert_eq!(published_id.as_deref(), Some("sql-c"));
+        // Terminal MUST retain exact validated rev 2 & old base (NEVER bump target.revision to 3
+        // while keeping "SELECT 1;" in editor!) and MUST record the concurrent merge conflict.
+        let target_after = notebook.target.as_ref().expect("target retained");
+        assert_eq!(target_after.revision, 2);
+        assert_eq!(target_after.base, "SELECT 1;");
+        assert_eq!(notebook.editor.source(), "SELECT 1;");
+        let conflict = notebook.conflict.as_ref().expect("merge conflict recorded");
+        assert_eq!(conflict.revision, 3);
+        assert_eq!(conflict.base, "SELECT 1;\n\nSELECT 2;");
+
+        // Second `:w` MUST require explicit conflict resolution and MUST NOT send Request::Edit
+        // overwriting the merged cell!
+        let err = notebook.publish_with_screen(false, None).unwrap_err();
+        assert!(
+            err.to_string().contains(":ours") && err.to_string().contains(":theirs"),
+            "second save must require explicit conflict resolution: {err:#}"
+        );
+        assert_eq!(notebook.target.as_ref().unwrap().revision, 2);
+        assert_eq!(notebook.editor.source(), "SELECT 1;");
+        {
+            let calls = received.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "only SetSqlMeta should have been sent (no Edit, no bogus Draft): {calls:?}"
+            );
+            assert!(matches!(calls[0], Request::SetSqlMeta { .. }));
+        }
+
+        // Choosing `:theirs` adopts rev 3 ("SELECT 1;\n\nSELECT 2;") into BOTH target and editor,
+        // so a subsequent `:w` is a clean no-op without erasing the merge!
+        let theirs = notebook.conflict.take().unwrap();
+        notebook.activate(Some(theirs), false, None);
+        assert_eq!(notebook.target.as_ref().unwrap().revision, 3);
+        assert_eq!(notebook.editor.source(), "SELECT 1;\n\nSELECT 2;");
+        notebook.publish_with_screen(false, None).unwrap();
+        assert!(
+            !received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, Request::Edit { .. })),
+            "must never send an Edit erasing the merged SQL cell"
+        );
 
         drop(notebook);
         done.store(true, Ordering::SeqCst);

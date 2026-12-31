@@ -42,7 +42,10 @@ pub(in crate::session) enum ReconnectWorkerOutcome {
         rx: Receiver<WorkerEvent>,
         restored: bool,
     },
-    RestoreFailed(anyhow::Error),
+    RestoreFailed {
+        error: anyhow::Error,
+        worker: Option<Box<Worker>>,
+    },
     LaunchFailed(anyhow::Error),
 }
 
@@ -95,6 +98,25 @@ fn remove_dir_if_exists(path: &Path) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).context("Remove checkpoint data"),
+    }
+}
+
+fn checkpoint_timeout_fault(message: impl Into<String>) -> Fault {
+    Fault {
+        cause: Some(ErrorCause::Disconnected),
+        code: "unavailable",
+        message: message.into(),
+    }
+}
+
+fn lock_fault(error: anyhow::Error, message: &str) -> Fault {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == ErrorKind::TimedOut)
+    {
+        checkpoint_timeout_fault(message)
+    } else {
+        Fault::from(error)
     }
 }
 
@@ -446,33 +468,9 @@ impl Session {
             let recorded_runtime = target_runtime_name
                 .or_else(|| backend.runtime_name())
                 .map(crate::colab::normalize_runtime_name);
-            let active_runtime = self
-                .backend
-                .runtime_name()
-                .map(crate::colab::normalize_runtime_name);
             if let Some(target_rt) = recorded_runtime {
-                if active_runtime.as_deref() == Some(target_rt.as_str())
-                    && let Some(worker) = self.worker.as_ref()
-                {
-                    let cleanup_req = new_id();
-                    if worker
-                        .start_checkpoint(
-                            &cleanup_req,
-                            &self.branch.data(),
-                            checkpoint_id,
-                            CheckpointCommand::Delete {
-                                manifest_sha256: manifest,
-                            },
-                        )
-                        .is_ok()
-                    {
-                        self.unresolved_remote_capture_cleanups
-                            .remove(checkpoint_id);
-                        return;
-                    }
-                }
-                // Active worker is missing or bound to a different runtime: NEVER send remote
-                // deletion to the wrong runtime; retain unresolved cleanup for the recorded runtime!
+                // Always retain the unresolved cleanup entry until a matching successful
+                // checkpoint-delete receipt arrives from the target runtime's worker!
                 self.unresolved_remote_capture_cleanups.insert(
                     checkpoint_id.to_owned(),
                     UnresolvedRemoteCaptureCleanup {
@@ -481,8 +479,13 @@ impl Session {
                         manifest_sha256: manifest.to_owned(),
                     },
                 );
+                if self.dispatch_remote_capture_cleanup(checkpoint_id, &target_rt, manifest) {
+                    return;
+                }
+                // Active worker is missing, bound to a different runtime, or socket write failed:
+                // NEVER send remote deletion to the wrong runtime; retain unresolved cleanup!
                 self.branch.report(format!(
-                    "Retained unresolved remote cleanup for timed-out checkpoint {checkpoint_id} on Colab runtime {target_rt} because that runtime is no longer the active worker."
+                    "Retained unresolved remote cleanup for timed-out checkpoint {checkpoint_id} on Colab runtime {target_rt} because that runtime is not ready to confirm deletion."
                 ));
             }
         }
@@ -576,13 +579,14 @@ impl Session {
                 "Open the notebook that owns this checkpoint.",
             ));
         }
-        if point
-            .active_pending_op(
-                &self.config.root,
-                Some(&self.config.id),
-                &self.branch.active_point_ops,
-            )
-            .is_some()
+        if self.branch.is_unresolved_delete(id)
+            || point
+                .active_pending_op(
+                    &self.config.root,
+                    Some(&self.config.id),
+                    &self.branch.active_point_ops,
+                )
+                .is_some()
         {
             return Err(Fault::conflict(
                 "A checkpoint operation is already in progress.",
@@ -804,12 +808,25 @@ impl Session {
         self.clear_pending_op(id, PendingOpKind::Downloading);
     }
 
-    fn prepare_delete(&mut self, id: &str) -> Result<DeletePlan, Fault> {
+    fn prepare_delete(&mut self, id: &str, deadline: Option<Instant>) -> Result<DeletePlan, Fault> {
         self.idle()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(checkpoint_timeout_fault(
+                "checkpoint delete timed out before acquiring catalog lock",
+            ));
+        }
         let py_hint =
             (!self.config.python.as_os_str().is_empty()).then_some(self.config.python.clone());
         let (is_colab, remote_runtime, manifest) = {
-            let _lock = self.branch.transaction()?;
+            let _lock = self
+                .branch
+                .transaction_with_deadline(deadline)
+                .map_err(|err| {
+                    lock_fault(
+                        err,
+                        "checkpoint delete timed out while waiting for catalog lock",
+                    )
+                })?;
             let mut family = self.branch.read()?;
             let point = family.point(id)?;
             if point.info.branch != self.branch.id {
@@ -822,9 +839,11 @@ impl Session {
                 Some(&self.config.id),
                 &self.branch.active_point_ops,
             );
-            let was_unresolved = point.is_unresolved_delete();
-            let retrying_unresolved_delete = active_op == Some(PendingOpKind::Deleting)
-                && (self.branch.is_unresolved_delete(id) || was_unresolved)
+            let was_unresolved =
+                point.is_unresolved_delete() || self.branch.is_unresolved_delete(id);
+            let retrying_unresolved_delete = (active_op == Some(PendingOpKind::Deleting)
+                || self.branch.is_unresolved_delete(id))
+                && was_unresolved
                 && !self.has_live_delete_rpc_for(id);
             if active_op.is_some() && !retrying_unresolved_delete {
                 return Err(Fault::conflict(
@@ -841,6 +860,11 @@ impl Session {
                     "This checkpoint is pinned or used by a branch.",
                 ));
             }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(checkpoint_timeout_fault(
+                    "checkpoint delete timed out before mutating catalog",
+                ));
+            }
             if !point.backend.is_colab() {
                 let existed = remove_dir_if_exists(&self.branch.data().join(id))?;
                 storage::remove(&self.branch.frozen(id))?;
@@ -853,6 +877,7 @@ impl Session {
                     ))
                 };
                 self.branch.write(&family)?;
+                self.branch.clear_active_point_op(id);
                 return Ok(DeletePlan::CompletedLocally);
             }
             let remote_runtime = point
@@ -912,7 +937,11 @@ impl Session {
                     .any(|n| n.info.checkpoint.as_deref() == Some(id))
             {
                 if let Some(p) = family.points.iter_mut().find(|p| p.info.id == id) {
-                    p.pending_op = None;
+                    p.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: self.config.id.clone(),
+                        unresolved: true,
+                    });
                     let _ = self.branch.persist(&family);
                 }
                 return Err(Fault::conflict(
@@ -925,7 +954,11 @@ impl Session {
                 && let Err(error) = remove_dir_if_exists(&self.branch.data().join(id))
             {
                 if let Some(p) = family.points.iter_mut().find(|p| p.info.id == id) {
-                    p.pending_op = None;
+                    p.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: self.config.id.clone(),
+                        unresolved: true,
+                    });
                     if !self.branch.data().join(id).exists() {
                         p.info.downloaded = false;
                     }
@@ -935,7 +968,11 @@ impl Session {
             }
             if let Err(error) = storage::remove(&self.branch.frozen(id)) {
                 if let Some(p) = family.points.iter_mut().find(|p| p.info.id == id) {
-                    p.pending_op = None;
+                    p.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: self.config.id.clone(),
+                        unresolved: true,
+                    });
                     p.info.downloaded = false;
                     let _ = self.branch.persist(&family);
                 }
@@ -946,7 +983,6 @@ impl Session {
             self.branch.write(&family)?;
             Ok(())
         })();
-        self.branch.clear_active_point_op(id);
         if let Err(error) = result {
             let committed_removed = (|| -> Result<Option<Family>> {
                 let _lock = self.branch.transaction()?;
@@ -958,6 +994,7 @@ impl Session {
                 }
             })();
             if let Ok(Some(family)) = committed_removed {
+                self.branch.clear_active_point_op(id);
                 self.branch.catalog_changed(&family);
                 let detail = format!(
                     "Checkpoint {id} deletion was committed to the catalog before sync failed ({}).",
@@ -970,23 +1007,44 @@ impl Session {
                     message: detail,
                 });
             }
-            let rollback_err = self
-                .clear_pending_op_checked(id, PendingOpKind::Deleting)
-                .err();
-            if let Some(rb) = rollback_err {
-                let detail = format!(
-                    "Checkpoint {id} deletion commit failed ({}) and catalog reconciliation failed: {rb:#}",
+            // Remote deletion has already been confirmed, so NEVER drop the deletion restriction
+            // when local catalog update or verification fails! Keep `id` blocked in-memory in
+            // `unresolved_deletes`, try to persist `unresolved: true` right now, and automatically
+            // persist it once catalog access returns so `available`/`pin`/`branch` stay blocked
+            // until explicitly resolved with `--prune`.
+            self.branch.mark_unresolved_delete(id);
+            let persist_err = (|| -> Result<()> {
+                let _lock = self.branch.transaction()?;
+                let mut family = self.branch.read()?;
+                if let Some(point) = family.points.iter_mut().find(|p| p.info.id == id) {
+                    point.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: self.config.id.clone(),
+                        unresolved: true,
+                    });
+                    self.branch.write(&family)?;
+                }
+                Ok(())
+            })()
+            .err();
+            let detail = match persist_err {
+                Some(pe) => format!(
+                    "Checkpoint {id} deletion commit failed ({}) and catalog reconciliation failed ({pe:#}); checkpoint remains blocked in unresolved deleting state.",
                     error.message
-                );
-                self.branch.report(&detail);
-                return Err(Fault {
-                    cause: error.cause,
-                    code: error.code,
-                    message: detail,
-                });
-            }
-            return Err(error);
+                ),
+                None => format!(
+                    "Checkpoint {id} deletion commit failed ({}); checkpoint remains blocked in unresolved deleting state.",
+                    error.message
+                ),
+            };
+            self.branch.report(&detail);
+            return Err(Fault {
+                cause: error.cause,
+                code: error.code,
+                message: detail,
+            });
         }
+        self.branch.clear_active_point_op(id);
         Ok(())
     }
 
@@ -1005,7 +1063,8 @@ impl Session {
             Some(&self.config.id),
             &self.branch.active_point_ops,
         );
-        let pruning_unresolved_delete = active_op == Some(PendingOpKind::Deleting)
+        let pruning_unresolved_delete = (active_op == Some(PendingOpKind::Deleting)
+            || self.branch.is_unresolved_delete(id))
             && (self.branch.is_unresolved_delete(id) || point.is_unresolved_delete())
             && !self.has_live_delete_rpc_for(id);
         if active_op.is_some() && !pruning_unresolved_delete {
@@ -1076,7 +1135,9 @@ impl Session {
         &mut self,
         action: &BranchRequest,
         actor: &str,
+        deadline: Instant,
     ) -> Result<Option<DeferredBranchOp>, Fault> {
+        self.branch.reconcile_unresolved_deletes(&self.config.id);
         if !matches!(
             action,
             BranchRequest::CreateCheckpoint { .. }
@@ -1095,11 +1156,27 @@ impl Session {
         }
         match action {
             BranchRequest::CreateCheckpoint { names } => {
+                if Instant::now() >= deadline {
+                    return Err(checkpoint_timeout_fault(
+                        "checkpoint capture timed out before dispatching to runtime",
+                    ));
+                }
                 Ok(Some(self.start_async_capture(names, None)?))
             }
             BranchRequest::DownloadCheckpoint { checkpoint } => {
+                if Instant::now() >= deadline {
+                    return Err(checkpoint_timeout_fault(
+                        "checkpoint download timed out before starting",
+                    ));
+                }
                 self.ensure_expired_checkpoint_capacity()?;
                 let (digest, needs_reconnect) = self.reserve_download(checkpoint)?;
+                if Instant::now() >= deadline {
+                    self.abort_download(checkpoint);
+                    return Err(checkpoint_timeout_fault(
+                        "checkpoint download timed out before dispatching to runtime",
+                    ));
+                }
                 if needs_reconnect {
                     if let Err(error) = self.ensure_python_verified() {
                         self.abort_download(checkpoint);
@@ -1159,11 +1236,17 @@ impl Session {
             }
             BranchRequest::DeleteCheckpoint { checkpoint } => {
                 self.ensure_expired_checkpoint_capacity()?;
-                match self.prepare_delete(checkpoint)? {
+                match self.prepare_delete(checkpoint, Some(deadline))? {
                     DeletePlan::CompletedLocally => Ok(Some(DeferredBranchOp::Immediate(
                         Box::new(Reply::Branch(Box::new(self.branch_state(false)?))),
                     ))),
                     DeletePlan::RemoteWorker { manifest } => {
+                        if Instant::now() >= deadline {
+                            self.clear_or_preserve_unresolved_delete(checkpoint);
+                            return Err(checkpoint_timeout_fault(
+                                "checkpoint delete timed out before dispatching to runtime",
+                            ));
+                        }
                         let req_id = new_id();
                         if let Err(error) = self
                             .worker
@@ -1198,6 +1281,12 @@ impl Session {
                         manifest,
                         py_hint,
                     } => {
+                        if Instant::now() >= deadline {
+                            self.clear_or_preserve_unresolved_delete(checkpoint);
+                            return Err(checkpoint_timeout_fault(
+                                "checkpoint delete timed out before reconnecting to runtime",
+                            ));
+                        }
                         if let Err(error) = self.ensure_python_verified() {
                             self.clear_or_preserve_unresolved_delete(checkpoint);
                             return Err(error.into());
@@ -1230,14 +1319,38 @@ impl Session {
                     DeletePlan::ProbeExpiredColab {
                         runtime_name,
                         py_hint,
-                    } => Ok(Some(DeferredBranchOp::SpawnColabDeleteProbe {
-                        checkpoint_id: checkpoint.clone(),
-                        runtime_name,
-                        py_hint,
-                    })),
+                    } => {
+                        if Instant::now() >= deadline {
+                            self.clear_or_preserve_unresolved_delete(checkpoint);
+                            return Err(checkpoint_timeout_fault(
+                                "checkpoint delete timed out before probing Colab runtime",
+                            ));
+                        }
+                        Ok(Some(DeferredBranchOp::SpawnColabDeleteProbe {
+                            checkpoint_id: checkpoint.clone(),
+                            runtime_name,
+                            py_hint,
+                        }))
+                    }
                 }
             }
             _ => Ok(None),
+        }
+    }
+
+    fn retire_reconnect_outcome_worker(&mut self, outcome: ReconnectWorkerOutcome) {
+        match outcome {
+            ReconnectWorkerOutcome::Ready { worker, .. } => {
+                self.retire_uninstalled_worker(*worker);
+            }
+            ReconnectWorkerOutcome::RestoreFailed {
+                worker: Some(worker),
+                ..
+            } => {
+                self.retire_uninstalled_worker(*worker);
+            }
+            ReconnectWorkerOutcome::RestoreFailed { worker: None, .. }
+            | ReconnectWorkerOutcome::LaunchFailed(_) => {}
         }
     }
 
@@ -1261,13 +1374,13 @@ impl Session {
             }
         };
         if self.stop {
-            drop(outcome);
             abort_action(self, &action);
             let _ = respond.send(Reply::Error {
                 cause: None,
                 code: "conflict".into(),
                 message: "session is closing".into(),
             });
+            self.retire_reconnect_outcome_worker(outcome);
             return;
         }
         // Verify worker generation, absence of a competing worker, and backend identity before installing!
@@ -1275,13 +1388,13 @@ impl Session {
             || self.worker.is_some()
             || self.backend != expected_backend
         {
-            drop(outcome);
             abort_action(self, &action);
             let _ = respond.send(Reply::Error {
                 cause: None,
                 code: "conflict".into(),
                 message: "runtime changed while reconnecting for checkpoint operation; retry the operation".into(),
             });
+            self.retire_reconnect_outcome_worker(outcome);
             return;
         }
         match outcome {
@@ -1301,10 +1414,12 @@ impl Session {
                         self.branch.report(status_err);
                     }
                     if let Err(error) = restore_result {
-                        drop(worker);
                         abort_action(self, &action);
                         self.branch.report(&error);
+                        // Reply IMMEDIATELY within the client connection deadline, handing the
+                        // failed worker's shutdown to the tracked background task (joined on exit)!
                         let _ = respond.send(fault_to_reply(Fault::from(error)));
+                        self.retire_uninstalled_worker(worker);
                         return;
                     }
                 }
@@ -1395,13 +1510,18 @@ impl Session {
                     }
                 }
             }
-            ReconnectWorkerOutcome::RestoreFailed(error) => {
+            ReconnectWorkerOutcome::RestoreFailed { error, worker } => {
                 if self.branch.child() {
                     let _ = self.branch.restore_status(false);
                 }
                 abort_action(self, &action);
                 self.branch.report(&error);
+                // Reply IMMEDIATELY before waiting on worker shutdown (which can take up to 40s),
+                // handing the failed worker to the session's tracked background shutdown task!
                 let _ = respond.send(fault_to_reply(Fault::from(error)));
+                if let Some(worker) = worker {
+                    self.retire_uninstalled_worker(*worker);
+                }
             }
             ReconnectWorkerOutcome::LaunchFailed(error) => {
                 if self.branch.child() {
@@ -1621,7 +1741,7 @@ impl Session {
             }
             return self.commit_download(id);
         }
-        match self.prepare_delete(id)? {
+        match self.prepare_delete(id, None)? {
             DeletePlan::CompletedLocally => Ok(()),
             DeletePlan::ReconnectColabWorker {
                 runtime_name,

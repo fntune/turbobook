@@ -421,6 +421,12 @@ impl Branch {
     fn transaction(&self) -> Result<File> {
         storage::lock(&self.dir.join("family.lock"))
     }
+    fn transaction_with_deadline(&self, deadline: Option<Instant>) -> Result<File> {
+        match deadline {
+            Some(deadline) => storage::lock_with_deadline(&self.dir.join("family.lock"), deadline),
+            None => self.transaction(),
+        }
+    }
     fn budget(&self) -> Result<u64> {
         Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
     }
@@ -438,6 +444,46 @@ impl Branch {
     }
     fn is_unresolved_delete(&self, id: &str) -> bool {
         self.unresolved_deletes.contains(id)
+    }
+    /// Persist any in-memory `unresolved_deletes` entries to `family.json` as soon as catalog
+    /// access succeeds, ensuring `pin`/`branch` remain blocked even across session restarts.
+    pub(super) fn reconcile_unresolved_deletes(&mut self, session_id: &str) {
+        if !self.enabled || self.unresolved_deletes.is_empty() {
+            return;
+        }
+        let Ok(_lock) = self.transaction() else {
+            return;
+        };
+        let Ok(mut family) = self.read() else {
+            return;
+        };
+        let mut changed = false;
+        let mut removed_ids = Vec::new();
+        for id in &self.unresolved_deletes {
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if !point.is_unresolved_delete() {
+                    point.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: session_id.to_owned(),
+                        unresolved: true,
+                    });
+                    changed = true;
+                }
+            } else {
+                removed_ids.push(id.clone());
+            }
+        }
+        if changed {
+            if self.write(&family).is_ok() {
+                for id in removed_ids {
+                    self.clear_active_point_op(&id);
+                }
+            }
+        } else {
+            for id in removed_ids {
+                self.clear_active_point_op(&id);
+            }
+        }
     }
     pub(super) fn restore_inputs_spec(&self) -> Result<Option<(PathBuf, String, String)>> {
         if !self.child() {
@@ -693,6 +739,7 @@ impl Session {
 
     pub(super) fn branch_action(&mut self, action: BranchRequest, actor: &str) -> Response {
         use BranchRequest::*;
+        self.branch.reconcile_unresolved_deletes(&self.config.id);
         let managed = actor.starts_with("agent:");
         if matches!(action, ListCheckpoints | ListBranches) {
             return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
@@ -873,6 +920,7 @@ impl Session {
 
 impl Session {
     fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
+        self.branch.reconcile_unresolved_deletes(&self.config.id);
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),

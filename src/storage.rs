@@ -272,18 +272,22 @@ pub fn decode_tb_bytes(data: &[u8]) -> Result<Notebook> {
     Ok(notebook)
 }
 
-pub fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
-    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let notebook = if is_ipynb_path(path) {
+pub fn decode_notebook_bytes_for_path(path: &Path, data: &[u8]) -> Result<Notebook> {
+    if is_ipynb_path(path) {
         let document: Value =
-            serde_json::from_slice(&data).with_context(|| format!("parse {}", path.display()))?;
+            serde_json::from_slice(data).with_context(|| format!("parse {}", path.display()))?;
         let notebook = crate::ipynb::parse_ipynb(&document)
             .with_context(|| format!("convert {}", path.display()))?;
         validate_notebook_cell_ids(&notebook)?;
-        notebook
+        Ok(notebook)
     } else {
-        decode_tb_bytes(&data).with_context(|| format!("parse {}", path.display()))?
-    };
+        decode_tb_bytes(data).with_context(|| format!("parse {}", path.display()))
+    }
+}
+
+pub fn read_notebook(path: &Path) -> Result<(Notebook, String)> {
+    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let notebook = decode_notebook_bytes_for_path(path, &data)?;
     Ok((notebook, digest(&data)))
 }
 
@@ -532,6 +536,33 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
         .open(path)?;
     file.lock()?;
     Ok(file)
+}
+
+pub(crate) fn lock_with_deadline(path: &Path, deadline: std::time::Instant) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!("timed out waiting for lock {}", path.display()),
+                    )
+                    .into());
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+    }
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {

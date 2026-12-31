@@ -635,3 +635,123 @@ fn cli_delete_undo_advances_revision_and_rejects_stale_edit_and_run() {
         &[],
     );
 }
+
+#[test]
+fn cli_drive_sync_exits_2_on_committed_with_error_and_0_on_synced() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    let temp = tempfile::Builder::new()
+        .prefix("tb-drive-cli-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let runtime_dir = temp.path().join("r");
+    let state_dir = temp.path().join("s");
+    let work_dir = temp.path().join("work");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&work_dir).unwrap();
+
+    let session_id = "1234567890abcdef1234567890abcdef";
+    let sock_path = runtime_dir.join(format!("{session_id}.sock"));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let outcome = turbobook::drive::DriveSyncOutcome {
+        action: "pulled".into(),
+        conflict: false,
+        local_path: work_dir.join("demo.ipynb"),
+        drive: turbobook::drive::DriveSyncMeta {
+            file_id: "file-drive-1".into(),
+            name: "demo.ipynb".into(),
+            web_view_link: None,
+            last_synced_at: None,
+            remote_modified_time: None,
+            head_revision_id: Some("rev-9".into()),
+            state: turbobook::drive::DriveSyncState::Dirty,
+            message: Some("Saving local Drive sync manifest failed".into()),
+        },
+        remote: None,
+    };
+
+    let outcome_err = outcome.clone();
+    let outcome_ok = outcome;
+    let server = thread::spawn(move || {
+        let replies = [
+            turbobook::protocol::Reply::DriveSyncCommittedWithError {
+                outcome: outcome_err,
+                message: "notebook was replaced and reloaded from Google Drive, but saving the local Drive sync manifest failed".into(),
+            },
+            turbobook::protocol::Reply::DriveSynced(outcome_ok),
+        ];
+        for reply in replies {
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    // `Client::connect` probes socket reachability before sending the request.
+                    continue;
+                }
+                let mut payload = serde_json::to_vec(&reply).unwrap();
+                payload.push(b'\n');
+                stream.write_all(&payload).unwrap();
+                stream.flush().unwrap();
+                break;
+            }
+        }
+    });
+
+    // 1. Reply::DriveSyncCommittedWithError MUST exit with code 2, emit code `drive_sync_incomplete`,
+    // and preserve the structured `outcome` JSON payload!
+    let err_out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", session_id, "drive", "sync", "--pull"],
+        &[],
+    );
+    assert_eq!(
+        err_out.status.code(),
+        Some(2),
+        "expected exit code 2 on DriveSyncCommittedWithError: {}",
+        combined_output(&err_out)
+    );
+    let err_json: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+    assert_eq!(err_json["version"], 1);
+    assert_eq!(err_json["type"], "error");
+    assert_eq!(err_json["data"]["code"], "drive_sync_incomplete");
+    assert!(
+        err_json["data"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("manifest failed")),
+        "{err_json}"
+    );
+    assert_eq!(err_json["data"]["outcome"]["action"], "pulled");
+    assert_eq!(
+        err_json["data"]["outcome"]["drive"]["file_id"],
+        "file-drive-1"
+    );
+
+    // 2. Normal Reply::DriveSynced MUST still exit with code 0!
+    let ok_out = run_cli(
+        &work_dir,
+        &runtime_dir,
+        &state_dir,
+        &["--session", session_id, "drive", "sync", "--pull"],
+        &[],
+    );
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "expected exit code 0 on DriveSynced: {}",
+        combined_output(&ok_out)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert_eq!(ok_json["version"], 1);
+    assert_eq!(ok_json["type"], "drive_synced");
+    assert_eq!(ok_json["data"]["action"], "pulled");
+
+    server.join().unwrap();
+}
