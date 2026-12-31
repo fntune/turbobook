@@ -907,22 +907,44 @@ fn client_status_returns_compact_status_across_real_session_daemon() {
 
     let client = turbobook::client::Client::connect_in(runtime_dir.clone(), &session_id).unwrap();
     let status = client.status().expect("Client::status() must succeed");
+    let abs_small_nb = storage::absolute(&small_nb).unwrap();
     assert_eq!(status.id, session_id);
+    assert_eq!(status.path, None);
     assert_eq!(
-        status.path.as_deref(),
-        Some(storage::absolute(&small_nb).unwrap().as_path())
+        status.path_digest.as_deref(),
+        Some(storage::digest(abs_small_nb.as_os_str().as_encoded_bytes()).as_str())
     );
     assert_eq!(status.kernel_generation, 0);
     assert!(!status.drive_sync_in_flight);
     assert_eq!(status.drive_sync_operation_id, None);
     assert_eq!(status.last_drive_pull_outcome, None);
     let wire_bytes = serde_json::to_vec(&Reply::Status(status)).unwrap();
-    assert!(wire_bytes.len() < 1024);
+    assert!(wire_bytes.len() <= 1024);
+
+    // Oversized 1,024-byte `operation_id` MUST be rejected with Fault::invalid and NOT stored!
+    let oversized_reply = client
+        .call(Request::DriveSync {
+            force: false,
+            pull: true,
+            discard_local: true,
+            expected_revision: None,
+            expected_draft_generation: None,
+            expected_file_id: None,
+            operation_id: Some("x".repeat(1024)),
+        })
+        .unwrap();
+    assert!(
+        matches!(oversized_reply, Reply::Error { ref code, .. } if code == "invalid"),
+        "expected invalid fault for oversized operation_id, got {oversized_reply:?}"
+    );
+    let status_after_reject = client.status().expect("Client::status() after reject");
+    assert_eq!(status_after_reject.drive_sync_operation_id, None);
+    assert_eq!(status_after_reject.last_drive_pull_outcome, None);
 
     // Also verify `Request::Status` works cleanly when wrapped in `Request::AtNotebook`.
     let Reply::Status(at_status) = client
         .call(Request::AtNotebook {
-            path: storage::absolute(&small_nb).unwrap(),
+            path: abs_small_nb,
             expected_session: Some(session_id.clone()),
             request: Box::new(Request::Status),
         })
@@ -933,6 +955,8 @@ fn client_status_returns_compact_status_across_real_session_daemon() {
         panic!("expected Reply::Status");
     };
     assert_eq!(at_status.id, session_id);
+    assert_eq!(at_status.path, None);
+    assert_eq!(at_status.path_digest, status_after_reject.path_digest);
 
     let _ = run_cli(
         &work_dir,

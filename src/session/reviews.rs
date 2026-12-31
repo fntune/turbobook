@@ -589,6 +589,47 @@ impl Session {
         })
     }
 
+    pub(super) fn find_review(&mut self, item: &Submission, actor: &str) -> Response {
+        let now = Instant::now();
+        self.guided.prune_expired(now);
+        self.review_outcomes.prune_expired(now);
+        if let Some(previous) = self.guided.reviews.iter().find(|entry| {
+            entry.review.actor == actor
+                && entry.review.item.turn == item.turn
+                && entry.review.item.request_id == item.request_id
+        }) {
+            if previous.review.item != *item {
+                return Err(Fault::conflict(
+                    "Request ID already used with different input.",
+                ));
+            }
+            return Ok(Reply::Review(
+                self.guided.review(&previous.review.id)?.clone(),
+            ));
+        }
+        let outcome_key = (actor.to_owned(), item.turn.clone(), item.request_id.clone());
+        if let Some(outcome) = self.review_outcomes.get_by_request(&outcome_key, now) {
+            if outcome.input_hash != submission_hash(item) {
+                return Err(Fault::conflict(
+                    "Request ID already used with different input.",
+                ));
+            }
+            return Ok(Reply::Review(Review {
+                id: outcome.id.clone(),
+                actor: actor.to_owned(),
+                item: item.clone(),
+                decision: Some(outcome.decision),
+                runs: outcome.runs.clone(),
+                cells: outcome.cells.clone(),
+            }));
+        }
+        Err(Fault {
+            cause: Some(ErrorCause::NotFound),
+            code: "not_found",
+            message: "The review was not found or has expired.".into(),
+        })
+    }
+
     pub(super) fn submit_review(&mut self, item: Submission, actor: &str) -> Response {
         let now = Instant::now();
         self.guided.prune_expired(now);
@@ -1113,5 +1154,120 @@ impl Session {
         self.emit("proposal_applied", None, Some(actor), None);
         self.replay.invalidate();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::guided::{Action, Candidate, Decision, Mode, Policy, Submission};
+
+    #[test]
+    fn find_review_is_strictly_read_only_across_live_turbo_recovery_and_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = super::super::tests::dummy_session(dir.path());
+        let actor = "agent:live-turbo";
+        let submission = Submission {
+            turn: "turn-find-1".into(),
+            request_id: "req-find-1".into(),
+            policy: Policy {
+                mode: Mode::Live,
+                explore_turbo: false,
+                live_turbo: true,
+            },
+            anchor: None,
+            action: Action::Cells {
+                cells: vec![Candidate {
+                    kind: CellKind::Code,
+                    source: "applied_once = 1".into(),
+                    cell: None,
+                    revision: None,
+                }],
+                run: true,
+            },
+        };
+
+        // 1. Initial SubmitReview applies cell and enqueues run ONCE.
+        let Reply::Review(submitted) = session
+            .request(
+                Request::SubmitReview {
+                    item: submission.clone(),
+                },
+                actor,
+            )
+            .unwrap()
+        else {
+            panic!("expected Reply::Review");
+        };
+        assert_eq!(submitted.decision, Some(Decision::Run));
+        assert_eq!(submitted.cells.len(), 1);
+        assert_eq!(submitted.runs.len(), 1);
+        assert_eq!(session.notebook.cells.len(), 1);
+        assert_eq!(session.runs.len(), 1);
+
+        // 2. Before expiry, Request::FindReview returns the existing review without mutating!
+        let Reply::Review(found) = session
+            .request(
+                Request::FindReview {
+                    item: submission.clone(),
+                },
+                actor,
+            )
+            .unwrap()
+        else {
+            panic!("expected Reply::Review from FindReview");
+        };
+        assert_eq!(found.id, submitted.id);
+        assert_eq!(found.cells, submitted.cells);
+        assert_eq!(found.runs, submitted.runs);
+        assert_eq!(session.notebook.cells.len(), 1);
+        assert_eq!(session.runs.len(), 1);
+
+        // 3. Input mismatch on same request_id returns Conflict without mutating!
+        let mut altered = submission.clone();
+        altered.action = Action::Cells {
+            cells: vec![Candidate {
+                kind: CellKind::Code,
+                source: "different_code = 2".into(),
+                cell: None,
+                revision: None,
+            }],
+            run: true,
+        };
+        let conflict = session
+            .request(Request::FindReview { item: altered }, actor)
+            .unwrap_err();
+        assert_eq!(conflict.code, "conflict");
+        assert_eq!(session.notebook.cells.len(), 1);
+
+        // 4. Simulate >30 min expiry -> Request::FindReview returns NotFound and NEVER creates
+        //    or executes a second review/cell/run!
+        let expired_at = Instant::now() - Duration::from_secs(1);
+        for entry in &mut session.guided.reviews {
+            entry.expires = expired_at;
+        }
+        for outcome in session.review_outcomes.by_request.values_mut() {
+            outcome.expires = expired_at;
+        }
+        let not_found = session
+            .request(
+                Request::FindReview {
+                    item: submission.clone(),
+                },
+                actor,
+            )
+            .unwrap_err();
+        assert_eq!(not_found.code, "not_found");
+        assert_eq!(not_found.cause, Some(ErrorCause::NotFound));
+        assert_eq!(
+            session.notebook.cells.len(),
+            1,
+            "expired FindReview MUST NEVER add a duplicate cell"
+        );
+        assert_eq!(
+            session.runs.len(),
+            1,
+            "expired FindReview MUST NEVER enqueue a duplicate run"
+        );
     }
 }

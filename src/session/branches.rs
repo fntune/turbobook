@@ -38,6 +38,12 @@ struct PendingPointOp {
     op_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivePointOp {
+    kind: PendingOpKind,
+    op_id: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Point {
     info: CheckpointInfo,
@@ -62,18 +68,26 @@ impl Point {
             .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.unresolved)
     }
 
+    fn owns_pending_op(&self, kind: PendingOpKind, session_id: &str, op_id: Option<&str>) -> bool {
+        self.pending_op.as_ref().is_some_and(|op| {
+            op.kind == kind && op.session == session_id && op.op_id.as_deref() == op_id
+        })
+    }
+
     fn active_pending_op(
         &self,
         session_root: &Path,
         current_session: Option<&str>,
-        active_ops: &HashMap<String, PendingOpKind>,
+        active_ops: &HashMap<String, ActivePointOp>,
     ) -> Option<PendingOpKind> {
         let op = self.pending_op.as_ref()?;
         if op.unresolved && op.kind == PendingOpKind::Deleting {
             return Some(PendingOpKind::Deleting);
         }
         let alive = if current_session == Some(op.session.as_str()) {
-            active_ops.get(&self.info.id) == Some(&op.kind)
+            active_ops
+                .get(&self.info.id)
+                .is_some_and(|active| active.kind == op.kind && active.op_id == op.op_id)
         } else {
             session_socket_alive(session_root, &op.session)
         };
@@ -165,7 +179,7 @@ impl Family {
         &self,
         session_root: &Path,
         current_session: Option<&str>,
-        active_ops: &HashMap<String, PendingOpKind>,
+        active_ops: &HashMap<String, ActivePointOp>,
     ) -> u64 {
         self.points
             .iter()
@@ -211,11 +225,11 @@ pub(super) struct Branch {
     preview: Option<Preview>,
     lease: Option<File>,
     queue_cleanup_pending: bool,
-    active_point_ops: HashMap<String, PendingOpKind>,
+    active_point_ops: HashMap<String, ActivePointOp>,
     unresolved_deletes: HashSet<String>,
-    deferred_download_clears: HashSet<String>,
+    deferred_download_clears: HashSet<(String, Option<String>)>,
     deferred_download_cleanups: HashSet<String>,
-    deferred_delete_clears: HashSet<String>,
+    deferred_delete_clears: HashSet<(String, Option<String>)>,
     deferred_unsent_delete_clears: Vec<(String, String)>,
     deferred_restore_status: Option<bool>,
 }
@@ -438,6 +452,14 @@ impl Branch {
         self.catalog_changed(family);
         Ok(())
     }
+    fn write_checked(
+        &mut self,
+        family: &Family,
+    ) -> std::result::Result<(), storage::AtomicWriteError> {
+        self.persist_checked(family)?;
+        self.catalog_changed(family);
+        Ok(())
+    }
     fn transaction(&self) -> Result<File> {
         storage::lock(&self.dir.join("family.lock"))
     }
@@ -450,12 +472,30 @@ impl Branch {
     fn budget(&self) -> Result<u64> {
         Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
     }
-    fn set_active_point_op(&mut self, id: &str, kind: PendingOpKind) {
-        self.active_point_ops.insert(id.to_owned(), kind);
+    fn set_active_point_op(&mut self, id: &str, kind: PendingOpKind, op_id: Option<String>) {
+        self.active_point_ops
+            .insert(id.to_owned(), ActivePointOp { kind, op_id });
     }
     pub(super) fn clear_active_point_op(&mut self, id: &str) {
         self.active_point_ops.remove(id);
         self.unresolved_deletes.remove(id);
+    }
+    fn clear_active_point_op_if_matches(
+        &mut self,
+        id: &str,
+        kind: PendingOpKind,
+        op_id: Option<&str>,
+    ) {
+        let matches = self
+            .active_point_ops
+            .get(id)
+            .is_some_and(|active| active.kind == kind && active.op_id.as_deref() == op_id);
+        if matches {
+            self.active_point_ops.remove(id);
+            if kind == PendingOpKind::Deleting {
+                self.unresolved_deletes.remove(id);
+            }
+        }
     }
     fn clear_active_point_op_if_not_unresolved(&mut self, id: &str) {
         if !self.unresolved_deletes.contains(id) {
@@ -463,12 +503,34 @@ impl Branch {
         }
     }
     pub(super) fn mark_unresolved_delete(&mut self, id: &str) {
-        self.active_point_ops
-            .insert(id.to_owned(), PendingOpKind::Deleting);
+        let existing_op_id = self
+            .active_point_ops
+            .get(id)
+            .filter(|active| active.kind == PendingOpKind::Deleting)
+            .and_then(|active| active.op_id.clone());
+        self.active_point_ops.insert(
+            id.to_owned(),
+            ActivePointOp {
+                kind: PendingOpKind::Deleting,
+                op_id: existing_op_id,
+            },
+        );
         self.unresolved_deletes.insert(id.to_owned());
     }
-    pub(super) fn defer_download_clear(&mut self, id: &str) {
-        self.deferred_download_clears.insert(id.to_owned());
+    pub(super) fn defer_download_clear(&mut self, id: &str, op_id: Option<&str>) {
+        self.deferred_download_clears
+            .insert((id.to_owned(), op_id.map(str::to_owned)));
+    }
+    pub(super) fn defer_download_cleanup(&mut self, id: &str) {
+        self.deferred_download_cleanups.insert(id.to_owned());
+    }
+    #[cfg(test)]
+    pub(in crate::session) fn has_deferred_download_clear(&self, id: &str) -> bool {
+        self.deferred_download_clears.iter().any(|(cp, _)| cp == id)
+    }
+    #[cfg(test)]
+    pub(in crate::session) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
+        self.deferred_download_cleanups.contains(id)
     }
     fn is_unresolved_delete(&self, id: &str) -> bool {
         self.unresolved_deletes.contains(id)
@@ -623,7 +685,12 @@ impl Branch {
         let mut removed_ids = Vec::new();
         for id in &self.unresolved_deletes {
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
-                if !point.is_unresolved_delete() {
+                let can_promote = !point.is_unresolved_delete()
+                    && point
+                        .pending_op
+                        .as_ref()
+                        .is_none_or(|op| op.session == session_id);
+                if can_promote {
                     let existing_op_id = point.pending_op.as_ref().and_then(|op| op.op_id.clone());
                     point.pending_op = Some(PendingPointOp {
                         kind: PendingOpKind::Deleting,
@@ -638,38 +705,36 @@ impl Branch {
             }
         }
         let mut cleared_downloads = Vec::new();
-        for id in &self.deferred_download_clears {
+        for (id, op_id) in &self.deferred_download_clears {
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
-                if point.pending_op.as_ref().is_some_and(|op| {
-                    op.kind == PendingOpKind::Downloading && op.session == session_id
-                }) {
+                if point.owns_pending_op(PendingOpKind::Downloading, session_id, op_id.as_deref()) {
                     point.pending_op = None;
                     if !self.data().join(id).exists() {
                         point.info.downloaded = false;
                     }
                     changed = true;
                 }
-                cleared_downloads.push(id.clone());
+                cleared_downloads.push((id.clone(), op_id.clone()));
             } else {
-                cleared_downloads.push(id.clone());
+                cleared_downloads.push((id.clone(), op_id.clone()));
             }
         }
         let mut cleared_deletes = Vec::new();
-        for id in &self.deferred_delete_clears {
+        for (id, op_id) in &self.deferred_delete_clears {
             if self.unresolved_deletes.contains(id) {
-                cleared_deletes.push(id.clone());
+                cleared_deletes.push((id.clone(), op_id.clone()));
                 continue;
             }
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
-                if point.pending_op.as_ref().is_some_and(|op| {
-                    op.kind == PendingOpKind::Deleting && op.session == session_id && !op.unresolved
-                }) {
+                if point.owns_pending_op(PendingOpKind::Deleting, session_id, op_id.as_deref())
+                    && !point.is_unresolved_delete()
+                {
                     point.pending_op = None;
                     changed = true;
                 }
-                cleared_deletes.push(id.clone());
+                cleared_deletes.push((id.clone(), op_id.clone()));
             } else {
-                cleared_deletes.push(id.clone());
+                cleared_deletes.push((id.clone(), op_id.clone()));
             }
         }
         let mut cleared_unsent_deletes = Vec::new();
@@ -679,11 +744,8 @@ impl Branch {
                 continue;
             }
             if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
-                if point.pending_op.as_ref().is_some_and(|op| {
-                    op.kind == PendingOpKind::Deleting
-                        && op.session == session_id
-                        && op.op_id.as_deref() == Some(op_id.as_str())
-                }) {
+                if point.owns_pending_op(PendingOpKind::Deleting, session_id, Some(op_id.as_str()))
+                {
                     point.pending_op = None;
                     changed = true;
                 }
@@ -736,11 +798,12 @@ impl Branch {
             for id in removed_ids {
                 self.clear_active_point_op(&id);
             }
-            for id in cleared_downloads {
-                self.deferred_download_clears.remove(&id);
+            for entry in cleared_downloads {
+                self.deferred_download_clears.remove(&entry);
             }
-            for id in cleared_deletes {
-                self.deferred_delete_clears.remove(&id);
+            for entry in cleared_deletes {
+                let id = entry.0.clone();
+                self.deferred_delete_clears.remove(&entry);
                 self.clear_active_point_op_if_not_unresolved(&id);
             }
             for (id, op_id) in cleared_unsent_deletes {

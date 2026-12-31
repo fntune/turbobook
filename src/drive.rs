@@ -8,7 +8,6 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -579,10 +578,11 @@ fn open_destination_recovery_error(local_path: &Path) -> anyhow::Error {
     .into()
 }
 
-/// Returns `Ok(true)` if `abs_path` already exists AND matches a verified Google Drive manifest
-/// for `expected_file_id` with zero local edits (and no active session or pending recovery),
-/// `Ok(false)` if `abs_path` does not exist yet (and has no active session or pending recovery),
-/// or an explicit `SessionRefusal` (`DestinationOpen`, `DestinationRecovery`, or `FileChanged`).
+/// Returns `Ok(Some(disk_sha))` if `abs_path` already exists AND matches a verified Google Drive
+/// manifest for `expected_file_id` with zero local edits (and no active session or pending
+/// recovery), `Ok(None)` if `abs_path` does not exist yet (and has no active session or pending
+/// recovery), or an explicit `SessionRefusal` (`DestinationOpen`, `DestinationRecovery`, or
+/// `FileChanged`).
 /// Caller must hold `crate::client::registry_lock(runtime_root)` AND `manifest_lock` (acquired
 /// in that order) continuously across verification, replacement, and manifest write.
 fn ensure_open_destination_safe_locked(
@@ -592,7 +592,7 @@ fn ensure_open_destination_safe_locked(
     manifest_path: &Path,
     expected_file_id: &str,
     manifest_lock: &fs::File,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if crate::client::lookup(runtime_root, abs_path)?.is_some() {
         return Err(open_destination_open_error(abs_path));
     }
@@ -604,7 +604,7 @@ fn ensure_open_destination_safe_locked(
         return Err(open_destination_recovery_error(abs_path));
     }
     match fs::symlink_metadata(abs_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("inspect existing destination {}", abs_path.display()));
@@ -622,7 +622,7 @@ fn ensure_open_destination_safe_locked(
     {
         return Err(open_destination_file_changed_error(abs_path));
     }
-    Ok(true)
+    Ok(Some(disk_sha))
 }
 
 fn finalize_open_drive_download_in(
@@ -633,7 +633,8 @@ fn finalize_open_drive_download_in(
     file_id: &str,
     downloaded_meta: DriveFileMeta,
 ) -> Result<DriveOpenReport> {
-    // Prepare replacement bytes BEFORE acquiring locks or inspecting destination state.
+    // Prepare replacement bytes and staged synced temp file BEFORE acquiring locks or inspecting
+    // destination state.
     let downloaded_bytes = fs::read(staged_path).with_context(|| {
         format!(
             "read downloaded Drive notebook from {}",
@@ -642,12 +643,13 @@ fn finalize_open_drive_download_in(
     })?;
     let sha = storage::digest(&downloaded_bytes);
     let abs_path = storage::absolute(local_path)?;
+    let prepared_write = storage::PreparedAtomicWrite::prepare(&abs_path, &downloaded_bytes)?;
 
     // Consistent lock order: session registry lock FIRST, then Drive manifest lock.
     // Hold BOTH locks continuously through final verification, replacement, and manifest write.
     let _registry = crate::client::registry_lock(runtime_root)?;
     let (manifest_path, manifest_lock) = lock_manifest(&abs_path)?;
-    let existed = ensure_open_destination_safe_locked(
+    let existing_sha = ensure_open_destination_safe_locked(
         runtime_root,
         recovery_root,
         &abs_path,
@@ -657,26 +659,19 @@ fn finalize_open_drive_download_in(
     )?;
     #[cfg(test)]
     run_post_verify_before_replace_hook(&abs_path);
-    if existed {
-        storage::write_atomic(&abs_path, &downloaded_bytes)?;
-    } else {
-        let parent = abs_path
-            .parent()
-            .context("Drive destination path needs a parent")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-        tmp.write_all(&downloaded_bytes)?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&abs_path) {
-            Ok(_) => {
-                let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
-            }
-            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(open_destination_file_changed_error(&abs_path));
-            }
-            Err(err) => {
-                return Err(err.error).with_context(|| format!("create {}", abs_path.display()));
-            }
+    if let Some(expected_sha) = existing_sha {
+        prepared_write
+            .commit_replacing_expected_digest(&abs_path, &expected_sha, &sha)
+            .map_err(|err| err.source)?;
+    } else if let Err(err) = prepared_write.commit_exclusive(&abs_path) {
+        if err
+            .source
+            .downcast_ref::<crate::protocol::SessionRefusal>()
+            .is_some_and(|refusal| refusal.cause == Some(crate::protocol::ErrorCause::FileChanged))
+        {
+            return Err(open_destination_file_changed_error(&abs_path));
         }
+        return Err(err.source);
     }
     let now = chrono::Utc::now().to_rfc3339();
     let manifest = DriveSyncManifest {
@@ -1596,14 +1591,22 @@ fn replace_local_notebook_from_prepared(
             if !write_err.replaced {
                 return Err(write_err.source);
             }
-            // The replacement already landed on `abs_path` BEFORE parent-dir `sync_all` failed.
+            let external_conflict = write_err.external_conflict;
+            // The replacement already landed on `abs_path` BEFORE parent-dir `sync_all` failed
+            // (or restoring a displaced concurrent external edit failed).
             // Verify on-disk contents if readable, but NEVER discard the committed replacement
-            // just because a second I/O error makes verification unreadable.
+            // just because a second I/O error makes verification unreadable — and ALWAYS carry
+            // `external_conflict` forward so drafts are never discarded after a detected external
+            // write!
             match read_post_replace_verification_bytes(abs_path) {
                 Ok(disk_bytes) => {
                     let actual_sha = storage::digest(&disk_bytes);
                     if actual_sha == expected_sha {
-                        Ok((expected_sha.to_owned(), Some(write_err.source), false))
+                        Ok((
+                            expected_sha.to_owned(),
+                            Some(write_err.source),
+                            external_conflict,
+                        ))
                     } else {
                         match storage::decode_notebook_bytes_for_path(abs_path, &disk_bytes) {
                             Ok(disk_notebook) => {
@@ -1631,7 +1634,7 @@ fn replace_local_notebook_from_prepared(
                         "{:#}; verification read after atomic replace also failed: {read_err:#}",
                         write_err.source
                     );
-                    Ok((expected_sha.to_owned(), Some(combined), false))
+                    Ok((expected_sha.to_owned(), Some(combined), external_conflict))
                 }
             }
         }
@@ -3618,6 +3621,173 @@ mod tests {
         let (on_disk_3, sha_3) = storage::read_notebook(&nb_path)?;
         assert_eq!(sha_3, ext_inplace_sha);
         assert_eq!(on_disk_3.cells[0].source, "x = 'inplace-race-rename'");
+
+        // 4. External ATOMIC temp+rename save (`storage::write_notebook`) right before swap!
+        //    Atomic exchange catches the new inode, restores it cleanly, and reports FileChanged!
+        let staged_4 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-5")?;
+        let nb_4 = nb_path.clone();
+        storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
+            let mut ext_atomic = storage::Notebook {
+                cells: vec![storage::StoredCell::new("x = 'atomic-rename-race'".into())],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_4, &mut ext_atomic).unwrap();
+        });
+        let err_4 = commit_drive_pull_checked_with_revisions(
+            staged_4,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::Digest(sha_3),
+        )
+        .err()
+        .expect("pull must catch external atomic write_notebook right before swap");
+        assert_eq!(
+            err_4
+                .downcast_ref::<crate::protocol::SessionRefusal>()
+                .unwrap()
+                .cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk_4, sha_4) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk_4.cells[0].source, "x = 'atomic-rename-race'");
+
+        // 5. Simulated unsupported filesystem (ENOTSUP) -> Drive Pull refuses cleanly!
+        let staged_5 = test_stage_drive_pull(&nb_path, &remote_nb, "rev-6")?;
+        storage::inject_atomic_exchange_unsupported_fault(nb_path.clone());
+        let err_5 = commit_drive_pull_checked_with_revisions(
+            staged_5,
+            true,
+            &HashMap::new(),
+            &ExpectedLocalFile::Digest(sha_4.clone()),
+        )
+        .err()
+        .expect("pull must refuse replacement when filesystem lacks atomic exchange");
+        assert!(
+            format!("{err_5:#}").contains("atomic file exchange"),
+            "unexpected error: {err_5:#}"
+        );
+        let (on_disk_5, sha_5) = storage::read_notebook(&nb_path)?;
+        assert_eq!(sha_5, sha_4);
+        assert_eq!(on_disk_5.cells[0].source, "x = 'atomic-rename-race'");
+        Ok(())
+    }
+
+    #[test]
+    fn drive_open_atomic_exchange_catches_external_write_notebook_and_refuses_unsupported_fs()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runtime_root = dir.path().join("rt");
+        let recovery_root = dir.path().join("rec");
+        fs::create_dir_all(&runtime_root)?;
+        fs::create_dir_all(&recovery_root)?;
+
+        let nb_path = storage::absolute(&dir.path().join("open_atomic_race.ipynb"))?;
+        let mut initial = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'synced-v1'".into())],
+            ..storage::Notebook::default()
+        };
+        let sha_v1 = storage::write_notebook(&nb_path, &mut initial)?;
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1OpenAtomicFile01".into(),
+                name: "open_atomic_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(sha_v1.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+
+        let staged_path = dir.path().join("staged_open_v2.ipynb");
+        let mut remote = storage::Notebook {
+            cells: vec![storage::StoredCell::new("x = 'remote-open-v2'".into())],
+            ..storage::Notebook::default()
+        };
+        storage::write_notebook(&staged_path, &mut remote)?;
+
+        // 1. External atomic `storage::write_notebook` races Drive Open right before atomic swap!
+        let nb_hook = nb_path.clone();
+        storage::set_post_backup_before_rename_hook(nb_path.clone(), move || {
+            let mut ext = storage::Notebook {
+                cells: vec![storage::StoredCell::new(
+                    "x = 'open-external-atomic'".into(),
+                )],
+                ..storage::Notebook::default()
+            };
+            storage::write_notebook(&nb_hook, &mut ext).unwrap();
+        });
+        let err = finalize_open_drive_download_in(
+            &runtime_root,
+            &recovery_root,
+            &nb_path,
+            &staged_path,
+            "1OpenAtomicFile01",
+            DriveFileMeta {
+                id: "1OpenAtomicFile01".into(),
+                name: "open_atomic_race.ipynb".into(),
+                head_revision_id: Some("rev-2".into()),
+                ..DriveFileMeta::default()
+            },
+        )
+        .expect_err("Drive Open MUST catch external atomic write_notebook right before swap");
+        assert_eq!(
+            err.downcast_ref::<crate::protocol::SessionRefusal>()
+                .expect("expected SessionRefusal")
+                .cause,
+            Some(crate::protocol::ErrorCause::FileChanged)
+        );
+        let (on_disk, sha_ext) = storage::read_notebook(&nb_path)?;
+        assert_eq!(on_disk.cells[0].source, "x = 'open-external-atomic'");
+        assert_eq!(
+            load_manifest(&nb_path)?
+                .unwrap()
+                .head_revision_id
+                .as_deref(),
+            Some("rev-1"),
+            "manifest must NOT advance after rejected Drive Open"
+        );
+
+        // 2. Simulated unsupported filesystem (ENOTSUP) -> Drive Open refuses cleanly!
+        save_manifest(
+            &nb_path,
+            &DriveSyncManifest {
+                file_id: "1OpenAtomicFile01".into(),
+                name: "open_atomic_race.ipynb".into(),
+                web_view_link: None,
+                head_revision_id: Some("rev-1".into()),
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: Some(sha_ext.clone()),
+                conflict: false,
+                conflict_message: None,
+            },
+        )?;
+        storage::inject_atomic_exchange_unsupported_fault(nb_path.clone());
+        let err_unsup = finalize_open_drive_download_in(
+            &runtime_root,
+            &recovery_root,
+            &nb_path,
+            &staged_path,
+            "1OpenAtomicFile01",
+            DriveFileMeta {
+                id: "1OpenAtomicFile01".into(),
+                name: "open_atomic_race.ipynb".into(),
+                head_revision_id: Some("rev-2".into()),
+                ..DriveFileMeta::default()
+            },
+        )
+        .expect_err("Drive Open must refuse replacement on unsupported filesystem");
+        assert!(
+            format!("{err_unsup:#}").contains("atomic file exchange"),
+            "unexpected error: {err_unsup:#}"
+        );
+        let (on_disk_after, sha_after) = storage::read_notebook(&nb_path)?;
+        assert_eq!(sha_after, sha_ext);
+        assert_eq!(on_disk_after.cells[0].source, "x = 'open-external-atomic'");
         Ok(())
     }
 }

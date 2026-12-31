@@ -289,6 +289,8 @@ pub struct StdinPrompt {
     pub sequence: u64,
 }
 
+pub const MAX_DRIVE_SYNC_OPERATION_ID_BYTES: usize = 128;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DrivePullCompletion {
     pub operation_id: String,
@@ -300,7 +302,10 @@ pub struct DrivePullCompletion {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SessionStatus {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_digest: Option<String>,
     pub event: u64,
     pub kernel_generation: u64,
     pub drive_sync_in_flight: bool,
@@ -787,6 +792,9 @@ pub enum Request {
         request_id: String,
     },
     SubmitReview {
+        item: crate::guided::Submission,
+    },
+    FindReview {
         item: crate::guided::Submission,
     },
     PendingReviews,
@@ -1495,7 +1503,8 @@ mod tests {
 
         let status = SessionStatus {
             id: "sess-123".into(),
-            path: Some(PathBuf::from("/tmp/huge.ipynb")),
+            path: None,
+            path_digest: Some(crate::storage::digest(b"/tmp/huge.ipynb")),
             event: 42,
             kernel_generation: 3,
             drive_sync_in_flight: false,
@@ -1515,7 +1524,35 @@ mod tests {
             "drive_sync_in_flight": false
         }))
         .unwrap();
+        assert_eq!(minimal_status.path, None);
+        assert_eq!(minimal_status.path_digest, None);
         assert_eq!(minimal_status.drive_sync_operation_id, None);
         assert_eq!(minimal_status.last_drive_pull_outcome, None);
+
+        // Worst-case `SessionStatus` with all fields at maximum permitted sizes and a 4,096-byte
+        // notebook path MUST serialize strictly within <= 1,024 bytes!
+        let long_path = format!("/{}", "a".repeat(4095));
+        assert_eq!(long_path.len(), 4096);
+        let max_op_id = "o".repeat(MAX_DRIVE_SYNC_OPERATION_ID_BYTES);
+        let max_status = SessionStatus {
+            id: "i".repeat(64),
+            path: None,
+            path_digest: Some(crate::storage::digest(long_path.as_bytes())),
+            event: u64::MAX,
+            kernel_generation: u64::MAX,
+            drive_sync_in_flight: true,
+            drive_sync_operation_id: Some(max_op_id.clone()),
+            last_drive_pull_outcome: Some(DrivePullCompletion {
+                operation_id: max_op_id,
+                committed: true,
+                discard_drafts: true,
+            }),
+        };
+        let encoded_max = serde_json::to_vec(&Reply::Status(max_status)).unwrap();
+        assert!(
+            encoded_max.len() <= 1024,
+            "worst-case Reply::Status MUST stay <= 1024 bytes, got {} bytes",
+            encoded_max.len()
+        );
     }
 }

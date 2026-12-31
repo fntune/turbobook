@@ -651,11 +651,10 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             );
         }
         // Only when the initial SubmitReview itself failed before returning any reply
-        // (transport error with no acceptance confirmation), re-check using the exact
-        // same idempotency request_id.
-        let Reply::Review(review) = retry_client
-            .call(Request::SubmitReview { item })?
-            .checked()?
+        // (transport error with no acceptance confirmation), perform a strictly read-only
+        // lookup using the exact same idempotency request_id — NEVER re-send SubmitReview,
+        // because an expired review (>30 min) would otherwise be executed a second time!
+        let Reply::Review(review) = retry_client.call(Request::FindReview { item })?.checked()?
         else {
             bail!("Expected notebook review")
         };
@@ -1293,6 +1292,287 @@ mod tests {
         let _ = std::os::unix::net::UnixStream::connect(&socket);
         let _ = server.join();
         let _ = std::fs::remove_file(&socket);
+        Ok(())
+    }
+
+    #[test]
+    fn guided_call_lost_initial_submit_uses_read_only_find_review_across_expiry_and_recovery()
+    -> Result<()> {
+        use crate::protocol::{
+            Actor, ActorKind, Cursor, ErrorCause, Lifetime, OutputOwner, OutputRange, Projection,
+            SessionState, StreamFrame,
+        };
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        let make_scope = |dir: &Path, session_id: &str| -> Result<(PathBuf, std::fs::File)> {
+            let scope_file = dir.join("scope");
+            let turn_id = Uuid::new_v4().to_string();
+            let lock_path = scope_file.with_added_extension(format!("{turn_id}.lock"));
+            let owner = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&lock_path)?;
+            owner.try_lock()?;
+            crate::write_atomic(
+                &scope_file,
+                &serde_json::to_vec(&json!({
+                    "actor": "agent:live-turbo",
+                    "turn_id": turn_id,
+                    "notebook": dir.join("book.tb"),
+                    "policy": {"mode": "live", "explore_turbo": false, "live_turbo": true},
+                    "session": session_id
+                }))?,
+            )?;
+            Ok((scope_file, owner))
+        };
+
+        let root = crate::client::root()?;
+
+        // Case A: Initial SubmitReview applied on server, response lost, >30 min expires review ->
+        // retry sends strictly read-only Request::FindReview, receives NotFound, returns
+        // UncertainOutcome, and SubmitReview is sent ONLY ONCE!
+        let session_a = Uuid::new_v4().simple().to_string();
+        let socket_a = crate::client::session_socket(&root, &session_a);
+        let listener_a = UnixListener::bind(&socket_a)?;
+        let stop_a = Arc::new(AtomicBool::new(false));
+        let stop_a_flag = stop_a.clone();
+        let submit_a = Arc::new(AtomicUsize::new(0));
+        let submit_a_s = submit_a.clone();
+        let find_a = Arc::new(AtomicUsize::new(0));
+        let find_a_s = find_a.clone();
+        let server_a = thread::spawn(move || {
+            for stream in listener_a.incoming() {
+                if stop_a_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                    continue;
+                };
+                match env.request {
+                    Request::SubmitReview { .. } => {
+                        submit_a_s.fetch_add(1, Ordering::SeqCst);
+                        // Simulate server applying review, then losing the response before reply!
+                        drop(stream);
+                    }
+                    Request::FindReview { .. } => {
+                        find_a_s.fetch_add(1, Ordering::SeqCst);
+                        let _ = crate::client::send(
+                            &mut stream,
+                            &Reply::Error {
+                                cause: Some(ErrorCause::NotFound),
+                                code: "not_found".into(),
+                                message: "The review was not found or has expired.".into(),
+                            },
+                        );
+                    }
+                    _ => {
+                        let _ = crate::client::send(&mut stream, &Reply::Ok);
+                    }
+                }
+            }
+        });
+
+        let dir_a = tempfile::tempdir()?;
+        let (scope_a, _owner_a) = make_scope(dir_a.path(), &session_a)?;
+        let err_a = call(
+            &json!({
+                "name": "propose_cells",
+                "arguments": {
+                    "request_id": "req-lost-expired",
+                    "run": true,
+                    "cells": [{"source": "side_effect_once()"}]
+                }
+            }),
+            &scope_a,
+        )
+        .unwrap_err();
+        assert!(
+            err_a.is::<UncertainOutcome>(),
+            "expired lost-response SubmitReview must return UncertainOutcome, got: {err_a:#}"
+        );
+        assert_eq!(
+            submit_a.load(Ordering::SeqCst),
+            1,
+            "SubmitReview MUST be sent only once even when initial response is lost"
+        );
+        assert_eq!(
+            find_a.load(Ordering::SeqCst),
+            1,
+            "retry after lost initial SubmitReview response MUST query Request::FindReview"
+        );
+
+        stop_a.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&socket_a);
+        let _ = server_a.join();
+        let _ = std::fs::remove_file(&socket_a);
+
+        // Case B: Initial SubmitReview applied on server, response lost, BEFORE expiry ->
+        // retry sends Request::FindReview, receives existing Review, and succeeds cleanly!
+        let session_b = Uuid::new_v4().simple().to_string();
+        let socket_b = crate::client::session_socket(&root, &session_b);
+        let listener_b = UnixListener::bind(&socket_b)?;
+        let stop_b = Arc::new(AtomicBool::new(false));
+        let stop_b_flag = stop_b.clone();
+        let submit_b = Arc::new(AtomicUsize::new(0));
+        let submit_b_s = submit_b.clone();
+        let find_b = Arc::new(AtomicUsize::new(0));
+        let find_b_s = find_b.clone();
+        let stored_review = Arc::new(std::sync::Mutex::new(None::<Review>));
+        let stored_review_s = stored_review.clone();
+        let sid_b_s = session_b.clone();
+        let server_b = thread::spawn(move || {
+            for stream in listener_b.incoming() {
+                if stop_b_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(match stream.try_clone() {
+                    Ok(clone) => clone,
+                    Err(_) => continue,
+                });
+                let Ok(Some(env)) = crate::client::receive::<Envelope>(&mut reader) else {
+                    continue;
+                };
+                match env.request {
+                    Request::SubmitReview { item } => {
+                        submit_b_s.fetch_add(1, Ordering::SeqCst);
+                        *stored_review_s.lock().unwrap() = Some(Review {
+                            id: "rev-found-before-expiry".into(),
+                            actor: env.actor,
+                            item,
+                            decision: Some(Decision::Run),
+                            runs: vec!["run-recovered-once".into()],
+                            cells: vec![("c-recovered".into(), 1)],
+                        });
+                        // Lose initial response!
+                        drop(stream);
+                    }
+                    Request::FindReview { .. } => {
+                        find_b_s.fetch_add(1, Ordering::SeqCst);
+                        let rev = stored_review_s.lock().unwrap().clone().unwrap();
+                        let _ = crate::client::send(&mut stream, &Reply::Review(rev));
+                    }
+                    Request::Subscribe { .. } => {
+                        let frame = StreamFrame::Projection(Box::new(Projection {
+                            cursor: Cursor {
+                                session: sid_b_s.clone(),
+                                sequence: 1,
+                            },
+                            state: SessionState {
+                                path: None,
+                                lifetime: Lifetime::Headless,
+                                python: PathBuf::from("/usr/bin/python3"),
+                                revision: 1,
+                                saved_revision: 1,
+                                active: None,
+                                pending: vec![],
+                                pause: None,
+                                drafts: vec![],
+                                editor_count: 0,
+                                recovery_available: false,
+                                recovered_drafts: vec![],
+                                unknown_runs: vec![],
+                                stdin_prompt: None,
+                                kernel_pid: None,
+                                kernel_rss_bytes: None,
+                                python_version: None,
+                                vars_generation: 0,
+                                backend: crate::colab::KernelBackend::Local,
+                                drive: None,
+                                draft_generation: 0,
+                                kernel_generation: 0,
+                                drive_sync_in_flight: false,
+                                drive_sync_operation_id: None,
+                                last_drive_pull_outcome: None,
+                            },
+                            cells: vec![],
+                            runs: vec![RunState {
+                                id: "run-recovered-once".into(),
+                                cell: Some("c-recovered".into()),
+                                revision: Some(1),
+                                source: "x = 7".into(),
+                                actor: Actor {
+                                    id: env.actor.clone(),
+                                    kind: ActorKind::Cli,
+                                },
+                                started: true,
+                                outcome: Some(Outcome::Succeeded),
+                                outputs: OutputRange {
+                                    owner: OutputOwner::Run {
+                                        id: "run-recovered-once".into(),
+                                    },
+                                    count: 0,
+                                },
+                                duration_ms: Some(1),
+                                kernel_generation: None,
+                            }],
+                        }));
+                        let _ = crate::client::send(&mut stream, &frame);
+                    }
+                    Request::RunDetails { id } => {
+                        let _ = crate::client::send(
+                            &mut stream,
+                            &Reply::RunDetails {
+                                run: RunState {
+                                    id: id.clone(),
+                                    cell: Some("c-recovered".into()),
+                                    revision: Some(1),
+                                    source: "x = 7".into(),
+                                    actor: Actor {
+                                        id: env.actor,
+                                        kind: ActorKind::Cli,
+                                    },
+                                    started: true,
+                                    outcome: Some(Outcome::Succeeded),
+                                    outputs: OutputRange {
+                                        owner: OutputOwner::Run { id },
+                                        count: 0,
+                                    },
+                                    duration_ms: Some(1),
+                                    kernel_generation: None,
+                                },
+                                pause: None,
+                                outputs: vec![],
+                                interactive_chart: None,
+                            },
+                        );
+                    }
+                    _ => {
+                        let _ = crate::client::send(&mut stream, &Reply::Ok);
+                    }
+                }
+            }
+        });
+
+        let dir_b = tempfile::tempdir()?;
+        let (scope_b, _owner_b) = make_scope(dir_b.path(), &session_b)?;
+        let ok_b = call(
+            &json!({
+                "name": "propose_cells",
+                "arguments": {
+                    "request_id": "req-lost-alive",
+                    "run": true,
+                    "cells": [{"source": "x = 7"}]
+                }
+            }),
+            &scope_b,
+        )?;
+        assert_eq!(ok_b["results"][0]["run"], "run-recovered-once");
+        assert_eq!(submit_b.load(Ordering::SeqCst), 1);
+        assert_eq!(find_b.load(Ordering::SeqCst), 1);
+
+        stop_b.store(true, Ordering::SeqCst);
+        let _ = std::os::unix::net::UnixStream::connect(&socket_b);
+        let _ = server_b.join();
+        let _ = std::fs::remove_file(&socket_b);
         Ok(())
     }
 }
