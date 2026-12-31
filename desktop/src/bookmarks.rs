@@ -64,6 +64,64 @@ fn same_or_canonical_path(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PersistOutcome {
+    /// Bookmarks replaced on disk and parent directory synced cleanly.
+    Synced,
+    /// Bookmark file was atomically replaced on disk (`replaced == true`), so the
+    /// committed bookmark table is live on disk even though parent-dir `sync_all` failed.
+    ReplacedWithoutDirSync,
+    /// File replacement did NOT happen (`replaced == false`); disk still holds the
+    /// previous bookmark table.
+    NotReplaced,
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+impl PersistOutcome {
+    pub(crate) fn committed_on_disk(self) -> bool {
+        matches!(self, Self::Synced | Self::ReplacedWithoutDirSync)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BookmarkSaveFault {
+    /// Fail before atomic file replacement (`replaced == false`).
+    PreReplace,
+    /// Atomically replace the bookmark file on disk (`replaced == true`), then fail
+    /// parent-directory `sync_all()`.
+    PostReplaceDirSync,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static BOOKMARK_SAVE_FAULT: std::cell::RefCell<Option<(PathBuf, BookmarkSaveFault)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_bookmark_save_fault(path: PathBuf, fault: BookmarkSaveFault) {
+    BOOKMARK_SAVE_FAULT.with(|slot| {
+        *slot.borrow_mut() = Some((path, fault));
+    });
+}
+
+#[cfg(test)]
+fn take_bookmark_save_fault(path: &Path) -> Option<BookmarkSaveFault> {
+    BOOKMARK_SAVE_FAULT.with(|slot| {
+        let matches = slot
+            .borrow()
+            .as_ref()
+            .is_some_and(|(target, _)| target == path);
+        if matches {
+            slot.borrow_mut().take().map(|(_, fault)| fault)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 impl BookmarkFile {
     fn load(path: &Path) -> Self {
         let Ok(bytes) = std::fs::read(path) else {
@@ -72,13 +130,64 @@ impl BookmarkFile {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
-    fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let bytes = serde_json::to_vec_pretty(self)?;
-        turbobook::write_atomic(path, &bytes)
+    fn save(&self, path: &Path) -> std::result::Result<(), turbobook::storage::AtomicWriteError> {
+        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+            turbobook::storage::AtomicWriteError {
+                replaced: false,
+                source: err.into(),
+            }
+        })?;
+        #[cfg(test)]
+        if let Some(fault) = take_bookmark_save_fault(path) {
+            match fault {
+                BookmarkSaveFault::PreReplace => {
+                    return Err(turbobook::storage::AtomicWriteError {
+                        replaced: false,
+                        source: anyhow::anyhow!(
+                            "injected pre-replace failure writing {}",
+                            path.display()
+                        ),
+                    });
+                }
+                BookmarkSaveFault::PostReplaceDirSync => {
+                    turbobook::storage::write_atomic_checked(path, &bytes)?;
+                    return Err(turbobook::storage::AtomicWriteError {
+                        replaced: true,
+                        source: anyhow::anyhow!(
+                            "injected post-replace parent-dir sync_all failure for {}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+        turbobook::storage::write_atomic_checked(path, &bytes)
     }
 
     fn find_matching_key<'a>(&'a self, target: &Path) -> Option<(&'a str, &'a str)> {
         find_matching_key_in_map(&self.entries, target)
+    }
+}
+
+#[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
+fn persist_bookmark_file(
+    data: &BookmarkFile,
+    storage_path: &Path,
+) -> (PersistOutcome, Option<String>) {
+    match data.save(storage_path) {
+        Ok(()) => (PersistOutcome::Synced, None),
+        Err(err) if err.replaced => {
+            let msg = format!(
+                "saved {} on disk, but parent directory sync failed: {err:#}",
+                storage_path.display()
+            );
+            eprintln!("Turbobook bookmarks: {msg}");
+            (PersistOutcome::ReplacedWithoutDirSync, Some(msg))
+        }
+        Err(err) => {
+            eprintln!("Turbobook bookmarks: {err:#}");
+            (PersistOutcome::NotReplaced, None)
+        }
     }
 }
 
@@ -255,6 +364,8 @@ struct BookmarkStore {
     /// a migrated path without a matching valid bookmark on disk.
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
     scopes: ScopeTable<ActiveScope>,
+    #[cfg(test)]
+    last_durability_error: Option<String>,
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
@@ -273,17 +384,20 @@ impl BookmarkStore {
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
             scopes: ScopeTable::default(),
+            #[cfg(test)]
+            last_durability_error: None,
         }
     }
 
-    fn persist(&self) -> bool {
-        match self.data.save(&self.storage_path) {
-            Ok(()) => true,
-            Err(err) => {
-                eprintln!("Turbobook bookmarks: {err:#}");
-                false
-            }
+    fn persist(&mut self) -> PersistOutcome {
+        let (outcome, durability_error) = persist_bookmark_file(&self.data, &self.storage_path);
+        #[cfg(test)]
+        {
+            self.last_durability_error = durability_error;
         }
+        #[cfg(not(test))]
+        let _ = durability_error;
+        outcome
     }
 
     fn create_bookmark_base64(path: &Path) -> Option<String> {
@@ -463,7 +577,7 @@ impl BookmarkStore {
             || self.data.entries.get(&key).map(String::as_str) != Some(encoded.as_str());
         let persisted = if needs_write {
             let previous = self.data.entries.insert(key.clone(), encoded.clone());
-            if self.persist() {
+            if self.persist().committed_on_disk() {
                 true
             } else {
                 match previous {
@@ -581,7 +695,7 @@ impl BookmarkStore {
                         None
                     };
                     let prev_new = self.data.entries.insert(new_key.clone(), new_encoded);
-                    if self.persist() {
+                    if self.persist().committed_on_disk() {
                         renewed_and_persisted = true;
                         self.session_aliases.remove(&new_key);
                         self.unpersisted_reverse.remove(&resolved_path);
@@ -827,7 +941,7 @@ impl BookmarkStore {
                     self.data.entries.insert(r.new_key.clone(), encoded.clone());
                 }
             }
-            if self.persist() {
+            if self.persist().committed_on_disk() {
                 true
             } else {
                 self.data.entries = pre_commit_entries;
@@ -898,12 +1012,14 @@ impl Drop for TestScopeHandle {
 
 #[cfg(test)]
 pub(crate) struct TestBookmarkHarness {
+    storage_path: Option<PathBuf>,
     entries: BTreeMap<PathBuf, PathBuf>,
     session_aliases: BTreeMap<PathBuf, PathBuf>,
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
     fail_renewals: HashSet<PathBuf>,
     fail_all_renewals: bool,
     fail_persist: bool,
+    last_durability_error: Option<String>,
     scopes: ScopeTable<TestScopeHandle>,
     pub(crate) starts: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     pub(crate) stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -916,16 +1032,83 @@ impl Global for TestBookmarkHarness {}
 impl TestBookmarkHarness {
     pub(crate) fn new() -> Self {
         Self {
+            storage_path: None,
             entries: BTreeMap::new(),
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
             fail_renewals: HashSet::new(),
             fail_all_renewals: false,
             fail_persist: false,
+            last_durability_error: None,
             scopes: ScopeTable::default(),
             starts: Arc::new(std::sync::Mutex::new(Vec::new())),
             stops: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
+    }
+
+    pub(crate) fn with_storage_path(storage_path: PathBuf) -> Self {
+        let mut this = Self::new();
+        this.storage_path = Some(storage_path);
+        this
+    }
+
+    pub(crate) fn last_durability_error(&self) -> Option<&str> {
+        self.last_durability_error.as_deref()
+    }
+
+    fn persist_entries(&mut self) -> PersistOutcome {
+        if let Some(ref storage_path) = self.storage_path {
+            let file = BookmarkFile {
+                entries: self
+                    .entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string_lossy().into_owned(),
+                            v.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect(),
+            };
+            let (outcome, durability_error) = persist_bookmark_file(&file, storage_path);
+            self.last_durability_error = durability_error;
+            outcome
+        } else if self.fail_persist {
+            PersistOutcome::NotReplaced
+        } else {
+            self.last_durability_error = None;
+            PersistOutcome::Synced
+        }
+    }
+
+    /// Persist the current registered entries to the harness's backing bookmark file
+    /// (for tests simulating a prior session's bookmarks on disk before restart).
+    pub(crate) fn write_initial_storage(&self) {
+        if let Some(ref storage_path) = self.storage_path {
+            let file = BookmarkFile {
+                entries: self
+                    .entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string_lossy().into_owned(),
+                            v.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect(),
+            };
+            file.save(storage_path).unwrap();
+        }
+    }
+
+    /// Load simulated persisted bookmarks back from the backing bookmark file on disk.
+    pub(crate) fn from_storage_path(storage_path: PathBuf) -> Self {
+        let file = BookmarkFile::load(&storage_path);
+        let mut this = Self::with_storage_path(storage_path);
+        for (k, v) in file.entries {
+            this.entries.insert(PathBuf::from(k), PathBuf::from(v));
+        }
+        this
     }
 
     /// Register a simulated persisted bookmark whose stored key `old_key` now resolves to
@@ -969,7 +1152,24 @@ impl TestBookmarkHarness {
             })
             .collect();
 
-        if self.fail_persist {
+        let pre_commit_entries = self.entries.clone();
+        let mut refreshed_targets: Vec<PathBuf> = Vec::new();
+        for (target, old_base) in &conflicting_targets {
+            let renewal_blocked = self.fail_all_renewals
+                || self.fail_renewals.contains(old_base)
+                || self.fail_renewals.contains(target);
+            if !renewal_blocked && !self.entries.contains_key(target) {
+                self.entries.insert(target.clone(), target.clone());
+                refreshed_targets.push(target.clone());
+            }
+        }
+
+        self.entries.insert(path.to_path_buf(), path.to_path_buf());
+        if canonical != path {
+            self.entries.insert(canonical.clone(), canonical.clone());
+        }
+        if !self.persist_entries().committed_on_disk() {
+            self.entries = pre_commit_entries;
             self.session_aliases
                 .insert(path.to_path_buf(), path.to_path_buf());
             if canonical != path {
@@ -978,21 +1178,11 @@ impl TestBookmarkHarness {
             }
             return;
         }
-
-        for (target, old_base) in &conflicting_targets {
-            let renewal_blocked = self.fail_all_renewals
-                || self.fail_renewals.contains(old_base)
-                || self.fail_renewals.contains(target);
-            if !renewal_blocked && !self.entries.contains_key(target) {
-                self.entries.insert(target.clone(), target.clone());
-                self.session_aliases.remove(target);
-            }
-            self.unpersisted_reverse.remove(target);
+        for target in &refreshed_targets {
+            self.session_aliases.remove(target);
         }
-
-        self.entries.insert(path.to_path_buf(), path.to_path_buf());
-        if canonical != path {
-            self.entries.insert(canonical.clone(), canonical.clone());
+        for (target, _) in &conflicting_targets {
+            self.unpersisted_reverse.remove(target);
         }
         self.session_aliases.remove(path);
         self.session_aliases.remove(&canonical);
@@ -1186,14 +1376,31 @@ impl TestBookmarkHarness {
         if resolved_base != matched_key && !explicit {
             self.scopes
                 .record_relocation(matched_key.clone(), resolved_base.clone());
-            let renewal_failed = self.fail_all_renewals
-                || self.fail_persist
+            let renewal_blocked = self.fail_all_renewals
                 || self.fail_renewals.contains(&matched_key)
                 || self
                     .unpersisted_reverse
                     .get(&matched_key)
                     .is_some_and(|orig| self.fail_renewals.contains(orig));
-            if renewal_failed {
+            let mut renewed_and_persisted = false;
+            if !renewal_blocked {
+                let pre_commit_entries = self.entries.clone();
+                self.entries.remove(&matched_key);
+                self.entries
+                    .insert(resolved_base.clone(), resolved_base.clone());
+                if self.persist_entries().committed_on_disk() {
+                    renewed_and_persisted = true;
+                    self.session_aliases.remove(&resolved_base);
+                    self.unpersisted_reverse.remove(&resolved_base);
+                    if let Ok(canon) = std::fs::canonicalize(&resolved_base) {
+                        self.session_aliases.remove(&canon);
+                        self.unpersisted_reverse.remove(&canon);
+                    }
+                } else {
+                    self.entries = pre_commit_entries;
+                }
+            }
+            if !renewed_and_persisted {
                 // Keep original persisted key intact and alias working bookmark data in memory.
                 self.session_aliases
                     .insert(resolved_base.clone(), resolved_base.clone());
@@ -1210,17 +1417,6 @@ impl TestBookmarkHarness {
                     self.session_aliases
                         .insert(canon.clone(), resolved_base.clone());
                     self.unpersisted_reverse.insert(canon, orig_persisted);
-                }
-            } else {
-                // Mirror real stale bookmark refresh: old key is replaced on disk by the new key.
-                self.entries.remove(&matched_key);
-                self.entries
-                    .insert(resolved_base.clone(), resolved_base.clone());
-                self.session_aliases.remove(&resolved_base);
-                self.unpersisted_reverse.remove(&resolved_base);
-                if let Ok(canon) = std::fs::canonicalize(&resolved_base) {
-                    self.session_aliases.remove(&canon);
-                    self.unpersisted_reverse.remove(&canon);
                 }
             }
         }
@@ -1329,7 +1525,8 @@ impl TestBookmarkHarness {
         }
 
         let has_renewals = relocations.iter().any(|r| r.renewable);
-        let batch_persisted = if has_renewals && !self.fail_persist {
+        let batch_persisted = if has_renewals {
+            let pre_commit_entries = self.entries.clone();
             for r in &relocations {
                 if r.renewable {
                     self.entries.remove(&r.old_key);
@@ -1341,7 +1538,12 @@ impl TestBookmarkHarness {
                         .insert(r.resolved_base.clone(), r.resolved_base.clone());
                 }
             }
-            true
+            if self.persist_entries().committed_on_disk() {
+                true
+            } else {
+                self.entries = pre_commit_entries;
+                false
+            }
         } else {
             false
         };
@@ -1936,5 +2138,136 @@ mod tests {
         assert_eq!(partial.persisted_entries().get(&b), Some(&c));
         assert_eq!(partial.persistable_path(&b), a);
         assert_eq!(partial.persistable_path(&c), b);
+    }
+
+    #[test]
+    fn batch_rename_post_replace_dir_fsync_failure_retains_committed_table_and_reports_durability_error()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("bookmarks.json");
+        let a = dir.path().join("A.tb");
+        let b = dir.path().join("B.tb");
+        let c = dir.path().join("C.tb");
+
+        // 1. Post-replace parent-dir `sync_all()` failure (`replaced == true`) during batch
+        // rename B -> C, A -> B MUST retain the newly committed table `{ B, C }` (no rollback!)
+        // and report the durability error separately.
+        let mut post_fail = TestBookmarkHarness::with_storage_path(store_path.clone());
+        post_fail.register_bookmark(a.clone(), b.clone());
+        post_fail.register_bookmark(b.clone(), c.clone());
+        post_fail.write_initial_storage();
+
+        inject_bookmark_save_fault(store_path.clone(), BookmarkSaveFault::PostReplaceDirSync);
+        let res = post_fail.resolve_saved_batch_test(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: true,
+            },
+        ]);
+        assert_eq!(res[0].0, b);
+        assert_eq!(res[1].0, c);
+        assert!(
+            post_fail
+                .last_durability_error()
+                .is_some_and(|e| e.contains("parent directory sync failed")),
+            "post-replace dir-fsync failure must be reported separately"
+        );
+        // In-memory table MUST NOT roll back when `err.replaced == true`.
+        assert_eq!(post_fail.persisted_entries().get(&b), Some(&b));
+        assert_eq!(post_fail.persisted_entries().get(&c), Some(&c));
+        assert!(!post_fail.persisted_entries().contains_key(&a));
+        assert!(post_fail.has_persisted_bookmark(&b));
+        assert!(post_fail.has_persisted_bookmark(&c));
+        assert_eq!(post_fail.persistable_path(&b), b);
+        assert_eq!(post_fail.persistable_path(&c), c);
+
+        // Disk bookmark file matches the retained in-memory table `{ B, C }`.
+        let reloaded = TestBookmarkHarness::from_storage_path(store_path.clone());
+        assert_eq!(reloaded.persisted_entries().get(&b), Some(&b));
+        assert_eq!(reloaded.persisted_entries().get(&c), Some(&c));
+        assert!(!reloaded.persisted_entries().contains_key(&a));
+
+        // 2. Contrast: pre-replace failure (`replaced == false`) MUST roll back in-memory table
+        // so it continues to match the untouched disk bookmark file `{ A -> B, B -> C }`.
+        let store_path_pre = dir.path().join("bookmarks-pre.json");
+        let mut pre_fail = TestBookmarkHarness::with_storage_path(store_path_pre.clone());
+        pre_fail.register_bookmark(a.clone(), b.clone());
+        pre_fail.register_bookmark(b.clone(), c.clone());
+        pre_fail.write_initial_storage();
+
+        inject_bookmark_save_fault(store_path_pre.clone(), BookmarkSaveFault::PreReplace);
+        let res_pre = pre_fail.resolve_saved_batch_test(&[
+            SavedBatchQuery {
+                path: a.clone(),
+                acquire_scope: true,
+            },
+            SavedBatchQuery {
+                path: b.clone(),
+                acquire_scope: true,
+            },
+        ]);
+        assert_eq!(res_pre[0].0, b);
+        assert_eq!(res_pre[1].0, c);
+        assert_eq!(pre_fail.last_durability_error(), None);
+        assert_eq!(pre_fail.persisted_entries().get(&a), Some(&b));
+        assert_eq!(pre_fail.persisted_entries().get(&b), Some(&c));
+        assert!(!pre_fail.has_persisted_bookmark(&b));
+        assert!(!pre_fail.has_persisted_bookmark(&c));
+        assert_eq!(pre_fail.persistable_path(&b), a);
+        assert_eq!(pre_fail.persistable_path(&c), b);
+        let reloaded_pre = TestBookmarkHarness::from_storage_path(store_path_pre);
+        assert_eq!(reloaded_pre.persisted_entries().get(&a), Some(&b));
+        assert_eq!(reloaded_pre.persisted_entries().get(&b), Some(&c));
+    }
+
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[test]
+    fn bookmark_store_persist_distinguishes_post_replace_dir_sync_from_pre_replace_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store-bookmarks.json");
+        let mut store = BookmarkStore {
+            storage_path: store_path.clone(),
+            data: BookmarkFile::default(),
+            session_aliases: BTreeMap::new(),
+            unpersisted_reverse: BTreeMap::new(),
+            scopes: ScopeTable::default(),
+            last_durability_error: None,
+        };
+        store.data.entries.insert("/tmp/old".into(), "b2xk".into());
+        assert_eq!(store.persist(), PersistOutcome::Synced);
+        assert_eq!(store.last_durability_error, None);
+
+        // Pre-replace failure leaves disk unchanged and reports `NotReplaced`.
+        store.data.entries.insert("/tmp/new".into(), "bmV3".into());
+        inject_bookmark_save_fault(store_path.clone(), BookmarkSaveFault::PreReplace);
+        assert_eq!(store.persist(), PersistOutcome::NotReplaced);
+        assert!(!PersistOutcome::NotReplaced.committed_on_disk());
+        assert!(
+            !BookmarkFile::load(&store_path)
+                .entries
+                .contains_key("/tmp/new")
+        );
+
+        // Post-replace dir-fsync failure replaces disk, reports `ReplacedWithoutDirSync`
+        // (`committed_on_disk() == true`), and records the durability error separately.
+        inject_bookmark_save_fault(store_path.clone(), BookmarkSaveFault::PostReplaceDirSync);
+        let outcome = store.persist();
+        assert_eq!(outcome, PersistOutcome::ReplacedWithoutDirSync);
+        assert!(outcome.committed_on_disk());
+        assert!(
+            store
+                .last_durability_error
+                .as_deref()
+                .is_some_and(|e| e.contains("parent directory sync failed"))
+        );
+        assert!(
+            BookmarkFile::load(&store_path)
+                .entries
+                .contains_key("/tmp/new")
+        );
     }
 }

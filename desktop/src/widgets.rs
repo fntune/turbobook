@@ -259,7 +259,16 @@ pub(crate) fn slider_json_value(value: f64, is_int: bool) -> Value {
     }
 }
 
-pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) -> Request {
+pub(crate) fn widget_update_request(
+    widget_id: impl Into<String>,
+    value: Value,
+    client_id: Option<String>,
+    sequence: Option<u64>,
+) -> Request {
+    // INTEGRATOR_WIRE: pass `client_id` and `sequence` into `Request::WidgetUpdate`
+    // once `w8-core` adds `#[serde(default)] client_id: Option<String>` and
+    // `#[serde(default)] sequence: Option<u64>` to `src/protocol.rs`.
+    let _ = (&client_id, sequence);
     Request::WidgetUpdate {
         widget_id: widget_id.into(),
         value,
@@ -267,6 +276,7 @@ pub(crate) fn widget_update_request(widget_id: impl Into<String>, value: Value) 
 }
 
 const WIDGET_UPDATE_DEBOUNCE: Duration = Duration::from_millis(80);
+/// Maximum total transmissions per widget update: 1 initial attempt + 2 backoff retries.
 const WIDGET_RETRY_MAX_ATTEMPTS: u8 = 3;
 const WIDGET_RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
 
@@ -333,6 +343,7 @@ pub(crate) struct WidgetHost {
     syncing: HashSet<String>,
     next_update_seq: u64,
     resume_epoch: u64,
+    needs_reconnect_flush: bool,
     pending_updates: HashMap<String, PendingWidgetUpdate>,
     in_flight_updates: HashMap<String, InFlightWidgetUpdate>,
     debounce_tasks: HashMap<String, Task<()>>,
@@ -340,6 +351,8 @@ pub(crate) struct WidgetHost {
     failed_updates: HashMap<String, (PendingWidgetUpdate, String)>,
     #[cfg(test)]
     pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
+    #[cfg(test)]
+    pub(crate) test_dispatched_requests: Vec<(String, Value, String, u64)>,
     #[cfg(test)]
     pub(crate) test_next_dispatch_errors: std::collections::VecDeque<anyhow::Error>,
     #[cfg(test)]
@@ -362,6 +375,7 @@ impl WidgetHost {
         self.sliders.clear();
         self.subscriptions.clear();
         self.syncing.clear();
+        self.needs_reconnect_flush = false;
         self.pending_updates.clear();
         self.in_flight_updates.clear();
         self.debounce_tasks.clear();
@@ -369,6 +383,14 @@ impl WidgetHost {
         self.failed_updates.clear();
         #[cfg(test)]
         self.test_deferred_replies.clear();
+    }
+
+    pub(crate) fn mark_reconnect_pending(&mut self) {
+        self.needs_reconnect_flush = true;
+    }
+
+    pub(crate) fn take_needs_reconnect_flush(&mut self) -> bool {
+        std::mem::take(&mut self.needs_reconnect_flush)
     }
 
     fn take_ready_pending_updates(&mut self) -> Vec<(String, PendingWidgetUpdate)> {
@@ -420,6 +442,7 @@ impl WidgetHost {
     /// session generation bump back into `pending_updates` (unless superseded by a
     /// newer queued update) so reconnecting to the same session flushes them.
     pub(crate) fn requeue_in_flight_on_disconnect(&mut self) {
+        self.needs_reconnect_flush = true;
         self.retry_tasks.clear();
         let in_flight: Vec<(String, InFlightWidgetUpdate)> =
             self.in_flight_updates.drain().collect();
@@ -533,6 +556,16 @@ impl WidgetHost {
     }
 
     #[cfg(test)]
+    pub(crate) fn pending_attempts(&self, widget_id: &str) -> Option<u8> {
+        self.pending_updates.get(widget_id).map(|u| u.attempts)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_attempts(&self, widget_id: &str) -> Option<u8> {
+        self.failed_updates.get(widget_id).map(|(u, _)| u.attempts)
+    }
+
+    #[cfg(test)]
     pub(crate) fn deferred_reply_count(&self) -> usize {
         self.test_deferred_replies.len()
     }
@@ -588,7 +621,7 @@ impl Notebook {
     fn dispatch_widget_update(
         &mut self,
         widget_id: String,
-        update: PendingWidgetUpdate,
+        mut update: PendingWidgetUpdate,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -604,6 +637,17 @@ impl Notebook {
             }
             return;
         }
+        // Count the initial transmission as attempt 1 so max attempts is exactly
+        // WIDGET_RETRY_MAX_ATTEMPTS total transmissions (1 initial + 2 backoff retries).
+        update.attempts = update.attempts.saturating_add(1);
+        let client_id = self.widget_client_id.clone();
+        #[cfg(test)]
+        self.widgets.test_dispatched_requests.push((
+            widget_id.clone(),
+            update.value.clone(),
+            client_id.clone(),
+            update.seq,
+        ));
         let dispatch_epoch = self.widgets.resume_epoch;
         self.widgets.retry_tasks.remove(&widget_id);
         self.widgets.in_flight_updates.insert(
@@ -627,6 +671,8 @@ impl Notebook {
                     let action = turbobook::feedback::Action::for_request(&widget_update_request(
                         widget_id.clone(),
                         update.value.clone(),
+                        Some(client_id),
+                        Some(update.seq),
                     ));
                     self.finish_widget_update_with_action(
                         widget_id,
@@ -657,6 +703,8 @@ impl Notebook {
             let action = turbobook::feedback::Action::for_request(&widget_update_request(
                 widget_id.clone(),
                 update.value.clone(),
+                Some(client_id),
+                Some(update.seq),
             ));
             self.finish_widget_update_with_action(
                 widget_id,
@@ -670,7 +718,12 @@ impl Notebook {
             cx.notify();
             return;
         }
-        let req = widget_update_request(widget_id.clone(), update.value.clone());
+        let req = widget_update_request(
+            widget_id.clone(),
+            update.value.clone(),
+            Some(client_id),
+            Some(update.seq),
+        );
         let action = turbobook::feedback::Action::for_request(&req);
         self.request_remote(
             move |client| crate::connection::request(&client, req),
@@ -719,6 +772,8 @@ impl Notebook {
         let action = turbobook::feedback::Action::for_request(&widget_update_request(
             widget_id.clone(),
             update.value.clone(),
+            Some(self.widget_client_id.clone()),
+            Some(update.seq),
         ));
         self.finish_widget_update_with_action(
             widget_id,
@@ -838,14 +893,16 @@ impl Notebook {
                     } else if !self.widget_transport_connected() {
                         // Session disconnected; keep queued for reconnect/resume without spinning.
                         update.attempts = 0;
+                        self.widgets.needs_reconnect_flush = true;
                         self.widgets.retry_tasks.remove(&widget_id);
                         self.widgets.pending_updates.insert(widget_id, update);
                     } else if update.attempts < WIDGET_RETRY_MAX_ATTEMPTS {
                         // Isolated transport failure on a connected session: schedule bounded
                         // exponential backoff retry (cancelled if superseded or widget pruned).
-                        update.attempts += 1;
+                        // `update.attempts` already counts the failed transmission (1 initial +
+                        // up to 2 backoff retries = 3 total transmissions).
                         let delay = WIDGET_RETRY_BASE_DELAY
-                            .saturating_mul(1u32 << (update.attempts - 1).min(4));
+                            .saturating_mul(1u32 << update.attempts.saturating_sub(1).min(4));
                         self.widgets
                             .pending_updates
                             .insert(widget_id.clone(), update);
@@ -856,7 +913,7 @@ impl Notebook {
                         self.widgets.retry_tasks.remove(&widget_id);
                         let detail = crate::connection::explain(action, &error);
                         self.message = Some(format!(
-                            "Widget update failed after {WIDGET_RETRY_MAX_ATTEMPTS} retries: {detail}"
+                            "Widget update failed after {WIDGET_RETRY_MAX_ATTEMPTS} attempts: {detail}"
                         ));
                         self.widgets
                             .failed_updates
@@ -901,6 +958,7 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.widgets.needs_reconnect_flush = false;
         self.widgets.resume_epoch = self.widgets.resume_epoch.wrapping_add(1);
         if !self.widget_transport_connected() {
             return;
@@ -956,6 +1014,7 @@ impl Notebook {
             },
         );
         if !self.widget_transport_connected() {
+            self.widgets.needs_reconnect_flush = true;
             self.widgets.debounce_tasks.remove(&widget_id);
             cx.notify();
             return;
@@ -999,6 +1058,9 @@ impl Notebook {
             self.widgets.pending_updates.remove(&widget_id);
             self.dispatch_widget_update(widget_id, update, window, cx);
         } else {
+            if !self.widget_transport_connected() {
+                self.widgets.needs_reconnect_flush = true;
+            }
             self.widgets.pending_updates.insert(widget_id, update);
             cx.notify();
         }
@@ -1744,8 +1806,9 @@ mod tests {
                 value: "Alice".into(),
             }
         );
+        // INTEGRATOR_WIRE: assert `client_id` and `sequence` fields once `w8-core` merges.
         assert_eq!(
-            widget_update_request("w_1", json!("Bob")),
+            widget_update_request("w_1", json!("Bob"), Some("client-1".into()), Some(1)),
             Request::WidgetUpdate {
                 widget_id: "w_1".into(),
                 value: json!("Bob"),
@@ -1923,7 +1986,7 @@ mod tests {
         cx.update_window(window.into(), |_, window, cx| {
             book.update(cx, |book, cx| {
                 book.widgets.test_connected_sink = Some(Vec::new());
-                for _ in 0..4 {
+                for _ in 0..3 {
                     book.widgets
                         .test_next_dispatch_errors
                         .push_back(anyhow::Error::new(std::io::Error::new(
@@ -1936,7 +1999,7 @@ mod tests {
         })
         .unwrap();
 
-        for step_ms in [260_u64, 520, 1020] {
+        for step_ms in [260_u64, 520] {
             cx.background_executor
                 .advance_clock(Duration::from_millis(step_ms));
             cx.run_until_parked();

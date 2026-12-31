@@ -337,6 +337,7 @@ pub(crate) struct Notebook {
     pub schema_panel: crate::schema_panel::SchemaPanelState,
     pub lsp: crate::completion::LspManager,
     pub widgets: crate::widgets::WidgetHost,
+    pub(crate) widget_client_id: String,
     pub plot_lightbox: Option<crate::output::Plot>,
     pub(crate) plot_lightbox_focus: FocusHandle,
     plot_lightbox_return_focus: Option<FocusHandle>,
@@ -346,6 +347,8 @@ pub(crate) struct Notebook {
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
     pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
+    next_drive_sync_id: u64,
+    pub(crate) active_drive_sync_id: Option<u64>,
     next_destructive_pull_id: u64,
     pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
     pub(crate) local_draft_generation: u64,
@@ -402,6 +405,8 @@ pub(crate) struct Notebook {
     pub(crate) test_submitted_cells: Vec<CellSubmission>,
     #[cfg(test)]
     pub(crate) test_sent_drafts: Vec<Option<Draft>>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_requests: Vec<Request>,
 }
 
 impl Notebook {
@@ -540,6 +545,7 @@ impl Notebook {
             schema_panel: Default::default(),
             lsp: Default::default(),
             widgets: Default::default(),
+            widget_client_id: uuid::Uuid::new_v4().to_string(),
             plot_lightbox: None,
             plot_lightbox_focus: cx.focus_handle(),
             plot_lightbox_return_focus: None,
@@ -549,6 +555,8 @@ impl Notebook {
             drive_modal: None,
             colab_download_modal: None,
             pending_drive_pull_confirm: None,
+            next_drive_sync_id: 0,
+            active_drive_sync_id: None,
             next_destructive_pull_id: 0,
             pending_destructive_pull: None,
             local_draft_generation: 0,
@@ -607,6 +615,8 @@ impl Notebook {
             test_submitted_cells: Vec::new(),
             #[cfg(test)]
             test_sent_drafts: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_requests: Vec::new(),
         }
     }
 
@@ -657,6 +667,9 @@ impl Notebook {
                 match outcome {
                     Ok((connection, frames)) => {
                         this.generation += 1;
+                        if this.state.is_some() {
+                            this.widgets.mark_reconnect_pending();
+                        }
                         if let Some(branch) = &mut this.branches.attached {
                             branch.session = Some(connection.session_id().into());
                         }
@@ -700,6 +713,7 @@ impl Notebook {
         self.active_close_attempt = None;
         self.close_editor_in_flight = false;
         self.pending_drive_pull_confirm = None;
+        self.active_drive_sync_id = None;
         self.pending_destructive_pull = None;
         self.recovering = false;
         self.draft_timer.take();
@@ -784,10 +798,11 @@ impl Notebook {
 
     fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.state.is_none();
-        let new_session = self
+        let switching_session = self
             .state
             .as_ref()
-            .is_none_or(|old| old.id != projection.cursor.session);
+            .is_some_and(|old| old.id != projection.cursor.session);
+        let new_session = first || switching_session;
         self.connecting = false;
         self.runs.clear();
         self.scratch_count = 0;
@@ -812,9 +827,13 @@ impl Notebook {
         self.stream_lines.clear();
         self.stream_text.clear();
         if new_session {
+            self.active_drive_sync_id = None;
             self.pending_destructive_pull = None;
             self.expired_run_outputs.clear();
             self.widgets.clear();
+            if switching_session {
+                self.reset_widget_client_identity();
+            }
             self.widget_owners.clear();
             self.colab_forms.clear_all();
             self.stdin_input = None;
@@ -876,7 +895,7 @@ impl Notebook {
             window,
             cx,
         );
-        if !new_session {
+        if !new_session && self.widgets.take_needs_reconnect_flush() {
             self.flush_pending_widget_updates(window, cx);
         }
         self.refresh_experiment_history(window, cx);
@@ -924,6 +943,11 @@ impl Notebook {
             "review_requested" | "review_closed" | "kernel_restarted" | "worker_lost"
         ) {
             self.refresh_reviews(window, cx);
+        }
+        if matches!(change.kind.as_str(), "kernel_restarted" | "worker_lost") {
+            self.widgets.clear();
+            self.widget_owners.clear();
+            self.reset_widget_client_identity();
         }
         if change.kind == turbobook::branches::CATALOG_CHANGED {
             self.refresh_branches(window, cx);
@@ -4257,12 +4281,16 @@ impl Notebook {
         }
     }
 
-    fn drain_pending_replacements(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn drain_pending_replacements(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(test)]
         {
             self.drain_calls += 1;
         }
-        while !self.publishing && self.connected() {
+        while !self.publishing && self.connected() && self.pending_destructive_pull.is_none() {
             let Some(next) = self.pending_replacements.pop_front() else {
                 break;
             };
@@ -4291,6 +4319,7 @@ impl Notebook {
 
     pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.widgets.clear();
+        self.reset_widget_client_identity();
         self.publish_all_unpublished(
             Box::new(|this, window, cx| {
                 this.command(Request::RestartAndRunAll, window, cx);
@@ -4381,6 +4410,7 @@ impl Notebook {
                             this.receive(snapshot, window, cx);
                         }
                         this.widgets.clear();
+                        this.reset_widget_client_identity();
                         this.variables_panel.reset();
                         this.maybe_refresh_variables(window, cx);
                         this.message = Some(format!("Kernel switched to {label}"));
@@ -5377,6 +5407,7 @@ impl Notebook {
             return;
         }
         self.widgets.clear();
+        self.reset_widget_client_identity();
         self.command(Request::RestartKernel { python }, window, cx);
     }
 
@@ -5475,10 +5506,46 @@ impl Notebook {
         input.read(cx).text() == snapshot.text.as_str()
     }
 
+    pub(crate) fn reset_widget_client_identity(&mut self) {
+        self.widget_client_id = uuid::Uuid::new_v4().to_string();
+    }
+
+    pub(crate) fn has_in_flight_cell_or_draft_work(&self) -> bool {
+        self.publishing
+            || self.after_publish.is_some()
+            || !self.pending_replacements.is_empty()
+            || self.sending_draft
+    }
+
+    pub(crate) fn begin_drive_sync(&mut self) -> Option<u64> {
+        if self.active_drive_sync_id.is_some() || self.pending_destructive_pull.is_some() {
+            return None;
+        }
+        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
+        let sync_id = self.next_drive_sync_id;
+        self.active_drive_sync_id = Some(sync_id);
+        Some(sync_id)
+    }
+
+    pub(crate) fn clear_drive_sync(&mut self, sync_id: Option<u64>) -> bool {
+        let Some(sync_id) = sync_id else {
+            return false;
+        };
+        if self.active_drive_sync_id == Some(sync_id) {
+            self.active_drive_sync_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_pending_destructive_drive_pull(
         &mut self,
         cx: &App,
-    ) -> (u64, HashMap<String, FieldSnapshot>) {
+    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
+        if self.pending_destructive_pull.is_some() {
+            return None;
+        }
         self.next_destructive_pull_id = self.next_destructive_pull_id.wrapping_add(1).max(1);
         let pull_id = self.next_destructive_pull_id;
         let drafts = self.snapshot_local_drafts_for_pull(cx);
@@ -5487,7 +5554,7 @@ impl Notebook {
             id: pull_id,
             drafts: drafts.clone(),
         });
-        (pull_id, drafts)
+        Some((pull_id, drafts))
     }
 
     pub(crate) fn clear_pending_destructive_drive_pull(&mut self, pull_id: Option<u64>) -> bool {

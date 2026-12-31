@@ -362,10 +362,44 @@ impl Notebook {
         cx.notify();
     }
 
+    pub(crate) fn drive_sync_in_flight(&self) -> bool {
+        self.active_drive_sync_id.is_some() || self.pending_destructive_pull.is_some()
+    }
+
+    pub(crate) fn drive_sync_actions_disabled(&self) -> bool {
+        !self.connected() || self.drive_sync_in_flight()
+    }
+
     fn drive_pull_blocked_by_runs(&self) -> bool {
         self.state
             .as_ref()
             .is_some_and(|s| s.active.is_some() || !s.pending.is_empty() || s.pause.is_some())
+    }
+
+    fn drive_pull_blocked_by_pending_edits(&self) -> bool {
+        self.has_in_flight_cell_or_draft_work()
+    }
+
+    fn drive_sync_preflight_error(&self, pull: bool) -> Option<&'static str> {
+        if !self.connected() {
+            return Some("Reconnect to Python before syncing with Google Drive.");
+        }
+        if self.drive_sync_in_flight() {
+            return Some(
+                "A Google Drive sync is already in progress. Try again after it finishes.",
+            );
+        }
+        if pull && self.drive_pull_blocked_by_runs() {
+            return Some(
+                "Wait for active or queued runs to finish before pulling from Google Drive.",
+            );
+        }
+        if pull && self.drive_pull_blocked_by_pending_edits() {
+            return Some(
+                "Wait for pending cell edits or draft sync to finish, then try pulling from Google Drive again.",
+            );
+        }
+        None
     }
 
     fn drive_pull_has_unsaved(&self) -> bool {
@@ -444,15 +478,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.connected() {
-            self.message = Some("Reconnect to Python before syncing with Google Drive.".into());
-            cx.notify();
-            return;
-        }
-        if pull && self.drive_pull_blocked_by_runs() {
-            self.message = Some(
-                "Wait for active or queued runs to finish before pulling from Google Drive.".into(),
-            );
+        if let Some(reason) = self.drive_sync_preflight_error(pull) {
+            self.message = Some(reason.into());
             cx.notify();
             return;
         }
@@ -494,23 +521,11 @@ impl Notebook {
                         }
                         return;
                     }
-                    if !this.connected() {
+                    if let Some(reason) = this.drive_sync_preflight_error(true) {
                         if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
                             this.pending_drive_pull_confirm = None;
                         }
-                        this.message =
-                            Some("Reconnect to Python before syncing with Google Drive.".into());
-                        cx.notify();
-                        return;
-                    }
-                    if this.drive_pull_blocked_by_runs() {
-                        if this.pending_drive_pull_confirm.as_ref() == Some(&confirm) {
-                            this.pending_drive_pull_confirm = None;
-                        }
-                        this.message = Some(
-                            "Wait for active or queued runs to finish before pulling from Google Drive."
-                                .into(),
-                        );
+                        this.message = Some(reason.into());
                         cx.notify();
                         return;
                     }
@@ -539,7 +554,7 @@ impl Notebook {
         self.execute_drive_sync(force, pull, false, None, window, cx);
     }
 
-    fn execute_drive_sync(
+    pub(crate) fn execute_drive_sync(
         &mut self,
         force: bool,
         pull: bool,
@@ -548,6 +563,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reason) = self.drive_sync_preflight_error(pull) {
+            self.message = Some(reason.into());
+            cx.notify();
+            return;
+        }
         let fallback_path = self
             .path
             .clone()
@@ -568,8 +588,23 @@ impl Notebook {
             fallback_path.as_deref(),
             fallback_session_id.as_deref(),
         );
+        let Some(drive_sync_id) = self.begin_drive_sync() else {
+            self.message = Some(
+                "A Google Drive sync is already in progress. Try again after it finishes.".into(),
+            );
+            cx.notify();
+            return;
+        };
         let (destructive_pull_id, pre_pull_drafts) = if pull && discard_local {
-            let (pull_id, drafts) = self.begin_pending_destructive_drive_pull(cx);
+            let Some((pull_id, drafts)) = self.begin_pending_destructive_drive_pull(cx) else {
+                self.clear_drive_sync(Some(drive_sync_id));
+                self.message = Some(
+                    "A Google Drive sync is already in progress. Try again after it finishes."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            };
             (Some(pull_id), drafts)
         } else {
             (None, std::collections::HashMap::new())
@@ -580,6 +615,11 @@ impl Notebook {
             "Syncing with Google Drive…".into()
         });
         cx.notify();
+        #[cfg(test)]
+        if self.connection_client().is_none() && self.test_connected_override {
+            self.test_drive_sync_requests.push(drive_request);
+            return;
+        }
         self.request_remote(
             move |client| check_drive_sync_reply(client.call(drive_request)?),
             move |this, result, window, cx| {
@@ -587,6 +627,7 @@ impl Notebook {
                     pull,
                     discard_local,
                     expected_session_id.as_deref(),
+                    Some(drive_sync_id),
                     destructive_pull_id,
                     &pre_pull_drafts,
                     result,
@@ -605,12 +646,14 @@ impl Notebook {
         pull: bool,
         discard_local: bool,
         expected_session_id: Option<&str>,
+        drive_sync_id: Option<u64>,
         destructive_pull_id: Option<u64>,
         pre_pull_drafts: &std::collections::HashMap<String, crate::notebook::FieldSnapshot>,
         result: anyhow::Result<Reply>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_drive_sync(drive_sync_id);
         let cleared_guard = self.clear_pending_destructive_drive_pull(destructive_pull_id);
         match result {
             Ok(Reply::DriveSynced(outcome)) => {
@@ -618,6 +661,7 @@ impl Notebook {
                 {
                     if cleared_guard {
                         self.note_draft_sync(window, cx);
+                        self.drain_pending_replacements(window, cx);
                     }
                     self.message = Some(
                         "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
@@ -626,10 +670,17 @@ impl Notebook {
                     cx.notify();
                     return;
                 }
-                if pull && discard_local && !outcome.conflict {
+                if pull
+                    && discard_local
+                    && !outcome.conflict
+                    && (destructive_pull_id.is_none() || cleared_guard)
+                {
                     self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
                 } else if cleared_guard {
                     self.note_draft_sync(window, cx);
+                }
+                if cleared_guard {
+                    self.drain_pending_replacements(window, cx);
                 }
                 if let Some(state) = &mut self.state {
                     state.drive = Some(outcome.drive.clone());
@@ -657,12 +708,14 @@ impl Notebook {
             Ok(_) => {
                 if cleared_guard {
                     self.note_draft_sync(window, cx);
+                    self.drain_pending_replacements(window, cx);
                 }
                 self.message = Some("Unexpected Drive sync response.".into());
             }
             Err(err) => {
                 if cleared_guard {
                     self.note_draft_sync(window, cx);
+                    self.drain_pending_replacements(window, cx);
                 }
                 self.message = Some(format!("Google Drive sync failed: {err:#}"));
             }
@@ -690,6 +743,7 @@ impl Notebook {
         if !crate::workspace::same_notebook_path(self.path.as_deref(), &outcome.local_path) {
             if cleared_guard {
                 self.note_draft_sync(window, cx);
+                self.drain_pending_replacements(window, cx);
             }
             self.message = Some(
                 "Google Drive sync finished for a previous notebook path; current notebook metadata was left unchanged."
@@ -706,6 +760,7 @@ impl Notebook {
         {
             if cleared_guard {
                 self.note_draft_sync(window, cx);
+                self.drain_pending_replacements(window, cx);
             }
             self.message = Some(
                 "Google Drive sync finished for a previous session; current notebook metadata was left unchanged."
@@ -714,10 +769,14 @@ impl Notebook {
             cx.notify();
             return;
         }
-        if discarded_drafts && !outcome.conflict {
+        if discarded_drafts && !outcome.conflict && (destructive_pull_id.is_none() || cleared_guard)
+        {
             self.discard_local_drafts_after_pull(pre_pull_drafts, window, cx);
         } else if cleared_guard {
             self.note_draft_sync(window, cx);
+        }
+        if cleared_guard {
+            self.drain_pending_replacements(window, cx);
         }
         if let Some(state) = &mut self.state {
             state.drive = Some(outcome.drive.clone());
@@ -857,7 +916,6 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let drive = self.state.as_ref()?.drive.clone()?;
-        let connected = self.connected();
         let is_remote = self.remote.is_some();
         let (label, tip) = drive_badge_label(&drive);
         let dot_color = match drive.state {
@@ -904,7 +962,10 @@ impl Notebook {
                                 .child(label),
                         ),
                 )
-                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, cx| {
+                    let actions_disabled = weak
+                        .read_with(cx, |this, _| this.drive_sync_actions_disabled())
+                        .unwrap_or(true);
                     let w_sync = weak.clone();
                     let w_pull = weak.clone();
                     let w_force = weak.clone();
@@ -912,7 +973,7 @@ impl Notebook {
                     menu = menu
                         .item(
                             PopupMenuItem::new("Sync to Google Drive")
-                                .disabled(!connected)
+                                .disabled(actions_disabled)
                                 .on_click(move |_, window, cx| {
                                     let _ = w_sync.update(cx, |this, cx| {
                                         this.sync_notebook_with_drive(false, false, window, cx)
@@ -921,7 +982,7 @@ impl Notebook {
                         )
                         .item(
                             PopupMenuItem::new("Pull from Google Drive")
-                                .disabled(!connected)
+                                .disabled(actions_disabled)
                                 .on_click(move |_, window, cx| {
                                     let _ = w_pull.update(cx, |this, cx| {
                                         this.sync_notebook_with_drive(false, true, window, cx)
@@ -930,7 +991,7 @@ impl Notebook {
                         )
                         .item(
                             PopupMenuItem::new("Force Push (Overwrite Drive)")
-                                .disabled(!connected)
+                                .disabled(actions_disabled)
                                 .on_click(move |_, window, cx| {
                                     let _ = w_force.update(cx, |this, cx| {
                                         this.sync_notebook_with_drive(true, false, window, cx)
@@ -1539,6 +1600,7 @@ mod tests {
                     true,
                     None,
                     None,
+                    None,
                     &pre_pull,
                     Ok(Reply::DriveSynced(outcome)),
                     w,
@@ -1989,6 +2051,7 @@ mod tests {
                     true,
                     Some("sess-a"),
                     None,
+                    None,
                     &pre_pull,
                     Ok(preserved),
                     w,
@@ -2007,6 +2070,178 @@ mod tests {
                     book.message.as_deref(),
                     Some("Manifest update failed after commit.")
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn second_destructive_drive_pull_rejected_without_clearing_first_pull_protection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::drive::DriveSyncOutcome;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("demo.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(800.), px(500.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-1".into();
+            snap.path = Some(path.clone());
+            snap.cells[0].source = "x = 0".into();
+            snap.cells[1].source = "y = 0".into();
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book.ensure_field("row-1", w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                book.fields["row-0"].input.update(cx, |i, cx| {
+                    i.set_value("discard_me = 1", w, cx);
+                    cx.emit(InputEvent::Change);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (sync_id_1, pull_1) = window
+            .update(cx, |book, w, cx| {
+                book.test_submitted_cells.clear();
+                book.test_sent_drafts.clear();
+                book.test_drive_sync_requests.clear();
+                assert!(!book.drive_sync_actions_disabled());
+
+                // 1. Dispatch destructive pull #1 -> Drive menu actions become disabled.
+                let confirm1 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm1.clone()), w, cx);
+                assert_eq!(book.test_drive_sync_requests.len(), 1);
+                assert!(
+                    book.drive_sync_actions_disabled(),
+                    "Drive pull menu action must be disabled while pull #1 is in flight"
+                );
+                let sync_id_1 = book.active_drive_sync_id.expect("sync #1 active");
+                let pull_1 = book
+                    .pending_destructive_pull
+                    .clone()
+                    .expect("destructive pull #1 active");
+
+                // 2. Starting a second pull MUST be rejected BEFORE opening its confirmation prompt.
+                book.sync_notebook_with_drive(false, true, w, cx);
+                assert!(
+                    book.pending_drive_pull_confirm.is_none(),
+                    "second pull must not open a confirmation prompt while pull #1 is in flight"
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("already in progress")),
+                    "unexpected status: {:?}",
+                    book.message
+                );
+                assert_eq!(book.test_drive_sync_requests.len(), 1);
+
+                // 3. Even a direct second dispatch attempt (e.g. from a stale prompt) MUST be
+                // rejected without overwriting pull #1's protection!
+                book.execute_drive_sync(false, true, true, Some(confirm1), w, cx);
+                assert_eq!(book.test_drive_sync_requests.len(), 1);
+                assert_eq!(book.active_drive_sync_id, Some(sync_id_1));
+                assert_eq!(book.pending_destructive_pull.as_ref(), Some(&pull_1));
+                assert!(
+                    book.begin_pending_destructive_drive_pull(cx).is_none(),
+                    "begin_pending_destructive_drive_pull must never overwrite an existing pull"
+                );
+
+                // 4. A rejected/mismatched pull #2 reply MUST NOT clear pull #1's protection.
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-1"),
+                    Some(sync_id_1 + 99),
+                    Some(pull_1.id + 99),
+                    &pull_1.drafts,
+                    Err(anyhow::anyhow!("rejected concurrent pull")),
+                    w,
+                    cx,
+                );
+                assert_eq!(book.active_drive_sync_id, Some(sync_id_1));
+                assert_eq!(book.pending_destructive_pull.as_ref(), Some(&pull_1));
+                assert!(book.drive_sync_actions_disabled());
+
+                // 5. Navigating away while pull #1 is still in flight MUST NOT publish the draft
+                // or send any Draft RPC!
+                book.enter("row-1", true, w, cx);
+                assert_eq!(book.active, "row-1");
+                book.enter("row-0", true, w, cx);
+                book.note_draft_public(w, cx);
+                assert!(
+                    book.test_submitted_cells.is_empty(),
+                    "pull #1's draft protection must still block publish on navigation"
+                );
+                assert!(
+                    book.test_sent_drafts.is_empty(),
+                    "pull #1's draft protection must still block Draft RPCs"
+                );
+                (sync_id_1, pull_1)
+            })
+            .unwrap();
+
+        // Advance the draft debounce timer while pull #1 is STILL in flight -> zero publications
+        // and zero Draft RPCs may fire before pull #1 completes!
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(250));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                assert!(book.test_submitted_cells.is_empty());
+                assert!(book.test_sent_drafts.is_empty());
+                assert!(book.drive_sync_actions_disabled());
+
+                // 6. Completing pull #1 clears both guards, re-enables Drive menu actions,
+                // and discards the confirmed draft.
+                book.state.as_mut().unwrap().cells[0].revision = 2;
+                book.state.as_mut().unwrap().cells[0].source = "pulled_remote = 99".into();
+                let outcome = DriveSyncOutcome {
+                    action: "pulled".into(),
+                    conflict: false,
+                    local_path: path.clone(),
+                    drive: DriveSyncMeta {
+                        file_id: "file-1".into(),
+                        name: "demo.ipynb".into(),
+                        web_view_link: None,
+                        last_synced_at: None,
+                        remote_modified_time: None,
+                        head_revision_id: None,
+                        state: DriveSyncState::Synced,
+                        message: None,
+                    },
+                    remote: None,
+                };
+                book.finish_drive_sync_reply(
+                    true,
+                    true,
+                    Some("sess-1"),
+                    Some(sync_id_1),
+                    Some(pull_1.id),
+                    &pull_1.drafts,
+                    Ok(Reply::DriveSynced(outcome)),
+                    w,
+                    cx,
+                );
+                assert!(book.active_drive_sync_id.is_none());
+                assert!(book.pending_destructive_pull.is_none());
+                assert!(!book.drive_sync_actions_disabled());
+                assert_eq!(
+                    book.fields["row-0"].input.read(cx).value(),
+                    "pulled_remote = 99"
+                );
+                assert!(book.test_submitted_cells.is_empty());
             })
             .unwrap();
     }

@@ -3759,6 +3759,7 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
                 true,
                 None,
                 None,
+                None,
                 &pre_pull,
                 Err(anyhow::anyhow!("network timeout")),
                 w,
@@ -3809,6 +3810,7 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
             book.finish_drive_sync_reply(
                 true,
                 true,
+                None,
                 None,
                 None,
                 &pre_pull_2,
@@ -6297,7 +6299,9 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
             book.test_submitted_cells.clear();
             book.test_sent_drafts.clear();
 
-            let (pull_id, pre_pull) = book.begin_pending_destructive_drive_pull(cx);
+            let (pull_id, pre_pull) = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start destructive pull");
             assert!(book.pending_destructive_pull.is_some());
 
             // Navigating from row-0 -> row-1 during the in-flight destructive pull MUST NOT
@@ -6355,6 +6359,7 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
                 true,
                 true,
                 Some("sess-nav"),
+                None,
                 Some(pull_id),
                 &pre_pull,
                 Ok(Reply::DriveSynced(outcome)),
@@ -6436,7 +6441,9 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
 
         let (pull_id, pre_pull) = window
             .update(cx, |book, w, cx| {
-                let (pull_id, pre_pull) = book.begin_pending_destructive_drive_pull(cx);
+                let (pull_id, pre_pull) = book
+                    .begin_pending_destructive_drive_pull(cx)
+                    .expect("start destructive pull");
                 // Perform ABA edit on row-0 while pull is in flight: "x = 1" -> "x = 2" -> "x = 1"!
                 book.fields["row-0"].input.update(cx, |i, cx| {
                     i.set_value("x = 2", w, cx);
@@ -6494,6 +6501,7 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
                     true,
                     true,
                     Some("sess-aba"),
+                    None,
                     Some(pull_id),
                     &pre_pull,
                     Ok(reply),
@@ -6721,11 +6729,12 @@ fn widget_isolated_connected_transport_error_retries_and_surfaces_error_on_exhau
         })
         .unwrap();
 
-    // 2. Persistent isolated transport failure exhausts bounded retries (3 retries) and surfaces
-    // an explicit error + manual Retry capability instead of staying silently queued forever!
+    // 2. Persistent isolated transport failure exhausts bounded attempts (3 total: 1 initial +
+    // 2 backoff retries) and surfaces an explicit error + manual Retry capability!
     window
         .update(cx, |book, w, cx| {
             book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
             for _ in 0..4 {
                 book.widgets
                     .test_next_dispatch_errors
@@ -6736,10 +6745,11 @@ fn widget_isolated_connected_transport_error_retries_and_surfaces_error_on_exhau
             }
             book.send_widget_update("w_exhaust".into(), serde_json::json!(42), w, cx);
             assert!(book.widgets.has_retry_task("w_exhaust"));
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
         })
         .unwrap();
 
-    for step_ms in [260_u64, 520, 1020] {
+    for step_ms in [260_u64, 520] {
         cx.background_executor
             .advance_clock(Duration::from_millis(step_ms));
         cx.run_until_parked();
@@ -6747,6 +6757,17 @@ fn widget_isolated_connected_transport_error_retries_and_surfaces_error_on_exhau
 
     window
         .update(cx, |book, w, cx| {
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                3,
+                "must execute exactly 3 total transmissions (1 initial + 2 retries)"
+            );
+            assert_eq!(
+                book.widgets.test_next_dispatch_errors.len(),
+                1,
+                "4th error must remain unconsumed after 3-attempt cap"
+            );
+            book.widgets.test_next_dispatch_errors.clear();
             assert!(
                 !book.widgets.has_pending_update("w_exhaust"),
                 "exhausted widget update must not remain silently queued forever"
@@ -6760,8 +6781,9 @@ fn widget_isolated_connected_transport_error_retries_and_surfaces_error_on_exhau
             assert!(
                 book.message
                     .as_deref()
-                    .is_some_and(|m| m.contains("retries")),
-                "exhausted widget must surface explicit error message"
+                    .is_some_and(|m| m.contains("3 attempts")),
+                "exhausted widget must surface explicit error message, got {:?}",
+                book.message
             );
 
             // Manual Retry recovers once transport succeeds again!
@@ -6977,6 +6999,626 @@ fn late_delete_reply_after_undo_preserves_reconciled_conflict_preview(cx: &mut T
             book.finish_delete_cell_reply("row-1", 1, 1, false, snap1, Ok(Reply::Ok), w, cx);
             assert!(book.fields.contains_key("row-1"));
             assert!(book.collapsed_cells.contains("row-1"));
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_send(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::drive::{DriveSyncMeta, DriveSyncOutcome, DriveSyncState};
+
+    cx.update(gpui_kit::init);
+    let path = PathBuf::from("/tmp/pull-inflight-edits.tb");
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(path.clone()), cx);
+        book.test_connected_override = true;
+        let mut snap = many_cells(2);
+        snap.id = "sess-repl".into();
+        snap.path = Some(path.clone());
+        snap.cells[0].source = "foo = 1".into();
+        snap.cells[1].source = "foo = 2".into();
+        book.receive(snap, w, cx);
+        book.enter_now("row-0", false, false, w, cx);
+        book.ensure_field("row-1", w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            // Dirty row-0 so pull would be destructive.
+            book.fields["row-0"].input.update(cx, |i, cx| {
+                i.set_value("bar = 1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.fields["row-1"].input.update(cx, |i, cx| {
+                i.set_value("bar = 2", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, w, cx| {
+            book.test_submitted_cells.clear();
+            book.test_drive_sync_requests.clear();
+            let confirm = book.capture_drive_pull_confirm().unwrap();
+
+            // 1. In-flight cell publication blocks destructive pull before prompt AND before dispatch.
+            book.publishing = true;
+            book.sync_notebook_with_drive(false, true, w, cx);
+            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("pending cell edits or draft sync")),
+                "unexpected message: {:?}",
+                book.message
+            );
+            book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
+            assert!(book.test_drive_sync_requests.is_empty());
+            book.publishing = false;
+
+            // 2. Queued Replace All (`pending_replacements`) blocks destructive pull before prompt
+            // AND before dispatch.
+            book.pending_replacements.push_back(PendingCellReplacement {
+                id: "row-1".into(),
+                base_text: Arc::from("foo = 2"),
+                base_revision: Some(1),
+                source: "bar = 2".into(),
+                run: false,
+            });
+            book.sync_notebook_with_drive(false, true, w, cx);
+            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("pending cell edits or draft sync"))
+            );
+            book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
+            assert!(book.test_drive_sync_requests.is_empty());
+
+            // 3. Defense-in-depth: if a destructive pull IS active when cell 1's publish completes,
+            // `finish_publish_step` -> `drain_pending_replacements` MUST NOT dispatch queued cell 2!
+            let (pull_id, pre_pull) = book
+                .begin_pending_destructive_drive_pull(cx)
+                .expect("start pull guard");
+            book.publishing = true;
+            book.finish_publish_step(false, |_, _, _| {}, w, cx);
+            assert!(
+                book.test_submitted_cells.is_empty(),
+                "drain_pending_replacements must not submit queued replacements while destructive Drive pull is in flight"
+            );
+            assert_eq!(book.pending_replacements.len(), 1);
+
+            // When the destructive pull finishes and discards pre-pull drafts, row-1's queued
+            // replacement is stripped and NEVER submitted!
+            book.state.as_mut().unwrap().cells[0].revision = 2;
+            book.state.as_mut().unwrap().cells[0].source = "remote_0 = 10".into();
+            book.state.as_mut().unwrap().cells[1].revision = 2;
+            book.state.as_mut().unwrap().cells[1].source = "remote_1 = 20".into();
+            let outcome = DriveSyncOutcome {
+                action: "pulled".into(),
+                conflict: false,
+                local_path: path.clone(),
+                drive: DriveSyncMeta {
+                    file_id: "f-repl".into(),
+                    name: "pull.ipynb".into(),
+                    web_view_link: None,
+                    last_synced_at: None,
+                    remote_modified_time: None,
+                    head_revision_id: None,
+                    state: DriveSyncState::Synced,
+                    message: None,
+                },
+                remote: None,
+            };
+            book.finish_drive_sync_reply(
+                true,
+                true,
+                Some("sess-repl"),
+                None,
+                Some(pull_id),
+                &pre_pull,
+                Ok(Reply::DriveSynced(outcome)),
+                w,
+                cx,
+            );
+            assert!(book.pending_destructive_pull.is_none());
+            assert!(book.pending_replacements.is_empty());
+            assert!(book.test_submitted_cells.is_empty());
+            assert_eq!(book.fields["row-1"].input.read(cx).value(), "remote_1 = 20");
+
+            // 4. In-flight draft transmission (`sending_draft`) blocks destructive pull before
+            // prompt AND before dispatch!
+            book.sending_draft = true;
+            book.sync_notebook_with_drive(false, true, w, cx);
+            assert!(book.pending_drive_pull_confirm.is_none());
+            assert!(
+                book.message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("pending cell edits or draft sync"))
+            );
+            book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
+            assert!(book.test_drive_sync_requests.is_empty());
+
+            // 5. Once `sending_draft` finishes, destructive pull dispatches cleanly!
+            book.sending_draft = false;
+            book.execute_drive_sync(false, true, true, Some(confirm), w, cx);
+            assert_eq!(book.test_drive_sync_requests.len(), 1);
+            assert!(book.pending_destructive_pull.is_some());
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn widget_client_id_survives_same_session_reconnect_and_resets_on_new_session_or_restart(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output, Projection, SessionState};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        let mut snap = many_cells(1);
+        snap.id = "sess-a".into();
+        book.receive(snap, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_proj = |session_id: &str, seq: u64| Projection {
+        cursor: Cursor {
+            session: session_id.into(),
+            sequence: seq,
+        },
+        state: SessionState {
+            path: None,
+            python: PathBuf::from("python3"),
+            lifetime: Lifetime::Editor,
+            revision: 1,
+            saved_revision: 1,
+            drafts: Vec::new(),
+            editor_count: 1,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            unknown_runs: Vec::new(),
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            backend: Default::default(),
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            stdin_prompt: None,
+            drive: None,
+            draft_generation: 0,
+        },
+        cells: vec![CellState {
+            id: "row-0".into(),
+            kind: CellKind::Code,
+            source: "w".into(),
+            revision: 1,
+            result_revision: Some(1),
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: 1,
+                },
+                count: 1,
+            },
+        }],
+        runs: Vec::new(),
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            let mut data = std::collections::BTreeMap::new();
+            data.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_slider",
+                    "kind": "slider",
+                    "label": "N",
+                    "value": 0,
+                    "min": 0,
+                    "max": 100,
+                    "step": 1
+                })
+                .to_string(),
+            );
+            let owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data,
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            let id_sess_a = book.widget_client_id.clone();
+            assert!(!id_sess_a.is_empty());
+
+            // 1. Send slider 10 while connected (deferred in-flight on connection 1).
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_defer_dispatch_ok = true;
+            book.send_widget_update("w_slider".into(), serde_json::json!(10), w, cx);
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+            let (wid1, val1, cid1, seq1) = book.widgets.test_dispatched_requests[0].clone();
+            assert_eq!(wid1, "w_slider");
+            assert_eq!(val1, serde_json::json!(10));
+            assert_eq!(cid1, id_sess_a);
+
+            // 2. Full disconnect + reconnect to SAME session "sess-a" -> client_id MUST be
+            // preserved and subsequent update 20 MUST have strictly higher seq!
+            book.widgets.test_connected_sink = None;
+            book.disconnect_session();
+            assert_eq!(
+                book.widget_client_id, id_sess_a,
+                "disconnect_session must preserve widget_client_id for same-session reconnect"
+            );
+
+            book.widgets.test_defer_dispatch_ok = false;
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.send_widget_update("w_slider".into(), serde_json::json!(20), w, cx);
+            book.project(make_proj("sess-a", 2), w, cx);
+            assert_eq!(book.widget_client_id, id_sess_a);
+            let (wid2, val2, cid2, seq2) = book
+                .widgets
+                .test_dispatched_requests
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(wid2, "w_slider");
+            assert_eq!(val2, serde_json::json!(20));
+            assert_eq!(cid2, id_sess_a);
+            assert!(
+                seq2 > seq1,
+                "widget sequence must stay strictly monotonic across disconnect/reconnect ({seq2} > {seq1})"
+            );
+
+            // 3. Kernel restart resets widget_client_id to a fresh UUID while seq stays monotonic!
+            book.apply(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-a".into(),
+                        sequence: 3,
+                    },
+                    kind: "kernel_restarted".into(),
+                    actor: None,
+                    state: None,
+                    cell: None,
+                    run: None,
+                    edit: None,
+                },
+                w,
+                cx,
+            );
+            let id_after_restart = book.widget_client_id.clone();
+            assert_ne!(
+                id_after_restart, id_sess_a,
+                "kernel restart must allocate a brand-new widget_client_id"
+            );
+            book.send_widget_update("w_slider".into(), serde_json::json!(30), w, cx);
+            let (_, _, cid3, seq3) = book
+                .widgets
+                .test_dispatched_requests
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(cid3, id_after_restart);
+            assert!(seq3 > seq2);
+
+            // 4. Brand-new session.id resets widget_client_id to a fresh UUID while seq stays monotonic!
+            book.project(make_proj("sess-b", 1), w, cx);
+            let id_sess_b = book.widget_client_id.clone();
+            assert_ne!(
+                id_sess_b, id_after_restart,
+                "switching to a brand-new session.id must reset widget_client_id"
+            );
+            book.send_widget_update("w_slider".into(), serde_json::json!(40), w, cx);
+            let (_, _, cid4, seq4) = book
+                .widgets
+                .test_dispatched_requests
+                .last()
+                .cloned()
+                .unwrap();
+            assert_eq!(cid4, id_sess_b);
+            assert!(seq4 > seq3);
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn ordinary_same_session_snapshot_preserves_exhausted_widget_and_in_progress_retry_with_exact_three_attempts(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{CellState, Output, Projection, SessionState};
+
+    cx.update(gpui_kit::init);
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.receive(many_cells(1), w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let make_split_proj = |seq: u64, with_second_cell: bool| {
+        let mut cells = vec![CellState {
+            id: "row-0".into(),
+            kind: CellKind::Code,
+            source: "w_split".into(),
+            revision: 1,
+            result_revision: Some(1),
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: 1,
+                },
+                count: 1,
+            },
+        }];
+        if with_second_cell {
+            cells.push(CellState {
+                id: "row-1".into(),
+                kind: CellKind::Code,
+                source: "split_bottom".into(),
+                revision: 1,
+                result_revision: None,
+                result_actor: None,
+                previous_session: false,
+                exec_count: None,
+                exec_ms: None,
+                collapsed: false,
+                output_collapsed: false,
+                sql_connection: None,
+                sql_into: None,
+                cell_view: None,
+                outputs: OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-1".into(),
+                        generation: 1,
+                    },
+                    count: 0,
+                },
+            });
+        }
+        Projection {
+            cursor: Cursor {
+                session: "test".into(),
+                sequence: seq,
+            },
+            state: SessionState {
+                path: None,
+                python: PathBuf::from("python3"),
+                lifetime: Lifetime::Editor,
+                revision: 2,
+                saved_revision: 1,
+                drafts: Vec::new(),
+                editor_count: 1,
+                active: None,
+                pending: Vec::new(),
+                pause: None,
+                unknown_runs: Vec::new(),
+                recovery_available: false,
+                recovered_drafts: Vec::new(),
+                backend: Default::default(),
+                kernel_pid: None,
+                kernel_rss_bytes: None,
+                python_version: None,
+                vars_generation: 0,
+                stdin_prompt: None,
+                drive: None,
+                draft_generation: 0,
+            },
+            cells,
+            runs: Vec::new(),
+        }
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            let mut data = std::collections::BTreeMap::new();
+            data.insert(
+                "application/vnd.turbobook.widget+json".to_owned(),
+                serde_json::json!({
+                    "widget_id": "w_split",
+                    "kind": "checkbox",
+                    "label": "Flag",
+                    "value": false
+                })
+                .to_string(),
+            );
+            let owner = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let tok = Arc::new(());
+            book.outputs.insert(
+                owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &owner,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "display_data".into(),
+                    data,
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            // Queue 4 errors so any bug attempting a 4th transmission is caught immediately.
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
+            for _ in 0..4 {
+                book.widgets
+                    .test_next_dispatch_errors
+                    .push_back(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "isolated failure",
+                    )));
+            }
+
+            // Attempt 1 (initial transmission) fails -> schedules backoff retry 1.
+            book.send_widget_update("w_split".into(), serde_json::json!(true), w, cx);
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 1);
+            assert!(book.widgets.has_retry_task("w_split"));
+            assert_eq!(book.widgets.pending_attempts("w_split"), Some(1));
+
+            // Ordinary same-session cell-split Projection while connected MUST preserve
+            // the in-progress retry task and attempt count without resetting or re-dispatching!
+            book.project(make_split_proj(2, true), w, cx);
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                1,
+                "ordinary cell-split snapshot must not re-dispatch an in-progress backoff retry"
+            );
+            assert!(book.widgets.has_retry_task("w_split"));
+            assert_eq!(book.widgets.pending_attempts("w_split"), Some(1));
+        })
+        .unwrap();
+
+    // Retry 1 (attempt 2, after 250ms) fails -> schedules retry 2 (500ms).
+    cx.background_executor
+        .advance_clock(Duration::from_millis(260));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, _, _| {
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 2);
+            assert!(book.widgets.has_retry_task("w_split"));
+            assert_eq!(book.widgets.pending_attempts("w_split"), Some(2));
+        })
+        .unwrap();
+
+    // Retry 2 (attempt 3, after 500ms) fails -> EXHAUSTED at exactly 3 total transmissions!
+    cx.background_executor
+        .advance_clock(Duration::from_millis(520));
+    cx.run_until_parked();
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                3,
+                "must cap at exactly 3 total transmissions (1 initial + 2 retries)"
+            );
+            assert_eq!(book.widgets.test_next_dispatch_errors.len(), 1);
+            assert!(!book.widgets.has_retry_task("w_split"));
+            assert!(!book.widgets.has_pending_update("w_split"));
+            assert!(book.widgets.failed_error("w_split").is_some());
+            assert_eq!(book.widgets.failed_attempts("w_split"), Some(3));
+
+            // Ordinary same-session snapshot (e.g. cell split / undo while connected) MUST
+            // preserve the exhausted error + Retry button and NOT restart retries!
+            book.project(make_split_proj(3, false), w, cx);
+            assert_eq!(
+                book.widgets.test_dispatched_requests.len(),
+                3,
+                "ordinary snapshot must NOT restart exhausted widget retries"
+            );
+            assert!(
+                book.widgets.failed_error("w_split").is_some(),
+                "exhausted error + Retry state must survive ordinary same-session snapshot"
+            );
+            assert_eq!(book.widgets.failed_attempts("w_split"), Some(3));
+            assert!(!book.widgets.has_retry_task("w_split"));
+
+            // Actual transport recovery (`StreamFrame::Resumed`) DOES retry the exhausted widget!
+            book.widgets.test_next_dispatch_errors.clear();
+            book.stream_frame(
+                Ok(StreamFrame::Resumed(Cursor {
+                    session: "test".into(),
+                    sequence: 4,
+                })),
+                w,
+                cx,
+            );
+            assert_eq!(book.widgets.test_dispatched_requests.len(), 4);
+            assert!(book.widgets.failed_error("w_split").is_none());
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_split".to_owned(), serde_json::json!(true))][..])
+            );
+
+            // Actual transport recovery after `disconnect_session()` + reconnect `Projection`
+            // ALSO retries an exhausted widget!
+            book.widgets.test_connected_sink = Some(Vec::new());
+            for _ in 0..3 {
+                book.widgets
+                    .test_next_dispatch_errors
+                    .push_back(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "fail before disconnect",
+                    )));
+            }
+            book.send_widget_update("w_split".into(), serde_json::json!(false), w, cx);
+        })
+        .unwrap();
+
+    for step_ms in [260_u64, 520] {
+        cx.background_executor
+            .advance_clock(Duration::from_millis(step_ms));
+        cx.run_until_parked();
+    }
+    window
+        .update(cx, |book, w, cx| {
+            assert!(book.widgets.failed_error("w_split").is_some());
+            book.widgets.test_connected_sink = None;
+            book.disconnect_session();
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.project(make_split_proj(5, false), w, cx);
+            assert!(
+                book.widgets.failed_error("w_split").is_none(),
+                "same-session reconnect after disconnect_session must retry exhausted widget"
+            );
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_split".to_owned(), serde_json::json!(false))][..])
+            );
         })
         .unwrap();
 }

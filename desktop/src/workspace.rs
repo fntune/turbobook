@@ -84,6 +84,9 @@ pub(crate) struct Workspace {
     active_project: Option<PathBuf>,
     last_tab_by_project: HashMap<Option<PathBuf>, u64>,
     collapsed_projects: HashSet<PathBuf>,
+    /// Live resolved project roots for remembered `Preferences::project_folders` whose
+    /// bookmark migration has not yet persisted cleanly (`persisted_pref_root -> live_root`).
+    resolved_project_folders: HashMap<PathBuf, PathBuf>,
     project_scopes: HashMap<PathBuf, ScopeGuard>,
     scan_cache: HashMap<PathBuf, CachedScan>,
     next_id: u64,
@@ -262,6 +265,7 @@ impl Workspace {
             active_project: project,
             last_tab_by_project,
             collapsed_projects,
+            resolved_project_folders: HashMap::new(),
             project_scopes: HashMap::new(),
             scan_cache: HashMap::new(),
             next_id: 2,
@@ -381,25 +385,55 @@ impl Workspace {
 
         // Migrate remembered project folders atomically first so `resolve_project` sees the
         // updated folder roots, and retain their acquired scopes directly in `project_scopes`.
+        // When bookmark (or preferences) persistence fails, keep the first batch's resolved
+        // live roots separately in `resolved_project_folders` so access & discovery preserve
+        // every folder (even across rename chains) without losing persisted identities.
         let mut initial_project_scopes: HashMap<PathBuf, ScopeGuard> = HashMap::new();
+        let mut initial_resolved_projects: HashMap<PathBuf, PathBuf> = HashMap::new();
+        let mut initial_live_project_roots: Vec<PathBuf> =
+            Vec::with_capacity(saved_project_folders.len());
+        let mut resolved_project_pairs: Vec<(PathBuf, PathBuf)> =
+            Vec::with_capacity(saved_project_folders.len());
         let mut project_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
         for (offset, raw_root) in saved_project_folders.iter().enumerate() {
             let resolved_entry = batch_results[project_folders_query_start + offset]
                 .take()
                 .expect("batch result for saved project folder");
             let resolved = resolved_entry.resolved;
-            if resolved != *raw_root && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
-                any_migrated = true;
-                project_replacements.push((raw_root.clone(), resolved.clone()));
+            if !initial_live_project_roots
+                .iter()
+                .any(|existing| existing == &resolved)
+            {
+                initial_live_project_roots.push(resolved.clone());
+            }
+            resolved_project_pairs.push((raw_root.clone(), resolved.clone()));
+            if resolved != *raw_root {
+                if crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                    project_replacements.push((raw_root.clone(), resolved.clone()));
+                } else {
+                    initial_resolved_projects.insert(raw_root.clone(), resolved.clone());
+                }
             }
             if let Some(guard) = resolved_entry.scope {
                 initial_project_scopes.insert(resolved, guard);
             }
         }
-        if !project_replacements.is_empty()
-            && let Err(error) = Preferences::current(cx).replace_projects(&project_replacements, cx)
-        {
-            eprintln!("Turbobook project bookmark migration: {error:#}");
+        filter_unpinned_project_replacements(&saved_project_folders, &mut project_replacements);
+        for (raw_root, live) in resolved_project_pairs {
+            if live != raw_root && !project_replacements.iter().any(|(old, _)| old == &raw_root) {
+                initial_resolved_projects.insert(raw_root, live);
+            }
+        }
+        if !project_replacements.is_empty() {
+            if let Err(error) = Preferences::current(cx).replace_projects(&project_replacements, cx)
+            {
+                eprintln!("Turbobook project bookmark migration: {error:#}");
+                for (raw_root, resolved) in project_replacements {
+                    initial_resolved_projects.insert(raw_root, resolved);
+                }
+            } else {
+                any_migrated = true;
+            }
         }
 
         for (tab_ix, saved) in state.open_tabs.iter().enumerate() {
@@ -472,8 +506,13 @@ impl Workspace {
                         None
                     }
                 });
-            let project = resolve_project(&path, explicit_project.as_deref(), cx)
-                .or(explicit_project.clone());
+            let project = resolve_project_with_roots(
+                &path,
+                explicit_project.as_deref(),
+                &initial_live_project_roots,
+                cx,
+            )
+            .or(explicit_project.clone());
             let project = project.map(|root| {
                 if explicit_project.as_deref() == Some(root.as_path()) && project_scope.is_some() {
                     root
@@ -621,15 +660,16 @@ impl Workspace {
             }
             seen_paths.push(path.clone());
             let mut project_scope = None;
-            let project = resolve_project(&path, None, cx).map(|root| {
-                let (resolved, guard) = if explicit {
-                    crate::bookmarks::acquire_explicit(&root, cx)
-                } else {
-                    crate::bookmarks::acquire(&root, cx)
-                };
-                project_scope = guard;
-                resolved
-            });
+            let project = resolve_project_with_roots(&path, None, &initial_live_project_roots, cx)
+                .map(|root| {
+                    let (resolved, guard) = if explicit {
+                        crate::bookmarks::acquire_explicit(&root, cx)
+                    } else {
+                        crate::bookmarks::acquire(&root, cx)
+                    };
+                    project_scope = guard;
+                    resolved
+                });
             let id = next_id;
             next_id += 1;
             let notebook = Self::create_tab_notebook(
@@ -741,6 +781,7 @@ impl Workspace {
             active_project,
             last_tab_by_project,
             collapsed_projects,
+            resolved_project_folders: initial_resolved_projects,
             project_scopes,
             scan_cache: HashMap::new(),
             next_id,
@@ -1044,12 +1085,33 @@ impl Workspace {
         let (resolved, guard) = crate::bookmarks::acquire(raw_root, cx);
         let relocated = resolved != raw_root;
         let can_persist = relocated && crate::bookmarks::has_persisted_bookmark(&resolved, cx);
+        let mut migrated = false;
         if relocated {
-            if can_persist
-                && let Err(error) =
-                    Preferences::current(cx).replace_project(raw_root, &resolved, cx)
-            {
-                eprintln!("Turbobook project bookmark migration: {error:#}");
+            let pref_folders = Preferences::current(cx).project_folders;
+            let in_prefs = pref_folders.iter().any(|folder| folder == raw_root);
+            if can_persist {
+                let mut replacements = vec![(raw_root.to_path_buf(), resolved.clone())];
+                filter_unpinned_project_replacements(&pref_folders, &mut replacements);
+                if !replacements.is_empty() {
+                    if let Err(error) =
+                        Preferences::current(cx).replace_project(raw_root, &resolved, cx)
+                    {
+                        eprintln!("Turbobook project bookmark migration: {error:#}");
+                        if in_prefs {
+                            self.resolved_project_folders
+                                .insert(raw_root.to_path_buf(), resolved.clone());
+                        }
+                    } else {
+                        self.resolved_project_folders.remove(raw_root);
+                        migrated = true;
+                    }
+                } else if in_prefs {
+                    self.resolved_project_folders
+                        .insert(raw_root.to_path_buf(), resolved.clone());
+                }
+            } else if in_prefs {
+                self.resolved_project_folders
+                    .insert(raw_root.to_path_buf(), resolved.clone());
             }
             if self.collapsed_projects.remove(raw_root) {
                 self.collapsed_projects.insert(resolved.clone());
@@ -1070,55 +1132,93 @@ impl Workspace {
         if let Some(guard) = guard {
             self.project_scopes.insert(resolved.clone(), guard);
         }
-        (resolved, can_persist)
+        (resolved, migrated)
     }
 
     fn ensure_project_bookmarks(&mut self, cx: &mut App) -> bool {
-        let mut raw_roots = Preferences::current(cx).project_folders;
-        for tab in &self.tabs {
-            if let Some(root) = &tab.project
-                && !raw_roots.iter().any(|existing| existing == root)
-            {
-                raw_roots.push(root.clone());
-            }
-        }
-        if let Some(active) = &self.active_project
-            && !raw_roots.iter().any(|existing| existing == active)
-        {
-            raw_roots.push(active.clone());
-        }
-        let queries: Vec<crate::bookmarks::SavedBatchQuery> = raw_roots
-            .iter()
-            .map(|root| crate::bookmarks::SavedBatchQuery {
-                path: root.clone(),
-                acquire_scope: true,
-            })
-            .collect();
-        let resolved_batch = crate::bookmarks::resolve_saved_batch(&queries, cx);
+        let pref_folders = Preferences::current(cx).project_folders;
+        self.resolved_project_folders
+            .retain(|pref_root, _| pref_folders.iter().any(|folder| folder == pref_root));
+
         let mut live_roots = HashSet::new();
-        let mut migrated = false;
         let mut pref_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut relocated_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for (raw_root, entry) in raw_roots.into_iter().zip(resolved_batch) {
-            let resolved = entry.resolved;
-            let relocated = resolved != raw_root;
-            let can_persist = relocated && crate::bookmarks::has_persisted_bookmark(&resolved, cx);
-            if relocated {
-                if can_persist {
-                    pref_replacements.push((raw_root.clone(), resolved.clone()));
+        let mut batch_items: Vec<(Option<PathBuf>, PathBuf)> = Vec::new();
+
+        for pref_root in &pref_folders {
+            if let Some(live) = self.resolved_project_folders.get(pref_root).cloned() {
+                if self.project_scopes.contains_key(&live) {
+                    if live != *pref_root && crate::bookmarks::has_persisted_bookmark(&live, cx) {
+                        pref_replacements.push((pref_root.clone(), live.clone()));
+                    }
+                    live_roots.insert(live);
+                } else {
+                    batch_items.push((Some(pref_root.clone()), live));
                 }
-                relocated_pairs.push((raw_root.clone(), resolved.clone()));
+            } else {
+                batch_items.push((Some(pref_root.clone()), pref_root.clone()));
             }
-            if let Some(guard) = entry.scope {
-                self.project_scopes.insert(resolved.clone(), guard);
-            }
-            migrated |= can_persist;
-            live_roots.insert(resolved);
         }
-        if !pref_replacements.is_empty()
-            && let Err(error) = Preferences::current(cx).replace_projects(&pref_replacements, cx)
-        {
-            eprintln!("Turbobook project bookmark migration: {error:#}");
+        for tab in &self.tabs {
+            if let Some(root) = &tab.project {
+                if self.project_scopes.contains_key(root) {
+                    live_roots.insert(root.clone());
+                } else if !batch_items.iter().any(|(_, lookup)| lookup == root) {
+                    batch_items.push((None, root.clone()));
+                }
+            }
+        }
+        if let Some(active) = &self.active_project {
+            if self.project_scopes.contains_key(active) {
+                live_roots.insert(active.clone());
+            } else if !batch_items.iter().any(|(_, lookup)| lookup == active) {
+                batch_items.push((None, active.clone()));
+            }
+        }
+
+        if !batch_items.is_empty() {
+            let queries: Vec<crate::bookmarks::SavedBatchQuery> = batch_items
+                .iter()
+                .map(|(_, lookup)| crate::bookmarks::SavedBatchQuery {
+                    path: lookup.clone(),
+                    acquire_scope: true,
+                })
+                .collect();
+            let resolved_batch = crate::bookmarks::resolve_saved_batch(&queries, cx);
+            for ((pref_key, lookup), entry) in batch_items.into_iter().zip(resolved_batch) {
+                let resolved = entry.resolved;
+                if resolved != lookup {
+                    relocated_pairs.push((lookup.clone(), resolved.clone()));
+                }
+                if let Some(guard) = entry.scope {
+                    self.project_scopes.insert(resolved.clone(), guard);
+                }
+                if let Some(pref_root) = pref_key {
+                    if resolved != pref_root {
+                        if crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                            pref_replacements.push((pref_root.clone(), resolved.clone()));
+                        }
+                        self.resolved_project_folders
+                            .insert(pref_root, resolved.clone());
+                    } else {
+                        self.resolved_project_folders.remove(&pref_root);
+                    }
+                }
+                live_roots.insert(resolved);
+            }
+        }
+
+        filter_unpinned_project_replacements(&pref_folders, &mut pref_replacements);
+        let mut migrated = false;
+        if !pref_replacements.is_empty() {
+            if let Err(error) = Preferences::current(cx).replace_projects(&pref_replacements, cx) {
+                eprintln!("Turbobook project bookmark migration: {error:#}");
+            } else {
+                migrated = true;
+                for (old_pref, _) in &pref_replacements {
+                    self.resolved_project_folders.remove(old_pref);
+                }
+            }
         }
         if !relocated_pairs.is_empty() {
             let remap_root = |old: &PathBuf| -> Option<PathBuf> {
@@ -1152,7 +1252,11 @@ impl Workspace {
     pub(crate) fn projects(&self, cx: &App) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         for folder in Preferences::current(cx).project_folders {
-            let folder = crate::bookmarks::remap(&folder, cx);
+            let folder = self
+                .resolved_project_folders
+                .get(&folder)
+                .cloned()
+                .unwrap_or_else(|| crate::bookmarks::remap(&folder, cx));
             if !roots.iter().any(|existing| existing == &folder) {
                 roots.push(folder);
             }
@@ -1468,9 +1572,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let live_roots = self.projects(cx);
         let target_project = match (&path, project) {
             (Some(p), explicit_proj) => {
-                resolve_project(p, explicit_proj.as_deref(), cx).or(explicit_proj)
+                resolve_project_with_roots(p, explicit_proj.as_deref(), &live_roots, cx)
+                    .or(explicit_proj)
             }
             (None, Some(root)) => Some(root),
             (None, None) => self.active_project.clone(),
@@ -1655,9 +1761,11 @@ impl Workspace {
             self.select_tab(existing_id, window, cx);
             return;
         }
-        let target_project = resolve_project(&path, explicit_project.as_deref(), cx)
-            .or(explicit_project)
-            .or_else(|| self.active_project.clone());
+        let live_roots = self.projects(cx);
+        let target_project =
+            resolve_project_with_roots(&path, explicit_project.as_deref(), &live_roots, cx)
+                .or(explicit_project)
+                .or_else(|| self.active_project.clone());
 
         // Replace a single pristine untitled tab so opening a file doesn't leave an empty "Untitled" behind.
         if self.tabs.len() == 1 && self.tabs[0].notebook.read(cx).is_pristine_untitled(cx) {
@@ -1860,8 +1968,23 @@ impl Workspace {
     }
 
     pub(crate) fn remove_project_folder(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if let Err(error) = Preferences::current(cx).forget_project(&root, cx) {
-            eprintln!("Turbobook remove project: {error:#}");
+        let persisted_keys: Vec<PathBuf> = self
+            .resolved_project_folders
+            .iter()
+            .filter(|(_, live_root)| **live_root == root)
+            .map(|(pref_key, _)| pref_key.clone())
+            .collect();
+        if persisted_keys.is_empty() {
+            if let Err(error) = Preferences::current(cx).forget_project(&root, cx) {
+                eprintln!("Turbobook remove project: {error:#}");
+            }
+        } else {
+            for pref_key in persisted_keys {
+                if let Err(error) = Preferences::current(cx).forget_project(&pref_key, cx) {
+                    eprintln!("Turbobook remove project: {error:#}");
+                }
+                self.resolved_project_folders.remove(&pref_key);
+            }
         }
         self.collapsed_projects.remove(&root);
         self.project_scopes.remove(&root);
@@ -2110,6 +2233,55 @@ fn tab_info(
         running: book.is_running(),
         active: active_id == Some(tab.id),
     }
+}
+
+fn filter_unpinned_project_replacements(
+    pref_folders: &[PathBuf],
+    replacements: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    let mut pinned: HashSet<PathBuf> = pref_folders
+        .iter()
+        .filter(|folder| {
+            !replacements
+                .iter()
+                .any(|(old, new)| old == *folder && old != new)
+        })
+        .cloned()
+        .collect();
+    loop {
+        let mut changed = false;
+        replacements.retain(|(old, new)| {
+            if pinned.contains(new) {
+                pinned.insert(old.clone());
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn resolve_project_with_roots(
+    path: &Path,
+    explicit: Option<&Path>,
+    extra_roots: &[PathBuf],
+    cx: &App,
+) -> Option<PathBuf> {
+    if explicit.is_none()
+        && let Some(selected) = extra_roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+        && let Ok(root) = project_for_notebook(path, Some(selected))
+    {
+        return Some(root);
+    }
+    resolve_project(path, explicit, cx)
 }
 
 fn resolve_project(path: &Path, explicit: Option<&Path>, cx: &App) -> Option<PathBuf> {
@@ -3217,5 +3389,235 @@ mod tests {
                 assert_eq!(snap.open_tabs[1].path, Some(file_b.clone()));
             })
             .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn workspace_batch_rename_post_replace_dir_fsync_failure_saves_migrated_paths_and_survives_restart(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store_path = root.join("bookmarks.json");
+        let file_a = root.join("A.tb");
+        let file_b = root.join("B.tb");
+        let file_c = root.join("C.tb");
+        fs::write(&file_b, "{}").unwrap();
+        fs::write(&file_c, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Preferences::default());
+            let mut harness =
+                crate::bookmarks::TestBookmarkHarness::with_storage_path(store_path.clone());
+            harness.register_bookmark(file_a.clone(), file_b.clone());
+            harness.register_bookmark(file_b.clone(), file_c.clone());
+            harness.write_initial_storage();
+            cx.set_global(harness);
+        });
+
+        let saved = WorkspaceState {
+            open_tabs: vec![
+                SavedTab {
+                    path: Some(file_a.clone()),
+                    project: None,
+                    remote: None,
+                },
+                SavedTab {
+                    path: Some(file_b.clone()),
+                    project: None,
+                    remote: None,
+                },
+            ],
+            active_tab_path: Some(file_b.clone()),
+            ..WorkspaceState::default()
+        };
+
+        // Inject a post-replace parent-directory `sync_all()` failure (`replaced == true`).
+        crate::bookmarks::inject_bookmark_save_fault(
+            store_path.clone(),
+            crate::bookmarks::BookmarkSaveFault::PostReplaceDirSync,
+        );
+
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+
+        let persisted_after_sync_err = win
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tabs.len(), 2);
+                assert!(same_notebook_path(
+                    ws.tabs[0].notebook.read(cx).path.as_deref(),
+                    &file_b
+                ));
+                assert!(same_notebook_path(
+                    ws.tabs[1].notebook.read(cx).path.as_deref(),
+                    &file_c
+                ));
+                let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+                assert!(
+                    harness
+                        .last_durability_error()
+                        .is_some_and(|e| e.contains("parent directory sync failed")),
+                    "post-replace dir-fsync failure must be reported separately"
+                );
+                assert_eq!(harness.persisted_entries().get(&file_b), Some(&file_b));
+                assert_eq!(harness.persisted_entries().get(&file_c), Some(&file_c));
+                assert!(!harness.persisted_entries().contains_key(&file_a));
+
+                // Workspace state MUST persist migrated paths [B, C] matching the replaced
+                // bookmark file on disk so a restart never loses C!
+                let snap = ws.snapshot_state(cx);
+                assert_eq!(snap.open_tabs.len(), 2);
+                assert_eq!(snap.open_tabs[0].path, Some(file_b.clone()));
+                assert_eq!(snap.open_tabs[1].path, Some(file_c.clone()));
+                assert_eq!(snap.active_tab_path, Some(file_c.clone()));
+                snap
+            })
+            .unwrap();
+
+        // Simulate full app restart reloading bookmarks + workspace from disk!
+        cx.update(|cx| {
+            let reloaded = crate::bookmarks::TestBookmarkHarness::from_storage_path(store_path);
+            assert_eq!(reloaded.persisted_entries().get(&file_b), Some(&file_b));
+            assert_eq!(reloaded.persisted_entries().get(&file_c), Some(&file_c));
+            assert!(!reloaded.persisted_entries().contains_key(&file_a));
+            cx.set_global(reloaded);
+        });
+        let win_restarted = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(persisted_after_sync_err, w, cx)
+        });
+        win_restarted
+            .update(cx, |ws, _, cx| {
+                assert_eq!(ws.tabs.len(), 2, "restart must restore BOTH B.tb and C.tb");
+                assert!(same_notebook_path(
+                    ws.tabs[0].notebook.read(cx).path.as_deref(),
+                    &file_b
+                ));
+                assert!(same_notebook_path(
+                    ws.tabs[1].notebook.read(cx).path.as_deref(),
+                    &file_c
+                ));
+                assert!(ws.tabs[0]._file_scope.is_some());
+                assert!(ws.tabs[1]._file_scope.is_some());
+                assert_eq!(ws.active, 1);
+            })
+            .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn failed_bookmark_persistence_in_rename_chain_keeps_all_project_folders_accessible_and_searchable(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+        let proj_c = root.join("proj_c");
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::create_dir_all(&proj_c).unwrap();
+        let nb_b = proj_b.join("from_a_now_b.tb");
+        let nb_c = proj_c.join("from_b_now_c.tb");
+        fs::write(&nb_b, "{}").unwrap();
+        fs::write(&nb_c, "{}").unwrap();
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let prefs = Preferences {
+                project_folders: vec![proj_a.clone(), proj_b.clone()],
+                ..Default::default()
+            };
+            cx.set_global(prefs);
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            // Rename chain: B -> C, A -> B while bookmark persistence fails!
+            harness.register_bookmark(proj_a.clone(), proj_b.clone());
+            harness.register_bookmark(proj_b.clone(), proj_c.clone());
+            harness.set_fail_persist(true);
+            cx.set_global(harness);
+        });
+
+        let saved = WorkspaceState::default();
+        let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(saved, w, cx)
+        });
+
+        win.update(cx, |ws, w, cx| {
+            // Persisted Preferences MUST still retain original identities [A, B] until
+            // bookmark migration succeeds on disk.
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_a.clone(), proj_b.clone()]
+            );
+
+            // Live project list MUST expose BOTH resolved folders [B, C], never collapsing both to B!
+            assert_eq!(ws.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
+
+            // BOTH B and C MUST keep live security-scoped access handles (neither dropped!).
+            let harness = cx.global::<crate::bookmarks::TestBookmarkHarness>();
+            assert_eq!(
+                harness.active_scope_count(),
+                2,
+                "both resolved project folders B and C must retain live access scopes"
+            );
+            assert!(
+                harness.stops.lock().unwrap().is_empty(),
+                "C's security-scoped handle must not be dropped during ensure_project_bookmarks"
+            );
+
+            // Command palette discovery (`all_discovered_files`) MUST find notebooks in BOTH B and C
+            // even across repeated calls!
+            for _ in 0..2 {
+                let discovered = ws.all_discovered_files(cx);
+                assert!(
+                    discovered
+                        .iter()
+                        .any(|(r, p)| r == &proj_b && same_notebook_path(Some(p.as_path()), &nb_b)),
+                    "expected notebook in proj_b, got {discovered:?}"
+                );
+                assert!(
+                    discovered
+                        .iter()
+                        .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
+                    "expected notebook in proj_c (must not be hidden!), got {discovered:?}"
+                );
+                assert_eq!(
+                    cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                        .active_scope_count(),
+                    2
+                );
+                assert_eq!(
+                    Preferences::current(cx).project_folders,
+                    vec![proj_a.clone(), proj_b.clone()]
+                );
+            }
+
+            // Opening C/from_b_now_c.tb binds its live project root to C while persisting as B!
+            ws.open_path_in_tab(nb_c.clone(), None, w, cx);
+            assert_eq!(ws.active_project.as_deref(), Some(proj_c.as_path()));
+            let snap = ws.snapshot_state(cx);
+            assert_eq!(snap.active_project, Some(proj_b.clone()));
+            assert_eq!(snap.open_tabs[0].path, Some(proj_b.join("from_b_now_c.tb")));
+
+            // Once bookmark persistence recovers and both B and C are recorded, migration persists
+            // Preferences cleanly to [B, C] while keeping both folders live!
+            cx.global_mut::<crate::bookmarks::TestBookmarkHarness>()
+                .set_fail_persist(false);
+            crate::bookmarks::record(&proj_b, cx);
+            crate::bookmarks::record(&proj_c, cx);
+            let discovered_after = ws.all_discovered_files(cx);
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_b.clone(), proj_c.clone()]
+            );
+            assert_eq!(ws.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
+            assert!(
+                discovered_after
+                    .iter()
+                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c))
+            );
+        })
+        .unwrap();
     }
 }
