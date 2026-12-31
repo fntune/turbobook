@@ -265,13 +265,11 @@ pub(crate) fn widget_update_request(
     client_id: Option<String>,
     sequence: Option<u64>,
 ) -> Request {
-    // INTEGRATOR_WIRE: pass `client_id` and `sequence` into `Request::WidgetUpdate`
-    // once `w8-core` adds `#[serde(default)] client_id: Option<String>` and
-    // `#[serde(default)] sequence: Option<u64>` to `src/protocol.rs`.
-    let _ = (&client_id, sequence);
     Request::WidgetUpdate {
         widget_id: widget_id.into(),
         value,
+        client_id,
+        sequence,
     }
 }
 
@@ -1806,12 +1804,13 @@ mod tests {
                 value: "Alice".into(),
             }
         );
-        // INTEGRATOR_WIRE: assert `client_id` and `sequence` fields once `w8-core` merges.
         assert_eq!(
             widget_update_request("w_1", json!("Bob"), Some("client-1".into()), Some(1)),
             Request::WidgetUpdate {
                 widget_id: "w_1".into(),
                 value: json!("Bob"),
+                client_id: Some("client-1".into()),
+                sequence: Some(1),
             }
         );
 
