@@ -929,8 +929,10 @@ impl Notebook {
             ProjectEvent::Created { id, window: owner }
                 if *owner == window.window_handle().window_id() =>
             {
-                self.select_agent(ThreadId(id.clone()), window, cx);
-                self.focus_thread_composer(id, window, cx);
+                if project.read(cx).thread(id).is_some() {
+                    self.select_agent(ThreadId(id.clone()), window, cx);
+                    self.focus_thread_composer(id, window, cx);
+                }
             }
             ProjectEvent::InlineSubmitted { id, error }
                 if self.agents.pending_draft.as_ref() == Some(id) =>
@@ -1074,6 +1076,17 @@ impl Notebook {
                     self.agents.selected = None;
                     self.agents.receipt_focus = None;
                     self.reset_experiment_history();
+                }
+                if self.agents.pending_draft.as_deref() == Some(target.0.as_str()) {
+                    self.agents.pending_draft = None;
+                    self.agents.pending_draft_submission = None;
+                    self.agents.pending_draft_sources.clear();
+                }
+                if let Some(inline) = self.agents.inline.as_mut()
+                    && inline.pending.as_deref() == Some(target.0.as_str())
+                {
+                    inline.pending = None;
+                    inline.pending_submission = None;
                 }
                 if self.agents.composer_thread.as_deref() == Some(&target.0) {
                     self.agents.composer_thread = None;
@@ -4345,5 +4358,73 @@ sys.stdout.flush()
         });
         // Verify that rejecting the stale close recovery triggered a fresh ListReadOnly refresh!
         assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+    }
+
+    #[gpui_kit::test]
+    fn deleted_thread_suppresses_delayed_created_selection_and_clears_pending_draft(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("deleted_selection.tb");
+        let existing_id = uuid::Uuid::new_v4().to_string();
+        let deleted_id = uuid::Uuid::new_v4().to_string();
+        let existing: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": existing_id,
+                "title": "Existing",
+                "agent": { "executable": "/usr/bin/false", "arguments": [] },
+                "updated": 1,
+                "turns": []
+            }))
+            .unwrap();
+        let project = cx.new(|_| Project::with_threads(root.clone(), vec![existing]));
+        let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            let mut snapshot = crate::notebook::tests::state(1, "print(1)");
+            snapshot.path = Some(path.clone());
+            book.receive(snapshot, window, cx);
+            book.agents.binding_attempted = true;
+            book.agents.bound_path = Some(path);
+            book.set_agent_project(Some(project.clone()), window, cx);
+            book.select_agent(ThreadId(existing_id.clone()), window, cx);
+            book
+        });
+
+        let window_id = window.window_id();
+        window
+            .update(cx, |book, window, cx| {
+                // Delayed Created event for a thread that is no longer in Project::threads MUST NOT
+                // replace the window's selection with the deleted thread!
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::Created {
+                        id: deleted_id.clone(),
+                        window: window_id,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    book.agents.selected,
+                    Some(ThreadId(existing_id.clone())),
+                    "Created event for a missing/deleted thread must not select it"
+                );
+
+                // Deleted event for a pending draft clears pending_draft cleanly.
+                book.agents.pending_draft = Some(deleted_id.clone());
+                book.on_project_event(
+                    &project,
+                    &ProjectEvent::Deleted {
+                        target: ThreadId(deleted_id.clone()),
+                        origin: None,
+                    },
+                    window,
+                    cx,
+                );
+                assert!(book.agents.pending_draft.is_none());
+            })
+            .unwrap();
     }
 }

@@ -3036,3 +3036,264 @@ fn list_readonly_errors_on_unreadable_thread_file_instead_of_omitting_it() -> Re
     assert!(!ids.contains(&tombstoned.id.as_str()));
     Ok(())
 }
+
+#[test]
+fn persist_recovered_reply_verifies_requested_turn_after_recovering_newer_turn_from_events()
+-> Result<()> {
+    let f = Fixture::new("live")?;
+    let events_dir = f._temp.path().join("state/agent-events");
+    let mut thread = f
+        .store
+        .create("Event recovery mismatch", f.adapter.clone())?;
+    let turn_a = Uuid::new_v4().to_string();
+    let turn_b = Uuid::new_v4().to_string();
+
+    // Another client already marked turn A interrupted and started turn B (running on disk
+    // with a completed event log).
+    thread.turns.push(TurnRecord {
+        id: turn_a.clone(),
+        actor: "agent:test@codex".into(),
+        prompt: "First".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Failed("interrupted by another client".into()),
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    thread.turns.push(TurnRecord {
+        id: turn_b.clone(),
+        actor: "agent:test@codex".into(),
+        prompt: "Second".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread)?;
+    write_event_log(
+        &events_dir,
+        &turn_b,
+        &[
+            TurnEvent::Text("Completed reply B".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+
+    // Persisting client 1's retained unsaved reply A MUST recover B without losing it AND
+    // MUST still reject A because A already finished with a conflicting status/response!
+    let err = f
+        .store
+        .persist_recovered_reply(RecoveredReply {
+            thread_id: thread.id.clone(),
+            turn_id: turn_a.clone(),
+            response: "Client 1 retained reply A".into(),
+            activity: vec![],
+            links: vec![],
+            status: TurnStatus::Complete,
+        })
+        .unwrap_err();
+    assert_eq!(
+        user_error(&err, "fallback"),
+        "The turn already finished with a different result."
+    );
+    let saved = f.store.read_saved(&thread.id)?;
+    assert_eq!(
+        saved.turns[0].status,
+        TurnStatus::Failed("interrupted by another client".into())
+    );
+    assert_eq!(saved.turns[0].response, "");
+    assert_eq!(saved.turns[1].status, TurnStatus::Complete);
+    assert_eq!(saved.turns[1].response, "Completed reply B");
+
+    // Case 2: Event log recovers the SAME turn_id with a conflicting status/response -> MUST error.
+    let turn_c = Uuid::new_v4().to_string();
+    let mut thread_c = f
+        .store
+        .create("Same turn event mismatch", f.adapter.clone())?;
+    thread_c.turns.push(TurnRecord {
+        id: turn_c.clone(),
+        actor: "agent:test@codex".into(),
+        prompt: "Third".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread_c)?;
+    write_event_log(
+        &events_dir,
+        &turn_c,
+        &[
+            TurnEvent::Text("Partial crash".into()),
+            TurnEvent::Finished(TurnStatus::Failed("crashed".into())),
+        ],
+    )?;
+    assert!(
+        f.store
+            .persist_recovered_reply(RecoveredReply {
+                thread_id: thread_c.id.clone(),
+                turn_id: turn_c,
+                response: "Different complete reply".into(),
+                activity: vec![],
+                links: vec![],
+                status: TurnStatus::Complete,
+            })
+            .is_err()
+    );
+
+    // Case 3: Event log recovers the requested turn_id with matching status & response -> Ok!
+    let turn_d = Uuid::new_v4().to_string();
+    let mut thread_d = f
+        .store
+        .create("Matching event recovery", f.adapter.clone())?;
+    thread_d.turns.push(TurnRecord {
+        id: turn_d.clone(),
+        actor: "agent:test@codex".into(),
+        prompt: "Fourth".into(),
+        response: String::new(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: f.context(),
+        status: TurnStatus::Running,
+        scope: None,
+        pending_cancel: false,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&thread_d)?;
+    write_event_log(
+        &events_dir,
+        &turn_d,
+        &[
+            TurnEvent::Text("Exact match".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let ok = f.store.persist_recovered_reply(RecoveredReply {
+        thread_id: thread_d.id.clone(),
+        turn_id: turn_d,
+        response: "Exact match".into(),
+        activity: vec![],
+        links: vec![],
+        status: TurnStatus::Complete,
+    })?;
+    assert_eq!(ok.turns[0].status, TurnStatus::Complete);
+    assert_eq!(ok.turns[0].response, "Exact match");
+    Ok(())
+}
+
+#[test]
+fn list_readonly_does_not_substitute_obsolete_recovery_copy_for_unreadable_primary_or_recovery_dir_errors()
+-> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Leave obsolete recovery copy (Turn A only) behind by making recovery dir read-only,
+    // then complete Turn B in primary history.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let turn_b = f.start(&rt, Some(&turn_a.id), "follow-up B", false)?;
+    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
+    assert!(recovery_file.exists());
+    let primary_bytes = fs::read(&primary_file)?;
+
+    // Sanity: when primary history is readable, list_readonly merges cleanly and keeps Turn B.
+    let healthy = f.store.list_readonly()?;
+    assert_eq!(healthy.len(), 1);
+    assert_eq!(healthy[0].turns.len(), 2);
+    assert_eq!(healthy[0].turns[1].response, "follow-up B");
+
+    // 1. Primary file exists but fails to parse (truncated JSON): list_readonly MUST propagate
+    // the error instead of substituting obsolete recovery copy (Turn A only)!
+    fs::write(&primary_file, b"{")?;
+    assert!(
+        f.store.list_readonly().is_err(),
+        "list_readonly must propagate primary parse error instead of returning stale recovery copy"
+    );
+    assert!(
+        f.store.read_latest(&turn_a.id).is_err(),
+        "read_latest must propagate primary parse error instead of returning stale recovery copy"
+    );
+    // Display-only startup list() still falls back to showing the recovered Turn A copy.
+    let display_rows = f.store.list()?;
+    assert_eq!(display_rows.len(), 1);
+    assert_eq!(display_rows[0].turns.len(), 1);
+    assert_eq!(display_rows[0].turns[0].response, "unwritable history");
+
+    // 2. Primary file exists with PermissionDenied: list_readonly MUST propagate the error.
+    fs::write(&primary_file, &primary_bytes)?;
+    fs::set_permissions(&primary_file, fs::Permissions::from_mode(0o000))?;
+    let perm_res = f.store.list_readonly();
+    fs::set_permissions(&primary_file, fs::Permissions::from_mode(0o600))?;
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            perm_res.is_err(),
+            "list_readonly must propagate primary PermissionDenied instead of returning stale recovery copy"
+        );
+    }
+
+    // 3. Merge failure (recovery copy references an unknown turn ID not present in primary):
+    // list_readonly MUST propagate the merge error instead of returning the recovery copy.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    let recovery_bytes = fs::read(&recovery_file)?;
+    let mut mismatched_recovery: AgentThread = serde_json::from_slice(&recovery_bytes)?;
+    mismatched_recovery.turns[0].id = Uuid::new_v4().to_string();
+    fs::write(&recovery_file, serde_json::to_vec(&mismatched_recovery)?)?;
+    assert!(
+        f.store.list_readonly().is_err(),
+        "list_readonly must propagate recovery merge error instead of returning stale recovery copy"
+    );
+    fs::write(&recovery_file, &recovery_bytes)?;
+
+    // 4. Recovery-directory enumeration failure (PermissionDenied on sidecar_dir):
+    // list_readonly MUST propagate the error instead of silently ignoring recovery copies.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o000))?;
+    let enum_res = f.store.list_readonly();
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            enum_res.is_err(),
+            "list_readonly must propagate recovery directory enumeration errors"
+        );
+    }
+
+    // 5. Genuine ErrorKind::NotFound on primary history file STILL allows recovery fallback!
+    fs::remove_file(&primary_file)?;
+    let recovered_only = f.store.list_readonly()?;
+    assert_eq!(recovered_only.len(), 1);
+    assert_eq!(recovered_only[0].id, turn_a.id);
+    assert_eq!(recovered_only[0].turns[0].response, "unwritable history");
+    Ok(())
+}

@@ -240,10 +240,7 @@ impl ThreadStore {
         let recovered: BTreeSet<_> = self
             .recovery
             .thread_ids()
-            .unwrap_or_else(|error| {
-                eprintln!("Turbobook cannot list reply recovery: {error:#}");
-                self.recovery.unprotected_ids()
-            })
+            .context("list reply recovery")?
             .into_iter()
             .collect();
         let mut ids = recovered.clone();
@@ -589,17 +586,17 @@ impl ThreadStore {
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied)
-                    && self
-                        .read_saved(id)?
-                        .turns
-                        .last()
-                        .is_none_or(|turn| !turn.running()) =>
+                    .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
             {
-                // A turn is durably marked running before the agent receives its prompt.
-                // A terminal ordinary record stays usable if the recovery volume is inaccessible.
-                eprintln!("Turbobook cannot inspect reply recovery for {id}: {error:#}");
-                Ok(None)
+                match self.read_saved(id) {
+                    Ok(row) if row.turns.last().is_none_or(|turn| !turn.running()) => {
+                        // A turn is durably marked running before the agent receives its prompt.
+                        // A terminal ordinary record stays usable if the recovery volume is inaccessible.
+                        eprintln!("Turbobook cannot inspect reply recovery for {id}: {error:#}");
+                        Ok(None)
+                    }
+                    _ => Err(error),
+                }
             }
             result => result,
         }
@@ -858,10 +855,18 @@ impl ThreadStore {
         }
         let copy = self.available_copy(&reply.thread_id)?;
         let mut row = self.with_copy(&reply.thread_id, copy.as_deref())?;
-        if let Ok(true) = self.recover_from_events(&mut row) {
+        let recovered_from_events = match self.recover_from_events(&mut row) {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                eprintln!("Turbobook agent event recovery: {error}");
+                false
+            }
+        };
+        if recovered_from_events {
+            row.updated = row.updated.max(now());
             self.save_or_recover(&row, copy.is_some())?;
-            return Ok(row);
         }
+        let had_unpersisted_copy = copy.is_some() && !recovered_from_events;
         let turn = row
             .turns
             .iter_mut()
@@ -892,7 +897,7 @@ impl ThreadStore {
             turn.status == reply.status && turn.response == reply.response,
             UserError("The turn already finished with a different result.")
         );
-        if copy.is_some() {
+        if had_unpersisted_copy {
             self.save_or_recover(&row, true)?;
         }
         Ok(row)
@@ -964,7 +969,7 @@ impl ThreadStore {
         } else {
             None
         };
-        let mut row = self.display_thread(id, copy.as_deref())?;
+        let mut row = self.with_copy(id, copy.as_deref())?;
         if let Err(error) = self.recover_from_events_inner(&mut row, false) {
             eprintln!("Turbobook agent event recovery: {error}");
         }
