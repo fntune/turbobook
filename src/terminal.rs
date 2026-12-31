@@ -1815,6 +1815,7 @@ impl Notebook {
                 }
             };
 
+            let mutated_cell = matches!(request, Request::Add { .. } | Request::Edit { .. });
             let action = Action::for_request(&request);
             match self.request_raw(request) {
                 Ok(Reply::Cell(mut cell)) => {
@@ -1853,9 +1854,23 @@ impl Notebook {
                     };
                 }
                 Ok(Reply::Run(run_reply)) => {
+                    let expect_cell_rev = if mutated_cell
+                        && let (Some(cid), Some(rev)) = (run_reply.cell.clone(), run_reply.revision)
+                    {
+                        self.target = Some(Target {
+                            id: cid.clone(),
+                            kind,
+                            revision: rev,
+                            base: run_reply.source,
+                        });
+                        self.insert_at = None;
+                        Some((cid, rev))
+                    } else {
+                        None
+                    };
                     break PublishOutcome {
                         id: run_reply.cell,
-                        expect_cell_rev: None,
+                        expect_cell_rev,
                         mutated_seq: Some(before_seq),
                         is_markdown_submit: false,
                     };
@@ -1958,6 +1973,7 @@ impl Notebook {
             is_markdown_submit,
         }) = self.prepare_and_submit_publish(run, screen.as_deref_mut())?
         else {
+            self.send_draft()?;
             return Ok(None);
         };
 
@@ -7375,6 +7391,355 @@ mod tests {
                 .any(|r| matches!(r, Request::Edit { .. })),
             "must never send an Edit erasing the merged SQL cell"
         );
+
+        drop(notebook);
+        done.store(true, Ordering::SeqCst);
+        let _ = UnixStream::connect(&sock_path);
+        let _ = server.join();
+    }
+
+    #[test]
+    fn edit_and_add_run_replies_update_target_without_false_conflict_or_bogus_draft() {
+        use std::io::BufRead;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        fn send_json(stream: &mut UnixStream, value: &impl serde::Serialize) {
+            let mut bytes = serde_json::to_vec(value).unwrap();
+            bytes.push(b'\n');
+            let _ = stream.write_all(&bytes);
+            let _ = stream.flush();
+        }
+
+        let make_session_state = |rev: u64| SessionState {
+            path: None,
+            lifetime: Lifetime::Editor,
+            python: PathBuf::from("/usr/bin/python3"),
+            revision: rev,
+            saved_revision: 0,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            drafts: Vec::new(),
+            editor_count: 1,
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            unknown_runs: Vec::new(),
+            stdin_prompt: None,
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            backend: turbobook::colab::KernelBackend::Local,
+            drive: None,
+            draft_generation: 0,
+        };
+
+        let make_code_state = |id: &str, rev: u64, source: &str| CellState {
+            id: id.into(),
+            kind: CellKind::Code,
+            source: source.into(),
+            revision: rev,
+            outputs: OutputRange {
+                owner: turbobook::protocol::OutputOwner::Cell {
+                    id: id.into(),
+                    generation: rev,
+                },
+                count: 0,
+            },
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned();
+        let sock_path = dir.path().join(format!("{session_id}.sock"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let server_received = received.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let server_done = done.clone();
+        let sid_srv = session_id.clone();
+        let concurrent_bump = Arc::new(AtomicBool::new(false));
+        let server_concurrent = concurrent_bump.clone();
+        let (push_tx, push_rx) = std::sync::mpsc::channel::<StreamFrame>();
+        let push_rx = Arc::new(Mutex::new(Some(push_rx)));
+        let push_tx = Arc::new(Mutex::new(push_tx));
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
+        let server = std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                if server_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let sid = sid_srv.clone();
+                let recorded = server_received.clone();
+                let stream_done = server_done.clone();
+                let rx_slot = push_rx.clone();
+                let tx = push_tx.clone();
+                let seq = seq.clone();
+                let concurrent = server_concurrent.clone();
+                std::thread::spawn(move || {
+                    let mut reader = std::io::BufReader::new(stream);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        return;
+                    };
+                    let Ok(req) = serde_json::from_value::<Request>(val["request"].clone()) else {
+                        return;
+                    };
+                    match req {
+                        Request::AttachAs { .. } => {
+                            send_json(reader.get_mut(), &Reply::Ok);
+                            while !stream_done.load(Ordering::SeqCst) {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                        }
+                        Request::Subscribe { .. } => {
+                            let initial_proj = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid,
+                                    sequence: 1,
+                                },
+                                state: make_session_state(1),
+                                cells: vec![make_code_state("cell-1", 1, "x + 1")],
+                                runs: Vec::new(),
+                            }));
+                            send_json(reader.get_mut(), &initial_proj);
+                            let rx = rx_slot.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                while !stream_done.load(Ordering::SeqCst) {
+                                    if let Ok(frame) = rx.recv_timeout(Duration::from_millis(10)) {
+                                        send_json(reader.get_mut(), &frame);
+                                    }
+                                }
+                            }
+                        }
+                        Request::Edit {
+                            cell,
+                            revision,
+                            source,
+                            run,
+                        } => {
+                            recorded.lock().unwrap().push(Request::Edit {
+                                cell: cell.clone(),
+                                revision,
+                                source: source.clone(),
+                                run: run.clone(),
+                            });
+                            let next_rev = revision + 1;
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Run(turbobook::protocol::Run {
+                                    id: format!("run-edit-{next_rev}"),
+                                    cell: Some(cell.clone()),
+                                    revision: Some(next_rev),
+                                    source: source.clone(),
+                                    actor: "terminal".into(),
+                                    started: false,
+                                    outcome: None,
+                                    outputs: Vec::new(),
+                                    duration_ms: None,
+                                }),
+                            );
+                            let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let (stream_rev, stream_src) = if concurrent.load(Ordering::SeqCst) {
+                                (next_rev + 1, "x + 999".to_owned())
+                            } else {
+                                (next_rev, source)
+                            };
+                            let proj = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid,
+                                    sequence: next_seq,
+                                },
+                                state: make_session_state(stream_rev),
+                                cells: vec![make_code_state(&cell, stream_rev, &stream_src)],
+                                runs: Vec::new(),
+                            }));
+                            let _ = tx.lock().unwrap().send(proj);
+                        }
+                        Request::Add {
+                            kind,
+                            source,
+                            index,
+                            run,
+                        } => {
+                            recorded.lock().unwrap().push(Request::Add {
+                                kind,
+                                source: source.clone(),
+                                index,
+                                run: run.clone(),
+                            });
+                            send_json(
+                                reader.get_mut(),
+                                &Reply::Run(turbobook::protocol::Run {
+                                    id: "run-add-1".into(),
+                                    cell: Some("cell-2".into()),
+                                    revision: Some(1),
+                                    source: source.clone(),
+                                    actor: "terminal".into(),
+                                    started: false,
+                                    outcome: None,
+                                    outputs: Vec::new(),
+                                    duration_ms: None,
+                                }),
+                            );
+                            let next_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let proj = StreamFrame::Projection(Box::new(Projection {
+                                cursor: Cursor {
+                                    session: sid,
+                                    sequence: next_seq,
+                                },
+                                state: make_session_state(4),
+                                cells: vec![
+                                    make_code_state("cell-1", 2, "x + 2"),
+                                    make_code_state("cell-2", 1, &source),
+                                ],
+                                runs: Vec::new(),
+                            }));
+                            let _ = tx.lock().unwrap().send(proj);
+                        }
+                        other => {
+                            recorded.lock().unwrap().push(other);
+                            send_json(reader.get_mut(), &Reply::Ok);
+                        }
+                    }
+                });
+            }
+        });
+
+        let test_client = Client::connect_in(dir.path().to_path_buf(), &session_id).unwrap();
+        let attachment = test_client.attach_as(ActorKind::Terminal).unwrap();
+        let named = test_client.named(attachment.id().to_owned());
+        let (stream, projection) = StreamReader::open(named.clone()).unwrap();
+        let mut notebook = Notebook {
+            client: named,
+            attachment,
+            stream,
+            cursor: projection.cursor.clone(),
+            state: projection.state.clone(),
+            cells: projection.cells.clone(),
+            cell_previews: HashMap::new(),
+            runs: HashMap::new(),
+            run_order: Vec::new(),
+            fetched_run_outputs: HashMap::new(),
+            editor: Editor::new("x + 2", false),
+            target: Some(Target {
+                id: "cell-1".into(),
+                kind: CellKind::Code,
+                revision: 1,
+                base: "x + 1".into(),
+            }),
+            draft_kind: CellKind::Code,
+            insert_at: Some(0),
+            focus: Focus::Input,
+            notice: String::new(),
+            last_draft: Some(Draft {
+                cell: Some("cell-1".into()),
+                base_revision: Some(1),
+                base: "x + 1".into(),
+                source: "x + 2".into(),
+            }),
+            conflict: None,
+            reviewed_pause: None,
+            started: HashSet::new(),
+            finished_runs: HashSet::new(),
+            streams: BTreeMap::new(),
+            has_scrollback: false,
+            spinner_index: 0,
+            last_spin: Instant::now(),
+            draft_dirty_since: None,
+            view_mode: ViewMode::Repl,
+            overview_scroll: 0,
+            overview_output: Vec::new(),
+            pending_scrollback: Vec::new(),
+            default_sql_connection: "local".into(),
+            pending_sql_connections: HashMap::new(),
+        };
+
+        // 1. Edit + Run (`Ctrl+J`) returns Reply::Run -> target must advance to rev 2 / "x + 2",
+        //    conflict stays None, insert_at clears, and prior draft is cleared to None (NOT persisted!).
+        let published_id = notebook.publish_with_screen(true, None).unwrap();
+        assert_eq!(published_id.as_deref(), Some("cell-1"));
+        let target_after = notebook.target.as_ref().expect("target updated");
+        assert_eq!(target_after.id, "cell-1");
+        assert_eq!(target_after.revision, 2);
+        assert_eq!(target_after.base, "x + 2");
+        assert!(notebook.insert_at.is_none());
+        assert!(notebook.conflict.is_none());
+        assert!(notebook.draft().is_none());
+        assert!(notebook.last_draft.is_none());
+        {
+            let calls = received.lock().unwrap();
+            assert!(
+                matches!(calls.last(), Some(Request::Draft { draft: None })),
+                "expected draft cleared to None, got {calls:?}"
+            );
+            assert!(
+                !calls
+                    .iter()
+                    .any(|r| matches!(r, Request::Draft { draft: Some(_) })),
+                "must NEVER send a bogus non-empty Draft after Edit+Run: {calls:?}"
+            );
+        }
+
+        // 2. Add + Run (`Ctrl+J` on a new cell) returns Reply::Run -> target set to new cell rev 1,
+        //    insert_at cleared, conflict stays None, no bogus Draft sent.
+        notebook.activate(None, true, Some(1));
+        notebook.editor = Editor::new("y = 10", true);
+        let added_id = notebook.publish_with_screen(true, None).unwrap();
+        assert_eq!(added_id.as_deref(), Some("cell-2"));
+        let target_added = notebook.target.as_ref().expect("new target set");
+        assert_eq!(target_added.id, "cell-2");
+        assert_eq!(target_added.revision, 1);
+        assert_eq!(target_added.base, "y = 10");
+        assert!(notebook.insert_at.is_none());
+        assert!(notebook.conflict.is_none());
+        assert!(notebook.draft().is_none());
+        assert!(
+            !received
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, Request::Draft { draft: Some(_) })),
+            "must NEVER send a bogus Draft after Add+Run"
+        );
+
+        // 3. A genuine concurrent edit (rev 4, "x + 999") arriving on stream right after our
+        //    Edit+Run (rev 3, "x + 3") STILL records a conflict and preserves rev 3 as target!
+        concurrent_bump.store(true, Ordering::SeqCst);
+        notebook.target = Some(Target {
+            id: "cell-1".into(),
+            kind: CellKind::Code,
+            revision: 2,
+            base: "x + 2".into(),
+        });
+        notebook.editor = Editor::new("x + 3", false);
+        let _ = notebook.publish_with_screen(true, None).unwrap();
+        let target_concurrent = notebook.target.as_ref().expect("target preserved at rev 3");
+        assert_eq!(target_concurrent.revision, 3);
+        assert_eq!(target_concurrent.base, "x + 3");
+        let conflict = notebook
+            .conflict
+            .as_ref()
+            .expect("real concurrent edit must still record conflict");
+        assert_eq!(conflict.revision, 4);
+        assert_eq!(conflict.base, "x + 999");
 
         drop(notebook);
         done.store(true, Ordering::SeqCst);
