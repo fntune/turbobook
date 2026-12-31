@@ -551,6 +551,20 @@ fn healthy_history_works_when_the_optional_recovery_directory_is_unavailable() -
     assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
     assert_eq!(f.store.list()?[0].turns[0].response, "healthy reply");
     f.store.rename(&thread.id, "Renamed")?;
+    // Deleting must not treat NotADirectory on reply-recovery as proof of absence.
+    let blocked_delete = f
+        .store
+        .delete(&thread.id)
+        .expect_err("delete must propagate NotADirectory when reply-recovery is blocked");
+    assert!(
+        blocked_delete.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+        }),
+        "expected NotADirectory, got: {blocked_delete:#}"
+    );
+    fs::remove_file(&root)?;
     f.store.delete(&thread.id)?;
     assert!(f.store.list()?.is_empty());
     Ok(())
@@ -3585,5 +3599,411 @@ fn persist_recovered_reply_propagates_unreadable_event_log_error_without_overwri
     let recovered = f.store.read_saved(&thread.id)?;
     assert_eq!(recovered.turns[0].status, TurnStatus::Complete);
     assert_eq!(recovered.turns[0].response, "Original completed result");
+    Ok(())
+}
+
+#[test]
+fn deleted_thread_never_reappears_on_display_or_startup_after_complete_deletion_or_held_lock()
+-> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Leave obsolete recovery copy (Turn A) behind while Turn B saves to primary.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let turn_b = f.start(&rt, Some(&turn_a.id), "turn B", false)?;
+    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
+    assert!(recovery_file.exists());
+    let primary_bytes = fs::read(&primary_file)?;
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    let recovery_bytes = fs::read(&recovery_file)?;
+
+    // Case 1 (P2.1): Display read (`read_with_hook` / `display_thread`) when another client
+    // completes FULL deletion (writing tombstone, clearing recovery & primary, and removing
+    // tombstone) between recovery load and primary read MUST return Err (is_deleted + NotFound)
+    // and NEVER fall back to obsolete recovery copy A!
+    let store_for_display_delete = f.store.clone();
+    let id_for_display_delete = turn_a.id.clone();
+    let display_err = f
+        .store
+        .read_with_hook(&turn_a.id, move || {
+            store_for_display_delete.delete(&id_for_display_delete)?;
+            Ok(())
+        })
+        .expect_err("display_thread must never fall back to recovery copy after complete deletion");
+    assert!(storage::is_deleted(&display_err));
+    assert!(storage::is_deleted(&display_err.context("outer context")));
+    assert!(!tombstone_file.exists());
+    assert!(!recovery_file.exists());
+    assert!(!primary_file.exists());
+
+    // Case 2: Strict read (`read_latest_with_hook`) after complete deletion also returns deleted Err.
+    fs::write(&primary_file, &primary_bytes)?;
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let store_for_strict_delete = f.store.clone();
+    let id_for_strict_delete = turn_a.id.clone();
+    let strict_err = f
+        .store
+        .read_latest_with_hook(&turn_a.id, move || {
+            store_for_strict_delete.delete(&id_for_strict_delete)?;
+            Ok(())
+        })
+        .expect_err("strict read must never resurrect obsolete recovery copy after deletion");
+    assert!(storage::is_deleted(&strict_err));
+
+    // Case 3: Startup `open_thread` when another client completes full deletion after recovery load.
+    fs::write(&primary_file, &primary_bytes)?;
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let store_for_open_delete = f.store.clone();
+    let id_for_open_delete = turn_a.id.clone();
+    let open_after_delete_err = f
+        .store
+        .open_thread_with_test_hooks(
+            &turn_a.id,
+            move || {
+                store_for_open_delete.delete(&id_for_open_delete)?;
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .expect_err("startup open_thread must not return deleted thread after complete deletion");
+    assert!(storage::is_deleted(&open_after_delete_err));
+
+    // Case 4: Startup `open_thread` when another client acquires the thread lock and commits the
+    // deletion tombstone AFTER `display_thread` ran and BEFORE `repair()` calls `try_lock()`
+    // (leaving the deletion lock held so `try_lock()` gets WouldBlock). Startup MUST NOT retain
+    // the deleted thread!
+    fs::write(&primary_file, &primary_bytes)?;
+    fs::write(&recovery_file, &recovery_bytes)?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+    let mut held_lock = None;
+    let store_for_lock = f.store.clone();
+    let id_for_lock = turn_a.id.clone();
+    let tomb_for_lock = tombstone_file.clone();
+    let bytes_for_lock = primary_bytes.clone();
+    let held_lock_err = f
+        .store
+        .open_thread_with_test_hooks(
+            &turn_a.id,
+            || Ok(()),
+            || {
+                let lease = store_for_lock.lease(&id_for_lock)?;
+                lease.try_lock()?;
+                fs::write(&tomb_for_lock, &bytes_for_lock)?;
+                held_lock = Some(lease);
+                Ok(())
+            },
+        )
+        .expect_err(
+            "startup open_thread must not return thread while deletion lock + tombstone are held",
+        );
+    assert!(storage::is_deleted(&held_lock_err));
+    drop(held_lock);
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn interrupted_deletion_retains_tombstone_when_recovery_parent_is_not_a_directory() -> Result<()> {
+    let f = Fixture::new("live")?;
+    let state = f._temp.path().join("state");
+    let events_dir = state.join("agent-events");
+    let rt = f.runtime();
+    let turn = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn)?.0, TurnStatus::Complete);
+    let recovery_root = state.join("reply-recovery");
+    let recovery_dir = recovery_root.join(f.store.dir.file_name().unwrap());
+    let recovery_file = recovery_dir.join(format!("{}.json", turn.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn.id));
+    assert!(recovery_file.exists());
+    assert!(primary_file.exists());
+    let log = write_event_log(
+        &events_dir,
+        &turn.id,
+        &[
+            TurnEvent::Text("unwritable history".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let done = host::done_marker_path_in(&events_dir, &turn.id)?;
+    assert!(done.exists());
+
+    // Interrupt deletion after durable tombstone commit by making recovery_dir read-only.
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o500))?;
+    assert!(f.store.delete(&turn.id).is_err());
+    assert!(tombstone_file.exists());
+    assert!(recovery_file.exists());
+
+    // Replace recovery parent directory (`state/reply-recovery`) with a regular file (NotADirectory).
+    let backup_root = state.join("reply-recovery-backup");
+    fs::set_permissions(&recovery_dir, fs::Permissions::from_mode(0o700))?;
+    fs::rename(&recovery_root, &backup_root)?;
+    fs::write(&recovery_root, b"not a directory")?;
+
+    // Startup cleanup (`list()`) MUST retain the deletion tombstone instead of treating
+    // NotADirectory as absence and deleting `.deleted` while the recovery copy still exists!
+    assert!(f.store.list()?.is_empty());
+    assert!(
+        tombstone_file.exists(),
+        "NotADirectory on recovery parent must NOT remove durable deletion tombstone"
+    );
+    let retry_err = f
+        .store
+        .delete(&turn.id)
+        .expect_err("retrying tombstoned delete while recovery parent is a file must fail");
+    assert!(
+        retry_err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotADirectory)
+        }),
+        "expected NotADirectory, got: {retry_err:#}"
+    );
+    assert!(tombstone_file.exists());
+
+    // Also test replacing the project recovery directory itself with a regular file.
+    fs::remove_file(&recovery_root)?;
+    fs::create_dir(&recovery_root)?;
+    fs::set_permissions(&recovery_root, fs::Permissions::from_mode(0o700))?;
+    fs::write(&recovery_dir, b"not a directory")?;
+    assert!(f.store.list()?.is_empty());
+    assert!(
+        tombstone_file.exists(),
+        "NotADirectory on project recovery dir must NOT remove durable deletion tombstone"
+    );
+    fs::remove_file(&recovery_dir)?;
+    fs::remove_dir(&recovery_root)?;
+
+    // Restore original recovery directory (still containing the recovery copy!):
+    // next list() resumes cleanup cleanly and NEVER resurrects the deleted thread.
+    fs::rename(&backup_root, &recovery_root)?;
+    assert!(recovery_file.exists());
+    assert!(f.store.list()?.is_empty());
+    assert!(!recovery_file.exists());
+    assert!(!primary_file.exists());
+    assert!(!log.exists());
+    assert!(!done.exists());
+    assert!(!tombstone_file.exists());
+    // Subsequent list after cleanup stays empty too.
+    assert!(f.store.list()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn delete_aborts_strictly_on_unreadable_corrupt_or_unmergeable_primary_preserving_newer_turns()
+-> Result<()> {
+    let session = MockSession::start(|_, _| crate::protocol::Reply::Ok)?;
+    let f = Fixture::new("load")?;
+    let events_dir = f._temp.path().join("state/agent-events");
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    let tombstone_file = f.store.dir.join(format!("{}.deleted", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Leave obsolete recovery copy (Turn A only) behind, then write Turn B (with a pending
+    // session cancellation and its own event log) to primary history.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let mut primary = f.store.read_latest(&turn_a.id)?;
+    let turn_b_id = Uuid::new_v4().to_string();
+    let mut context_b = f.context();
+    context_b.session = Some(session.id.clone());
+    context_b.policy = Some(crate::guided::Policy {
+        mode: crate::guided::Mode::Explore,
+        ..Default::default()
+    });
+    primary.turns.push(TurnRecord {
+        id: turn_b_id.clone(),
+        actor: "agent:turn-b@codex".into(),
+        prompt: "Turn B".into(),
+        response: "Turn B done".into(),
+        inline: false,
+        activity: vec![],
+        links: vec![],
+        context: context_b,
+        status: TurnStatus::Failed("interrupted".into()),
+        scope: None,
+        pending_cancel: true,
+        session: None,
+        inherited: false,
+        notebook_branch: None,
+    });
+    f.store.save(&primary)?;
+    let primary_bytes = fs::read(&primary_file)?;
+    let log_a = write_event_log(
+        &events_dir,
+        &turn_a.id,
+        &[
+            TurnEvent::Text("unwritable history".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let log_b = write_event_log(
+        &events_dir,
+        &turn_b_id,
+        &[
+            TurnEvent::Text("Turn B done".into()),
+            TurnEvent::Finished(TurnStatus::Complete),
+        ],
+    )?;
+    let done_b = host::done_marker_path_in(&events_dir, &turn_b_id)?;
+    assert!(log_a.exists());
+    assert!(log_b.exists());
+    assert!(done_b.exists());
+
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    let recovery_bytes = fs::read(&recovery_file)?;
+
+    // Case 1: Primary fails to parse (truncated JSON). Deletion MUST abort cleanly instead of
+    // falling back to obsolete recovery copy A and omitting Turn B from cleanup/cancellation!
+    fs::write(&primary_file, b"{")?;
+    assert!(
+        f.store.delete(&turn_a.id).is_err(),
+        "delete must abort on primary parse failure instead of falling back to recovery copy A"
+    );
+    assert!(!tombstone_file.exists());
+    assert!(recovery_file.exists());
+    assert!(primary_file.exists());
+    assert!(log_b.exists());
+    assert!(done_b.exists());
+    assert!(session.recorded().is_empty());
+
+    // Case 2: Primary read fails with PermissionDenied (non-root). Deletion MUST abort cleanly!
+    fs::write(&primary_file, &primary_bytes)?;
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&primary_file, fs::Permissions::from_mode(0o000))?;
+        let perm_err = f.store.delete(&turn_a.id);
+        fs::set_permissions(&primary_file, fs::Permissions::from_mode(0o600))?;
+        assert!(
+            perm_err.is_err(),
+            "delete must abort on primary PermissionDenied instead of falling back to recovery copy"
+        );
+        assert!(!tombstone_file.exists());
+        assert!(recovery_file.exists());
+        assert!(log_b.exists());
+        assert!(session.recorded().is_empty());
+    }
+
+    // Case 3: Merge failure (recovery copy references unknown turn ID). Deletion MUST abort cleanly!
+    let mut bad_recovery: AgentThread = serde_json::from_slice(&recovery_bytes)?;
+    bad_recovery.turns[0].id = Uuid::new_v4().to_string();
+    fs::write(&recovery_file, serde_json::to_vec(&bad_recovery)?)?;
+    assert!(
+        f.store.delete(&turn_a.id).is_err(),
+        "delete must abort on recovery merge failure instead of committing partial deletion"
+    );
+    assert!(!tombstone_file.exists());
+    assert!(log_b.exists());
+    assert!(session.recorded().is_empty());
+
+    // Case 4: Once primary and recovery copy are valid, deletion succeeds AND cleans up BOTH
+    // Turn A and Turn B (event logs, done markers, and Turn B's pending session cancellation)!
+    fs::write(&recovery_file, &recovery_bytes)?;
+    f.store.delete(&turn_a.id)?;
+    assert!(!tombstone_file.exists());
+    assert!(!recovery_file.exists());
+    assert!(!primary_file.exists());
+    assert!(!log_a.exists());
+    assert!(!log_b.exists());
+    assert!(!done_b.exists());
+    assert_eq!(session.recorded().len(), 1);
+    assert_eq!(
+        session.recorded()[0].1,
+        crate::protocol::Request::EndAgentTurn {
+            turn: turn_b_id,
+            cancel: true,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn list_readonly_and_read_latest_propagate_permission_denied_on_recovery_file() -> Result<()> {
+    let f = Fixture::new("load")?;
+    let rt = f.runtime();
+    let turn_a = f.start(&rt, None, "unwritable history", false)?;
+    assert_eq!(finish(&turn_a)?.0, TurnStatus::Complete);
+    let sidecar_dir = f
+        ._temp
+        .path()
+        .join("state/reply-recovery")
+        .join(f.store.dir.file_name().unwrap());
+    let recovery_file = sidecar_dir.join(format!("{}.json", turn_a.id));
+    let primary_file = f.store.dir.join(format!("{}.json", turn_a.id));
+    assert!(recovery_file.exists());
+
+    // Complete primary history while leaving recovery copy present.
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(&f.store.dir, fs::Permissions::from_mode(0o700))?;
+    let turn_b = f.start(&rt, Some(&turn_a.id), "completed primary", false)?;
+    assert_eq!(finish(&turn_b)?.0, TurnStatus::Complete);
+    assert!(primary_file.exists());
+    assert!(recovery_file.exists());
+
+    // Directory (`0o700`) and completed primary (`0o600`) remain readable; deny read permission
+    // on the recovery file ALONE (`0o000`).
+    fs::set_permissions(&sidecar_dir, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o000))?;
+    let list_ro_res = f.store.list_readonly();
+    let read_latest_res = f.store.read_latest(&turn_a.id);
+    let startup_display_res = f.store.list();
+    fs::set_permissions(&recovery_file, fs::Permissions::from_mode(0o600))?;
+
+    if unsafe { libc::geteuid() } != 0 {
+        let list_err = list_ro_res
+            .expect_err("list_readonly must propagate PermissionDenied on recovery file");
+        assert!(
+            list_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            }),
+            "expected PermissionDenied in list_readonly error, got: {list_err:#}"
+        );
+        let latest_err = read_latest_res
+            .expect_err("read_latest must propagate PermissionDenied on recovery file");
+        assert!(
+            latest_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            }),
+            "expected PermissionDenied in read_latest error, got: {latest_err:#}"
+        );
+        // Permissive error suppression remains strictly on startup display (`list()`).
+        let displayed = startup_display_res?;
+        assert_eq!(displayed.len(), 1);
+        assert_eq!(displayed[0].id, turn_a.id);
+        assert_eq!(displayed[0].turns.len(), 2);
+    }
+
+    // Once recovery file is readable again, strict readers succeed cleanly.
+    let rows = f.store.list_readonly()?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].turns.len(), 2);
+    assert_eq!(f.store.read_latest(&turn_a.id)?.turns.len(), 2);
     Ok(())
 }

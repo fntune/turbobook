@@ -62,13 +62,31 @@ fn thread_deleted_error() -> anyhow::Error {
     std::io::Error::new(ErrorKind::NotFound, ThreadDeletedError).into()
 }
 
-fn is_deleted(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.is::<ThreadDeletedError>())
+fn error_is_deleted(err: &(dyn std::error::Error + 'static)) -> bool {
+    if err.is::<ThreadDeletedError>() {
+        return true;
+    }
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+        && let Some(inner) = io_err.get_ref()
+        && error_is_deleted(inner)
+    {
+        return true;
+    }
+    err.source().is_some_and(error_is_deleted)
+}
+
+pub(super) fn is_deleted(error: &anyhow::Error) -> bool {
+    error.chain().any(error_is_deleted)
 }
 
 enum PrimaryRead {
     Present(AgentThread),
     Missing,
+    Deleted,
+}
+
+enum MergedThread {
+    Present(AgentThread),
     Deleted,
 }
 
@@ -379,8 +397,8 @@ impl ThreadStore {
     }
 
     fn read_for_delete(&self, id: &str) -> Result<AgentThread> {
-        let copy = self.available_copy(id)?;
-        let mut row = self.display_thread(id, copy.as_deref())?;
+        let copy = self.recovery.get(id)?;
+        let mut row = self.with_copy(id, copy.as_deref())?;
         self.recover_from_events(&mut row).map_err(|error| {
             anyhow::Error::new(EventLogReadError(error)).context(UserError(
                 "Could not read the agent event log. Try again before deleting this thread.",
@@ -571,6 +589,16 @@ impl ThreadStore {
     }
 
     fn open_thread(&self, id: &str, check_recovery: bool) -> Result<AgentThread> {
+        self.open_thread_with_hooks(id, check_recovery, || Ok(()), || Ok(()))
+    }
+
+    fn open_thread_with_hooks(
+        &self,
+        id: &str,
+        check_recovery: bool,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+        before_repair: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
         if self.is_tombstoned(id)? {
             self.resume_tombstoned_delete(id);
             return Err(thread_deleted_error());
@@ -580,6 +608,7 @@ impl ThreadStore {
         } else {
             None
         };
+        after_recovery_load()?;
         let mut row = self.display_thread(id, copy.as_deref())?;
         let recovered_events = match self.recover_from_events(&mut row) {
             Ok(recovered) => recovered,
@@ -590,6 +619,7 @@ impl ThreadStore {
                 return Ok(row);
             }
         };
+        before_repair()?;
         let has_pending_cancel = row.turns.iter().any(|turn| turn.pending_cancel);
         if copy.is_some()
             || recovered_events
@@ -610,6 +640,7 @@ impl ThreadStore {
             match repair() {
                 Ok(Some(latest)) => return Ok(latest),
                 Ok(None) => {}
+                Err(error) if is_deleted(&error) => return Err(error),
                 Err(error) if error.chain().any(|cause| cause.is::<EventLogReadError>()) => {
                     eprintln!("Turbobook agent event recovery: {error:#}");
                 }
@@ -621,6 +652,18 @@ impl ThreadStore {
             }
         } else {
             self.prune_finished_events(&row, EVENT_LOG_GRACE);
+        }
+        if self.is_tombstoned(id)? {
+            return Err(thread_deleted_error());
+        }
+        if copy.is_some()
+            && matches!(self.recovery.is_present(id), Ok(false))
+            && matches!(
+                self.read_primary(id),
+                Ok(PrimaryRead::Deleted | PrimaryRead::Missing)
+            )
+        {
+            return Err(thread_deleted_error());
         }
         Ok(row)
     }
@@ -652,35 +695,35 @@ impl ThreadStore {
         }
     }
 
-    fn with_copy(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
+    fn read_merged_with_copy(&self, id: &str, copy: Option<&AgentThread>) -> Result<MergedThread> {
         match self.read_primary(id)? {
             PrimaryRead::Present(mut row) => {
                 if let Some(copy) = copy {
                     recovery::merge(&mut row, copy)?;
                 }
-                Ok(row)
+                Ok(MergedThread::Present(row))
             }
-            PrimaryRead::Deleted => Err(thread_deleted_error()),
+            PrimaryRead::Deleted => Ok(MergedThread::Deleted),
             PrimaryRead::Missing => match copy {
                 // A missing ordinary file can be rebuilt from the complete snapshot ONLY
                 // when no deletion tombstone was committed and the recovery copy was not
                 // cleared by a concurrent deletion.
                 Some(copy) => {
                     if self.is_tombstoned(id)? {
-                        return Err(thread_deleted_error());
+                        return Ok(MergedThread::Deleted);
                     }
                     if !self.recovery.is_present(id)? {
                         return match self.read_primary(id)? {
-                            PrimaryRead::Present(row) => Ok(row),
+                            PrimaryRead::Present(row) => Ok(MergedThread::Present(row)),
                             PrimaryRead::Deleted | PrimaryRead::Missing => {
-                                Err(thread_deleted_error())
+                                Ok(MergedThread::Deleted)
                             }
                         };
                     }
                     if self.is_tombstoned(id)? {
-                        return Err(thread_deleted_error());
+                        return Ok(MergedThread::Deleted);
                     }
-                    Ok(copy.clone())
+                    Ok(MergedThread::Present(copy.clone()))
                 }
                 None => Err(std::io::Error::new(
                     ErrorKind::NotFound,
@@ -691,17 +734,35 @@ impl ThreadStore {
         }
     }
 
+    fn with_copy(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
+        match self.read_merged_with_copy(id, copy)? {
+            MergedThread::Present(row) => Ok(row),
+            MergedThread::Deleted => Err(thread_deleted_error()),
+        }
+    }
+
     fn display_thread(&self, id: &str, copy: Option<&AgentThread>) -> Result<AgentThread> {
-        match (self.with_copy(id, copy), copy) {
+        match (self.read_merged_with_copy(id, copy), copy) {
+            (Ok(MergedThread::Present(row)), _) => Ok(row),
+            (Ok(MergedThread::Deleted), _) => Err(thread_deleted_error()),
             (Err(error), _) if is_deleted(&error) => Err(error),
             (Err(error), Some(copy)) => {
+                if self.is_tombstoned(id)? {
+                    return Err(thread_deleted_error());
+                }
+                if matches!(self.recovery.is_present(id), Ok(false)) {
+                    return match self.read_primary(id)? {
+                        PrimaryRead::Present(row) => Ok(row),
+                        PrimaryRead::Deleted | PrimaryRead::Missing => Err(thread_deleted_error()),
+                    };
+                }
                 if self.is_tombstoned(id)? {
                     return Err(thread_deleted_error());
                 }
                 eprintln!("Turbobook showing recovered thread {id}: {error:#}");
                 Ok(copy.clone())
             }
-            (result, _) => result,
+            (Err(error), None) => Err(error),
         }
     }
 
@@ -932,7 +993,7 @@ impl ThreadStore {
             }
             return Err(thread_deleted_error());
         }
-        let copy = self.available_copy(&reply.thread_id)?;
+        let copy = self.recovery.get(&reply.thread_id)?;
         let mut row = self.with_copy(&reply.thread_id, copy.as_deref())?;
         // Propagate event-log read errors strictly so a temporarily unreadable completed
         // event log is NEVER overwritten with a conflicting recovered reply.
@@ -1076,6 +1137,16 @@ impl ThreadStore {
         self.display_thread(id, copy.as_deref())
     }
 
+    #[cfg(test)]
+    pub(super) fn open_thread_with_test_hooks(
+        &self,
+        id: &str,
+        after_recovery_load: impl FnOnce() -> Result<()>,
+        before_repair: impl FnOnce() -> Result<()>,
+    ) -> Result<AgentThread> {
+        self.open_thread_with_hooks(id, true, after_recovery_load, before_repair)
+    }
+
     fn read_latest_with_recovery_hook(
         &self,
         id: &str,
@@ -1086,7 +1157,7 @@ impl ThreadStore {
             return Err(thread_deleted_error());
         }
         let copy = if check_recovery {
-            self.available_copy(id)?
+            self.recovery.get(id)?
         } else {
             None
         };

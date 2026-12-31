@@ -564,6 +564,88 @@ process.exit(4);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // Case 4 (P3.2): Start Stop on paused run -> Refresh confirms completion at rev 4 instead of
+  // rev 3 (tracked === 0, 1 `run wait`, 1 `source_changed` error) -> delayed Stop response MUST
+  // NOT trigger a 2nd `observeOnce` / 2nd `run wait` / 2nd `source_changed` error!
+  for (const delayedStopResult of [
+    { kind: "already_settled" },
+    { kind: "interrupt_acknowledged" },
+    {
+      kind: "canceled",
+      state: {
+        run: { id: "run-delayed-stop-rev", cell: "cell-1", revision: 4, started: true, outcome: "canceled", outputs: { count: 0 } },
+        pause: null,
+      },
+    },
+  ]) {
+    let delayedWaitCalls = 0;
+    let sourceChangedErrors = 0;
+    let resolveDelayedStop;
+    await executeCell(
+      makeCell(uri, { revision: 3 }),
+      controller,
+      files,
+      activeRuns,
+      () => ({
+        submit: async () => ({
+          run: { id: "run-delayed-stop-rev", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+          pause: { id: "pause-delayed-stop", reason: "run_failed" },
+        }),
+        wait: async () => {
+          delayedWaitCalls += 1;
+          return {
+            run: { id: "run-delayed-stop-rev", cell: "cell-1", revision: 4, started: true, outcome: "succeeded", outputs: { count: 1 } },
+            pause: null,
+          };
+        },
+        stopRun: () => new Promise((resolve) => {
+          resolveDelayedStop = resolve;
+        }),
+        preview: async () => ({ count: 0, outputs: [] }),
+      }),
+      (error) => {
+        if (error instanceof CliError && error.kind === "source_changed") {
+          sourceChangedErrors += 1;
+        }
+      },
+    );
+    assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 1);
+    const [tracked] = [...activeRuns.get(uri.toString())];
+
+    // Start Stop (delayed in flight).
+    const stopPromise = tracked.cancel();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Refresh confirms completion at rev 4 -> rejects once with source_changed and untracks!
+    try {
+      await tracked.refresh();
+      assert.fail("expected source_changed error on refresh");
+    } catch (error) {
+      assert.ok(error instanceof CliError && error.kind === "source_changed");
+      sourceChangedErrors += 1;
+    }
+    assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 0, "tracked must be 0 after refresh");
+    assert.equal(activeRuns.size, 0);
+    assert.equal(delayedWaitCalls, 1);
+    assert.equal(sourceChangedErrors, 1);
+
+    // Release delayed Stop response -> MUST NOT invoke observeOnce / wait or report source_changed again!
+    resolveDelayedStop(delayedStopResult);
+    await stopPromise;
+    assert.equal(activeRuns.get(uri.toString())?.size ?? 0, 0, "tracked must stay 0 after delayed Stop");
+    assert.equal(activeRuns.size, 0);
+    assert.equal(
+      delayedWaitCalls,
+      1,
+      `delayed Stop (${delayedStopResult.kind}) must not trigger a 2nd run wait call`,
+    );
+    assert.equal(
+      sourceChangedErrors,
+      1,
+      `delayed Stop (${delayedStopResult.kind}) must not trigger a 2nd source_changed error`,
+    );
+  }
   files.dispose();
 }
 
@@ -1177,6 +1259,48 @@ async function testExpiredRunNotFoundUntrackedAcrossRefreshWhileTransientRetaine
   assert.equal(secondRefresh.length, 0);
   assert.equal(activeRuns.size, 0);
   assert.equal(waitCalls, 2);
+
+  // Delayed Stop ack after Refresh already observed run_not_found must not trigger a 2nd wait!
+  let expWaitCalls = 0;
+  let expStopErrors = 0;
+  let resolveExpStop;
+  await executeCell(
+    makeCell(uri),
+    controller,
+    files,
+    activeRuns,
+    () => ({
+      submit: async () => ({
+        run: { id: "run-exp-stop", cell: "cell-1", revision: 3, started: false, outcome: null, outputs: { count: 0 } },
+        pause: { id: "p-exp-stop", reason: "run_failed" },
+      }),
+      wait: async () => {
+        expWaitCalls += 1;
+        throw new CliError("Run expired", "run_not_found");
+      },
+      stopRun: () => new Promise((resolve) => {
+        resolveExpStop = resolve;
+      }),
+      preview: async () => ({ count: 0, outputs: [] }),
+    }),
+    () => {
+      expStopErrors += 1;
+    },
+  );
+  const [expTracked] = [...activeRuns.get(uri.toString())];
+  const expStopPromise = expTracked.cancel();
+  await new Promise((r) => setTimeout(r, 10));
+  await assert.rejects(
+    expTracked.refresh(),
+    (err) => err instanceof CliError && err.kind === "run_not_found",
+  );
+  assert.equal(activeRuns.size, 0);
+  assert.equal(expWaitCalls, 1);
+  resolveExpStop({ kind: "already_settled" });
+  await expStopPromise;
+  assert.equal(activeRuns.size, 0);
+  assert.equal(expWaitCalls, 1, "delayed Stop after run_not_found must not call wait again");
+  assert.equal(expStopErrors, 0, "delayed Stop after run_not_found must not emit a duplicate error");
   files.dispose();
 }
 

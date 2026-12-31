@@ -188,12 +188,17 @@ impl ReplyRecovery {
     pub(super) fn clear(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.root.join(format!("{id}.json"))) {
             Ok(()) => {}
-            Err(error) if missing(&error) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         match File::open(&self.root) {
-            Ok(dir) => dir.sync_all()?,
-            Err(error) if missing(&error) => {}
+            Ok(dir) => {
+                if !dir.metadata()?.is_dir() {
+                    return Err(std::io::Error::from(ErrorKind::NotADirectory).into());
+                }
+                dir.sync_all()?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         self.unsaved.lock().expect("unsaved replies").remove(id);
@@ -226,10 +231,6 @@ fn finished(row: &AgentThread) -> Result<&TurnRecord> {
     Uuid::parse_str(&turn.id).context("invalid recovered turn ID")?;
     ensure!(!turn.running(), "recovered turn is still running");
     Ok(turn)
-}
-
-fn missing(error: &std::io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn validate_private_dir(path: &Path) -> Result<()> {

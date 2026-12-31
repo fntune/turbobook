@@ -509,6 +509,9 @@ export async function executeCell(
       const attempt = Promise.resolve(cli.stopRun(session, target.id, target.started))
         .then(async (rawResult) => {
           const result = normalizeStopResult(rawResult);
+          if (latchedOutcome() || runExpired || runTerminated) {
+            return result;
+          }
           if (result.kind === "canceled") {
             const confirmed = recordState(result.state);
             if (executionEnded) {
@@ -517,7 +520,7 @@ export async function executeCell(
                 : outcomeLabel.canceled;
               vscode.window.setStatusBarMessage(`Turbobook: ${label}`, 6500);
             }
-          } else if (executionEnded && !latchedOutcome()) {
+          } else if (executionEnded && !latchedOutcome() && !runExpired && !runTerminated) {
             // Non-terminal interrupt_acknowledged or already_settled: NEVER drop
             // tracking until cli.wait confirms the actual terminal outcome.
             try {
@@ -617,13 +620,15 @@ export async function executeCell(
         }
       }
     }
-    if (!latchedOutcome() && cancelRequested) {
+    if (!latchedOutcome() && !runExpired && !runTerminated && cancelRequested) {
       const stopResult = await runStopAttempt();
       const confirmed = latchedOutcome();
       if (confirmed) {
         finalState = confirmed;
       } else if (
-        stopResult
+        !runExpired
+        && !runTerminated
+        && stopResult
         && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
       ) {
         // Queue resumed or run transitioned out of waiting before Stop arrived:
@@ -636,7 +641,9 @@ export async function executeCell(
       if (confirmed) {
         finalState = confirmed;
       } else if (
-        stopResult
+        !runExpired
+        && !runTerminated
+        && stopResult
         && (stopResult.kind === "interrupt_acknowledged" || stopResult.kind === "already_settled")
       ) {
         finalState = await observeOnce();

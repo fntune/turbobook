@@ -270,6 +270,8 @@ pub(crate) struct Project {
     next_refresh_generation: u64,
     applied_refresh_generation: u64,
     catalog_mutation_generation: u64,
+    next_operation_id: u64,
+    active_operation_generations: HashMap<u64, u64>,
     deleted_thread_ids: HashMap<String, u64>,
     pub error: Option<String>,
     reload_error: Option<(String, u64, String)>,
@@ -562,20 +564,44 @@ impl Project {
         self.reconcile_saved_threads_inner(threads, None, cx);
     }
 
+    fn begin_tracked_operation(&mut self) -> (u64, u64) {
+        self.next_operation_id += 1;
+        let op_id = self.next_operation_id;
+        let start_generation = self.catalog_mutation_generation;
+        self.active_operation_generations
+            .insert(op_id, start_generation);
+        (op_id, start_generation)
+    }
+
+    fn finish_tracked_operation(&mut self, op_id: u64) {
+        if self.active_operation_generations.remove(&op_id).is_some() {
+            self.prune_deleted_thread_ids();
+        }
+    }
+
+    fn prune_deleted_thread_ids(&mut self) {
+        if self.deleted_thread_ids.len() <= MAX_DELETED_THREAD_IDS {
+            return;
+        }
+        let min_active_start_generation = self.active_operation_generations.values().copied().min();
+        let excess = self.deleted_thread_ids.len() - MAX_DELETED_THREAD_IDS;
+        let mut evictable: Vec<(u64, String)> = self
+            .deleted_thread_ids
+            .iter()
+            .filter(|(_, generation)| {
+                min_active_start_generation.is_none_or(|min_start| **generation < min_start)
+            })
+            .map(|(id, &generation)| (generation, id.clone()))
+            .collect();
+        evictable.sort_unstable_by_key(|(generation, _)| *generation);
+        for (_, oldest_id) in evictable.into_iter().take(excess) {
+            self.deleted_thread_ids.remove(&oldest_id);
+        }
+    }
+
     fn record_deleted_thread(&mut self, id: String, deletion_generation: u64) {
         self.deleted_thread_ids.insert(id, deletion_generation);
-        if self.deleted_thread_ids.len() > MAX_DELETED_THREAD_IDS {
-            let excess = self.deleted_thread_ids.len() - MAX_DELETED_THREAD_IDS;
-            let mut entries: Vec<(u64, String)> = self
-                .deleted_thread_ids
-                .iter()
-                .map(|(id, &generation)| (generation, id.clone()))
-                .collect();
-            entries.sort_unstable_by_key(|(generation, _)| *generation);
-            for (_, oldest_id) in entries.into_iter().take(excess) {
-                self.deleted_thread_ids.remove(&oldest_id);
-            }
-        }
+        self.prune_deleted_thread_ids();
     }
 
     fn was_deleted_since(&self, id: &str, since_generation: u64) -> bool {
@@ -674,6 +700,12 @@ impl Project {
             self.catalog_mutation_generation += 1;
             let deletion_generation = self.catalog_mutation_generation;
             for id in removed_ids {
+                let target = ThreadId(id.clone());
+                self.retain_unsaved(&target);
+                self.live.remove(&target);
+                self.clear_pending_reads_for_thread(&id);
+                self.reconnect_attempts
+                    .retain(|(thread_id, _), _| thread_id != &id);
                 self.record_deleted_thread(id, deletion_generation);
             }
         }
@@ -719,7 +751,7 @@ impl Project {
                     })
                 });
                 let Some(thread) = indices.get(&target.0).map(|&ix| &threads[ix]) else {
-                    return has_pending_read;
+                    return false;
                 };
                 let matching_saved = live
                     .id
@@ -1220,6 +1252,7 @@ impl Project {
             target.clone(),
             turn,
             observer_generation,
+            None,
             start_generation,
             false,
             false,
@@ -1339,6 +1372,7 @@ impl Project {
             target.clone(),
             turn,
             observer_generation,
+            None,
             start_generation,
             false,
             false,
@@ -1418,7 +1452,7 @@ impl Project {
             return;
         }
         self.creating = true;
-        let start_generation = self.catalog_mutation_generation;
+        let (op_id, start_generation) = self.begin_tracked_operation();
         let job = cx.background_spawn(async move { create(store) });
         cx.spawn(async move |weak, cx| {
             let result = job.await;
@@ -1427,7 +1461,9 @@ impl Project {
                 match result {
                     Ok(row) => {
                         let id = row.id.clone();
-                        if p.was_deleted_since(&id, start_generation) {
+                        let deleted = p.was_deleted_since(&id, start_generation);
+                        p.finish_tracked_operation(op_id);
+                        if deleted {
                             p.catalog_revision += 1;
                             cx.emit(ProjectEvent::Catalog);
                             return;
@@ -1439,6 +1475,7 @@ impl Project {
                         cx.emit(ProjectEvent::Created { id, window });
                     }
                     Err(e) => {
+                        p.finish_tracked_operation(op_id);
                         p.set_error(user_error(&e, "Could not create the thread."));
                         cx.emit(ProjectEvent::Catalog);
                     }
@@ -1467,6 +1504,7 @@ impl Project {
         self.pending_changes.insert(target.clone());
         let id = target.0.clone();
         let deleting = matches!(change, ThreadChange::Delete);
+        let rename_op = (!deleting).then(|| self.begin_tracked_operation());
         let runtime = self.runtime.clone();
         let recovered_for_thread: Vec<_> = if !deleting {
             self.unsaved_hosted_reply_records()
@@ -1522,10 +1560,28 @@ impl Project {
                         });
                     }
                     Ok(row) => {
-                        p.catalog_mutation_generation += 1;
-                        p.reconcile_persisted_threads(vec![row], true, false, None, cx);
+                        if let Some((op_id, start_generation)) = rename_op {
+                            let deleted = p.was_deleted_since(&row.id, start_generation);
+                            if !deleted {
+                                p.catalog_mutation_generation += 1;
+                            }
+                            p.reconcile_persisted_threads(
+                                vec![row],
+                                true,
+                                false,
+                                Some(start_generation),
+                                cx,
+                            );
+                            p.finish_tracked_operation(op_id);
+                        } else {
+                            p.catalog_mutation_generation += 1;
+                            p.reconcile_persisted_threads(vec![row], true, false, None, cx);
+                        }
                     }
                     Err(error) => {
+                        if let Some((op_id, _)) = rename_op {
+                            p.finish_tracked_operation(op_id);
+                        }
                         p.set_error(user_error(
                             &error,
                             if deleting {
@@ -1622,7 +1678,7 @@ impl Project {
         };
         let live = LiveTurn::new(submission.clone(), prompt.clone(), context.clone());
         let observer_generation = live.observer_generation;
-        let start_generation = self.catalog_mutation_generation;
+        let (op_id, start_generation) = self.begin_tracked_operation();
         self.clear_pending_reads_for_thread(&target.0);
         self.live.insert(target.clone(), live);
         let job = cx.background_spawn(async move {
@@ -1651,6 +1707,7 @@ impl Project {
             target,
             turn_id,
             observer_generation,
+            Some(op_id),
             start_generation,
             inline,
             fresh,
@@ -1670,6 +1727,7 @@ impl Project {
         target: ThreadId,
         turn_id: uuid::Uuid,
         observer_generation: u64,
+        op_id: Option<u64>,
         start_generation: u64,
         inline: bool,
         fresh: bool,
@@ -1684,6 +1742,7 @@ impl Project {
         let submission = turn_id.to_string();
         cx.spawn(async move |weak, cx| {
             let _owner = owner;
+            let mut op_id = op_id;
             let outcome = job.await;
             let persisted = outcome.persisted;
             let mut running = match outcome.result {
@@ -1713,6 +1772,9 @@ impl Project {
                                 Some(start_generation),
                                 cx,
                             );
+                        }
+                        if let Some(op_id) = op_id.take() {
+                            p.finish_tracked_operation(op_id);
                         }
                         let matches_current = p.live.get(&target).is_some_and(|t| {
                             t.id.as_deref() == Some(submission.as_str())
@@ -1821,7 +1883,11 @@ impl Project {
             let _ = weak.update(cx, |p, cx| {
                 if let Some(row) = running.created_thread.take() {
                     let id = row.id.clone();
-                    if p.was_deleted_since(&id, start_generation) {
+                    let deleted = p.was_deleted_since(&id, start_generation);
+                    if let Some(op_id) = op_id.take() {
+                        p.finish_tracked_operation(op_id);
+                    }
+                    if deleted {
                         if p.live.get(&target).is_some_and(|t| {
                             t.id.as_deref() == Some(submission.as_str())
                                 && t.observer_generation == observer_generation
@@ -1839,7 +1905,11 @@ impl Project {
                     cx.emit(ProjectEvent::InlineSubmitted { id, error: None });
                     p.turn_changed(&target, true, cx);
                 } else {
-                    if !rejoin && p.was_deleted_since(&target.0, start_generation) {
+                    let deleted = !rejoin && p.was_deleted_since(&target.0, start_generation);
+                    if let Some(op_id) = op_id.take() {
+                        p.finish_tracked_operation(op_id);
+                    }
+                    if deleted {
                         if p.live.get(&target).is_some_and(|t| {
                             t.id.as_deref() == Some(submission.as_str())
                                 && t.observer_generation == observer_generation
@@ -2164,6 +2234,7 @@ impl Project {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let (op_id, start_generation) = self.begin_tracked_operation();
         self.clear_pending_reads_for_thread(&thread_id);
         self.pending_reads
             .insert((thread_id.clone(), turn_id.clone(), observer_generation));
@@ -2176,8 +2247,10 @@ impl Project {
             let row = store.read_latest(&read_id)?;
             let still_running = row
                 .turns
-                .last()
-                .is_some_and(|t| t.id == check_turn_id && t.status == TurnStatus::Running);
+                .iter()
+                .rev()
+                .find(|t| t.id == check_turn_id)
+                .is_some_and(|t| t.status == TurnStatus::Running);
             let host_live = if still_running {
                 uuid::Uuid::parse_str(&check_turn_id)
                     .ok()
@@ -2190,11 +2263,31 @@ impl Project {
         cx.spawn(async move |weak, cx| {
             let result = job.await;
             let _ = weak.update(cx, |p, cx| {
+                let deleted = p.was_deleted_since(&thread_id, start_generation)
+                    || result
+                        .as_ref()
+                        .is_ok_and(|(row, _)| p.was_deleted_since(&row.id, start_generation));
+                p.finish_tracked_operation(op_id);
                 let pending_key = (thread_id.clone(), turn_id.clone(), observer_generation);
                 if !p.pending_reads.remove(&pending_key) {
                     return;
                 }
                 let target = ThreadId(thread_id.clone());
+                if deleted {
+                    if p.live.get(&target).is_some_and(|live| {
+                        live.id.as_deref() == Some(turn_id.as_str())
+                            && live.observer_generation == observer_generation
+                    }) {
+                        p.retain_unsaved(&target);
+                        p.live.remove(&target);
+                    }
+                    p.reconnect_attempts
+                        .remove(&(thread_id.clone(), turn_id.clone()));
+                    p.clear_reload_error_if_owned(&thread_id, observer_generation);
+                    p.clear_save_warning_if_saved();
+                    p.turn_changed(&target, true, cx);
+                    return;
+                }
                 // Reject stale responses if a replacement observer has already attached
                 // or the live entry was already resolved/removed.
                 if !p
@@ -2204,35 +2297,49 @@ impl Project {
                 {
                     return;
                 }
+                // Check whether an accepted list already confirmed `(thread_id, turn_id)` terminal
+                // BEFORE branching on Ok vs Err so a delayed failure or stale Running snapshot
+                // never leaves the thread stuck busy or retries unnecessarily.
+                let accepted_terminal = p
+                    .thread(&thread_id)
+                    .and_then(|thread| thread.turns.iter().rev().find(|t| t.id == turn_id))
+                    .filter(|saved| saved.status != TurnStatus::Running)
+                    .cloned();
+                let row_confirms_terminal = match &result {
+                    Ok((row, _)) => row
+                        .turns
+                        .iter()
+                        .rev()
+                        .find(|t| t.id == turn_id)
+                        .is_some_and(|saved| saved.status != TurnStatus::Running),
+                    Err(_) => false,
+                };
+                if let Some(accepted) = accepted_terminal
+                    && !row_confirms_terminal
+                {
+                    if let Some(live) = p.live.get_mut(&target).filter(|live| {
+                        live.id.as_deref() == Some(turn_id.as_str())
+                            && live.observer_generation == observer_generation
+                    }) {
+                        let needs_unsaved_preserve = (live.unsaved
+                            || (!live.is_disconnected() && live.status == TurnStatus::Complete))
+                            && !saved_confirms_unsaved(&accepted, &live.text, &live.status);
+                        if needs_unsaved_preserve {
+                            live.unsaved = true;
+                            p.retain_unsaved(&target);
+                        }
+                        p.live.remove(&target);
+                    }
+                    p.reconnect_attempts
+                        .remove(&(thread_id.clone(), turn_id.clone()));
+                    p.clear_reload_error_if_owned(&thread_id, observer_generation);
+                    p.clear_save_warning_if_saved();
+                    p.rejoin_host_turns(cx);
+                    p.turn_changed(&target, true, cx);
+                    return;
+                }
                 match result {
                     Ok((row, host_live)) => {
-                        let already_terminal = p
-                            .thread(&thread_id)
-                            .and_then(|thread| {
-                                thread.turns.iter().rev().find(|t| t.id == turn_id)
-                            })
-                            .is_some_and(|saved| saved.status != TurnStatus::Running);
-                        let row_still_running = row
-                            .turns
-                            .iter()
-                            .rev()
-                            .find(|t| t.id == turn_id)
-                            .is_none_or(|saved| saved.status == TurnStatus::Running);
-                        if already_terminal && row_still_running {
-                            if p.live.get(&target).is_some_and(|live| {
-                                !live.unsaved
-                                    && live.id.as_deref() == Some(turn_id.as_str())
-                                    && live.observer_generation == observer_generation
-                            }) {
-                                p.live.remove(&target);
-                            }
-                            p.reconnect_attempts
-                                .remove(&(thread_id.clone(), turn_id.clone()));
-                            p.clear_reload_error_if_owned(&thread_id, observer_generation);
-                            p.clear_save_warning_if_saved();
-                            p.turn_changed(&target, true, cx);
-                            return;
-                        }
                         p.clear_reload_error_if_owned(&thread_id, observer_generation);
                         p.unsaved_replies.retain(|(tid, uid), unsaved| {
                             if tid != &thread_id {
@@ -2257,7 +2364,7 @@ impl Project {
                             t.id.as_ref() == Some(&turn_id)
                                 && t.observer_generation == observer_generation
                         }) {
-                            let saved = row.turns.last().filter(|t| t.id == turn_id);
+                            let saved = row.turns.iter().rev().find(|t| t.id == turn_id);
                             if live.unsaved {
                                 if saved.is_some_and(|s| {
                                     saved_confirms_unsaved(s, &live.text, &live.status)
@@ -2331,10 +2438,26 @@ impl Project {
                             p.live.remove(&target);
                         }
                         p.clear_save_warning_if_saved();
-                        p.replace_thread(row);
-                        p.catalog_mutation_generation += 1;
+                        let existing_ahead = p.thread(&thread_id).is_some_and(|existing| {
+                            existing.turns.len() > row.turns.len()
+                                || (existing.turns.len() == row.turns.len()
+                                    && existing
+                                        .turns
+                                        .last()
+                                        .is_some_and(|e| e.status != TurnStatus::Running)
+                                    && row
+                                        .turns
+                                        .last()
+                                        .is_some_and(|r| r.status == TurnStatus::Running))
+                        });
+                        if !existing_ahead {
+                            p.replace_thread(row);
+                            p.catalog_mutation_generation += 1;
+                        }
                         if let Some((turn_uuid, prompt, context)) = reattach {
                             p.reattach_observer(&target, turn_uuid, prompt, context, true, cx);
+                        } else if remove_live {
+                            p.rejoin_host_turns(cx);
                         }
                     }
                     Err(e) => {
@@ -3864,13 +3987,14 @@ sys.stdout.flush()
 
         // Sub-case A2: Persistent history read failures exhaust MAX_AUTO_RECONNECT_ATTEMPTS
         // and enable manual_reconnect = true!
+        let turn_id_a2 = uuid::Uuid::new_v4().to_string();
         fs::write(&mode_file, "always_fail").unwrap();
         fs::write(&read_count_file, "0").unwrap();
         project.update(cx, |p, cx| {
-            let live = LiveTurn::fixture(&turn_id, "Run");
+            let live = LiveTurn::fixture(&turn_id_a2, "Run 2");
             let obs_gen = live.observer_generation;
             p.live.insert(target.clone(), live);
-            p.observer_disconnected(&target, &turn_id, obs_gen, "SSH dropped".into(), cx);
+            p.observer_disconnected(&target, &turn_id_a2, obs_gen, "SSH dropped".into(), cx);
         });
         cx.run_until_parked();
         for expected_attempt in 1..=MAX_AUTO_RECONNECT_ATTEMPTS {
@@ -3879,7 +4003,7 @@ sys.stdout.flush()
                 assert!(!p.live[&target].manual_reconnect);
                 assert_eq!(
                     p.reconnect_attempts
-                        .get(&(thread_id.clone(), turn_id.clone()))
+                        .get(&(thread_id.clone(), turn_id_a2.clone()))
                         .copied(),
                     Some(expected_attempt)
                 );
@@ -5316,12 +5440,13 @@ sys.stdout.flush()
 
         // Case 2: Reload error is superseded by an unrelated error before auto-recovery ->
         // matching auto-recovery MUST preserve the unrelated error!
+        let turn_a_2 = uuid::Uuid::new_v4().to_string();
         fs::write(&file_a, b"{").unwrap();
         project.update(cx, |p, cx| {
-            let live_a = LiveTurn::fixture(&turn_a, "Run");
+            let live_a = LiveTurn::fixture(&turn_a_2, "Run 2");
             let gen_a = live_a.observer_generation;
             p.live.insert(target_a.clone(), live_a);
-            p.observer_disconnected(&target_a, &turn_a, gen_a, "SSH dropped".into(), cx);
+            p.observer_disconnected(&target_a, &turn_a_2, gen_a, "SSH dropped".into(), cx);
         });
         cx.run_until_parked();
         assert_eq!(
@@ -5331,7 +5456,11 @@ sys.stdout.flush()
         project.update(cx, |p, _| {
             p.set_error("Could not delete the thread.".into());
         });
-        fs::write(&file_a, completed_json(&thread_a, &turn_a, "A recovered 2")).unwrap();
+        fs::write(
+            &file_a,
+            completed_json(&thread_a, &turn_a_2, "A recovered 2"),
+        )
+        .unwrap();
         cx.executor().advance_clock(AUTO_RECONNECT_RETRY_DELAY);
         cx.run_until_parked();
         assert_eq!(
@@ -6970,5 +7099,653 @@ sys.stdout.flush()
             assert!(!p.live.contains_key(&ThreadId(inline_id.clone())));
         });
         assert!(inline_events.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn delayed_history_reload_and_rename_ack_do_not_restore_remotely_deleted_thread(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let reload_thread_id = uuid::Uuid::new_v4().to_string();
+        let reload_turn_id = uuid::Uuid::new_v4().to_string();
+        let unsaved_thread_id = uuid::Uuid::new_v4().to_string();
+        let unsaved_turn_id = uuid::Uuid::new_v4().to_string();
+        let rename_thread_id = uuid::Uuid::new_v4().to_string();
+        let reload_gate = root.join("release_reload");
+        let rename_gate = root.join("release_rename");
+        let call_log = root.join("calls.log");
+
+        let reload_row_json = serde_json::json!({
+            "id": reload_thread_id,
+            "title": "Reload Deleted Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 10,
+            "turns": [{
+                "id": reload_turn_id, "actor": "agent", "prompt": "Run", "response": "old reply",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Complete"
+            }]
+        });
+        let unsaved_row_json = serde_json::json!({
+            "id": unsaved_thread_id,
+            "title": "Unsaved Deleted Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 15,
+            "turns": [{
+                "id": unsaved_turn_id, "actor": "agent", "prompt": "Draft", "response": "",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+            }]
+        });
+        let rename_row_json = serde_json::json!({
+            "id": rename_thread_id,
+            "title": "Original Title",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 20,
+            "turns": []
+        });
+        let renamed_row_json = serde_json::json!({
+            "id": rename_thread_id,
+            "title": "Renamed Remotely Deleted",
+            "title_custom": true,
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 25,
+            "turns": []
+        });
+
+        let helper = root.join("fake-delayed-reload-rename-helper");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+
+def wait_for(gate):
+    deadline = time.time() + 10
+    while not Path(gate).exists() and time.time() < deadline:
+        time.sleep(0.01)
+
+with open({call_log:?}, "a") as f:
+    f.write(op + "\n")
+
+if op == "Read":
+    wait_for({reload_gate:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({reload_row:?})}}}}) + "\n")
+elif op == "Rename":
+    wait_for({rename_gate:?})
+    sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({renamed_row:?})}}}}) + "\n")
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": []}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                call_log = call_log.display().to_string(),
+                reload_gate = reload_gate.display().to_string(),
+                rename_gate = rename_gate.display().to_string(),
+                reload_row = reload_row_json.to_string(),
+                renamed_row = renamed_row_json.to_string(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let reload_row: AgentThread = serde_json::from_value(reload_row_json).unwrap();
+        let unsaved_row: AgentThread = serde_json::from_value(unsaved_row_json).unwrap();
+        let rename_row: AgentThread = serde_json::from_value(rename_row_json).unwrap();
+        let reload_target = ThreadId(reload_thread_id.clone());
+        let unsaved_target = ThreadId(unsaved_thread_id.clone());
+        let rename_target = ThreadId(rename_thread_id.clone());
+
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(
+                root.clone(),
+                vec![reload_row.clone(), unsaved_row.clone(), rename_row.clone()],
+            );
+            p.set_test_store(store);
+
+            // Disconnected observer starts delayed reload_thread on reload_thread_id.
+            let live = LiveTurn::fixture(&reload_turn_id, "Run");
+            let obs_gen = live.observer_generation;
+            p.live.insert(reload_target.clone(), live);
+            p.observer_disconnected(
+                &reload_target,
+                &reload_turn_id,
+                obs_gen,
+                "SSH dropped".into(),
+                cx,
+            );
+            assert!(p.has_pending_read(&reload_thread_id, &reload_turn_id, obs_gen));
+
+            // Thread with an unsaved live reply that will also be deleted remotely.
+            let mut unsaved_live = LiveTurn::fixture(&unsaved_turn_id, "Draft");
+            unsaved_live.status = TurnStatus::Complete;
+            unsaved_live.text = "keep my unsaved reply".into();
+            unsaved_live.unsaved = true;
+            p.live.insert(unsaved_target.clone(), unsaved_live);
+
+            // Start delayed rename on rename_thread_id.
+            p.change_thread(
+                rename_target.clone(),
+                ThreadChange::Rename("Renamed Remotely Deleted".into()),
+                cx,
+            );
+            assert!(p.pending_changes.contains(&rename_target));
+            p
+        });
+
+        // All three threads are deleted remotely; an accepted complete list omits them!
+        project.update(cx, |p, cx| {
+            let tok = p.begin_list_refresh();
+            assert!(p.reconcile_saved_threads_with_token(vec![], &tok, cx));
+            assert!(p.thread(&reload_thread_id).is_none());
+            assert!(p.thread(&unsaved_thread_id).is_none());
+            assert!(p.thread(&rename_thread_id).is_none());
+            assert!(
+                !p.live.contains_key(&reload_target),
+                "confirmed remote removal must drop saved observer even with pending reload"
+            );
+            assert!(
+                !p.has_pending_read_for_thread(&reload_thread_id),
+                "confirmed remote removal must invalidate matching pending_reads"
+            );
+            assert!(
+                !p.live.contains_key(&unsaved_target),
+                "confirmed remote removal must remove live observer while preserving unsaved reply"
+            );
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(p.unsaved_hosted_replies(), vec!["keep my unsaved reply"]);
+            assert!(p.is_thread_deleted(&reload_thread_id));
+            assert!(p.is_thread_deleted(&rename_thread_id));
+        });
+
+        // Release BOTH delayed reload and delayed rename ack!
+        fs::write(&reload_gate, "go").unwrap();
+        fs::write(&rename_gate, "go").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let calls = fs::read_to_string(&call_log).unwrap_or_default();
+            let rename_done =
+                project.read_with(cx, |p, _| !p.pending_changes.contains(&rename_target));
+            let ops_done = project.read_with(cx, |p, _| p.active_operation_generations.is_empty());
+            if calls.contains("Read") && calls.contains("Rename") && rename_done && ops_done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for delayed reload and rename callbacks"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                p.thread(&reload_thread_id).is_none(),
+                "delayed history reload MUST NOT restore remotely deleted thread"
+            );
+            assert!(
+                p.thread(&rename_thread_id).is_none(),
+                "delayed rename ack MUST NOT restore remotely deleted thread"
+            );
+            assert!(!p.live.contains_key(&reload_target));
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(p.unsaved_hosted_replies(), vec!["keep my unsaved reply"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn history_reload_for_finished_turn_a_removes_a_and_attaches_to_newer_running_turn_b(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        let turn_a_id = uuid::Uuid::new_v4().to_string();
+        let turn_b_id = uuid::Uuid::new_v4().to_string();
+        let observed_log = root.join("observed.log");
+        let stop_observe = root.join("stop_observe");
+
+        let only_a_running_json = serde_json::json!({
+            "id": thread_id,
+            "title": "Concurrent Turn B Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 10,
+            "turns": [{
+                "id": turn_a_id, "actor": "agent", "prompt": "A", "response": "",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+            }]
+        });
+        let a_complete_b_running_json = serde_json::json!({
+            "id": thread_id,
+            "title": "Concurrent Turn B Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 20,
+            "turns": [
+                {
+                    "id": turn_a_id, "actor": "agent", "prompt": "A", "response": "Reply A",
+                    "activity": [], "links": [], "context": { "attachments": [] }, "status": "Complete"
+                },
+                {
+                    "id": turn_b_id, "actor": "agent", "prompt": "B", "response": "",
+                    "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+                }
+            ]
+        });
+
+        let helper = root.join("fake-reload-a-finds-b-helper");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+agent_req = req["call"]["Agent"]["request"]
+op = agent_req if isinstance(agent_req, str) else next(iter(agent_req.keys()))
+if op == "Read":
+    sys.stdout.write(json.dumps({{"ok": {{"value": json.loads({a_and_b:?})}}}}) + "\n")
+    sys.stdout.flush()
+elif op == "Observe":
+    turn = agent_req["Observe"]["turn"]
+    with open({observed:?}, "a") as f:
+        f.write(turn + "\n")
+    sys.stdout.write(json.dumps({{"ok": {{"value": None}}}}) + "\n")
+    sys.stdout.write(json.dumps({{"next_offset": 1, "data": {{"Text": "Live B output"}}}}) + "\n")
+    sys.stdout.flush()
+    deadline = time.time() + 10
+    while not Path({stop_observe:?}).exists() and time.time() < deadline:
+        time.sleep(0.01)
+else:
+    sys.stdout.write(json.dumps({{"ok": {{"value": []}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+                a_and_b = a_complete_b_running_json.to_string(),
+                observed = observed_log.display().to_string(),
+                stop_observe = stop_observe.display().to_string(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let runtime = Arc::new(AgentRuntime::new(store.clone(), helper));
+        let only_a_running: AgentThread = serde_json::from_value(only_a_running_json).unwrap();
+        let target = ThreadId(thread_id.clone());
+
+        let (project, obs_a_gen) = {
+            let mut obs_a_gen = 0;
+            let project = cx.new(|cx| {
+                let mut p = Project::with_threads(root.clone(), vec![only_a_running]);
+                p.set_test_store(store);
+                p.set_test_runtime(runtime);
+                let mut live_a = LiveTurn::fixture(&turn_a_id, "A");
+                live_a.text = "Reply A".into();
+                obs_a_gen = live_a.observer_generation;
+                p.live.insert(target.clone(), live_a);
+                // Finish Turn A; before its reload_thread returns, another client started Turn B!
+                p.finish(&target, obs_a_gen, TurnStatus::Complete, cx);
+                p
+            });
+            (project, obs_a_gen)
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if observed_log.exists()
+                && project.read_with(cx, |p, _| {
+                    p.live.get(&target).is_some_and(|l| {
+                        l.id.as_deref() == Some(turn_b_id.as_str())
+                            && l.text.contains("Live B output")
+                    })
+                })
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for reload of Turn A to attach automatically to running Turn B"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(fs::read_to_string(&observed_log).unwrap().trim(), turn_b_id);
+        cx.update(|cx| {
+            let p = project.read(cx);
+            let live = p
+                .live
+                .get(&target)
+                .expect("must have attached to running Turn B");
+            assert_eq!(
+                live.id.as_deref(),
+                Some(turn_b_id.as_str()),
+                "Turn A's completed observer must be replaced by Turn B (never showing A twice)"
+            );
+            assert!(live.observer_generation > obs_a_gen);
+            assert_eq!(live.status, TurnStatus::Running);
+            let saved = p.thread(&thread_id).unwrap();
+            assert_eq!(saved.turns.len(), 2);
+            assert_eq!(saved.turns[0].id, turn_a_id);
+            assert_eq!(saved.turns[0].status, TurnStatus::Complete);
+            assert_eq!(saved.turns[1].id, turn_b_id);
+            assert_eq!(saved.turns[1].status, TurnStatus::Running);
+            assert!(p.error.is_none());
+        });
+        fs::write(&stop_observe, "done").unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn failed_history_reload_after_accepted_list_confirmed_completion_unblocks_thread(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let thread_id = uuid::Uuid::new_v4().to_string();
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let unsaved_thread_id = uuid::Uuid::new_v4().to_string();
+        let unsaved_turn_id = uuid::Uuid::new_v4().to_string();
+        let read_gate = root.join("release_failed_read");
+
+        let running_row: AgentThread = serde_json::from_value(serde_json::json!({
+            "id": thread_id,
+            "title": "Reload Err Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 10,
+            "turns": [{
+                "id": turn_id, "actor": "agent", "prompt": "Run", "response": "",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+            }]
+        }))
+        .unwrap();
+        let completed_row: AgentThread = serde_json::from_value(serde_json::json!({
+            "id": thread_id,
+            "title": "Reload Err Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 20,
+            "turns": [{
+                "id": turn_id, "actor": "agent", "prompt": "Run", "response": "Completed on host",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Complete"
+            }]
+        }))
+        .unwrap();
+        let unsaved_running_row: AgentThread = serde_json::from_value(serde_json::json!({
+            "id": unsaved_thread_id,
+            "title": "Unsaved Reload Err Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 10,
+            "turns": [{
+                "id": unsaved_turn_id, "actor": "agent", "prompt": "Save me", "response": "",
+                "activity": [], "links": [], "context": { "attachments": [] }, "status": "Running"
+            }]
+        }))
+        .unwrap();
+        let unsaved_failed_row: AgentThread = serde_json::from_value(serde_json::json!({
+            "id": unsaved_thread_id,
+            "title": "Unsaved Reload Err Thread",
+            "agent": { "executable": "/usr/bin/false", "arguments": [] },
+            "updated": 20,
+            "turns": [{
+                "id": unsaved_turn_id, "actor": "agent", "prompt": "Save me", "response": "",
+                "activity": [], "links": [], "context": { "attachments": [] },
+                "status": { "Failed": "interrupted" }
+            }]
+        }))
+        .unwrap();
+
+        let helper = root.join("fake-failing-reload-helper");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+deadline = time.time() + 10
+while not Path({read_gate:?}).exists() and time.time() < deadline:
+    time.sleep(0.01)
+sys.stdout.write(json.dumps({{"error": "transient ssh read failure"}}) + "\n")
+sys.stdout.flush()
+"#,
+                read_gate = read_gate.display().to_string(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let target = ThreadId(thread_id.clone());
+        let unsaved_target = ThreadId(unsaved_thread_id.clone());
+
+        let project = cx.new(|cx| {
+            let mut p = Project::with_threads(
+                root.clone(),
+                vec![running_row.clone(), unsaved_running_row.clone()],
+            );
+            p.set_test_store(store);
+
+            // Capture an accepted list token BEFORE attaching the disconnected observers
+            // so the list confirms completion in `self.threads` while the in-flight reload
+            // callback still runs for the newer observer generation!
+            let token = p.begin_list_refresh();
+
+            let live = LiveTurn::fixture(&turn_id, "Run");
+            let obs_gen = live.observer_generation;
+            p.live.insert(target.clone(), live);
+            p.observer_disconnected(&target, &turn_id, obs_gen, "SSH dropped".into(), cx);
+            assert!(p.busy(&target));
+
+            let mut unsaved_live = LiveTurn::fixture(&unsaved_turn_id, "Save me");
+            let unsaved_obs_gen = unsaved_live.observer_generation;
+            unsaved_live.text = "unsaved text preserved on err".into();
+            unsaved_live.unsaved = true;
+            p.live.insert(unsaved_target.clone(), unsaved_live);
+            p.observer_disconnected(
+                &unsaved_target,
+                &unsaved_turn_id,
+                unsaved_obs_gen,
+                "SSH dropped".into(),
+                cx,
+            );
+
+            // Accepted list confirms BOTH turns terminal BEFORE the failing reloads return.
+            assert!(p.reconcile_saved_threads_with_token(
+                vec![completed_row.clone(), unsaved_failed_row.clone()],
+                &token,
+                cx,
+            ));
+            p
+        });
+
+        // Release both failing reload_thread requests (returning Err).
+        fs::write(&read_gate, "go").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !project.read_with(cx, |p, _| p.active_operation_generations.is_empty()) {
+            cx.run_until_parked();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                !p.live.contains_key(&target),
+                "failed reload after accepted completion must remove disconnected observer"
+            );
+            assert!(
+                !p.busy(&target),
+                "failed reload after accepted completion must NOT leave thread busy"
+            );
+            assert!(
+                !p.reconnect_attempts
+                    .contains_key(&(thread_id.clone(), turn_id.clone()))
+            );
+            assert!(p.error.is_none(), "unexpected error: {:?}", p.error);
+
+            // Unsaved reply with conflicting accepted terminal status must unblock the thread
+            // while preserving the unsaved reply separately in `unsaved_replies`.
+            assert!(!p.live.contains_key(&unsaved_target));
+            assert!(!p.busy(&unsaved_target));
+            assert!(p.has_unsaved_hosted_replies());
+            assert_eq!(
+                p.unsaved_hosted_replies(),
+                vec!["unsaved text preserved on err"]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deleted_thread_ids_never_evicts_records_needed_by_inflight_operations_past_256_cap(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::rc::Rc;
+
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let created_id = uuid::Uuid::new_v4().to_string();
+        let create_gate = root.join("release_create_256");
+        let adapter = AdapterConfig {
+            cli: None,
+            executable: "/usr/bin/false".into(),
+            arguments: vec![],
+        };
+
+        let helper = root.join("fake-delayed-create-cap-helper");
+        fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+req = json.loads(sys.stdin.readline())
+deadline = time.time() + 10
+while not Path({create_gate:?}).exists() and time.time() < deadline:
+    time.sleep(0.01)
+row = {{
+    "id": {created_id:?},
+    "title": "Deleted While 260 More Deleted",
+    "agent": {{"executable": "/usr/bin/false", "arguments": []}},
+    "turns": [],
+    "session": None,
+    "updated": 100,
+}}
+sys.stdout.write(json.dumps({{"ok": {{"value": row}}}}) + "\n")
+sys.stdout.flush()
+"#,
+                create_gate = create_gate.display().to_string(),
+                created_id = created_id,
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = ThreadStore::open_hosted(&root, &helper).unwrap();
+        let window = cx.open_window(
+            gpui_kit::size(gpui_kit::px(400.), gpui_kit::px(300.)),
+            |_, _| gpui_kit::Empty,
+        );
+        let window_id = window.window_id();
+
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads(root.clone(), vec![]);
+            p.set_test_store(store);
+            p
+        });
+
+        let created_events: Rc<RefCell<Vec<String>>> = Rc::default();
+        let created_sub = created_events.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&project, move |_, event, _| {
+                if let ProjectEvent::Created { id, .. } = event {
+                    created_sub.borrow_mut().push(id.clone());
+                }
+            })
+        });
+
+        let make_row = |id: &str| -> AgentThread {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "title": id,
+                "agent": { "executable": "/usr/bin/false", "arguments": [] },
+                "turns": [],
+                "session": null,
+                "updated": 100
+            }))
+            .unwrap()
+        };
+
+        project.update(cx, |p, cx| {
+            // Start delayed create operation -> pins deletion records >= start_generation.
+            p.create(adapter, window_id, cx);
+            assert_eq!(p.active_operation_generations.len(), 1);
+
+            // Thread appears in SSH list and is then deleted remotely.
+            let tok1 = p.begin_list_refresh();
+            assert!(p.reconcile_saved_threads_with_token(vec![make_row(&created_id)], &tok1, cx));
+            let tok2 = p.begin_list_refresh();
+            assert!(p.reconcile_saved_threads_with_token(vec![], &tok2, cx));
+            assert!(p.is_thread_deleted(&created_id));
+
+            // Record >256 additional deletions while the create ack is still in flight!
+            for i in 0..(MAX_DELETED_THREAD_IDS + 10) {
+                let extra_id = format!("extra-deleted-{i}");
+                p.apply_test_delete(&extra_id, cx);
+            }
+            assert!(
+                p.deleted_thread_ids.len() > MAX_DELETED_THREAD_IDS,
+                "active in-flight operation must prevent evicting deletion records >= min_active_start_generation"
+            );
+            assert!(
+                p.is_thread_deleted(&created_id),
+                "first deletion record must NOT be evicted while create ack is still pending"
+            );
+        });
+
+        // Release delayed create ack: MUST NOT restore or select the deleted thread,
+        // and MUST prune expired deletion records back to <= MAX_DELETED_THREAD_IDS!
+        fs::write(&create_gate, "go").unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while project.read_with(cx, |p, _| p.creating) {
+            cx.run_until_parked();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.update(|cx| {
+            let p = project.read(cx);
+            assert!(
+                p.thread(&created_id).is_none(),
+                "delayed create ack must NOT restore deleted thread after >256 other deletions"
+            );
+            assert!(p.active_operation_generations.is_empty());
+            assert!(
+                p.deleted_thread_ids.len() <= MAX_DELETED_THREAD_IDS,
+                "expired deletion records must be pruned once no active operation depends on them (len={})",
+                p.deleted_thread_ids.len()
+            );
+        });
+        assert!(
+            created_events.borrow().is_empty(),
+            "delayed create ack for deleted thread must NOT emit Created selection event"
+        );
     }
 }
