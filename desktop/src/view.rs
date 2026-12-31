@@ -6186,9 +6186,13 @@ impl Notebook {
             }
             Inspector::Output(id) => {
                 let id = id.clone();
-                let status = self.result_status(&id);
+                let range = self.result_range(&id).filter(|r| r.count > 0);
+                let status = match self.result_status(&id) {
+                    "No output" if range.is_some() => "Output",
+                    other => other,
+                };
                 let title = format!("Cell {} · {status}", self.row(&id) + 1);
-                let body = if let Some(range) = self.result_range(&id).filter(|r| r.count > 0) {
+                let body = if let Some(range) = range {
                     let view = self.output(&range, window, cx);
                     output_list(
                         self,

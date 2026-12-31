@@ -4,7 +4,7 @@
 //! keeping the refcounted scope & relocation logic unit-testable).
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 use std::sync::{Arc, Weak};
@@ -331,10 +331,49 @@ pub(crate) struct ResolvedSavedPath {
 /// by an open tab, remembered project folder, or in-flight file open.
 #[derive(Clone)]
 pub(crate) struct ScopeGuard {
-    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[cfg(all(target_os = "macos", feature = "mac-app-store", not(test)))]
     _scope: Arc<ActiveScope>,
+    #[cfg(all(target_os = "macos", feature = "mac-app-store", test))]
+    _scope: TestOrActiveScope,
     #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
     _scope: Arc<TestScopeHandle>,
+}
+
+#[cfg(all(target_os = "macos", feature = "mac-app-store", test))]
+#[derive(Clone)]
+enum TestOrActiveScope {
+    Active(#[allow(dead_code)] Arc<ActiveScope>),
+    Test(#[allow(dead_code)] Arc<TestScopeHandle>),
+}
+
+impl ScopeGuard {
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    fn from_active(scope: Arc<ActiveScope>) -> Self {
+        #[cfg(not(test))]
+        {
+            Self { _scope: scope }
+        }
+        #[cfg(test)]
+        {
+            Self {
+                _scope: TestOrActiveScope::Active(scope),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn from_test(scope: Arc<TestScopeHandle>) -> Self {
+        #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+        {
+            Self {
+                _scope: TestOrActiveScope::Test(scope),
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+        {
+            Self { _scope: scope }
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
@@ -680,13 +719,16 @@ impl BookmarkStore {
             }
             if scope.is_some() && (is_stale.as_bool() || relocated) {
                 let new_key = resolved_path.to_string_lossy().into_owned();
+                let dest_occupied =
+                    new_key != matched_key && self.data.entries.contains_key(&new_key);
                 let mut renewed_and_persisted = false;
-                if let Ok(refreshed) = url
-                    .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
-                        NSURLBookmarkCreationOptions::WithSecurityScope,
-                        None,
-                        None,
-                    )
+                if !dest_occupied
+                    && let Ok(refreshed) = url
+                        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                            NSURLBookmarkCreationOptions::WithSecurityScope,
+                            None,
+                            None,
+                        )
                 {
                     let new_encoded = BASE64.encode(refreshed.to_vec());
                     let prev_old = if new_key != matched_key {
@@ -748,7 +790,7 @@ impl BookmarkStore {
 
         match resolved {
             Some((resolved_base, scope)) if exact_match => {
-                (resolved_base, scope.map(|_scope| ScopeGuard { _scope }))
+                (resolved_base, scope.map(ScopeGuard::from_active))
             }
             Some((resolved_base, scope)) => {
                 let final_path = if let Ok(rel) = lookup_path.strip_prefix(&matched_key) {
@@ -756,7 +798,7 @@ impl BookmarkStore {
                 } else {
                     lookup_path
                 };
-                (final_path, scope.map(|_scope| ScopeGuard { _scope }))
+                (final_path, scope.map(ScopeGuard::from_active))
             }
             None => (lookup_path, None),
         }
@@ -783,9 +825,44 @@ impl BookmarkStore {
             renewed_encoded: Option<String>,
         }
 
+        fn decode_bookmark_entry(encoded: &str) -> Option<CachedResolution> {
+            let raw_bytes = BASE64.decode(encoded).ok()?;
+            let ns_data = NSData::with_bytes(&raw_bytes);
+            let mut is_stale = Bool::NO;
+            // SAFETY: `is_stale` is a valid stack pointer to `objc2::runtime::Bool`.
+            let url = unsafe {
+                NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+                    &ns_data,
+                    NSURLBookmarkResolutionOptions::WithSecurityScope,
+                    None,
+                    &mut is_stale,
+                )
+            }
+            .ok()?;
+            let resolved_path = url.to_file_path()?;
+            Some(CachedResolution {
+                url,
+                resolved_path,
+                encoded: encoded.to_owned(),
+                is_stale: is_stale.as_bool(),
+                scope: None,
+            })
+        }
+
+        fn create_renewed_bookmark(url: &NSURL) -> Option<String> {
+            url.bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+                NSURLBookmarkCreationOptions::WithSecurityScope,
+                None,
+                None,
+            )
+            .ok()
+            .map(|refreshed| BASE64.encode(refreshed.to_vec()))
+        }
+
         // Snapshot persisted entries, aliases, and reverse map immutably so
         // resolving a rename chain (e.g. B -> C, A -> B) never mutates or
-        // overwrites another bookmark before every saved path is resolved.
+        // overwrites another bookmark before every saved path and occupied
+        // destination key is resolved.
         let snapshot_entries = self.data.entries.clone();
         let snapshot_aliases = self.session_aliases.clone();
         let snapshot_unpersisted_reverse = self.unpersisted_reverse.clone();
@@ -807,28 +884,7 @@ impl BookmarkStore {
                     continue;
                 };
                 if !cache.contains_key(&matched_key) {
-                    let resolved = BASE64.decode(&encoded).ok().and_then(|raw_bytes| {
-                        let ns_data = NSData::with_bytes(&raw_bytes);
-                        let mut is_stale = Bool::NO;
-                        // SAFETY: `is_stale` is a valid stack pointer to `objc2::runtime::Bool`.
-                        let url = unsafe {
-                            NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
-                                &ns_data,
-                                NSURLBookmarkResolutionOptions::WithSecurityScope,
-                                None,
-                                &mut is_stale,
-                            )
-                        }
-                        .ok()?;
-                        let resolved_path = url.to_file_path()?;
-                        Some(CachedResolution {
-                            url,
-                            resolved_path,
-                            encoded: encoded.clone(),
-                            is_stale: is_stale.as_bool(),
-                            scope: None,
-                        })
-                    });
+                    let resolved = decode_bookmark_entry(&encoded);
                     cache.insert(matched_key.clone(), resolved);
                 }
                 let exact_match = Path::new(&matched_key) == lookup_path.as_path();
@@ -851,7 +907,7 @@ impl BookmarkStore {
                             lookup_path
                         };
                         let guard = if query.acquire_scope {
-                            entry.scope.clone().map(|_scope| ScopeGuard { _scope })
+                            entry.scope.clone().map(ScopeGuard::from_active)
                         } else {
                             None
                         };
@@ -869,26 +925,74 @@ impl BookmarkStore {
                 }
             }
 
+            // Also resolve every occupied destination key in `snapshot_entries` (and
+            // transitive rename chains) in this SAME immutable snapshot so renewing
+            // `A -> B` never silently clobbers an unqueried bookmark stored at `B`.
+            let mut pending_dests: VecDeque<PathBuf> = cache
+                .iter()
+                .filter_map(|(matched_key, entry)| {
+                    let entry = entry.as_ref()?;
+                    (entry.resolved_path != Path::new(matched_key))
+                        .then(|| entry.resolved_path.clone())
+                })
+                .collect();
+            while let Some(dest_path) = pending_dests.pop_front() {
+                let mut candidate_keys = vec![dest_path.to_string_lossy().into_owned()];
+                if let Ok(canon) = std::fs::canonicalize(&dest_path) {
+                    let canon_key = canon.to_string_lossy().into_owned();
+                    if !candidate_keys.contains(&canon_key) {
+                        candidate_keys.push(canon_key);
+                    }
+                }
+                for dest_key in candidate_keys {
+                    if cache.contains_key(&dest_key) {
+                        continue;
+                    }
+                    let Some(encoded) = snapshot_entries.get(&dest_key).cloned() else {
+                        continue;
+                    };
+                    let resolved = decode_bookmark_entry(&encoded);
+                    if let Some(ref entry) = resolved
+                        && entry.resolved_path != Path::new(&dest_key)
+                    {
+                        pending_dests.push_back(entry.resolved_path.clone());
+                    }
+                    cache.insert(dest_key, resolved);
+                }
+            }
+
             let mut relocations = Vec::new();
             for (matched_key, entry) in cache.into_iter().filter_map(|(k, v)| v.map(|e| (k, e))) {
                 let relocated = entry.resolved_path != Path::new(&matched_key);
-                let needs_renewal = entry.scope.is_some() && (entry.is_stale || relocated);
-                if !relocated && !needs_renewal {
+                let needs_renewal = entry.is_stale || relocated;
+                if !needs_renewal {
                     continue;
                 }
                 let new_key = entry.resolved_path.to_string_lossy().into_owned();
-                let renewed_encoded = if needs_renewal {
-                    entry
-                        .url
-                        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
-                            NSURLBookmarkCreationOptions::WithSecurityScope,
-                            None,
-                            None,
-                        )
-                        .ok()
-                        .map(|refreshed| BASE64.encode(refreshed.to_vec()))
+                let renewed_encoded = if entry.scope.is_some()
+                    || self
+                        .scopes
+                        .active
+                        .get(&entry.resolved_path)
+                        .and_then(Weak::upgrade)
+                        .is_some()
+                {
+                    create_renewed_bookmark(&entry.url)
                 } else {
-                    None
+                    // Temporarily activate security-scoped access just long enough to renew an
+                    // unopened recent/occupied bookmark without leaking a scope lease.
+                    // SAFETY: `entry.url` is a valid security-scoped NSURL resolved above.
+                    let started = unsafe { entry.url.startAccessingSecurityScopedResource() };
+                    let renewed = if started {
+                        create_renewed_bookmark(&entry.url)
+                    } else {
+                        None
+                    };
+                    if started {
+                        // SAFETY: matched with the `startAccessingSecurityScopedResource` call above.
+                        unsafe { entry.url.stopAccessingSecurityScopedResource() };
+                    }
+                    renewed
                 };
                 relocations.push(BatchRelocation {
                     old_key: matched_key,
@@ -903,13 +1007,24 @@ impl BookmarkStore {
             (results, relocations)
         });
 
-        // Never overwrite an unrenewed bookmark's original persisted key with
-        // another entry's renewed key in the same batch.
-        let mut pinned_old_keys: HashSet<String> = relocations
+        // Never overwrite ANY persisted key in `snapshot_entries` (including unresolved
+        // destination entries or non-relocating entries) unless that key itself is vacating
+        // to a different destination with a valid renewal in this same atomic batch.
+        let mut vacating_keys: HashSet<String> = relocations
             .iter()
-            .filter(|r| r.needs_renewal && r.renewed_encoded.is_none())
+            .filter(|r| r.renewed_encoded.is_some() && r.new_key != r.old_key)
             .map(|r| r.old_key.clone())
             .collect();
+        let mut pinned_old_keys: HashSet<String> = snapshot_entries
+            .keys()
+            .filter(|k| !vacating_keys.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for r in &relocations {
+            if r.needs_renewal && r.renewed_encoded.is_none() {
+                pinned_old_keys.insert(r.old_key.clone());
+            }
+        }
         loop {
             let mut changed = false;
             for r in &mut relocations {
@@ -918,6 +1033,7 @@ impl BookmarkStore {
                     && pinned_old_keys.contains(&r.new_key)
                 {
                     r.renewed_encoded = None;
+                    vacating_keys.remove(&r.old_key);
                     pinned_old_keys.insert(r.old_key.clone());
                     changed = true;
                 }
@@ -1016,6 +1132,7 @@ pub(crate) struct TestBookmarkHarness {
     entries: BTreeMap<PathBuf, PathBuf>,
     session_aliases: BTreeMap<PathBuf, PathBuf>,
     unpersisted_reverse: BTreeMap<PathBuf, PathBuf>,
+    unresolved_bookmarks: HashSet<PathBuf>,
     fail_renewals: HashSet<PathBuf>,
     fail_all_renewals: bool,
     fail_persist: bool,
@@ -1036,6 +1153,7 @@ impl TestBookmarkHarness {
             entries: BTreeMap::new(),
             session_aliases: BTreeMap::new(),
             unpersisted_reverse: BTreeMap::new(),
+            unresolved_bookmarks: HashSet::new(),
             fail_renewals: HashSet::new(),
             fail_all_renewals: false,
             fail_persist: false,
@@ -1130,6 +1248,11 @@ impl TestBookmarkHarness {
     /// Force bookmark renewal to fail when resolving `old_key`.
     pub(crate) fn fail_renewal_for(&mut self, old_key: PathBuf) {
         self.fail_renewals.insert(old_key);
+    }
+
+    /// Simulate a persisted bookmark whose resolution fails (e.g. unmounted volume).
+    pub(crate) fn mark_unresolved(&mut self, key: PathBuf) {
+        self.unresolved_bookmarks.insert(key);
     }
 
     /// Mirror `BookmarkStore::record_path`: retire obsolete relocations, attempt to persist
@@ -1350,6 +1473,9 @@ impl TestBookmarkHarness {
         let Some((matched_key, resolved_base)) = self.find_entry(&lookup_path) else {
             return (lookup_path, None);
         };
+        if self.unresolved_bookmarks.contains(&matched_key) {
+            return (lookup_path, None);
+        }
         let exact_match = matched_key == lookup_path;
         let final_path = if exact_match {
             resolved_base.clone()
@@ -1376,7 +1502,9 @@ impl TestBookmarkHarness {
         if resolved_base != matched_key && !explicit {
             self.scopes
                 .record_relocation(matched_key.clone(), resolved_base.clone());
-            let renewal_blocked = self.fail_all_renewals
+            let dest_occupied = self.entries.contains_key(&resolved_base);
+            let renewal_blocked = dest_occupied
+                || self.fail_all_renewals
                 || self.fail_renewals.contains(&matched_key)
                 || self
                     .unpersisted_reverse
@@ -1446,7 +1574,7 @@ impl TestBookmarkHarness {
         let snapshot_unpersisted_reverse = self.unpersisted_reverse.clone();
 
         let mut results = Vec::with_capacity(queries.len());
-        let mut touched: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
+        let mut touched: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
 
         for query in queries {
             let lookup_path = self.remap_only(&query.path);
@@ -1456,6 +1584,11 @@ impl TestBookmarkHarness {
                 results.push((lookup_path, None));
                 continue;
             };
+            if self.unresolved_bookmarks.contains(&matched_key) {
+                touched.insert(matched_key, None);
+                results.push((lookup_path, None));
+                continue;
+            }
             let exact_match = matched_key == lookup_path;
             let final_path = if exact_match {
                 resolved_base.clone()
@@ -1480,41 +1613,88 @@ impl TestBookmarkHarness {
             } else {
                 None
             };
-            let entry = touched
-                .entry(matched_key)
-                .or_insert_with(|| (resolved_base.clone(), false));
-            entry.1 |= scope.is_some();
+            touched.entry(matched_key).or_insert(Some(resolved_base));
             results.push((final_path, scope));
+        }
+
+        // Also resolve all occupied destination keys in `snapshot_entries` (and
+        // transitive chains) against the same immutable snapshot.
+        let mut pending_dests: VecDeque<PathBuf> = touched
+            .iter()
+            .filter_map(|(old_key, resolved)| {
+                let dest = resolved.as_ref()?;
+                (dest != old_key).then(|| dest.clone())
+            })
+            .collect();
+        while let Some(dest_key) = pending_dests.pop_front() {
+            let mut candidates = vec![dest_key.clone()];
+            if let Ok(canon) = std::fs::canonicalize(&dest_key)
+                && canon != dest_key
+            {
+                candidates.push(canon);
+            }
+            for cand in candidates {
+                if touched.contains_key(&cand) {
+                    continue;
+                }
+                let Some(next_resolved) = snapshot_entries.get(&cand).cloned() else {
+                    continue;
+                };
+                if self.unresolved_bookmarks.contains(&cand) {
+                    touched.insert(cand, None);
+                } else {
+                    if next_resolved != cand {
+                        pending_dests.push_back(next_resolved.clone());
+                    }
+                    touched.insert(cand, Some(next_resolved));
+                }
+            }
         }
 
         let mut relocations: Vec<BatchRelocation> = touched
             .into_iter()
-            .filter(|(old_key, (resolved_base, _))| old_key != resolved_base)
-            .map(|(old_key, (resolved_base, acquired_scope))| {
-                let renewal_blocked = self.fail_all_renewals
-                    || self.fail_renewals.contains(&old_key)
-                    || snapshot_unpersisted_reverse
-                        .get(&old_key)
-                        .is_some_and(|orig| self.fail_renewals.contains(orig));
-                BatchRelocation {
-                    old_key,
-                    resolved_base,
-                    needs_renewal: acquired_scope,
-                    renewable: acquired_scope && !renewal_blocked,
-                }
+            .filter_map(|(old_key, resolved)| {
+                let resolved_base = resolved?;
+                (old_key != resolved_base).then(|| {
+                    let renewal_blocked = self.fail_all_renewals
+                        || self.fail_renewals.contains(&old_key)
+                        || snapshot_unpersisted_reverse
+                            .get(&old_key)
+                            .is_some_and(|orig| self.fail_renewals.contains(orig));
+                    BatchRelocation {
+                        old_key,
+                        resolved_base,
+                        needs_renewal: true,
+                        renewable: !renewal_blocked,
+                    }
+                })
             })
             .collect();
 
-        let mut pinned_old_keys: HashSet<PathBuf> = relocations
+        // Pin EVERY persisted key in `snapshot_entries` that is NOT vacating to a
+        // different destination with a valid renewal in this batch (preserving
+        // unresolved destination bookmarks and non-relocating entries intact!).
+        let mut vacating_keys: HashSet<PathBuf> = relocations
             .iter()
-            .filter(|r| r.needs_renewal && !r.renewable)
+            .filter(|r| r.renewable && r.resolved_base != r.old_key)
             .map(|r| r.old_key.clone())
             .collect();
+        let mut pinned_old_keys: HashSet<PathBuf> = snapshot_entries
+            .keys()
+            .filter(|k| !vacating_keys.contains(*k))
+            .cloned()
+            .collect();
+        for r in &relocations {
+            if r.needs_renewal && !r.renewable {
+                pinned_old_keys.insert(r.old_key.clone());
+            }
+        }
         loop {
             let mut changed = false;
             for r in &mut relocations {
                 if r.renewable && pinned_old_keys.contains(&r.resolved_base) {
                     r.renewable = false;
+                    vacating_keys.remove(&r.old_key);
                     pinned_old_keys.insert(r.old_key.clone());
                     changed = true;
                 }
@@ -1602,18 +1782,17 @@ pub(crate) fn record(path: &Path, cx: &mut App) {
     {
         if cx.has_global::<BookmarkStore>() {
             cx.global_mut::<BookmarkStore>().record_path(path);
+            return;
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if cx.has_global::<TestBookmarkHarness>() {
             cx.global_mut::<TestBookmarkHarness>().record_path(path);
+            return;
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = (path, cx);
-    }
+    let _ = (path, cx);
 }
 
 /// Resolve a batch of saved paths against a single immutable snapshot of the
@@ -1631,7 +1810,7 @@ pub(crate) fn resolve_saved_batch(
                 .resolve_saved_batch(queries);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if cx.has_global::<TestBookmarkHarness>() {
             return cx
@@ -1640,15 +1819,12 @@ pub(crate) fn resolve_saved_batch(
                 .into_iter()
                 .map(|(resolved, scope)| ResolvedSavedPath {
                     resolved,
-                    scope: scope.map(|_scope| ScopeGuard { _scope }),
+                    scope: scope.map(ScopeGuard::from_test),
                 })
                 .collect();
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = cx;
-    }
+    let _ = cx;
     queries
         .iter()
         .map(|query| {
@@ -1670,17 +1846,14 @@ pub(crate) fn acquire(path: &Path, cx: &mut App) -> (PathBuf, Option<ScopeGuard>
             return cx.global_mut::<BookmarkStore>().acquire_path(path, false);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if cx.has_global::<TestBookmarkHarness>() {
             let (resolved, scope) = cx.global_mut::<TestBookmarkHarness>().acquire_test(path);
-            return (resolved, scope.map(|_scope| ScopeGuard { _scope }));
+            return (resolved, scope.map(ScopeGuard::from_test));
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = cx;
-    }
+    let _ = cx;
     (path.to_path_buf(), None)
 }
 
@@ -1693,19 +1866,16 @@ pub(crate) fn acquire_explicit(path: &Path, cx: &mut App) -> (PathBuf, Option<Sc
             return cx.global_mut::<BookmarkStore>().acquire_path(path, true);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if cx.has_global::<TestBookmarkHarness>() {
             let (resolved, scope) = cx
                 .global_mut::<TestBookmarkHarness>()
                 .acquire_explicit_test(path);
-            return (resolved, scope.map(|_scope| ScopeGuard { _scope }));
+            return (resolved, scope.map(ScopeGuard::from_test));
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = cx;
-    }
+    let _ = cx;
     (path.to_path_buf(), None)
 }
 
@@ -1718,16 +1888,13 @@ pub(crate) fn has_persisted_bookmark(path: &Path, cx: &App) -> bool {
             return store.has_persisted_bookmark(path);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if let Some(harness) = cx.try_global::<TestBookmarkHarness>() {
             return harness.has_persisted_bookmark(path);
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = (path, cx);
-    }
+    let _ = (path, cx);
     true
 }
 
@@ -1740,16 +1907,13 @@ pub(crate) fn persistable_path(path: &Path, cx: &App) -> PathBuf {
             return store.persistable_path(path);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if let Some(harness) = cx.try_global::<TestBookmarkHarness>() {
             return harness.persistable_path(path);
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = cx;
-    }
+    let _ = cx;
     path.to_path_buf()
 }
 
@@ -1762,16 +1926,13 @@ pub(crate) fn remap(path: &Path, cx: &App) -> PathBuf {
             return store.remap_only(path);
         }
     }
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    #[cfg(test)]
     {
         if let Some(harness) = cx.try_global::<TestBookmarkHarness>() {
             return harness.remap_only(path);
         }
     }
-    #[cfg(not(any(test, all(target_os = "macos", feature = "mac-app-store"))))]
-    {
-        let _ = cx;
-    }
+    let _ = cx;
     path.to_path_buf()
 }
 
@@ -2268,6 +2429,92 @@ mod tests {
             BookmarkFile::load(&store_path)
                 .entries
                 .contains_key("/tmp/new")
+        );
+    }
+
+    #[test]
+    fn batch_resolve_chases_occupied_destination_keys_and_preserves_unresolved_destinations() {
+        let a = PathBuf::from("/tmp/occupied/A.tb");
+        let b = PathBuf::from("/tmp/occupied/B.tb");
+        let c = PathBuf::from("/tmp/occupied/C.tb");
+
+        // 1. Even if only A is queried while B is an unqueried persisted bookmark (B -> C),
+        //    `resolve_saved_batch_test` chases occupied destination key B in the same immutable
+        //    snapshot, renews BOTH B -> C and A -> B without leaking a scope for unopened B!
+        let mut harness = TestBookmarkHarness::new();
+        harness.register_bookmark(a.clone(), b.clone());
+        harness.register_bookmark(b.clone(), c.clone());
+        let resolved = harness.resolve_saved_batch_test(&[SavedBatchQuery {
+            path: a.clone(),
+            acquire_scope: true,
+        }]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].0, b);
+        assert!(resolved[0].1.is_some());
+        assert_eq!(
+            harness.active_scope_count(),
+            1,
+            "unopened occupied destination B must not leak an active scope"
+        );
+        assert_eq!(harness.persisted_entries().get(&b), Some(&b));
+        assert_eq!(harness.persisted_entries().get(&c), Some(&c));
+        assert!(!harness.persisted_entries().contains_key(&a));
+
+        // 2. If occupied destination key B CANNOT be resolved (e.g. unmounted volume),
+        //    A -> B MUST NOT overwrite B's persisted bookmark on disk!
+        let mut unresolved = TestBookmarkHarness::new();
+        unresolved.register_bookmark(a.clone(), b.clone());
+        unresolved.register_bookmark(b.clone(), c.clone());
+        unresolved.mark_unresolved(b.clone());
+        let res_unres = unresolved.resolve_saved_batch_test(&[SavedBatchQuery {
+            path: a.clone(),
+            acquire_scope: true,
+        }]);
+        assert_eq!(res_unres[0].0, b);
+        assert!(res_unres[0].1.is_some());
+        assert_eq!(
+            unresolved.persisted_entries().get(&b),
+            Some(&c),
+            "unresolved occupied destination bookmark at B MUST be preserved untouched"
+        );
+        assert_eq!(
+            unresolved.persisted_entries().get(&a),
+            Some(&b),
+            "A's original bookmark must stay untouched when destination B is pinned"
+        );
+        assert_eq!(unresolved.persistable_path(&b), a);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
+    #[test]
+    fn bookmark_store_batch_preserves_unresolved_occupied_destination_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store-occupied.json");
+        let mut store = BookmarkStore {
+            storage_path: store_path.clone(),
+            data: BookmarkFile::default(),
+            session_aliases: BTreeMap::new(),
+            unpersisted_reverse: BTreeMap::new(),
+            scopes: ScopeTable::default(),
+            last_durability_error: None,
+        };
+        let b_key = dir.path().join("B.tb").to_string_lossy().into_owned();
+        store
+            .data
+            .entries
+            .insert(b_key.clone(), "dW5yZXNvbHZlZC1ib29rbWFyaw==".into());
+        assert!(store.persist().committed_on_disk());
+
+        let res = store.resolve_saved_batch(&[SavedBatchQuery {
+            path: dir.path().join("B.tb"),
+            acquire_scope: false,
+        }]);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].resolved, dir.path().join("B.tb"));
+        assert_eq!(
+            store.data.entries.get(&b_key).map(String::as_str),
+            Some("dW5yZXNvbHZlZC1ib29rbWFyaw=="),
+            "unresolved persisted bookmark must remain preserved intact"
         );
     }
 }

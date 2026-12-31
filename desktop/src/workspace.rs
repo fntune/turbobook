@@ -343,12 +343,14 @@ impl Workspace {
         let mut any_migrated = false;
         let mut outcome = ColdLaunchOutcome::default();
 
-        // Resolve ALL saved workspace tabs, projects, active/collapsed state, and remembered
-        // project folders against ONE immutable bookmark snapshot BEFORE committing bookmark
-        // renewals or recording any explicit cold-launch paths. Otherwise resolving a rename
-        // chain (e.g. B -> C, A -> B) or an explicit launch at a reused path overwrites the
-        // second saved bookmark before it is resolved!
+        // Resolve ALL saved workspace tabs, projects, active/collapsed state, remembered
+        // project folders, AND Open Recent paths against ONE immutable bookmark snapshot
+        // BEFORE committing bookmark renewals or recording any explicit cold-launch paths.
+        // Otherwise resolving a rename chain (e.g. A open, B recent-only -> B -> C, A -> B)
+        // or an explicit launch at a reused path overwrites the second saved bookmark before
+        // it is resolved!
         let saved_project_folders = Preferences::current(cx).project_folders;
+        let saved_recent_paths = crate::saved_recent_notebooks(cx);
         let mut batch_queries = Vec::new();
         let mut tab_path_query_ix: Vec<Option<usize>> = Vec::with_capacity(state.open_tabs.len());
         let mut tab_project_query_ix: Vec<Option<usize>> =
@@ -412,12 +414,45 @@ impl Workspace {
                 acquire_scope: true,
             });
         }
+        let recent_paths_query_start = batch_queries.len();
+        for raw_recent in &saved_recent_paths {
+            batch_queries.push(crate::bookmarks::SavedBatchQuery {
+                path: raw_recent.clone(),
+                acquire_scope: false,
+            });
+        }
 
         let mut batch_results: Vec<Option<crate::bookmarks::ResolvedSavedPath>> =
             crate::bookmarks::resolve_saved_batch(&batch_queries, cx)
                 .into_iter()
                 .map(Some)
                 .collect();
+
+        // Update stored Open Recent paths to their resolved destinations BEFORE any tabs or
+        // explicit cold-launch paths can reuse their old keys.
+        let mut resolved_recent_pairs: Vec<(PathBuf, PathBuf)> =
+            Vec::with_capacity(saved_recent_paths.len());
+        let mut recent_replacements: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (offset, raw_recent) in saved_recent_paths.iter().enumerate() {
+            let resolved_entry = batch_results[recent_paths_query_start + offset]
+                .take()
+                .expect("batch result for saved recent notebook");
+            let resolved = resolved_entry.resolved;
+            resolved_recent_pairs.push((raw_recent.clone(), resolved.clone()));
+            if resolved != *raw_recent && crate::bookmarks::has_persisted_bookmark(&resolved, cx) {
+                recent_replacements.push((raw_recent.clone(), resolved));
+            }
+        }
+        filter_unpinned_project_replacements(&saved_recent_paths, &mut recent_replacements);
+        let recent_overrides: Vec<(PathBuf, PathBuf)> = resolved_recent_pairs
+            .into_iter()
+            .filter(|(raw, live)| {
+                live != raw && !recent_replacements.iter().any(|(old, _)| old == raw)
+            })
+            .collect();
+        if !recent_replacements.is_empty() || !recent_overrides.is_empty() {
+            crate::replace_recent_notebooks(&recent_replacements, &recent_overrides, cx);
+        }
 
         // Migrate remembered project folders atomically first so `resolve_project` sees the
         // updated folder roots, and retain their acquired scopes directly in `project_scopes`.

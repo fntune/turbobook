@@ -983,6 +983,7 @@ impl Notebook {
                         update.attempts = 0;
                         self.widgets.retry_tasks.remove(&widget_id);
                         self.widgets.pending_updates.insert(widget_id, update);
+                        self.pending_reconnect_widget_flush = true;
                     } else if self.widgets.resume_epoch > dispatch_epoch
                         && self.widget_transport_connected()
                         && !self.widgets.debounce_tasks.contains_key(&widget_id)

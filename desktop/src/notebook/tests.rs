@@ -3839,7 +3839,9 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
             );
 
             // 2. While a second pull is downloading, user types new edits into row-1 and row-2.
-            let pre_pull_2 = book.snapshot_local_drafts_for_pull(cx);
+            let (pull_id_2, pre_pull_2) = book
+                .begin_pending_destructive_drive_pull_with_operation_id("op-pull-2".into(), cx)
+                .expect("start second pull");
             book.fields["row-1"]
                 .input
                 .update(cx, |i, cx| i.set_value("typed_during_download_1", w, cx));
@@ -3847,13 +3849,14 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
                 .input
                 .update(cx, |i, cx| i.set_value("typed_during_download_2", w, cx));
 
-            // Server sends pulled projection, then DriveSynced(pulled) reply confirms success.
+            // Server sends pulled projection + completion confirmation, then DriveSynced(pulled) reply confirms success.
             let mut pulled = book.state.clone().unwrap();
             pulled.event = 2;
             pulled.cells[0].source = "remote_0".into();
             pulled.cells[1].source = "remote_1".into();
             pulled.cells[2].source = "remote_2".into();
             book.receive(pulled, w, cx);
+            book.last_observed_drive_pull_outcome = Some(("op-pull-2".into(), true, true));
 
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
@@ -3876,7 +3879,7 @@ fn drive_pull_failure_keeps_drafts_and_success_preserves_typing_during_download(
                 true,
                 None,
                 None,
-                None,
+                Some(pull_id_2),
                 &pre_pull_2,
                 Ok(Reply::DriveSynced(outcome)),
                 w,
@@ -6529,6 +6532,13 @@ fn pending_destructive_drive_pull_blocks_publish_on_navigation_and_draft_send(
             assert!(book.test_sent_drafts.is_empty());
 
             // Output-only pull completes (source stays "x = 0", only outputs changed on server).
+            let op_id = book
+                .pending_destructive_pull
+                .as_ref()
+                .unwrap()
+                .operation_id
+                .clone();
+            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -6679,6 +6689,13 @@ fn destructive_drive_pull_aba_edit_preserves_draft_on_normal_and_committed_with_
                 book.state.as_mut().unwrap().cells[2].revision = 2;
                 book.state.as_mut().unwrap().cells[2].source = "remote_z = 99".into();
 
+                let op_id = book
+                    .pending_destructive_pull
+                    .as_ref()
+                    .unwrap()
+                    .operation_id
+                    .clone();
+                book.last_observed_drive_pull_outcome = Some((op_id, true, true));
                 let reply = if use_committed_with_error {
                     Reply::DriveSyncCommittedWithError {
                         outcome: make_outcome(DriveSyncState::Dirty),
@@ -7290,6 +7307,13 @@ fn destructive_drive_pull_blocked_by_in_flight_publish_replacements_and_draft_se
             book.state.as_mut().unwrap().cells[0].source = "remote_0 = 10".into();
             book.state.as_mut().unwrap().cells[1].revision = 2;
             book.state.as_mut().unwrap().cells[1].source = "remote_1 = 20".into();
+            let op_id = book
+                .pending_destructive_pull
+                .as_ref()
+                .unwrap()
+                .operation_id
+                .clone();
+            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -7999,6 +8023,13 @@ fn destructive_drive_pull_blocks_run_and_subsequent_typing_drafts_until_completi
             book.state.as_mut().unwrap().cells[0].source = "remote_x = 99".into();
             book.state.as_mut().unwrap().cells[1].revision = 2;
             book.state.as_mut().unwrap().cells[1].source = "remote_y = 99".into();
+            let op_id = book
+                .pending_destructive_pull
+                .as_ref()
+                .unwrap()
+                .operation_id
+                .clone();
+            book.last_observed_drive_pull_outcome = Some((op_id, true, true));
             let outcome = DriveSyncOutcome {
                 action: "pulled".into(),
                 conflict: false,
@@ -11511,6 +11542,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 NotebookStatusProbe {
                     id: "sess-resume-gen".into(),
                     path: Some(path.clone()),
+                    path_digest: None,
                     event: 10,
                     kernel_generation: 0,
                     drive_state: DriveSyncServerState::from_in_flight(false),
@@ -11534,6 +11566,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 NotebookStatusProbe {
                     id: "sess-resume-gen".into(),
                     path: Some(path.clone()),
+                    path_digest: None,
                     event: 12,
                     kernel_generation: 0,
                     drive_state: DriveSyncServerState::from_in_flight(false),
@@ -11588,6 +11621,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 NotebookStatusProbe {
                     id: "sess-resume-gen".into(),
                     path: Some(path.clone()),
+                    path_digest: None,
                     event: 14,
                     kernel_generation: 0,
                     drive_state: DriveSyncServerState::from_in_flight(false),
@@ -11606,6 +11640,7 @@ fn resume_generation_rejects_stale_status_probe_and_mirrors_higher_target_guard_
                 NotebookStatusProbe {
                     id: "sess-resume-gen".into(),
                     path: Some(path.clone()),
+                    path_digest: None,
                     event: 12,
                     kernel_generation: 1,
                     drive_state: DriveSyncServerState::from_in_flight(false),
@@ -11906,8 +11941,11 @@ fn four_consecutive_status_probe_failures_trigger_fresh_subscription_recovery_an
                 "4 consecutive status probe failures must trigger automatic fresh-subscription recovery"
             );
             // If fresh-subscription recovery ALSO fails, surface a visible Retry banner!
+            let conn_gen = book.generation;
             book.finish_fresh_subscription_recovery(
                 "sess-large-status",
+                conn_gen,
+                probe_gen,
                 Err(anyhow::anyhow!("transient subscribe failure")),
                 w,
                 cx,
@@ -12699,6 +12737,863 @@ fn result_inspector_space_matches_cell_current_output_after_clear_and_drive_pull
             assert!(!book.widget_owners.contains_key("w_pre_pull"));
             assert!(!book.outputs.contains_key(&OutputOwner::Run { id: "run-1".into() }));
             book.dismiss_inspector(w, cx);
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn fresh_subscription_recovery_checks_both_generations_and_preserves_actor_and_in_flight_replies(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use turbobook::protocol::{CellState, Projection, SessionState};
+
+    cx.executor().allow_parking();
+    cx.update(gpui_kit::init);
+
+    let dir = tempfile::tempdir().unwrap();
+    let session_id = "fedcba9876543210fedcba9876543210";
+    let sock_path = dir.path().join(format!("{session_id}.sock"));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let attach_count = Arc::new(AtomicUsize::new(0));
+    let draft_actors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drive_actors = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let attach_count_srv = Arc::clone(&attach_count);
+    let draft_actors_srv = Arc::clone(&draft_actors);
+    let drive_actors_srv = Arc::clone(&drive_actors);
+
+    let demo_path = dir.path().join("demo.tb");
+    let demo_path_srv = demo_path.clone();
+    let make_proj = move |path: &Path, seq: u64, source: &str| Projection {
+        cursor: Cursor {
+            session: session_id.into(),
+            sequence: seq,
+        },
+        state: SessionState {
+            path: Some(path.to_path_buf()),
+            python: PathBuf::from("python3"),
+            lifetime: Lifetime::Editor,
+            revision: seq,
+            saved_revision: 1,
+            drafts: Vec::new(),
+            editor_count: 1,
+            active: None,
+            pending: Vec::new(),
+            pause: None,
+            unknown_runs: Vec::new(),
+            recovery_available: false,
+            recovered_drafts: Vec::new(),
+            backend: Default::default(),
+            kernel_pid: None,
+            kernel_rss_bytes: None,
+            python_version: None,
+            vars_generation: 0,
+            stdin_prompt: None,
+            drive: None,
+            draft_generation: 1,
+            kernel_generation: 0,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
+        },
+        cells: vec![CellState {
+            id: "row-0".into(),
+            kind: CellKind::Code,
+            source: source.into(),
+            revision: seq,
+            result_revision: None,
+            result_actor: None,
+            previous_session: false,
+            exec_count: None,
+            exec_ms: None,
+            collapsed: false,
+            output_collapsed: false,
+            sql_connection: None,
+            sql_into: None,
+            cell_view: None,
+            outputs: OutputRange {
+                owner: OutputOwner::Cell {
+                    id: "row-0".into(),
+                    generation: 1,
+                },
+                count: 0,
+            },
+        }],
+        runs: Vec::new(),
+    };
+
+    let make_proj_srv = make_proj;
+    let server = std::thread::spawn(move || {
+        let mut keep_alive = Vec::new();
+        let mut sub_calls = 0usize;
+        for incoming in listener.incoming() {
+            let Ok(stream) = incoming else { break };
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let env: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let actor = env["actor"].as_str().unwrap_or_default().to_owned();
+            let req_kind = env["request"]["command"]
+                .as_str()
+                .or_else(|| env["request"].as_str())
+                .unwrap_or_default();
+            let mut stream = reader.into_inner();
+            match req_kind {
+                "attach_as" => {
+                    attach_count_srv.fetch_add(1, Ordering::SeqCst);
+                    writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap()).unwrap();
+                    stream.flush().unwrap();
+                    keep_alive.push(stream);
+                }
+                "subscribe" => {
+                    sub_calls += 1;
+                    let proj = match sub_calls {
+                        1 => make_proj_srv(&demo_path_srv, 1, "x = 1"),
+                        _ => make_proj_srv(&demo_path_srv, 5, "x = 5"),
+                    };
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::to_string(&StreamFrame::Projection(Box::new(proj))).unwrap()
+                    )
+                    .unwrap();
+                    stream.flush().unwrap();
+                    keep_alive.push(stream);
+                }
+                "draft" => {
+                    draft_actors_srv.lock().unwrap().push(actor);
+                    writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap()).unwrap();
+                    stream.flush().unwrap();
+                }
+                "drive_sync" | "at_notebook" => {
+                    // Reject if caller actor does not match the original draft owner!
+                    let owner = draft_actors_srv
+                        .lock()
+                        .unwrap()
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    drive_actors_srv.lock().unwrap().push(actor.clone());
+                    let reply = if actor == owner {
+                        Reply::Ok
+                    } else {
+                        Reply::Error {
+                            code: "conflict".into(),
+                            message: "another editor has active drafts".into(),
+                            cause: None,
+                        }
+                    };
+                    writeln!(stream, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                    stream.flush().unwrap();
+                }
+                "stop" => {
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap());
+                    let _ = stream.flush();
+                    break;
+                }
+                _ => {
+                    let _ = writeln!(stream, "{}", serde_json::to_string(&Reply::Ok).unwrap());
+                    let _ = stream.flush();
+                }
+            }
+        }
+        drop(keep_alive);
+    });
+
+    let client = Client::connect_in(dir.path().to_path_buf(), session_id).unwrap();
+    let (conn, initial_frames) = Connection::from_client(client).unwrap();
+    let original_actor = conn.actor().to_owned();
+
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(Some(dir.path().join("demo.tb")), cx);
+        book.connection = Some(conn);
+        book.subscribe(initial_frames, w, cx);
+        book
+    });
+
+    // Wait for initial Projection(seq=1) to land.
+    for _ in 0..50 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+        let ready = window
+            .read_with(cx, |book, _| {
+                book.state.as_ref().is_some_and(|s| s.event == 1)
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    window
+        .update(cx, |book, w, cx| {
+            assert_eq!(book.state.as_ref().unwrap().event, 1);
+            assert_eq!(attach_count.load(Ordering::SeqCst), 1);
+
+            // 1. P2-4: Stale `resume_generation` MUST reject BOTH `Err` and `Ok` outcomes!
+            let stale_gen = book.generation;
+            let stale_probe_gen = book.resume_generation;
+            book.resume_generation = book.resume_generation.wrapping_add(1);
+            book.finish_fresh_subscription_recovery(
+                session_id,
+                stale_gen,
+                stale_probe_gen,
+                Err(anyhow::anyhow!("stale recovery error")),
+                w,
+                cx,
+            );
+            assert!(
+                book.status_probe_recovery_error.is_none(),
+                "stale resume_generation must reject Err outcome"
+            );
+            let (_, dummy_rx) = async_channel::bounded(1);
+            book.finish_fresh_subscription_recovery(
+                session_id,
+                stale_gen,
+                stale_probe_gen,
+                Ok(crate::connection::FreshSubscription::for_test(
+                    ReceivedFrame::reconnected(StreamFrame::Projection(Box::new(make_proj(
+                        &demo_path, 99, "stale",
+                    )))),
+                    dummy_rx,
+                )),
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.state.as_ref().unwrap().event,
+                1,
+                "stale resume_generation must reject Ok outcome"
+            );
+
+            // 2. Start an in-flight Request::Draft AND an in-flight Drive command reply whose
+            //    callbacks capture `self.generation` BEFORE fresh subscription recovery completes!
+            book.enter_now("row-0", false, false, w, cx);
+            book.fields["row-0"].input.update(cx, |i, cx| {
+                i.set_value("draft_in_flight = 1", w, cx);
+                cx.emit(InputEvent::Change);
+            });
+            book.note_draft(w, cx);
+            book.send_draft(w, cx);
+            assert!(book.sending_draft);
+
+            // Also queue an in-flight Drive RPC callback via `request_remote` (like `execute_drive_sync`):
+            let drive_sync_id = book
+                .begin_drive_sync_with_operation_id("op-inflight-drive".into())
+                .expect("start drive sync");
+            book.request_remote(
+                |_client| Ok(Reply::Ok),
+                move |this, result, _, _| {
+                    assert!(result.is_ok());
+                    this.clear_drive_sync(Some(drive_sync_id));
+                },
+                w,
+                cx,
+            );
+            assert_eq!(book.active_drive_sync_id, Some(drive_sync_id));
+
+            let conn_gen_before = book.generation;
+            let sub_gen_before = book.subscription_generation;
+
+            // 3. Perform real fresh subscription recovery (`open_fresh_subscription` +
+            //    `finish_fresh_subscription_recovery`) while Draft & Drive RPCs are STILL in flight!
+            let fresh = book
+                .connection
+                .as_ref()
+                .unwrap()
+                .open_fresh_subscription()
+                .unwrap();
+            let gen_now = book.generation;
+            let probe_now = book.resume_generation;
+            book.finish_fresh_subscription_recovery(
+                session_id,
+                gen_now,
+                probe_now,
+                Ok(fresh),
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.generation, conn_gen_before,
+                "fresh subscription recovery MUST keep self.generation unchanged so in-flight replies complete"
+            );
+            assert!(
+                book.subscription_generation > sub_gen_before,
+                "fresh subscription recovery must advance subscription_generation to ignore retired reader frames"
+            );
+            assert_eq!(
+                book.connection.as_ref().unwrap().actor(),
+                original_actor,
+                "fresh subscription recovery MUST keep the exact same actor identity"
+            );
+            assert_eq!(
+                attach_count.load(Ordering::SeqCst),
+                1,
+                "fresh subscription recovery MUST NOT call attach_as again"
+            );
+            assert_eq!(
+                book.state.as_ref().unwrap().event,
+                5,
+                "first complete Projection from fresh subscription must be applied immediately"
+            );
+            assert!(book.sending_draft);
+            assert_eq!(book.active_drive_sync_id, Some(drive_sync_id));
+        })
+        .unwrap();
+
+    // 4. Let the in-flight Draft and Drive replies land AFTER fresh subscription recovery ->
+    //    BOTH MUST complete cleanly instead of being silently dropped and stuck busy!
+    cx.run_until_parked();
+
+    window
+        .update(cx, |book, _, _| {
+            assert!(
+                !book.sending_draft,
+                "in-flight Draft reply arriving after fresh subscription recovery must complete cleanly"
+            );
+            assert!(book.draft_saved.is_some());
+            assert!(
+                book.active_drive_sync_id.is_none(),
+                "in-flight Drive command reply arriving after fresh subscription recovery must complete cleanly"
+            );
+
+            // 5. Subsequent Drive pull uses the EXACT SAME actor ID, matching server draft ownership
+            //    with ZERO "another editor has active drafts" conflict!
+            let pull_reply = book
+                .connection
+                .as_ref()
+                .unwrap()
+                .client()
+                .call(Request::DriveSync {
+                    force: false,
+                    pull: true,
+                    discard_local: true,
+                    expected_revision: Some(5),
+                    expected_draft_generation: Some(1),
+                    expected_file_id: None,
+                    operation_id: Some("op-after-fresh".into()),
+                })
+                .unwrap()
+                .checked();
+            assert!(
+                pull_reply.is_ok(),
+                "Drive pull after fresh subscription recovery must succeed with original actor identity: {pull_reply:?}"
+            );
+            assert_eq!(
+                drive_actors.lock().unwrap().as_slice(),
+                std::slice::from_ref(&original_actor)
+            );
+
+            let _ = book
+                .connection
+                .as_ref()
+                .unwrap()
+                .client()
+                .call(Request::Stop { force: true });
+            book.connection.take();
+        })
+        .unwrap();
+    let _ = server.join();
+}
+
+#[gpui_kit::test]
+fn removing_last_unverified_widget_owner_via_delete_or_clear_flushes_pending_update(
+    cx: &mut TestAppContext,
+) {
+    use turbobook::protocol::{Actor, CellState, Output};
+
+    cx.update(gpui_kit::init);
+    let actor = Actor {
+        id: "u1".into(),
+        kind: ActorKind::Mac,
+    };
+    let window = cx.open_window(gpui_kit::size(px(940.), px(600.)), |w, cx| {
+        let mut book = Notebook::unconnected(None, cx);
+        book.test_connected_override = true;
+        let mut snap = many_cells(3);
+        snap.id = "sess-unverified-flush".into();
+        snap.event = 10;
+        snap.kernel_generation = 0;
+        for cell in &mut snap.cells {
+            cell.result_revision = Some(1);
+            cell.result_actor = Some(actor.clone());
+        }
+        book.receive_with_kernel_generation(snap, 0, w, cx);
+        book
+    });
+    cx.run_until_parked();
+
+    let checkbox_out = |widget_id: &str| {
+        let mut data = std::collections::BTreeMap::new();
+        data.insert(
+            "application/vnd.turbobook.widget+json".to_owned(),
+            serde_json::json!({
+                "widget_id": widget_id,
+                "kind": "checkbox",
+                "label": widget_id,
+                "value": false
+            })
+            .to_string(),
+        );
+        PresentedOutput::prepare(Output {
+            kind: "display_data".into(),
+            data,
+            ..Default::default()
+        })
+    };
+
+    window
+        .update(cx, |book, w, cx| {
+            let owner0 = OutputOwner::Cell {
+                id: "row-0".into(),
+                generation: 1,
+            };
+            let owner1 = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 1,
+            };
+            let owner2 = OutputOwner::Cell {
+                id: "row-2".into(),
+                generation: 1,
+            };
+            for (cid, owner) in [
+                ("row-0", &owner0),
+                ("row-1", &owner1),
+                ("row-2", &owner2),
+            ] {
+                prove_cell_run_in_current_kernel(book, cid, &format!("run-{cid}"));
+                book.cell_outputs.insert(
+                    cid.into(),
+                    OutputRange {
+                        owner: owner.clone(),
+                        count: 1,
+                    },
+                );
+            }
+
+            // Visible owner0 verified cleanly; hidden owner1 & owner2 failed verification!
+            let tok0 = Arc::new(());
+            book.outputs.insert(
+                owner0.clone(),
+                LoadedOutput {
+                    pending: Some(tok0.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(&owner0, &tok0, Ok(vec![checkbox_out("w_multi")]), w, cx);
+
+            for hidden in [&owner1, &owner2] {
+                book.widget_owners
+                    .entry("w_multi".into())
+                    .or_default()
+                    .insert(hidden.clone());
+                book.pending_reconnect_widget_owners.insert(hidden.clone());
+                let tok = Arc::new(());
+                book.outputs.insert(
+                    hidden.clone(),
+                    LoadedOutput {
+                        pending: Some(tok.clone()),
+                        requested: 1,
+                        ..Default::default()
+                    },
+                );
+                book.complete_output(
+                    hidden,
+                    &tok,
+                    Err(anyhow::anyhow!("hidden verification failed")),
+                    w,
+                    cx,
+                );
+            }
+            assert!(book.widget_verification_error("w_multi").is_some());
+
+            // User edits visible widget -> queued, NOT dispatched while hidden owners are unverified!
+            book.widgets.test_connected_sink = Some(Vec::new());
+            book.widgets.test_dispatched_requests.clear();
+            book.send_widget_update("w_multi".into(), serde_json::json!(true), w, cx);
+            assert!(book.widgets.test_dispatched_requests.is_empty());
+
+            // 1. Another editor deletes row-2 (1 of 2 unverified owners) -> STILL blocked because
+            //    row-1 is still unverified!
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-unverified-flush".into(),
+                        sequence: 11,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-2".into() }),
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert!(book.widget_verification_error("w_multi").is_some());
+            assert!(
+                book.widgets.test_dispatched_requests.is_empty(),
+                "must stay blocked while row-1 is still unverified"
+            );
+
+            // 2. Another editor clears row-1's output (the LAST unverified owner!) ->
+            //    verification error disappears AND queued update flushes ONCE!
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-unverified-flush".into(),
+                        sequence: 12,
+                    },
+                    kind: "output_cleared".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 1,
+                        cell: CellState {
+                            id: "row-1".into(),
+                            kind: CellKind::Code,
+                            source: "cb".into(),
+                            revision: 1,
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-1".into(),
+                                    generation: 2,
+                                },
+                                count: 0,
+                            },
+                        },
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert!(book.widget_verification_error("w_multi").is_none());
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_multi".to_owned(), serde_json::json!(true))][..]),
+                "removing the last unverified owner via ClearOutputs must flush queued widget update ONCE"
+            );
+
+            // 3. Also test deleting the last unverified owner directly (via CellChange::Delete)
+            //    when replay is complete vs when replay is still pending!
+            let owner1_new = OutputOwner::Cell {
+                id: "row-1".into(),
+                generation: 3,
+            };
+            book.cell_outputs.insert(
+                "row-1".into(),
+                OutputRange {
+                    owner: owner1_new.clone(),
+                    count: 1,
+                },
+            );
+            book.widget_owners
+                .entry("w_multi".into())
+                .or_default()
+                .insert(owner1_new.clone());
+            book.unverified_widget_owners.insert(owner1_new);
+            book.widgets.test_connected_sink.as_mut().unwrap().clear();
+            book.widgets.test_dispatched_requests.clear();
+
+            // Queue update while resumed replay is active -> deleting row-1 must NOT flush until
+            // replay completes!
+            book.stream_frame(
+                Ok(ReceivedFrame::reconnected(StreamFrame::Resumed(Cursor {
+                    session: "sess-unverified-flush".into(),
+                    sequence: 12,
+                }))),
+                w,
+                cx,
+            );
+            book.send_widget_update("w_multi".into(), serde_json::json!(false), w, cx);
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-unverified-flush".into(),
+                        sequence: 13,
+                    },
+                    kind: "cell_deleted".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Delete { id: "row-1".into() }),
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert!(
+                book.widgets.test_dispatched_requests.is_empty(),
+                "must STILL wait for resumed replay to finish before flushing"
+            );
+
+            // Status confirms event 13 -> replay finishes and flushes queued update!
+            let mut snap13 = book.state.clone().unwrap();
+            snap13.event = 13;
+            book.finish_resumed_snapshot_reply(
+                "sess-unverified-flush",
+                snap13,
+                0,
+                DriveSyncServerState::from_in_flight(false),
+                w,
+                cx,
+            );
+            assert_eq!(
+                book.widgets.test_connected_sink.as_deref(),
+                Some(&[("w_multi".to_owned(), serde_json::json!(false))][..])
+            );
+        })
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn current_run_persistence_error_displayed_when_cell_produced_zero_normal_outputs(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{base::Root, test::TestWindowExt as _};
+    use turbobook::protocol::{Actor, CellState, Outcome, Output};
+
+    cx.update(gpui_kit::init);
+    let actor = Actor {
+        id: "u1".into(),
+        kind: ActorKind::Mac,
+    };
+    let mut book_entity: Option<Entity<Notebook>> = None;
+    let window = cx.add_window(|w, cx| {
+        let book = cx.new(|cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snap = many_cells(2);
+            snap.id = "sess-zero-out-err".into();
+            snap.event = 1;
+            snap.cells[0].source = "x = 1".into();
+            snap.cells[0].revision = 1;
+            snap.cells[0].result_revision = Some(1);
+            snap.cells[0].result_actor = Some(actor.clone());
+            snap.cells[0].previous_session = false;
+            // Drive-pulled empty cell on row-1 (previous_session = true)
+            snap.cells[1].source = "y = 2".into();
+            snap.cells[1].revision = 1;
+            snap.cells[1].result_revision = Some(1);
+            snap.cells[1].result_actor = Some(actor.clone());
+            snap.cells[1].previous_session = true;
+            book.receive(snap, w, cx);
+            book
+        });
+        book_entity = Some(book.clone());
+        Root::new(book, w, cx)
+    });
+    let book = book_entity.unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window.into(), |_, w, cx| {
+        book.update(cx, |book, cx| {
+            // 1. Cell row-0 ran `x = 1` producing 0 normal cell outputs (`cell_outputs.count == 0`),
+            //    then persistence/history appended an error output to `run.outputs` (count == 1)!
+            book.cell_outputs.insert(
+                "row-0".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-0".into(),
+                        generation: 1,
+                    },
+                    count: 0,
+                },
+            );
+            let run_owner = OutputOwner::Run {
+                id: "run-persist-err".into(),
+            };
+            let run_range = OutputRange {
+                owner: run_owner.clone(),
+                count: 1,
+            };
+            book.upsert_run(
+                RunState {
+                    id: "run-persist-err".into(),
+                    cell: Some("row-0".into()),
+                    revision: Some(1),
+                    source: "x = 1".into(),
+                    actor: actor.clone(),
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    outputs: run_range.clone(),
+                    duration_ms: Some(3),
+                    kernel_generation: Some(0),
+                },
+                false,
+            );
+            let tok = Arc::new(());
+            book.outputs.insert(
+                run_owner.clone(),
+                LoadedOutput {
+                    pending: Some(tok.clone()),
+                    requested: 1,
+                    ..Default::default()
+                },
+            );
+            book.complete_output(
+                &run_owner,
+                &tok,
+                Ok(vec![PresentedOutput::prepare(Output {
+                    kind: "error".into(),
+                    ename: Some("Error".into()),
+                    evalue: Some("recovery: disk full".into()),
+                    traceback: vec!["recovery: disk full".into()],
+                    ..Default::default()
+                })]),
+                w,
+                cx,
+            );
+
+            // BOTH cell view (`current_cell_output_range`) AND Space inspector (`result_range`)
+            // MUST return the run's persistence error range!
+            assert_eq!(
+                book.current_cell_output_range("row-0"),
+                Some(run_range.clone()),
+                "cell view must display current-run persistence/history errors even when cell_outputs.count == 0"
+            );
+            assert_eq!(
+                book.result_range("row-0"),
+                Some(run_range),
+                "Space inspector must display current-run persistence/history errors even when cell_outputs.count == 0"
+            );
+
+            // Contrast A: Drive-pulled empty cell (`previous_session == true`) MUST still return None!
+            book.cell_outputs.insert(
+                "row-1".into(),
+                OutputRange {
+                    owner: OutputOwner::Cell {
+                        id: "row-1".into(),
+                        generation: 1,
+                    },
+                    count: 0,
+                },
+            );
+            book.upsert_run(
+                RunState {
+                    id: "run-old-row1".into(),
+                    cell: Some("row-1".into()),
+                    revision: Some(1),
+                    source: "y = 2".into(),
+                    actor: actor.clone(),
+                    started: true,
+                    outcome: Some(Outcome::Succeeded),
+                    outputs: OutputRange {
+                        owner: OutputOwner::Run {
+                            id: "run-old-row1".into(),
+                        },
+                        count: 1,
+                    },
+                    duration_ms: Some(3),
+                    kernel_generation: Some(0),
+                },
+                false,
+            );
+            assert_eq!(book.current_cell_output_range("row-1"), None);
+            assert_eq!(book.result_range("row-1"), None);
+
+            // Open Space inspector on row-0 to verify rendered dialog shows the error & Output title!
+            book.active = "row-0".into();
+            book.inspect(Inspector::Output("row-0".into()), w, cx);
+        });
+        w.render_frame(cx);
+        let cell_err = w
+            .within((
+                gpui_kit::ElementId::from("cell"),
+                gpui_kit::SharedString::from("row-0"),
+            ))
+            .find("error-summary");
+        assert!(
+            cell_err
+                .label()
+                .is_some_and(|l| l.contains("recovery: disk full")),
+            "cell view must render current-run persistence error, got {:?}",
+            cell_err.label()
+        );
+        let insp_err = w.within("notebook-inspector").find("error-summary");
+        assert!(
+            insp_err
+                .label()
+                .is_some_and(|l| l.contains("recovery: disk full")),
+            "Space inspector must render current-run persistence error, got {:?}",
+            insp_err.label()
+        );
+
+        // Contrast B: Explicit ClearOutputs (`result_revision = None, result_actor = None`)
+        // MUST return None for BOTH cell view and Space inspector!
+        book.update(cx, |book, cx| {
+            book.dismiss_inspector(w, cx);
+            book.apply_change_with_kernel_generation(
+                SessionChange {
+                    cursor: Cursor {
+                        session: "sess-zero-out-err".into(),
+                        sequence: 2,
+                    },
+                    kind: "output_cleared".into(),
+                    actor: None,
+                    state: None,
+                    cell: Some(CellChange::Upsert {
+                        index: 0,
+                        cell: CellState {
+                            id: "row-0".into(),
+                            kind: CellKind::Code,
+                            source: "x = 1".into(),
+                            revision: 1,
+                            result_revision: None,
+                            result_actor: None,
+                            previous_session: false,
+                            exec_count: None,
+                            exec_ms: None,
+                            collapsed: false,
+                            output_collapsed: false,
+                            sql_connection: None,
+                            sql_into: None,
+                            cell_view: None,
+                            outputs: OutputRange {
+                                owner: OutputOwner::Cell {
+                                    id: "row-0".into(),
+                                    generation: 2,
+                                },
+                                count: 0,
+                            },
+                        },
+                    }),
+                    run: None,
+                    edit: None,
+                },
+                None,
+                w,
+                cx,
+            );
+            assert_eq!(book.current_cell_output_range("row-0"), None);
+            assert_eq!(book.result_range("row-0"), None);
         });
     })
     .unwrap();
