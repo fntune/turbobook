@@ -1162,3 +1162,217 @@ def test_container_worker_honors_and_preserves_host_deadline_offset_ms() -> None
         worker_thread.join(timeout=5.0)
         worker_end.close()
         peer_host_end.close()
+
+
+def test_container_worker_rechecks_clock_after_select_before_send_for_checkpoint_restore(
+    tmp_path: Path,
+) -> None:
+    import select as _real_select
+    import threading
+    from types import SimpleNamespace
+
+    ext: dict[str, Any] = {"__name__": "_tb_explore_post_select_clock"}
+    exec(
+        compile(
+            (RUNTIME / "exploration_state.py").read_text()
+            + "\n"
+            + (RUNTIME / "checkpoints.py").read_text()
+            + "\n"
+            + (RUNTIME / "exploration.py").read_text(),
+            "<explore_post_select_clock>",
+            "exec",
+        ),
+        ext,
+    )
+
+    # Create a real on-disk checkpoint so relay_checkpoint uploads manifest then issues checkpoint_restore.
+    cp_root = str(tmp_path / "cp-store")
+    capture_req = {
+        "command": "checkpoint_capture",
+        "request_id": "cap-1",
+        "checkpoint_id": "snap-1",
+        "root": cp_root,
+        "names": ["x"],
+        "budget_bytes": 1024 * 1024,
+    }
+    captured = ext["checkpoint_command"]({"x": 42}, capture_req, "local")
+    assert captured["checkpoint_id"] == "snap-1"
+
+    host_end, worker_end = socket.socketpair()
+    peer_host_end, peer_container_end = socket.socketpair()
+    host_end.settimeout(15.0)
+    peer_container_end.settimeout(15.0)
+
+    clock = {"t": 1000.0}
+    arm_restore_expiry = {"armed": False, "deadline": 0.0}
+    select_timeouts_seen: list[float] = []
+
+    class _FakeTime:
+        def monotonic(self) -> float:
+            return clock["t"]
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+    class _FakeSelect:
+        def select(
+            self,
+            rlist: list[Any],
+            wlist: list[Any],
+            xlist: list[Any],
+            timeout: float | None = None,
+        ) -> tuple[list[Any], list[Any], list[Any]]:
+            if wlist and peer_host_end in wlist and arm_restore_expiry["armed"] and timeout is not None:
+                select_timeouts_seen.append(timeout)
+                # Advance fake clock by 3 ms from (deadline - 2 ms) -> 1 ms AFTER deadline,
+                # while still reporting the socket writable!
+                clock["t"] = arm_restore_expiry["deadline"] + 0.001
+                arm_restore_expiry["armed"] = False
+                return ([], list(wlist), [])
+            return _real_select.select(rlist, wlist, xlist, timeout)
+
+    ext["time"] = _FakeTime()
+    ext["select"] = _FakeSelect()
+    ext["EXPERIMENT_TIMEOUT"] = 1.0
+
+    fake_proc = SimpleNamespace(pid=0, kill=lambda: None, wait=lambda: 0)
+    fake_peer = ext["_Peer"](fake_proc, peer_host_end)
+    orig_send = fake_peer.send
+    sandbox_commands: list[str] = []
+
+    def _tracked_peer_send(message: dict[str, Any], *, deadline: float | None = None) -> None:
+        if message.get("command") == "checkpoint_restore" and deadline is not None:
+            # 2 ms remaining before select() readiness wait!
+            clock["t"] = deadline - 0.002
+            arm_restore_expiry["deadline"] = deadline
+            arm_restore_expiry["armed"] = True
+        return orig_send(message, deadline=deadline)
+
+    fake_peer.send = _tracked_peer_send  # type: ignore[method-assign]
+    ext["_container_peer"] = lambda _launch, *, experiment=False: fake_peer
+
+    worker_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(worker_end, ("", "", "")),
+        daemon=True,
+    )
+    worker_thread.start()
+
+    host_reader = host_end.makefile("rb")
+    peer_reader = peer_container_end.makefile("rb")
+
+    def _sandbox_responder() -> None:
+        try:
+            while line := peer_reader.readline():
+                msg = json.loads(line.decode("utf-8"))
+                cmd = msg.get("command", "")
+                sandbox_commands.append(cmd)
+                if cmd == "checkpoint_write":
+                    peer_container_end.sendall(
+                        (
+                            json.dumps(
+                                {
+                                    "event": "checkpoint",
+                                    "request_id": msg["request_id"],
+                                    "result": {"ok": True},
+                                }
+                            )
+                            + "\n"
+                        ).encode("utf-8")
+                    )
+        except OSError:
+            pass
+
+    sandbox_thr = threading.Thread(target=_sandbox_responder, daemon=True)
+    sandbox_thr.start()
+    try:
+        peer_container_end.sendall(
+            (
+                json.dumps(
+                    {
+                        "event": "ready",
+                        "version": 1,
+                        "pid": 999,
+                        "python_version": "3.12.0",
+                        "rss_bytes": 1024,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        assert json.loads(host_reader.readline().decode("utf-8"))["event"] == "ready"
+
+        restore_req = {
+            "command": "checkpoint_restore",
+            "request_id": "cp-restore-1",
+            "checkpoint_id": "snap-1",
+            "root": cp_root,
+            "manifest_sha256": captured["manifest_sha256"],
+        }
+        host_end.sendall((json.dumps(restore_req, separators=(",", ":")) + "\n").encode("utf-8"))
+
+        reply = json.loads(host_reader.readline().decode("utf-8"))
+        assert reply["event"] == "checkpoint" and reply["request_id"] == "cp-restore-1"
+        assert reply["result"] is None
+        assert "timed out" in str(reply.get("error", "")).lower()
+        assert select_timeouts_seen == [pytest.approx(0.002)]
+        assert "checkpoint_restore" not in sandbox_commands
+        assert fake_peer._broken is False
+    finally:
+        host_reader.close()
+        host_end.close()
+        worker_thread.join(timeout=5.0)
+        worker_end.close()
+        peer_host_end.close()
+        peer_reader.close()
+        peer_container_end.close()
+        sandbox_thr.join(timeout=5.0)
+
+    # Verify partial-frame shutdown is preserved when clock expires during a subsequent select().
+    class _PartialSock:
+        def __init__(self) -> None:
+            self.send_calls: list[int] = []
+            self.shutdowns: list[int] = []
+
+        def setblocking(self, _flag: bool) -> None:
+            pass
+
+        def send(self, data: memoryview) -> int:
+            self.send_calls.append(len(data))
+            if len(self.send_calls) == 1:
+                clock["t"] = 2000.008  # 2 ms before 2000.010 deadline
+                return 4096
+            raise AssertionError("second send() MUST NOT run after select() crosses deadline")
+
+        def shutdown(self, how: int) -> None:
+            self.shutdowns.append(how)
+
+    psock = _PartialSock()
+    ppeer = ext["_Peer"](fake_proc, psock)
+    clock["t"] = 2000.000
+    sel_count = 0
+
+    class _PartialSelect:
+        def select(
+            self,
+            rlist: list[Any],
+            wlist: list[Any],
+            xlist: list[Any],
+            timeout: float | None = None,
+        ) -> tuple[list[Any], list[Any], list[Any]]:
+            nonlocal sel_count
+            del rlist, xlist, timeout
+            sel_count += 1
+            if sel_count == 1:
+                clock["t"] = 2000.005
+            else:
+                clock["t"] = 2000.011  # 1 ms past 2000.010 deadline while reporting writable!
+            return ([], list(wlist), [])
+
+    ext["select"] = _PartialSelect()
+    with pytest.raises(TimeoutError, match="Explore operation timed out"):
+        ppeer.send_raw(b"P" * 100_000, deadline=2000.010)
+    assert sel_count == 2
+    assert len(psock.send_calls) == 1
+    assert ppeer._broken is True
+    assert psock.shutdowns == [socket.SHUT_RDWR]

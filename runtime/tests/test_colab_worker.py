@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -5129,12 +5129,17 @@ def test_ws_send_frame_deterministic_clock_select_budgets_and_zero_late_sends(
             self.send_calls: list[tuple[int, float | None, float]] = []
             self.shutdowns: list[int] = []
             self._send_script: list[Any] = []
+            self._on_settimeout: Any = None
+            self.timeout_calls: list[float | None] = []
 
         def gettimeout(self) -> float | None:
             return self._timeout
 
         def settimeout(self, value: float | None) -> None:
+            self.timeout_calls.append(value)
             self._timeout = value
+            if self._on_settimeout is not None:
+                self._on_settimeout(value)
 
         def send(self, data: Any, flags: int = 0) -> int:
             del flags
@@ -5297,6 +5302,97 @@ def test_ws_send_frame_deterministic_clock_select_budgets_and_zero_late_sends(
     assert sk5.gettimeout() is None
     assert ws5._closed is True and sk5.shutdowns == [socket.SHUT_RDWR]
 
+    # 6. Clock reaches exact deadline inside settimeout(0.0) (after select returns writable):
+    #    ZERO bytes sent, TimeoutError raised cleanly, original timeout restored, WS intact!
+    for prev_timeout in (None, 5.0):
+        clock["t"] = 5000.0
+        sk6 = make_sock()
+        sk6._timeout = prev_timeout
+        ws6 = make_ws(sk6)
+
+        def fake_select6(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+            del rlist, xlist, timeout
+            clock["t"] = 5000.099  # 1 ms before deadline
+            return ([], list(wlist), [])
+
+        def advance_at_settimeout(val: float | None) -> None:
+            if val == 0.0:
+                clock["t"] = 5000.100  # reaches exact deadline inside settimeout(0.0)
+
+        sk6._on_settimeout = advance_at_settimeout
+        sk6._send_script = [
+            lambda _d: (_ for _ in ()).throw(AssertionError("send() MUST NOT run when deadline reached in settimeout(0.0)"))
+        ]
+        monkeypatch.setattr(colab_worker.select, "select", fake_select6)
+
+        with pytest.raises(TimeoutError, match="WebSocket send timed out"):
+            ws6._send_frame(0x1, b"y" * 2400, deadline=5000.100)
+
+        assert sk6.send_calls == []
+        assert sk6.gettimeout() == prev_timeout
+        assert sk6.timeout_calls == [0.0, prev_timeout]
+        assert ws6._closed is False and sk6.shutdowns == []
+
+    # 7. Partial write followed by clock hitting deadline inside settimeout(0.0) on chunk 2:
+    #    second send() MUST NOT run, timeout restored, and partial-frame shutdown preserved!
+    clock["t"] = 6000.0
+    sk7 = make_sock()
+    sk7._timeout = 3.5
+    ws7 = make_ws(sk7)
+    st_zero_count = 0
+
+    def fake_select7(rlist: list[Any], wlist: list[Any], xlist: list[Any], timeout: float) -> tuple[list[Any], list[Any], list[Any]]:
+        del rlist, xlist, timeout
+        clock["t"] += 0.010
+        return ([], list(wlist), [])
+
+    def advance_on_second_settimeout(val: float | None) -> None:
+        nonlocal st_zero_count
+        if val == 0.0:
+            st_zero_count += 1
+            if st_zero_count == 2:
+                clock["t"] = 6000.100  # exact deadline inside 2nd settimeout(0.0)
+
+    sk7._on_settimeout = advance_on_second_settimeout
+    sk7._send_script = [
+        send_chunk(6000.030, 4096),
+        lambda _d: (_ for _ in ()).throw(AssertionError("2nd send() MUST NOT run after settimeout(0.0) hits deadline")),
+    ]
+    monkeypatch.setattr(colab_worker.select, "select", fake_select7)
+
+    with pytest.raises(TimeoutError, match="WebSocket send timed out"):
+        ws7._send_frame(0x1, b"z" * 16_000, deadline=6000.100)
+
+    assert len(sk7.send_calls) == 1
+    assert sk7.gettimeout() == 3.5
+    assert ws7._closed is True and sk7.shutdowns == [socket.SHUT_RDWR]
+
+    # 8. Non-socket stream branch: deadline hit inside settimeout(rem) sends 0 bytes and restores timeout.
+    class _FakeStream:
+        def __init__(self) -> None:
+            self._timeout: float | None = 2.5
+            self.sent: list[bytes] = []
+
+        def gettimeout(self) -> float | None:
+            return self._timeout
+
+        def settimeout(self, value: float | None) -> None:
+            self._timeout = value
+            if value != 2.5:
+                clock["t"] = 7000.050
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.append(data)
+            raise AssertionError("sendall() MUST NOT run after deadline")
+
+    clock["t"] = 7000.0
+    st8 = _FakeStream()
+    ws8 = object.__new__(colab_worker._WebSocketClient)
+    ws8._sock, ws8._send_lock, ws8._closed, ws8._leftover = st8, threading.Lock(), False, b""
+    with pytest.raises(TimeoutError, match="WebSocket send timed out"):
+        ws8._send_frame(0x1, b"stream-frame", deadline=7000.050)
+    assert st8.sent == [] and st8.gettimeout() == 2.5 and ws8._closed is False
+
 
 def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
     tmp_path: Path,
@@ -5309,16 +5405,23 @@ def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
         con.commit()
     sqlite_conn = {"type": "sqlite", "path": str(db_path)}
 
-    # Unit check _insp_dl invalid / non-finite / expired deadline_offset_ms values.
+    # Unit check _insp_dl invalid / non-finite / expired / extreme finite deadline_offset_ms values.
     t0 = time.monotonic() - 1.0
-    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400):
+    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)):
         dl = colab_worker._insp_dl({"timeout_ms": 500, "deadline_offset_ms": bad}, 8.0, t0)
         assert dl > time.monotonic() + 0.35
-    for expired in (0, -1, -250.5):
+    for expired in (0, -1, -250.5, -1e308, -sys.float_info.max):
         dl = colab_worker._insp_dl({"timeout_ms": 5000, "deadline_offset_ms": expired}, 8.0, t0)
         assert dl <= time.monotonic()
+        dl_t = colab_worker._insp_dl({"timeout_ms": expired}, 8.0, t0)
+        assert dl_t <= time.monotonic()
+    dl_fmax = colab_worker._insp_dl({"timeout_ms": 500, "deadline_offset_ms": sys.float_info.max}, 8.0, t0)
+    assert dl_fmax > time.monotonic() + 0.35
 
-    with closing(MockColabServer()) as server:
+    orig_sqlite_connect = sqlite3.connect
+    with ExitStack() as stack:
+        stack.callback(setattr, sqlite3, "connect", orig_sqlite_connect)
+        server = stack.enter_context(closing(MockColabServer()))
         host_end, child_end = socket.socketpair()
         host_end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
         child_end.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
@@ -5500,8 +5603,15 @@ def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
             assert "expired" in got2["c2-s"].get("error", "").lower() or "timed out" in got2["c2-s"].get("error", "").lower()
             assert sent_inspections == []
 
-            # Round 3: Zero, negative, and already-elapsed offsets expire immediately even with timeout_ms=5000.
-            for suffix, off in (("zero", 0), ("neg", -25), ("past", 10)):
+            # Round 3: Zero, negative, extreme negative finite (-1e308, -float_info.max), and
+            # already-elapsed offsets expire immediately even with timeout_ms=5000.
+            for suffix, off in (
+                ("zero", 0),
+                ("neg", -25),
+                ("neg-1e308", -1e308),
+                ("neg-fmax", -sys.float_info.max),
+                ("past", 10),
+            ):
                 send_msg({"command": "inspect_vars", "request_id": f"c3-v-{suffix}", "timeout_ms": 5000, "deadline_offset_ms": off})
                 assert recv_msg() == {"event": "variables", "request_id": f"c3-v-{suffix}", "variables": []}
                 send_msg({"command": "complete", "request_id": f"c3-c-{suffix}", "code": "spy", "line": 0, "col": 3, "timeout_ms": 5000, "deadline_offset_ms": off})
@@ -5526,11 +5636,164 @@ def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
 
             outs, outcome = run_cell("chk-3", "(repr_hits >= 1, sql_hits >= 1)")
             assert outcome == "succeeded" and outs[0]["text"] == "(True, True)"
+            assert sqlite3.connect is not orig_sqlite_connect
         finally:
             reader.close()
             host_end.close()
             serve_thread.join(timeout=5.0)
             child_end.close()
+
+    assert sqlite3.connect is orig_sqlite_connect
+
+
+def test_colab_bridge_tracks_timed_out_remote_inspection_and_rejects_until_kernel_idle() -> None:
+    with closing(MockColabServer()) as server:
+        host_end, child_end = socket.socketpair()
+        host_end.settimeout(15.0)
+        bridge = colab_worker._ColabKernelBridge(child_end)
+        sent_inspections: list[str] = []
+        orig_send_jupyter = bridge._send_jupyter
+
+        def _spy_send_jupyter(channel: str, msg_type: str, content: dict[str, Any], **kw: Any) -> str:
+            if msg_type == "complete_request":
+                sent_inspections.append("complete")
+            elif msg_type == "execute_request":
+                code = str(content.get("code", ""))
+                if "__TB_VARS__" in code:
+                    sent_inspections.append("inspect_vars")
+                elif "__TB_SCHEMA__" in code:
+                    sent_inspections.append("introspect_schema")
+            return orig_send_jupyter(channel, msg_type, content, **kw)
+
+        bridge._send_jupyter = _spy_send_jupyter  # type: ignore[method-assign]
+        serve_thread = threading.Thread(target=bridge.serve, daemon=True)
+        serve_thread.start()
+        reader = host_end.makefile("rb")
+        entered = threading.Event()
+        release = threading.Event()
+        try:
+            def send_msg(msg: dict[str, Any]) -> None:
+                host_end.sendall((json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8"))
+
+            def recv_msg() -> dict[str, Any]:
+                line = reader.readline()
+                assert line, "colab bridge disconnected"
+                return json.loads(line.decode("utf-8"))
+
+            def run_cell(run: str, source: str) -> tuple[list[dict[str, Any]], str]:
+                send_msg({"command": "execute", "run": run, "source": source})
+                outs: list[dict[str, Any]] = []
+                while True:
+                    ev = recv_msg()
+                    assert ev.get("run") == run, ev
+                    if ev["event"] == "finished":
+                        return outs, ev["outcome"]
+                    assert ev["event"] == "output", ev
+                    outs.append(ev["output"])
+
+            rt = server.create_runtime_record(
+                {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+            )
+            conn_info = rt["connectionInfo"]
+            send_msg(
+                {
+                    "command": "connect",
+                    "access_token": server.expected_token,
+                    "proxy_url": conn_info["url"],
+                    "proxy_token": conn_info["token"],
+                }
+            )
+            ready = recv_msg()
+            assert ready["event"] == "ready", ready
+            kernel = server.kernels[ready["kernel_id"]]
+            kernel.globals["_entered"] = entered
+            kernel.globals["_release"] = release
+
+            outs, outcome = run_cell(
+                "setup-blocking-repr",
+                (
+                    "repr_hits = 0\n"
+                    "class BlockingVar:\n"
+                    "    def __repr__(self):\n"
+                    "        global repr_hits\n"
+                    "        repr_hits += 1\n"
+                    "        if repr_hits == 1:\n"
+                    "            _entered.set()\n"
+                    "            _release.wait(5.0)\n"
+                    "        return f'blk-{repr_hits}'\n"
+                    "blk = BlockingVar()\n"
+                ),
+            )
+            assert outcome == "succeeded", outs
+
+            # 1. Start inspection 1 (100 ms deadline) and wait until its __repr__ blocks on the remote kernel.
+            send_msg({"command": "inspect_vars", "request_id": "blk-1", "timeout_ms": 100})
+            assert entered.wait(timeout=3.0), "first inspection never entered remote __repr__"
+
+            # 2. Submit inspection 2 (240 ms deadline) while inspection 1 is blocked on the kernel.
+            send_msg({"command": "inspect_vars", "request_id": "blk-2", "timeout_ms": 240})
+
+            got: dict[str, dict[str, Any]] = {}
+            while len(got) < 2:
+                ev = recv_msg()
+                if ev.get("request_id") in ("blk-1", "blk-2"):
+                    got[ev["request_id"]] = ev
+            assert got["blk-1"] == {"event": "variables", "request_id": "blk-1", "variables": []}
+            assert got["blk-2"] == {"event": "variables", "request_id": "blk-2", "variables": []}
+
+            # 3. While inspection 1 is still unconfirmed on the kernel, ALL subsequent inspections
+            #    (inspect_vars, complete, introspect_schema) are immediately rejected without sending!
+            send_msg({"command": "inspect_vars", "request_id": "blk-3v", "timeout_ms": 240})
+            send_msg({"command": "complete", "request_id": "blk-3c", "code": "blk", "line": 0, "col": 3, "timeout_ms": 240})
+            send_msg({"command": "introspect_schema", "request_id": "blk-3s", "connection": {"type": "sqlite", "path": ":memory:"}, "timeout_ms": 240})
+            got3: dict[str, dict[str, Any]] = {}
+            while len(got3) < 3:
+                ev = recv_msg()
+                if ev.get("request_id") in ("blk-3v", "blk-3c", "blk-3s"):
+                    got3[ev["request_id"]] = ev
+            assert got3["blk-3v"] == {"event": "variables", "request_id": "blk-3v", "variables": []}
+            assert got3["blk-3c"] == {"event": "completions", "request_id": "blk-3c", "items": []}
+            assert got3["blk-3s"]["event"] == "schema" and got3["blk-3s"]["tables"] == [] and got3["blk-3s"].get("error")
+            assert sent_inspections == ["inspect_vars"]
+            assert len(bridge._busy_ops) == 1
+
+            # 4. Release inspection 1 and verify the second inspection's __repr__ executed 0 times!
+            release.set()
+            outs, outcome = run_cell("check-hits", "repr_hits")
+            assert outcome == "succeeded" and outs[0]["text"] == "1"
+
+            # Wait briefly for ws_reader_loop to process execute_reply + idle for inspection 1.
+            deadline = time.monotonic() + 2.0
+            while bridge._busy_ops and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not bridge._busy_ops
+
+            # 5. Once kernel confirms completion of inspection 1, fresh inspections succeed cleanly!
+            send_msg({"command": "inspect_vars", "request_id": "after-v", "timeout_ms": 5000})
+            ev_v = recv_msg()
+            assert ev_v["event"] == "variables" and ev_v["request_id"] == "after-v"
+            assert any(v["name"] == "blk" and v["preview"] == "blk-2" for v in ev_v["variables"])
+
+            send_msg({"command": "complete", "request_id": "after-c", "code": "blk", "line": 0, "col": 3, "timeout_ms": 5000})
+            ev_c = recv_msg()
+            assert ev_c["event"] == "completions" and ev_c["request_id"] == "after-c"
+            assert any(i["label"] == "blk" for i in ev_c["items"])
+
+            outs, outcome = run_cell("check-hits-2", "repr_hits")
+            assert outcome == "succeeded" and outs[0]["text"] == "2"
+
+            # 6. Pending unresolved remote op is cleared cleanly on disconnect as well.
+            with bridge._lock:
+                bridge._busy_ops.add("synthetic-stale-op")
+        finally:
+            release.set()
+            reader.close()
+            host_end.close()
+            serve_thread.join(timeout=5.0)
+            child_end.close()
+
+        # After bridge shutdown / WS disconnect, unresolved remote op markers are cleared.
+        assert not bridge._busy_ops
 
 
 if __name__ == "__main__":

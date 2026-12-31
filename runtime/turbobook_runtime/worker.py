@@ -27,10 +27,16 @@ MAX_RICH_TEXT_BYTES = 256 * 1024
 MAX_JSON_BYTES = 512 * 1024
 MAX_VARS, MAX_COMPLETIONS, MAX_WIDGETS, MAX_STDIN_PROMPT_BYTES = 200, 100, 256, 4096
 _INSP_TTL = {"inspect_vars": 8.0, "complete": 8.0, "introspect_schema": 10.0}
+def _fin(v: Any) -> float | None:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        try:
+            if math.isfinite(f := float(v)): return f
+        except OverflowError: pass
+    return None
 def _insp_dl(m: dict[str, Any], d: float, t0: float | None = None) -> float:
-    t, o, n = m.get("timeout_ms"), m.get("deadline_offset_ms"), time.monotonic()
-    dl = n + (min(d, max(0.0, t / 1e3)) if type(t) in (int, float) and abs(t) < 1e308 else d)
-    return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and type(o) in (int, float) and abs(o) < 1e308 else dl
+    t, o, n = _fin(m.get("timeout_ms")), _fin(m.get("deadline_offset_ms")), time.monotonic()
+    dl = n + (min(d, max(0.0, t / 1e3)) if t is not None else d)
+    return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and o is not None else dl
 def _insp_exp(c: str, r: str) -> dict[str, Any]:
     return {"event": "variables", "request_id": r, "variables": []} if c == "inspect_vars" else ({"event": "completions", "request_id": r, "items": []} if c == "complete" else {"event": "schema", "request_id": r, "tables": [], "error": "Kernel inspection timed out."})
 WIDGET_MIME = "application/vnd.turbobook.widget+json"

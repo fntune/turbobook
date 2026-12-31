@@ -161,6 +161,8 @@ class _Peer:
                     raise ConnectionError("The Explore runtime disconnected.") from error
                 if not writable:
                     raise TimeoutError("The Explore operation timed out.")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("The Explore operation timed out.")
                 try:
                     written = self.connection.send(view[sent : sent + 65536])
                 except BlockingIOError:

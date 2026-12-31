@@ -1,5 +1,5 @@
 """Self-contained Google Colab & Drive bridge worker for Turbobook."""
-import base64, contextlib, datetime, hashlib, http.client, http.server, importlib.util, json, logging, os, queue, re, secrets, select, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid, webbrowser
+import base64, contextlib, datetime, hashlib, http.client, http.server, importlib.util, json, logging, math, os, queue, re, secrets, select, shutil, socket, ssl, struct, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid, webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
@@ -93,10 +93,16 @@ def _chk_dl(): _remaining_timeout(15.0)
 def _pos_float(x, d): return float(x) if _is(x, (int, float)) and not _is(x, bool) and x > 0 else d
 def _dl_end(default_s=30.0):
  return None if (end := _dl_mono()) is None else min(end, _now() + _pos_float(default_s, 30.0))
+def _fin(v):
+ if _is(v, (int, float)) and not _is(v, bool):
+  try:
+   if math.isfinite(f := float(v)): return f
+  except OverflowError: pass
+ return None
 def _insp_dl(c, d, t0=None):
- t, o, n = c.get("timeout_ms"), c.get("deadline_offset_ms"), _now()
- dl = n + (min(d, max(0.0, t / 1e3)) if type(t) in (int, float) and abs(t) < 1e308 else d)
- return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and type(o) in (int, float) and abs(o) < 1e308 else dl
+ t, o, n = _fin(c.get("timeout_ms")), _fin(c.get("deadline_offset_ms")), _now()
+ dl = n + (min(d, max(0.0, t / 1e3)) if t is not None else d)
+ return min(dl, n if o <= 0 else t0 + o / 1e3) if t0 is not None and o is not None else dl
 def _clamp_timeout(t, default_s):
  if _is(t, tuple) and len(t) == 2:
   rem = _remaining_timeout(default_s)
@@ -543,28 +549,28 @@ def _refresh_oauth_token(client_id, refresh_token, client_secret=None):
  payload["expiry"] = time.time() + int(payload.get("expires_in", 3600))
  return payload
 def _extract_token_from_json(raw_obj, source_name, *, save_fn=None):
- token = raw_obj.get("access_token") or raw_obj.get("token")
- expiry_ts = float(raw_obj["expiry"]) if _is(raw_obj.get("expiry"), (int, float)) else (_parse_iso_timestamp(raw_obj["expiry"]) if _is(raw_obj.get("expiry"), str) else (float(raw_obj["expires_at"]) if _is(raw_obj.get("expires_at"), (int, float)) else None))
- if _is(token, str) and token and not (expiry_ts is not None and time.time() >= expiry_ts - 60):
-  return token, {"source": source_name, "scopes": raw_obj.get("scopes") or raw_obj.get("scope") or [], "account": raw_obj.get("account") or raw_obj.get("email")}
- refresh_token, client_id, client_secret = raw_obj.get("refresh_token"), raw_obj.get("client_id"), raw_obj.get("client_secret")
- if refresh_token and client_id:
+ tok = raw_obj.get("access_token") or raw_obj.get("token")
+ exp = float(raw_obj["expiry"]) if _is(raw_obj.get("expiry"), (int, float)) else (_parse_iso_timestamp(raw_obj["expiry"]) if _is(raw_obj.get("expiry"), str) else (float(raw_obj["expires_at"]) if _is(raw_obj.get("expires_at"), (int, float)) else None))
+ if _is(tok, str) and tok and not (exp is not None and time.time() >= exp - 60):
+  return tok, {"source": source_name, "scopes": raw_obj.get("scopes") or raw_obj.get("scope") or [], "account": raw_obj.get("account") or raw_obj.get("email")}
+ rtok, cid, csec = raw_obj.get("refresh_token"), raw_obj.get("client_id"), raw_obj.get("client_secret")
+ if rtok and cid:
   _chk_dl()
-  try: refreshed = _refresh_oauth_token(str(client_id), str(refresh_token), client_secret)
+  try: ref = _refresh_oauth_token(str(cid), str(rtok), csec)
   except _TE: raise
   except (_OE, _RE, _VE):
    raise _RE(f"Cannot refresh the saved {source_name} credential. Sign in again.") from None
   _chk_dl()
-  updated = dict(raw_obj)
-  updated["access_token"] = updated["token"] = refreshed["access_token"]
-  updated["expiry"] = refreshed["expiry"]
-  if refreshed.get("scope"): updated["scopes"] = str(refreshed["scope"]).split()
+  upd = dict(raw_obj)
+  upd["access_token"] = upd["token"] = ref["access_token"]
+  upd["expiry"] = ref["expiry"]
+  if ref.get("scope"): upd["scopes"] = str(ref["scope"]).split()
   if save_fn is not None:
-   try: save_fn(updated)
+   try: save_fn(upd)
    except _TE: raise
    except (_OE, _RE): pass
    _chk_dl()
-  return str(refreshed["access_token"]), {"source": source_name, "scopes": updated.get("scopes") or [], "account": updated.get("account") or updated.get("email")}
+  return str(ref["access_token"]), {"source": source_name, "scopes": upd.get("scopes") or [], "account": upd.get("account") or upd.get("email")}
  raise _RE(f"The saved {source_name} credential has no usable access token. Sign in again.")
 def _resolve_colab_cli_token():
  _chk_dl()
@@ -637,41 +643,41 @@ def _load_custom_oauth_client():
  return (str(client_id), section.get("client_secret")) if client_id else None
 def _run_pkce_oauth_login():
  _remaining_timeout(180.0)
- if (client := _load_custom_oauth_client()) is None:
+ if (cl := _load_custom_oauth_client()) is None:
   raise _RE(f"Missing custom OAuth client JSON at {_config_dir() / 'google-oauth.json'}.")
- client_id, client_secret = client
+ cid, csec = cl
  b64u = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode("ascii")
- verifier = b64u(secrets.token_bytes(32))
- challenge = b64u(hashlib.sha256(verifier.encode("ascii")).digest())
- state, res, done = secrets.token_urlsafe(16), {"code": None, "error": None}, threading.Event()
+ ver = b64u(secrets.token_bytes(32))
+ ch = b64u(hashlib.sha256(ver.encode("ascii")).digest())
+ st, res, done = secrets.token_urlsafe(16), {"code": None, "error": None}, threading.Event()
  class _Handler(http.server.BaseHTTPRequestHandler):
   def do_GET(self):  # noqa: N802
    p = _up.urlsplit(self.path)
    if p.path != "/callback": self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
    if not done.is_set():
     qs = _up.parse_qs(p.query)
-    if qs.get("state", [None])[0] != state: res["error"] = "OAuth state mismatch"
+    if qs.get("state", [None])[0] != st: res["error"] = "OAuth state mismatch"
     elif "error" in qs: res["error"] = qs["error"][0]
     else: res["code"] = qs.get("code", [None])[0]
     done.set()
    body = b"<html><body><h3>Turbobook Google sign-in complete.</h3><p>You can close this tab.</p></body></html>"
    self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
   def log_message(self, format, *args): return  # noqa: A002
- server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
- redirect_uri = f"http://127.0.0.1:{server.server_address[1]}/callback"
- _bg(server.serve_forever)
+ srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+ ruri = f"http://127.0.0.1:{srv.server_address[1]}/callback"
+ _bg(srv.serve_forever)
  try:
-  auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + _up.urlencode({"client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code", "scope": f"openid {EMAIL_SCOPE} {COLAB_SCOPE} {DRIVE_SCOPE}", "access_type": "offline", "prompt": "consent", "state": state, "code_challenge": challenge, "code_challenge_method": "S256"})
-  wait_s = _remaining_timeout(180.0); webbrowser.open(auth_url)
-  if not done.wait(timeout=wait_s): raise _RE("Timed out waiting for Google OAuth sign-in in browser.")
- finally: server.shutdown(); server.server_close()
+  url = "https://accounts.google.com/o/oauth2/v2/auth?" + _up.urlencode({"client_id": cid, "redirect_uri": ruri, "response_type": "code", "scope": f"openid {EMAIL_SCOPE} {COLAB_SCOPE} {DRIVE_SCOPE}", "access_type": "offline", "prompt": "consent", "state": st, "code_challenge": ch, "code_challenge_method": "S256"})
+  ws = _remaining_timeout(180.0); webbrowser.open(url)
+  if not done.wait(timeout=ws): raise _RE("Timed out waiting for Google OAuth sign-in in browser.")
+ finally: srv.shutdown(); srv.server_close()
  if res["error"] or not res["code"]: raise _RE(f"Google OAuth sign-in failed: {res['error'] or 'missing code'}")
- form = {"client_id": client_id, "code": res["code"], "code_verifier": verifier, "grant_type": "authorization_code", "redirect_uri": redirect_uri}
- if client_secret: form["client_secret"] = client_secret
+ form = {"client_id": cid, "code": res["code"], "code_verifier": ver, "grant_type": "authorization_code", "redirect_uri": ruri}
+ if csec: form["client_secret"] = csec
  req = _ur.Request(_oauth_token_url(), data=_up.urlencode(form).encode(), headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
  with _dl_watch(_dl_end(15.0)), _urlopen(req, _remaining_timeout(15.0)) as resp: tok = json.loads(_read_deadline_body(resp, 15.0).decode("utf-8"))
- tok["client_id"] = client_id
- if client_secret: tok["client_secret"] = client_secret
+ tok["client_id"] = cid
+ if csec: tok["client_secret"] = csec
  tok["expiry"], tok["scopes"] = time.time() + int(tok.get("expires_in", 3600)), str(tok.get("scope", "")).split()
  _remaining_timeout(15.0); _save_custom_oauth_token(tok)
  return {"authenticated": True, "source": "turbobook-oauth"}
@@ -766,8 +772,8 @@ class _WebSocketClient:
   n = len(data)
   return (int.from_bytes(data, "little") ^ int.from_bytes((key * ((n + 3) // 4))[:n], "little")).to_bytes(n, "little") if n else b""
  def _send_frame(self, opcode, payload, deadline=None):
-  dl = _ga(_TL, "ws_dl", None) if deadline is None else deadline
-  if dl is not None and _now() >= dl: raise _TE("WebSocket send timed out.")
+  dl, tm = _ga(_TL, "ws_dl", None) if deadline is None else deadline, "WebSocket send timed out."
+  if dl is not None and _now() >= dl: raise _TE(tm)
   mkey, n, hdr = secrets.token_bytes(4), len(payload), bytearray([0x80 | (opcode & 0x0F)])
   if n < 126: hdr.append(0x80 | n)
   elif n < 65536: hdr.append(0x80 | 126); hdr.extend(struct.pack("!H", n))
@@ -775,18 +781,19 @@ class _WebSocketClient:
   hdr.extend(mkey)
   data = bytes(hdr) + self._xor(payload, mkey)
   acq = self._send_lock.acquire() if dl is None else ((r := dl - _now()) > 0 and self._send_lock.acquire(timeout=r))
-  if not acq: raise _TE("WebSocket send timed out.")
+  if not acq: raise _TE(tm)
   try:
    if self._closed: raise _RE("WebSocket is closed")
    sk = self._sock
    if dl is None: sk.sendall(data); return
-   if (rem := dl - _now()) <= 0: raise _TE("WebSocket send timed out.")
+   if (rem := dl - _now()) <= 0: raise _TE(tm)
    if _is(sk, socket.socket):
     v, sent, dirty, wr = memoryview(data), 0, False, False
     while v:
-     if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or (rem := dl - _now()) <= 0: break
+     if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or _now() >= dl: break
      wr, prev = False, sk.gettimeout(); sk.settimeout(0.0)
      try:
+      if _now() >= dl: break
       if (k := sk.send(v[:8192])) <= 0: raise _OE("WebSocket send closed")
       sent += k; v = v[k:]
      except ssl.SSLWantReadError: dirty = wr = True
@@ -796,12 +803,14 @@ class _WebSocketClient:
       with _SE: sk.settimeout(prev)
     if v:
      if sent or dirty: self._closed = True; _shut_socks([sk])
-     raise _TE("WebSocket send timed out.")
+     raise _TE(tm)
    else:
     st, gt = _ga(sk, "settimeout", None), _ga(sk, "gettimeout", None)
     prev = gt() if _ca(gt) else None
     if _ca(st): st(rem)
-    try: sk.sendall(data)
+    try:
+     if _now() >= dl: raise _TE(tm)
+     sk.sendall(data)
     finally:
      if _ca(st):
       with _SE: st(prev)
@@ -918,22 +927,22 @@ def _sanitize_runtime(rt):
   out["connectionInfo"] = {"url": conn.get("url", ""), "expireTime": conn.get("expireTime"), "hasToken": bool(conn.get("token"))}
  return out
 def api_create_runtime(params):
- token, client = _runtime_access(params)
- variant, accelerator, shape = params.get("variant") or "VARIANT_CPU", params.get("accelerator") or "NONE", params.get("shape") or "SHAPE_STANDARD"
- body = {"runtimeSpec": {"variant": variant, "accelerator": accelerator, "shape": shape}}
+ tok, cl = _runtime_access(params)
+ v, a, s = params.get("variant") or "VARIANT_CPU", params.get("accelerator") or "NONE", params.get("shape") or "SHAPE_STANDARD"
+ body = {"runtimeSpec": {"variant": v, "accelerator": a, "shape": s}}
  if params.get("version"): body["version"] = params["version"]
- if client is not None:
+ if cl is not None:
   if "version" in body: raise _VE("The Colab CLI cannot select a runtime version.")
-  variants = {"VARIANT_CPU": google_colab.Variant.DEFAULT, "VARIANT_GPU": google_colab.Variant.GPU, "VARIANT_TPU": google_colab.Variant.TPU}
-  if variant not in variants or shape not in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}: raise _VE("Invalid Colab runtime variant or shape.")
-  if not _is(accelerator, str): raise _VE("A Colab accelerator name must be a string.")
-  try: acc = google_colab.Accelerator(accelerator.upper())
+  vs = {"VARIANT_CPU": google_colab.Variant.DEFAULT, "VARIANT_GPU": google_colab.Variant.GPU, "VARIANT_TPU": google_colab.Variant.TPU}
+  if v not in vs or s not in {"SHAPE_STANDARD", "SHAPE_HIGHMEM"}: raise _VE("Invalid Colab runtime variant or shape.")
+  if not _is(a, str): raise _VE("A Colab accelerator name must be a string.")
+  try: acc = google_colab.Accelerator(a.upper())
   except _VE:
-   supported = ", ".join(m.value for m in google_colab.Accelerator)
-   raise _VE(f"Accelerator {accelerator!r} is unavailable with the personal Colab CLI. Supported accelerators are {supported}.") from None
-  assigned = client.assign(uuid.uuid4(), variants[variant], acc, google_colab.resolve_assign_shape(acc, high_mem=shape == "SHAPE_HIGHMEM"))
-  return {"runtime": _sanitize_runtime(_cli_runtime(assigned, body["runtimeSpec"])), "created": True}
- status, data = _colab_req("POST", "runtimes", token, body=body, timeout=60.0, include_http_status=True)
+   sup = ", ".join(m.value for m in google_colab.Accelerator)
+   raise _VE(f"Accelerator {a!r} is unavailable with the personal Colab CLI. Supported accelerators are {sup}.") from None
+  asgn = cl.assign(uuid.uuid4(), vs[v], acc, google_colab.resolve_assign_shape(acc, high_mem=s == "SHAPE_HIGHMEM"))
+  return {"runtime": _sanitize_runtime(_cli_runtime(asgn, body["runtimeSpec"])), "created": True}
+ status, data = _colab_req("POST", "runtimes", tok, body=body, timeout=60.0, include_http_status=True)
  return {"runtime": _sanitize_runtime(data) if _is(data, dict) else {}, "created": status == HTTPStatus.CREATED}
 _RT_RE = re.compile(r"runtimes/[A-Za-z0-9._~:-]+")
 def _valid_runtime_name(raw):
@@ -982,33 +991,33 @@ def _poll_deleted(runtime_name, check_gone):
    time.sleep(min(0.1, rem))
  raise _RE(f"Colab did not confirm deletion of {runtime_name}; runtime may still be active.")
 def api_delete_runtime(params):
- runtime_name = _valid_runtime_name(params.get("runtime_name"))
- token, client = _runtime_access(params)
- if client is not None:
-  ep, sess = _cli_assignment(client, runtime_name).endpoint, _ga(client, "_tb_sess", None)
-  client.unassign(ep)
+ rn = _valid_runtime_name(params.get("runtime_name"))
+ tok, cl = _runtime_access(params)
+ if cl is not None:
+  ep, sess = _cli_assignment(cl, rn).endpoint, _ga(cl, "_tb_sess", None)
+  cl.unassign(ep)
   def _cli_gone(_t):
    cap = [] if _ga(sess, "_tb_dl", False) else None
    if cap is not None: sess._tb_cap = cap
-   try: items = client.list_assignments()
+   try: items = cl.list_assignments()
    except _TE: raise
    except _EX: return False
    finally:
     if cap is not None: sess._tb_cap = None
    return _is(items, (list, tuple)) and (cap is None or _valid_cli_list_resp(cap, len(items))) and all(_valid_cli_ep(_ga(a, "endpoint", None)) and a.endpoint != ep for a in items)
-  return _poll_deleted(runtime_name, _cli_gone)
- status, raw = _colab_req("DELETE", runtime_name, token, allow_redirects=False, raw_response=True)
- if status not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
-  raise _RE(f"Colab did not confirm deletion of {runtime_name}: deletion failed (HTTP {status}).")
- nonempty = bool(raw)
- if nonempty:
-  decoded = None
-  with _sup(UnicodeDecodeError, _VE): decoded = json.loads(raw.decode("utf-8"))
-  if _is(decoded, dict) and decoded.get("error") is not None:
-   raise _RE(f"Colab did not confirm deletion of {runtime_name}: deletion failed (HTTP {status}).")
- if status == HTTPStatus.ACCEPTED or nonempty:
-  return _poll_deleted(runtime_name, lambda t: api_get_runtime({"runtime_name": runtime_name, "token": token}, timeout=t).get("runtime_not_found") is True)
- return {"deleted": runtime_name}
+  return _poll_deleted(rn, _cli_gone)
+ st, raw = _colab_req("DELETE", rn, tok, allow_redirects=False, raw_response=True)
+ if st not in (HTTPStatus.OK, HTTPStatus.ACCEPTED, HTTPStatus.NO_CONTENT):
+  raise _RE(f"Colab did not confirm deletion of {rn}: deletion failed (HTTP {st}).")
+ ne = bool(raw)
+ if ne:
+  dec = None
+  with _sup(UnicodeDecodeError, _VE): dec = json.loads(raw.decode("utf-8"))
+  if _is(dec, dict) and dec.get("error") is not None:
+   raise _RE(f"Colab did not confirm deletion of {rn}: deletion failed (HTTP {st}).")
+ if st == HTTPStatus.ACCEPTED or ne:
+  return _poll_deleted(rn, lambda t: api_get_runtime({"runtime_name": rn, "token": tok}, timeout=t).get("runtime_not_found") is True)
+ return {"deleted": rn}
 _DRIVE_FIELDS = "id,name,modifiedTime,headRevisionId,webViewLink,mimeType,size"
 def _with_drive_link(meta):
  if not meta.get("webViewLink") and meta.get("id"): meta["webViewLink"] = f"https://colab.research.google.com/drive/{meta['id']}"
@@ -1399,7 +1408,7 @@ class _ColabKernelBridge:
   self._interrupt_cv, self._inflight_interrupts, self._pending_inspections = threading.Condition(self._lock), 0, 0
   self._drain_interrupt = self._interrupt_unconfirmed = self._active_sent = self._active_idle = self._active_saw_error = False
   self._active_run = self._active_msg_id = self._stdin_waiting_run = self._active_reply = self._last_rss = self.active_exploration = None
-  self._pending_interrupts, self._active_done, self._active_outcome, self._pending_rpc = set(), threading.Event(), "succeeded", {}
+  self._pending_interrupts, self._active_done, self._active_outcome, self._pending_rpc, self._busy_ops = set(), threading.Event(), "succeeded", {}, set()
   self.snapshot_codec, self.chart_formatter, self.exploration = snapshot_codec, chart_formatter, exploration
   self.personal = self.branch = self._unconfirmed_exploration_creation = False
   self._kernel_creation_done, self._exploration_kernels, self.explorations = threading.Event(), set(), {}
@@ -1466,6 +1475,7 @@ class _ColabKernelBridge:
   except _EX as err:
    if (_is(err, _TE) and _env_dl() is not None) or restart or self.exploration or self.branch: raise
    self._create_kernel(); self.ws = _dial_ws()
+  with self._lock: self._pending_rpc.clear(); self._busy_ops.clear()
  def _send_jupyter(self, channel, msg_type, content, *, parent_header=None, msg_id=None, deadline=None):
   if deadline is not None and _now() >= deadline: raise _TE("Kernel request expired.")
   if channel == "shell":
@@ -1498,21 +1508,25 @@ class _ColabKernelBridge:
    self._active_done.set()
    with self._lock:
     for e in self._pending_rpc.values(): e["done"].set()
+    self._pending_rpc.clear(); self._busy_ops.clear()
  def _dispatch_jupyter_msg(self, msg):
   hdr, par, cnt = msg.get("header") or {}, msg.get("parent_header") or {}, msg.get("content") or {}
   mt, pid = hdr.get("msg_type", ""), par.get("msg_id", "")
-  with self._lock: rpc, active_run = self._pending_rpc.get(pid), self._active_run if pid == self._active_msg_id else None
-  if rpc is not None:
-   if mt == "stream" and cnt.get("name", "stdout") == "stdout":
-    text = str(cnt.get("text", ""))
-    rpc["stream_size"] = rpc.get("stream_size", 0) + len(text.encode("utf-8", errors="replace"))
-    if rpc["stream_size"] <= MAX_TEXT_BYTES: rpc.setdefault("stdout", []).append(text)
-    else: rpc["truncated"] = True
-   elif mt == "complete_reply": rpc["reply"] = cnt; rpc["done"].set()
-   elif mt == "execute_reply": rpc["reply"] = cnt
-   elif mt == "status" and cnt.get("execution_state") == "idle": rpc["idle"] = True
-   if rpc.get("idle") and rpc["reply"] is not None: rpc["done"].set()
-   return
+  with self._lock:
+   rpc, active_run = self._pending_rpc.get(pid), self._active_run if pid == self._active_msg_id else None
+   if rpc is not None:
+    if mt == "stream" and cnt.get("name", "stdout") == "stdout":
+     if not rpc.get("stale"):
+      text = str(cnt.get("text", ""))
+      rpc["stream_size"] = rpc.get("stream_size", 0) + len(text.encode("utf-8", errors="replace"))
+      if rpc["stream_size"] <= MAX_TEXT_BYTES: rpc.setdefault("stdout", []).append(text)
+      else: rpc["truncated"] = True
+    elif mt == "complete_reply": rpc["reply"], rpc["fin"] = cnt, True; rpc["done"].set()
+    elif mt == "execute_reply": rpc["reply"] = cnt
+    elif mt == "status" and cnt.get("execution_state") == "idle": rpc["idle"] = True
+    if rpc.get("idle") and rpc["reply"] is not None: rpc["fin"] = True; rpc["done"].set()
+    if rpc.get("fin") and rpc.get("stale"): self._pending_rpc.pop(pid, None); self._busy_ops.discard(pid)
+    return
   if active_run is None: return
   if mt == "input_request":
    with self._lock: self._stdin_waiting_run = active_run
@@ -1539,20 +1553,28 @@ class _ColabKernelBridge:
   while not self.stop_event.wait(30.0):
    if self.runtime_name and (exp := self._proxy_conn().expire_ts) is not None and (exp - time.time()) <= PROXY_REFRESH_MARGIN_SECS:
     with _SE: self._refresh_runtime_connection()
+ def _finish_rpc(self, mid, slot, sent):
+  with self._lock:
+   if sent and mid in self._pending_rpc and not slot.get("fin"):
+    slot["stale"] = True
+    if "stdout" in slot: slot["stdout"].clear()
+    self._busy_ops.add(mid)
+   else: self._pending_rpc.pop(mid, None)
  def _silent_exec(self, code, timeout=10.0, *, checked=False, deadline=None):
-  done, msg_id = threading.Event(), uuid.uuid4().hex
+  done, mid, sent = threading.Event(), uuid.uuid4().hex, False
   slot = {"done": done, "stdout": [], "reply": None}
-  with self._lock: self._pending_rpc[msg_id] = slot
+  with self._lock: self._pending_rpc[mid] = slot
   try:
-   self._send_jupyter("shell", "execute_request", {"code": code, "silent": not checked, "store_history": False, "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, msg_id=msg_id, deadline=deadline)
+   self._send_jupyter("shell", "execute_request", {"code": code, "silent": not checked, "store_history": False, "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, msg_id=mid, deadline=deadline)
+   sent = True
    w = timeout if deadline is None else min(timeout, max(0.0, deadline - _now()))
    ok = done.wait(timeout=w) if (deadline is None or w > 0) else done.is_set()
+   with self._lock: idle, reply, trunc, out = slot.get("idle"), slot["reply"], slot.get("truncated"), "".join(slot["stdout"])
    if checked and not ok: raise _TE("Colab runtime operation timed out.")
-   if checked and (not slot.get("idle") or slot["reply"] is None or slot["reply"].get("status") != "ok"): raise _RE("Colab could not complete the runtime operation.")
-   if checked and slot.get("truncated"): raise _RE("Colab runtime response exceeded the 1 MiB output limit.")
-   return "".join(slot["stdout"])
-  finally:
-   with self._lock: self._pending_rpc.pop(msg_id, None)
+   if checked and (not idle or reply is None or reply.get("status") != "ok"): raise _RE("Colab could not complete the runtime operation.")
+   if checked and trunc: raise _RE("Colab runtime response exceeded the 1 MiB output limit.")
+   return out
+  finally: self._finish_rpc(mid, slot, sent)
  def _chart_setup(self):
   return f"if 'get_ipython' in globals(): exec({(self.chart_formatter + chr(10) + 'register_chart_formatter(shell)')!r}, {{'shell': get_ipython()}})" if self.chart_formatter else ""
  def connect(self, cfg):
@@ -1660,132 +1682,132 @@ class _ColabKernelBridge:
  def _new_exploration(self):
   if self._unconfirmed_exploration_creation: raise _RE("Colab did not confirm the previous Explore kernel. Check the runtime before reconnecting and starting another.")
   self._release_stopped_explorations()
-  child = _ColabKernelBridge(self.connection, self.snapshot_codec, exploration=True, chart_formatter=self.chart_formatter)
-  child.events, child.access_token, child._conn_lock, child._conn_state = self.events, self.access_token, self._conn_lock, self._conn_state
+  ch = _ColabKernelBridge(self.connection, self.snapshot_codec, exploration=True, chart_formatter=self.chart_formatter)
+  ch.events, ch.access_token, ch._conn_lock, ch._conn_state = self.events, self.access_token, self._conn_lock, self._conn_state
   with self._lock:
    if self.stop_event.is_set(): raise _RE("The Colab connection closed.")
    if len(self._exploration_kernels) >= MAX_EXPLORATIONS: raise _VE("Close an exploration before starting another.")
-   self._exploration_kernels.add(child)
+   self._exploration_kernels.add(ch)
   try:
    try:
-    child._create_kernel()
-    if child.kernel_id == self.kernel_id: child.kernel_id = ""; raise _RE("Colab did not create a separate Explore kernel.")
-   except _HttpRequestError as error:
-    if error.status is None or error.status >= 500 or error.status == 408:
-     self._unconfirmed_exploration_creation = True; raise _RE(f"Colab did not confirm Explore kernel startup: {error}") from None
-    raise _RE(f"Colab rejected the Explore kernel request: {error}") from None
-   finally: child._kernel_creation_done.set()
+    ch._create_kernel()
+    if ch.kernel_id == self.kernel_id: ch.kernel_id = ""; raise _RE("Colab did not create a separate Explore kernel.")
+   except _HttpRequestError as e:
+    if e.status is None or e.status >= 500 or e.status == 408:
+     self._unconfirmed_exploration_creation = True; raise _RE(f"Colab did not confirm Explore kernel startup: {e}") from None
+    raise _RE(f"Colab rejected the Explore kernel request: {e}") from None
+   finally: ch._kernel_creation_done.set()
    if self.stop_event.is_set(): raise _RE("The Colab connection closed.")
-   try: child._open_kernel_and_ws()
-   except (_OE, _RE, _VE) as error: raise _RE(f"Colab could not connect to the Explore kernel: {_scrub_text(str(error), child._secrets())}") from None
+   try: ch._open_kernel_and_ws()
+   except (_OE, _RE, _VE) as e: raise _RE(f"Colab could not connect to the Explore kernel: {_scrub_text(str(e), ch._secrets())}") from None
    if self.stop_event.is_set(): raise _RE("The Colab connection closed.")
-   _bg(child._ws_reader_loop)
-   if setup := child._chart_setup(): child._silent_exec(setup, timeout=5.0)
-  except _EX: self._cleanup_exploration(child); raise
-  return child
- def _delete_exploration_kernel(self, kernel_id):
-  conn = self._proxy_conn()
-  url, headers, secrets = f"{conn.url}/api/kernels", _proxy_headers(conn.token), self._secrets(conn.token)
-  try: _http_json("DELETE", f"{url}/{_q(kernel_id)}", headers=headers, timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT, secrets_to_scrub=secrets)
+   _bg(ch._ws_reader_loop)
+   if setup := ch._chart_setup(): ch._silent_exec(setup, timeout=5.0)
+  except _EX: self._cleanup_exploration(ch); raise
+  return ch
+ def _delete_exploration_kernel(self, kid):
+  c = self._proxy_conn()
+  u, h, sc = f"{c.url}/api/kernels", _proxy_headers(c.token), self._secrets(c.token)
+  try: _http_json("DELETE", f"{u}/{_q(kid)}", headers=h, timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT, secrets_to_scrub=sc)
   except _RE:
-   kernels = _http_json("GET", url, headers=headers, timeout=KERNEL_CHECK_TIMEOUT, secrets_to_scrub=secrets)
-   if not _is(kernels, list): raise
+   ks = _http_json("GET", u, headers=h, timeout=KERNEL_CHECK_TIMEOUT, secrets_to_scrub=sc)
+   if not _is(ks, list): raise
    ids = set()
-   for k in kernels:
+   for k in ks:
     if not _is(k, dict) or not _is(k.get("id"), str) or not k["id"]: raise
     ids.add(k["id"])
-   if kernel_id in ids or (not self.branch and self.kernel_id not in ids): raise
- def _remove_exploration(self, child):
-  child.stop_event.set()
-  with child._lock: child._interrupt_cv.notify_all()
-  child._kernel_creation_done.wait()
-  with child._cleanup_lock:
+   if kid in ids or (not self.branch and self.kernel_id not in ids): raise
+ def _remove_exploration(self, ch):
+  ch.stop_event.set()
+  with ch._lock: ch._interrupt_cv.notify_all()
+  ch._kernel_creation_done.wait()
+  with ch._cleanup_lock:
    try:
-    with self._lock: tracked = child in self._exploration_kernels
-    if not tracked: return
-    if child.kernel_id: self._delete_exploration_kernel(child.kernel_id)
-    with self._lock: self._exploration_kernels.remove(child)
+    with self._lock: tr = ch in self._exploration_kernels
+    if not tr: return
+    if ch.kernel_id: self._delete_exploration_kernel(ch.kernel_id)
+    with self._lock: self._exploration_kernels.remove(ch)
    finally:
-    if child.ws is not None: child.ws.close()
- def _cleanup_exploration(self, child):
-  try: self._remove_exploration(child)
-  except (_OE, _RE, _VE) as error:
-   logging.getLogger(__name__).warning("Could not delete a Colab exploration kernel: %s", _scrub_text(str(error), [*self._secrets(), *child._secrets()]))
+    if ch.ws is not None: ch.ws.close()
+ def _cleanup_exploration(self, ch):
+  try: self._remove_exploration(ch)
+  except (_OE, _RE, _VE) as e:
+   logging.getLogger(__name__).warning("Could not delete a Colab exploration kernel: %s", _scrub_text(str(e), [*self._secrets(), *ch._secrets()]))
  def _release_stopped_explorations(self):
-  with self._lock: stopped = {c for c in self._exploration_kernels if c.stop_event.is_set()}
-  if not stopped: return
+  with self._lock: st = {c for c in self._exploration_kernels if c.stop_event.is_set()}
+  if not st: return
   try:
-   with ThreadPoolExecutor(max_workers=len(stopped)) as pool:
-    for rem in [pool.submit(self._remove_exploration, c) for c in stopped]: rem.result()
-  except (_OE, _RE, _VE) as error: raise _RE(f"Colab could not release the previous Explore kernel: {error}") from None
+   with ThreadPoolExecutor(max_workers=len(st)) as pool:
+    for r in [pool.submit(self._remove_exploration, c) for c in st]: r.result()
+  except (_OE, _RE, _VE) as e: raise _RE(f"Colab could not release the previous Explore kernel: {e}") from None
   finally:
-   with self._lock: released = stopped.difference(self._exploration_kernels)
-   self.explorations = {k: c for k, c in self.explorations.items() if c not in released}
- def _import_exploration(self, child, names):
-  path = f"/tmp/.turbobook-input-{uuid.uuid4().hex}"
+   with self._lock: rel = st.difference(self._exploration_kernels)
+   self.explorations = {k: c for k, c in self.explorations.items() if c not in rel}
+ def _import_exploration(self, ch, names):
+  p = f"/tmp/.turbobook-input-{uuid.uuid4().hex}"
   try:
-   selected = self._explore_eval(self.snapshot_codec + f'\nimport os\nselected, skipped = make_snapshot(notebook_ns, {names!r})\nfd = os.open({path!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\nwith os.fdopen(fd, "wb") as output:\n    output.write(_json_bytes(selected))\nprint("__TB_EXPLORE__" + json.dumps({{"skipped": skipped}}))')
-   received = child._explore_eval(self.snapshot_codec + f'\nimport os\nwith open({path!r}, "rb") as snapshot:\n    values = json.loads(snapshot.read(MAX_SNAPSHOT_BYTES + 1))\nos.unlink({path!r})\nprint("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))')
+   sel = self._explore_eval(self.snapshot_codec + f'\nimport os\nselected, skipped = make_snapshot(notebook_ns, {names!r})\nfd = os.open({p!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\nwith os.fdopen(fd, "wb") as output:\n    output.write(_json_bytes(selected))\nprint("__TB_EXPLORE__" + json.dumps({{"skipped": skipped}}))')
+   rec = ch._explore_eval(self.snapshot_codec + f'\nimport os\nwith open({p!r}, "rb") as snapshot:\n    values = json.loads(snapshot.read(MAX_SNAPSHOT_BYTES + 1))\nos.unlink({p!r})\nprint("__TB_EXPLORE__" + json.dumps(install_snapshot(notebook_ns, values)))')
   except (_OE, _RE, _VE):
-   with _sup(_OE, _RE, _VE): self._explore_eval(f'from pathlib import Path\nPath({path!r}).unlink(missing_ok=True)\nprint("__TB_EXPLORE__{{}}")')
+   with _sup(_OE, _RE, _VE): self._explore_eval(f'from pathlib import Path\nPath({p!r}).unlink(missing_ok=True)\nprint("__TB_EXPLORE__{{}}")')
    raise
-  received["skipped"].extend(selected["skipped"]); return received
- def _ensure_clean_exploration(self, identifier):
-  if (child := self.explorations.get(identifier)) is None: raise _VE("This exploration is not open.")
-  with child._kernel_op_lock:
-   child._await_and_drain_interrupts()
-   with child._lock: tainted = child._interrupt_unconfirmed
-  if tainted:
-   self.explorations.pop(identifier, None); self._remove_exploration(child)
-   child = self._new_exploration(); self.explorations[identifier] = child
-  return child
+  rec["skipped"].extend(sel["skipped"]); return rec
+ def _ensure_clean_exploration(self, eid):
+  if (ch := self.explorations.get(eid)) is None: raise _VE("This exploration is not open.")
+  with ch._kernel_op_lock:
+   ch._await_and_drain_interrupts()
+   with ch._lock: t = ch._interrupt_unconfirmed
+  if t:
+   self.explorations.pop(eid, None); self._remove_exploration(ch)
+   ch = self._new_exploration(); self.explorations[eid] = ch
+  return ch
  def _exploration_action(self, action):
   if not self.snapshot_codec: raise _RE("This worker does not support runtime inspection.")
   op = action.get("op")
   if op == "inspect_runtime": return self._explore_eval(self.snapshot_codec + '\nprint("__TB_EXPLORE__" + json.dumps(inspect_runtime(notebook_ns)))')
   if op == "inspect_variable":
-   if type(name := action["name"]) is not str or not 0 < len(name) <= 128: raise _VE("Specify a valid variable name.")
-   return self._explore_eval(self.snapshot_codec + f'\nprint("__TB_EXPLORE__" + json.dumps(inspect_variable(notebook_ns, {name!r})))')
+   if type(nm := action["name"]) is not str or not 0 < len(nm) <= 128: raise _VE("Specify a valid variable name.")
+   return self._explore_eval(self.snapshot_codec + f'\nprint("__TB_EXPLORE__" + json.dumps(inspect_variable(notebook_ns, {nm!r})))')
   if not self.exploration_enabled: raise _RE("Colab Explore is disabled pending verification on your runtime.")
-  if type(identifier := action["id"]) is not str or not 0 < len(identifier) <= 128: raise _VE("An exploration ID must contain 1 to 128 characters.")
+  if type(eid := action["id"]) is not str or not 0 < len(eid) <= 128: raise _VE("An exploration ID must contain 1 to 128 characters.")
   if op == "create_exploration":
    if action.get("sandbox", False): raise _VE("Colab Explore shares the attached runtime's files and network.")
-   if identifier in self.explorations: raise _VE("This exploration already exists.")
-   self.explorations[identifier] = self._new_exploration(); return {"id": identifier, "isolation": "colab_kernel"}
+   if eid in self.explorations: raise _VE("This exploration already exists.")
+   self.explorations[eid] = self._new_exploration(); return {"id": eid, "isolation": "colab_kernel"}
   if op == "close_exploration":
-   if (child := self.explorations.get(identifier)) is not None: self._remove_exploration(child); del self.explorations[identifier]
-   return {"id": identifier}
+   if (ch := self.explorations.get(eid)) is not None: self._remove_exploration(ch); del self.explorations[eid]
+   return {"id": eid}
   if op == "import_variables":
-   child, names = self._ensure_clean_exploration(identifier), action["names"]
-   if type(names) is not list or not 0 < len(names) <= 32 or any(type(n) is not str or len(n) > 128 for n in names): raise _VE("Select 1 to 32 variable names.")
-   return {"id": identifier, **self._import_exploration(child, names)}
+   ch, nms = self._ensure_clean_exploration(eid), action["names"]
+   if type(nms) is not list or not 0 < len(nms) <= 32 or any(type(n) is not str or len(n) > 128 for n in nms): raise _VE("Select 1 to 32 variable names.")
+   return {"id": eid, **self._import_exploration(ch, nms)}
   raise _VE("Unknown exploration operation.")
- def _handle_exploration(self, request_id, action):
-  ev = {"event": "exploration", "request_id": request_id, "result": None}
+ def _handle_exploration(self, rid, action):
+  ev = {"event": "exploration", "request_id": rid, "result": None}
   try: ev["result"] = self._exploration_action(action)
-  except (_OE, _VE, _RE) as error: ev["error"] = self._sc(error)[:1024]
+  except (_OE, _VE, _RE) as e: ev["error"] = self._sc(e)[:1024]
   except (KeyError, TypeError): ev["error"] = "Invalid exploration request."
   self._emit(ev)
- def _handle_experiment(self, run, identifier, source, names):
-  child = None
+ def _handle_experiment(self, run, eid, src, nms):
+  ch = None
   try:
    if not self.exploration_enabled: raise _RE("Colab Explore is disabled pending verification on your runtime.")
    if self._consume_pending_interrupt(run): self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
-   child = self._new_exploration() if identifier == "" else self._ensure_clean_exploration(identifier)
+   ch = self._new_exploration() if eid == "" else self._ensure_clean_exploration(eid)
    if self._consume_pending_interrupt(run): self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
-   if names:
-    if identifier: raise _VE("Import variables before running a named exploration.")
-    if self._import_exploration(child, names)["skipped"]: raise _VE("Cannot import all selected variables.")
+   if nms:
+    if eid: raise _VE("Import variables before running a named exploration.")
+    if self._import_exploration(ch, nms)["skipped"]: raise _VE("Cannot import all selected variables.")
    with self._lock:
     if run in self._pending_interrupts: self._pending_interrupts.discard(run); self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
-    self.active_exploration = (run, child)
-   child._handle_execute(run, source)
-  except (_OE, _VE, _RE) as error:
-   self._emit({"event": "output", "run": run, "output": {"type": "error", "text": self._sc(error)}})
+    self.active_exploration = (run, ch)
+   ch._handle_execute(run, src)
+  except (_OE, _VE, _RE) as e:
+   self._emit({"event": "output", "run": run, "output": {"type": "error", "text": self._sc(e)}})
    self._emit({"event": "finished", "run": run, "outcome": "failed"})
   finally:
    with self._lock: self.active_exploration = None; self._pending_interrupts.discard(run)
-   if not identifier and child is not None: self._cleanup_exploration(child)
+   if not eid and ch is not None: self._cleanup_exploration(ch)
  def _prepare_interrupt(self, run):
   with self._lock:
    self._pending_interrupts.add(run)
@@ -1822,21 +1844,24 @@ class _ColabKernelBridge:
   with _SE: self._send_jupyter("stdin", "input_reply", {"value": "" if text is None else text})
  def _try_reserve_inspection(self):
   with self._lock:
-   if self._pending_inspections >= MAX_PENDING_INSPECTIONS: return False
+   if self._busy_ops or self._pending_inspections >= MAX_PENDING_INSPECTIONS: return False
    self._pending_inspections += 1; return True
  def _release_inspection(self):
   with self._lock: self._pending_inspections = max(0, self._pending_inspections - 1)
  @contextlib.contextmanager
- def _inspection_slot(self, deadline, reserved):
+ def _inspection_slot(self, dl, reserved):
   if not reserved and not self._try_reserve_inspection(): raise _TE("Too many pending kernel inspections.")
   acq = False
+  def _chk():
+   with self._lock:
+    if self._busy_ops: raise _TE("Colab kernel is busy; remote operation pending.")
   try:
-   rem = deadline - _now()
-   if rem <= 0 or not self._kernel_op_lock.acquire(timeout=rem): raise _TE("Kernel inspection timed out.")
+   _chk()
+   if (rem := dl - _now()) <= 0 or not self._kernel_op_lock.acquire(timeout=rem): raise _TE("Kernel inspection timed out.")
    acq = True
-   if deadline - _now() <= 0: raise _TE("Kernel inspection expired.")
-   self._check_kernel_usable(wait_deadline=deadline)
-   if (rem := deadline - _now()) <= 0: raise _TE("Kernel inspection expired.")
+   if dl - _now() <= 0: raise _TE("Kernel inspection expired.")
+   _chk(); self._check_kernel_usable(wait_deadline=dl); _chk()
+   if (rem := dl - _now()) <= 0: raise _TE("Kernel inspection expired.")
    yield rem
   finally:
    if acq: self._kernel_op_lock.release()
@@ -1852,19 +1877,22 @@ class _ColabKernelBridge:
   dl = (_now() + COMPLETE_TIMEOUT) if deadline is None else deadline
   lines = code.splitlines(keepends=True)
   cursor_pos = min(sum(len(lines[i]) for i in range(min(line, len(lines)))) + col, len(code))
-  done, msg_id, items = threading.Event(), uuid.uuid4().hex, []
+  done, mid, items, reply = threading.Event(), uuid.uuid4().hex, [], {}
   slot = {"done": done, "reply": None}
   try:
    with self._inspection_slot(dl, _reserved):
-    with self._lock: self._pending_rpc[msg_id] = slot
-    self._send_jupyter("shell", "complete_request", {"code": code, "cursor_pos": cursor_pos}, msg_id=msg_id, deadline=dl)
-    if (w := min(3.0, dl - _now())) > 0: done.wait(timeout=w)
-   reply = slot.get("reply") or {}
+    sent = False
+    with self._lock: self._pending_rpc[mid] = slot
+    try:
+     self._send_jupyter("shell", "complete_request", {"code": code, "cursor_pos": cursor_pos}, msg_id=mid, deadline=dl)
+     sent = True
+     w = min(3.0, dl - _now())
+     if done.wait(timeout=w) if w > 0 else done.is_set():
+      with self._lock: reply = slot.get("reply") or {}
+    finally: self._finish_rpc(mid, slot, sent)
    mt = {e.get("text"): e.get("type", "") for e in (reply.get("metadata") or {}).get("_jupyter_types_experimental", []) if _is(e, dict)}
    items = [{"label": lb, "kind": mt.get(lb, "variable"), "source": "runtime"} for lb in (reply.get("matches") or [])[:80] if _is(lb, str)]
   except _EX: items = []
-  finally:
-   with self._lock: self._pending_rpc.pop(msg_id, None)
   self._emit({"event": "completions", "request_id": request_id, "items": items})
  def _handle_checkpoint(self, request):
   if not self.personal or not self.snapshot_codec:
@@ -2028,17 +2056,17 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
   except _EX as err:
    self._emit({"event": "schema", "request_id": request_id, "tables": [], "error": _clip(self._sc(err), 1024)})
  def serve(self):
-  writer, exec_queue, reader = threading.Thread(target=self._writer_loop, daemon=True), queue.Queue(), self.connection.makefile("rb")
-  writer.start()
+  wr, eq, rd = threading.Thread(target=self._writer_loop, daemon=True), queue.Queue(), self.connection.makefile("rb")
+  wr.start()
   try:
-   if not (first_line := reader.readline()): return
-   first_msg = json.loads(first_line.decode("utf-8"))
-   if first_msg.get("command") != "connect":
+   if not (fl := rd.readline()): return
+   fm = json.loads(fl.decode("utf-8"))
+   if fm.get("command") != "connect":
     self._emit({"event": "startup_error", "message": "Expected initial connect command for Colab worker"}); return
-   try: self.connect(first_msg)
+   try: self.connect(fm)
    except _EX as err: self._emit({"event": "startup_error", "message": self._sc(err)}); return
    def _exec_loop():
-    while (cmd := exec_queue.get()) is not None and not self.stop_event.is_set():
+    while (cmd := eq.get()) is not None and not self.stop_event.is_set():
      k = cmd.get("command")
      if k == "execute": self._handle_execute(str(cmd["run"]), str(cmd.get("source", "")))
      elif k == "execute_sql": self._handle_execute_sql(str(cmd["run"]), str(cmd.get("sql", "")), cmd.get("connection"), cmd.get("into"))
@@ -2046,9 +2074,9 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
      elif k == "exploration_request": self._handle_exploration(cmd["request_id"], cmd["action"])
      elif k == "execute_experiment": self._handle_experiment(cmd["run"], cmd["exploration"], cmd["source"], cmd["names"])
    _bg(_exec_loop)
-   while line := reader.readline():
-    cmd = json.loads(line.decode("utf-8")); k = cmd.get("command")
-    if k in ("execute", "execute_sql", "exploration_request", "execute_experiment", "checkpoint_capture", "checkpoint_restore", "checkpoint_delete", "checkpoint_download"): exec_queue.put(cmd)
+   while ln := rd.readline():
+    cmd = json.loads(ln.decode("utf-8")); k = cmd.get("command")
+    if k in ("execute", "execute_sql", "exploration_request", "execute_experiment", "checkpoint_capture", "checkpoint_restore", "checkpoint_delete", "checkpoint_download"): eq.put(cmd)
     elif k == "interrupt":
      if (t := self._prepare_interrupt(cmd["run"])) is not None: _bg(t._finish_scheduled_interrupt, cmd["run"])
     elif k == "stdin_reply": self._handle_stdin_reply(cmd.get("text"), cmd.get("run"))
@@ -2066,21 +2094,21 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
      elif self._try_reserve_inspection(): _bg(self._handle_introspect_schema, rid, cmd.get("connection"), dl, True)
      else: self._emit({"event": "schema", "request_id": rid, "tables": [], "error": "Colab kernel is busy; schema inspection skipped."})
   finally:
-   reader.close(); self.stop_event.set()
+   rd.close(); self.stop_event.set()
    with self._lock: self._interrupt_cv.notify_all()
-   exec_queue.put(None)
-   with self._lock: children = tuple(self._exploration_kernels)
-   in_fl = KERNEL_CREATE_TIMEOUT if any(not c._kernel_creation_done.is_set() for c in children) else KERNEL_DELETE_TIMEOUT + KERNEL_CHECK_TIMEOUT
-   deadline = _now() + in_fl + 2 * KERNEL_CHECK_TIMEOUT + 0.5
-   cleaners = [threading.Thread(target=self._cleanup_exploration, args=(c,), daemon=True) for c in children]
-   for cl in cleaners: cl.start()
-   for cl in cleaners: cl.join(timeout=max(0.0, deadline - _now()))
-   if any(cl.is_alive() for cl in cleaners): logging.getLogger(__name__).warning("Colab exploration kernel cleanup timed out.")
+   eq.put(None)
+   with self._lock: chs = tuple(self._exploration_kernels)
+   in_fl = KERNEL_CREATE_TIMEOUT if any(not c._kernel_creation_done.is_set() for c in chs) else KERNEL_DELETE_TIMEOUT + KERNEL_CHECK_TIMEOUT
+   dl = _now() + in_fl + 2 * KERNEL_CHECK_TIMEOUT + 0.5
+   cls = [threading.Thread(target=self._cleanup_exploration, args=(c,), daemon=True) for c in chs]
+   for cl in cls: cl.start()
+   for cl in cls: cl.join(timeout=max(0.0, dl - _now()))
+   if any(cl.is_alive() for cl in cls): logging.getLogger(__name__).warning("Colab exploration kernel cleanup timed out.")
    if self.ws is not None: self.ws.close()
    if self.branch and self.kernel_id:
     try: self._delete_exploration_kernel(self.kernel_id)
     except (_RE, _OE, _VE): logging.getLogger(__name__).warning("Colab branch kernel cleanup failed.")
-   self.events.put(None); writer.join(timeout=min(2.0, max(0.0, deadline - _now())))
+   self.events.put(None); wr.join(timeout=min(2.0, max(0.0, dl - _now())))
 def main():
  if len(sys.argv) >= 2 and sys.argv[1] == "--api": raise SystemExit(run_api_mode())
  if len(sys.argv) < 2: raise SystemExit("Usage: colab_worker.py [--api | <socket_fd>]")

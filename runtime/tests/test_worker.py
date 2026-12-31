@@ -726,9 +726,16 @@ def test_worker_deadline_offset_ms_clamps_expired_and_past_offsets(
     # Wait 80ms after startup so deadline_offset_ms=10 is strictly in the past relative to ready t0.
     time.sleep(0.08)
 
-    # Even with generous timeout_ms=5000, non-positive or already-elapsed deadline_offset_ms
-    # MUST expire immediately without executing user code or SQLite introspection.
-    for suffix, offset in (("zero", 0), ("neg", -25), ("past", 10)):
+    # Even with generous timeout_ms=5000, non-positive, extreme finite negative (-1e308,
+    # -sys.float_info.max), or already-elapsed deadline_offset_ms MUST expire immediately
+    # without executing user code or SQLite introspection.
+    for suffix, offset in (
+        ("zero", 0),
+        ("neg", -25),
+        ("neg-1e308", -1e308),
+        ("neg-fmax", -sys.float_info.max),
+        ("past", 10),
+    ):
         send_raw({"command": "inspect_vars", "request_id": f"v-{suffix}", "timeout_ms": 5000, "deadline_offset_ms": offset})
         assert session.read() == {"event": "variables", "request_id": f"v-{suffix}", "variables": []}
 
@@ -761,12 +768,16 @@ def test_worker_direct_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
     from runtime.turbobook_runtime import worker as worker_mod
 
     t0 = time.monotonic() - 1.0
-    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400):
+    for bad in (True, False, None, "10", float("nan"), float("inf"), float("-inf"), 10**400, -(10**400)):
         dl = worker_mod._insp_dl({"timeout_ms": 500, "deadline_offset_ms": bad}, 8.0, t0)
         assert dl > time.monotonic() + 0.35
-    for expired in (0, -1, -250.5):
+    for expired in (0, -1, -250.5, -1e308, -sys.float_info.max):
         dl = worker_mod._insp_dl({"timeout_ms": 5000, "deadline_offset_ms": expired}, 8.0, t0)
         assert dl <= time.monotonic()
+        dl_t = worker_mod._insp_dl({"timeout_ms": expired}, 8.0, t0)
+        assert dl_t <= time.monotonic()
+    dl_fmax = worker_mod._insp_dl({"timeout_ms": 500, "deadline_offset_ms": sys.float_info.max}, 8.0, t0)
+    assert dl_fmax > time.monotonic() + 0.35
 
     host_end, child_end = socket.socketpair()
     host_end.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
