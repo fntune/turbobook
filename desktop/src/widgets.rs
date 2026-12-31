@@ -673,6 +673,24 @@ impl Notebook {
         if update.kernel_generation != self.kernel_generation {
             return;
         }
+        // Strict invariant: NEVER dispatch widget updates while resumed replay is active
+        // or the widget's output owner is still unverified (pending or failed hydration).
+        if self.is_resumed_widget_replay_pending()
+            || self.is_widget_awaiting_reconnect_verification(&widget_id)
+        {
+            self.widgets.retry_tasks.remove(&widget_id);
+            let supersede = self
+                .widgets
+                .pending_updates
+                .get(&widget_id)
+                .is_none_or(|cur| update.seq >= cur.seq);
+            if supersede {
+                update.attempts = 0;
+                self.widgets.pending_updates.insert(widget_id, update);
+            }
+            self.pending_reconnect_widget_flush = true;
+            return;
+        }
         // Strict invariant: at most one WidgetUpdate RPC in flight per widget_id.
         if self.widgets.in_flight_updates.contains_key(&widget_id) {
             let supersede = self
@@ -869,6 +887,16 @@ impl Notebook {
             || self.widgets.in_flight_updates.contains_key(widget_id)
             || self.widgets.debounce_tasks.contains_key(widget_id)
         {
+            return;
+        }
+        if self.is_resumed_widget_replay_pending()
+            || self.is_widget_awaiting_reconnect_verification(widget_id)
+        {
+            self.widgets.retry_tasks.remove(widget_id);
+            if let Some(pending) = self.widgets.pending_updates.get_mut(widget_id) {
+                pending.attempts = 0;
+            }
+            self.pending_reconnect_widget_flush = true;
             return;
         }
         if let Some(next) = self.widgets.pending_updates.remove(widget_id) {

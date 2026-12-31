@@ -1691,6 +1691,12 @@ fn output_list(
             div().id(index).min_w_0().child(element).into_any_element()
         })
         .collect();
+    let can_retry_error = !matches!(
+        &range.owner,
+        OutputOwner::Run { id } if notebook.is_run_output_expired(id)
+    );
+    let retry_range = range.clone();
+    let retry_id = SharedString::from(format!("retry-{identity}"));
     column()
         .id(SharedString::from(identity))
         .min_w_0()
@@ -1698,7 +1704,23 @@ fn output_list(
         .when(view.loading, |column| {
             column.child(label("Loading output…", colors.muted))
         })
-        .children(view.error.map(|error| label(error, colors.warning)))
+        .children(view.error.map(|error| {
+            row()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(label(error, colors.warning)))
+                .when(can_retry_error, |r| {
+                    r.child(
+                        Button::new(retry_id.clone())
+                            .xsmall()
+                            .ghost()
+                            .label("Retry")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.retry_failed_output(retry_range.clone(), window, cx);
+                            })),
+                    )
+                })
+        }))
 }
 
 fn source_change(
@@ -1895,8 +1917,15 @@ impl Notebook {
                             EditingMode::Vim => EditingMode::Standard,
                             EditingMode::Standard => EditingMode::Vim,
                         };
-                        if let Err(error) = prefs.save(cx) {
-                            this.message = Some(error.to_string());
+                        match prefs.save(cx) {
+                            Ok(outcome) => {
+                                if let Some(warning) = outcome.into_durability_warning() {
+                                    this.message = Some(warning);
+                                }
+                            }
+                            Err(error) => {
+                                this.message = Some(error.to_string());
+                            }
                         }
                         this.refresh_editing_mode(cx);
                         cx.notify();

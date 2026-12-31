@@ -780,9 +780,17 @@ impl Notebook {
                 let mut prefs = Preferences::current(cx);
                 if prefs.theme != theme {
                     prefs.theme = theme;
-                    if let Err(error) = prefs.save(cx) {
-                        self.message = Some(error.to_string());
-                        cx.notify();
+                    match prefs.save(cx) {
+                        Ok(outcome) => {
+                            if let Some(warning) = outcome.into_durability_warning() {
+                                self.message = Some(warning);
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            self.message = Some(error.to_string());
+                            cx.notify();
+                        }
                     }
                 }
             }

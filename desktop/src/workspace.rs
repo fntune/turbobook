@@ -91,6 +91,10 @@ fn resolved_project_folder(pref_root: &Path, cx: &App) -> Option<PathBuf> {
         .and_then(|shared| shared.0.get(pref_root).cloned())
 }
 
+fn live_project_folder_for_pref_key(pref_root: &Path, cx: &App) -> PathBuf {
+    resolved_project_folder(pref_root, cx).unwrap_or_else(|| crate::bookmarks::remap(pref_root, cx))
+}
+
 fn with_shared_resolved_projects<R>(
     cx: &mut App,
     f: impl FnOnce(&mut HashMap<PathBuf, PathBuf>) -> R,
@@ -1301,8 +1305,7 @@ impl Workspace {
     pub(crate) fn projects(&self, cx: &App) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         for folder in Preferences::current(cx).project_folders {
-            let folder = resolved_project_folder(&folder, cx)
-                .unwrap_or_else(|| crate::bookmarks::remap(&folder, cx));
+            let folder = live_project_folder_for_pref_key(&folder, cx);
             if !roots.iter().any(|existing| existing == &folder) {
                 roots.push(folder);
             }
@@ -2014,7 +2017,15 @@ impl Workspace {
     }
 
     pub(crate) fn remove_project_folder(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        let persisted_keys: Vec<PathBuf> = cx
+        // Resolve every saved preference key to its live location and remove ONLY keys whose
+        // resolved location equals `root`. Never unconditionally append `root` itself: in a
+        // rename chain `A -> B, B -> C`, saved key `B` maps to `C`, not `B`!
+        let keys_to_remove: Vec<PathBuf> = Preferences::current(cx)
+            .project_folders
+            .into_iter()
+            .filter(|pref_key| live_project_folder_for_pref_key(pref_key, cx) == root)
+            .collect();
+        let matching_shared_keys: Vec<PathBuf> = cx
             .try_global::<SharedResolvedProjectFolders>()
             .map(|shared| {
                 shared
@@ -2025,22 +2036,28 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
-        let mut keys_to_remove = persisted_keys.clone();
-        if !keys_to_remove.iter().any(|key| key == &root) {
-            keys_to_remove.push(root.clone());
+        match Preferences::current(cx).remove_project_folders(&keys_to_remove, cx) {
+            Ok(outcome) => {
+                if let Some(warning) = outcome.into_durability_warning() {
+                    self.active_notebook().update(cx, |book, cx| {
+                        book.message = Some(warning);
+                        cx.notify();
+                    });
+                }
+            }
+            Err(error) => {
+                eprintln!("Turbobook remove project: {error:#}");
+                self.active_notebook().update(cx, |book, cx| {
+                    book.message = Some(format!("Could not remove project folder: {error}"));
+                    cx.notify();
+                });
+                self.notify_all(cx);
+                return;
+            }
         }
-        if let Err(error) = Preferences::current(cx).remove_project_folders(&keys_to_remove, cx) {
-            eprintln!("Turbobook remove project: {error:#}");
-            self.active_notebook().update(cx, |book, cx| {
-                book.message = Some(format!("Could not remove project folder: {error}"));
-                cx.notify();
-            });
-            self.notify_all(cx);
-            return;
-        }
-        if !persisted_keys.is_empty() {
+        if !matching_shared_keys.is_empty() {
             with_shared_resolved_projects(cx, |shared| {
-                for pref_key in &persisted_keys {
+                for pref_key in &matching_shared_keys {
                     shared.remove(pref_key);
                 }
             });
@@ -3926,6 +3943,123 @@ mod tests {
                     .active_scope_count(),
                 1,
                 "only B should remain active after C is removed and Window 1 releases its scope"
+            );
+        })
+        .unwrap();
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    #[gpui_kit::test]
+    fn remove_renamed_project_b_in_chain_a_to_b_b_to_c_preserves_c(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let proj_a = root.join("proj_a");
+        let proj_b = root.join("proj_b");
+        let proj_c = root.join("proj_c");
+        fs::create_dir_all(&proj_b).unwrap();
+        fs::create_dir_all(&proj_c).unwrap();
+        let nb_b = proj_b.join("from_a_now_b.tb");
+        let nb_c = proj_c.join("from_b_now_c.tb");
+        fs::write(&nb_b, "{}").unwrap();
+        fs::write(&nb_c, "{}").unwrap();
+
+        let settings_file = root.join("settings.json");
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::preferences::load(settings_file.clone(), cx).unwrap();
+            let prefs = Preferences {
+                project_folders: vec![proj_a.clone(), proj_b.clone()],
+                ..Default::default()
+            };
+            prefs.save(cx).unwrap();
+            // Block preference writes while opening windows so A->B and B->C remain in
+            // SharedResolvedProjectFolders under persisted keys [A, B].
+            fs::remove_file(&settings_file).unwrap();
+            fs::create_dir_all(&settings_file).unwrap();
+
+            let mut harness = crate::bookmarks::TestBookmarkHarness::new();
+            harness.register_bookmark(proj_a.clone(), proj_b.clone());
+            harness.register_bookmark(proj_b.clone(), proj_c.clone());
+            harness.set_fail_persist(true);
+            cx.set_global(harness);
+        });
+
+        let win1 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_restored_offline(WorkspaceState::default(), w, cx)
+        });
+        let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+            Workspace::new_offline(None, w, cx)
+        });
+
+        // Restore writable `settings.json`, then remove **B** (which is persisted under key A,
+        // while persisted key B actually maps to **C**!).
+        fs::remove_dir_all(&settings_file).unwrap();
+        win2.update(cx, |ws2, _, cx| {
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_a.clone(), proj_b.clone()]
+            );
+            assert_eq!(ws2.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
+            assert_eq!(resolved_project_folder(&proj_a, cx), Some(proj_b.clone()));
+            assert_eq!(resolved_project_folder(&proj_b, cx), Some(proj_c.clone()));
+
+            ws2.remove_project_folder(proj_b.clone(), cx);
+
+            // ONLY persisted key A (resolving to B) may be removed; key B (resolving to C)
+            // MUST stay intact in Preferences, on disk, in SharedResolvedProjectFolders, and in
+            // live scopes/projects!
+            assert_eq!(
+                Preferences::current(cx).project_folders,
+                vec![proj_b.clone()],
+                "removing B must remove ONLY saved key A and preserve saved key B (which maps to C)"
+            );
+            let saved_on_disk: Preferences =
+                serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
+            assert_eq!(saved_on_disk.project_folders, vec![proj_b.clone()]);
+            assert_eq!(
+                resolved_project_folder(&proj_a, cx),
+                None,
+                "A -> B mapping must be cleared after removing B"
+            );
+            assert_eq!(
+                resolved_project_folder(&proj_b, cx),
+                Some(proj_c.clone()),
+                "B -> C mapping must stay intact when removing B"
+            );
+            assert!(
+                !ws2.project_scopes.contains_key(&proj_b),
+                "Window 2 must release its scope for removed folder B"
+            );
+            assert!(
+                ws2.project_scopes.contains_key(&proj_c),
+                "Window 2 must keep its scope for surviving folder C"
+            );
+            assert_eq!(
+                ws2.projects(cx),
+                vec![proj_c.clone()],
+                "Window 2 must keep exposing C after removing B"
+            );
+        })
+        .unwrap();
+
+        // Window 1 must also keep exposing C and discovering notebooks in C!
+        win1.update(cx, |ws1, _, cx| {
+            assert_eq!(ws1.projects(cx), vec![proj_c.clone()]);
+            let discovered = ws1.all_discovered_files(cx);
+            assert!(
+                discovered
+                    .iter()
+                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
+                "Window 1 must still discover notebooks in C after removing B"
+            );
+            // Dropping Window 1's scope for B leaves C active (1 remaining active scope).
+            ws1.project_scopes.remove(&proj_b);
+            assert_eq!(
+                cx.global::<crate::bookmarks::TestBookmarkHarness>()
+                    .active_scope_count(),
+                1,
+                "C must remain active after removing B and releasing Window 1's scope for B"
             );
         })
         .unwrap();

@@ -629,10 +629,10 @@ impl Settings {
             return;
         }
         prefs.material = material;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save appearance. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save appearance. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -642,10 +642,10 @@ impl Settings {
             return;
         }
         prefs.theme = theme;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save theme. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save theme. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -656,10 +656,10 @@ impl Settings {
             return;
         }
         prefs.font_size = next;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save font size. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save font size. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -669,10 +669,13 @@ impl Settings {
             return;
         }
         prefs.editing_mode = mode;
-        self.notice = prefs.save(cx).err().map(|error| {
-            eprintln!("Could not save editing preferences: {error:#}");
-            "Could not save the editing preference.".into()
-        });
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(error) => {
+                eprintln!("Could not save editing preferences: {error:#}");
+                Some("Could not save the editing preference.".into())
+            }
+        };
         cx.notify();
     }
 
@@ -682,10 +685,13 @@ impl Settings {
             return;
         }
         prefs.lsp_backend = backend;
-        self.notice = prefs.save(cx).err().map(|error| {
-            eprintln!("Could not save LSP preference: {error:#}");
-            "Could not save the Python LSP setting.".into()
-        });
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(error) => {
+                eprintln!("Could not save LSP preference: {error:#}");
+                Some("Could not save the Python LSP setting.".into())
+            }
+        };
         cx.notify();
     }
 
@@ -746,7 +752,8 @@ impl Settings {
             prefs.save(cx)
         });
         self.notice = Some(match result {
-            Ok(()) => "Local agent settings saved.".into(),
+            Ok(crate::preferences::PersistOutcome::Synced) => "Local agent settings saved.".into(),
+            Ok(crate::preferences::PersistOutcome::ReplacedWithoutDirSync(warning)) => warning,
             Err(e) => format!("Could not save local agent settings. {e:#}"),
         });
         cx.notify();
@@ -1173,8 +1180,9 @@ impl Settings {
                         }
                         let mut next = Preferences::current(cx);
                         next.default_colab_accelerator = accel.to_owned();
-                        if let Err(err) = next.save(cx) {
-                            this.notice = Some(err.to_string());
+                        match next.save(cx) {
+                            Ok(outcome) => this.notice = outcome.into_durability_warning(),
+                            Err(err) => this.notice = Some(err.to_string()),
                         }
                         cx.notify();
                     }))
@@ -1209,8 +1217,9 @@ impl Settings {
                     .on_change(cx.listener(|this, checked, _, cx| {
                         let mut next = Preferences::current(cx);
                         next.colab_high_mem = *checked;
-                        if let Err(err) = next.save(cx) {
-                            this.notice = Some(err.to_string());
+                        match next.save(cx) {
+                            Ok(outcome) => this.notice = outcome.into_durability_warning(),
+                            Err(err) => this.notice = Some(err.to_string()),
                         }
                         cx.notify();
                     })),
@@ -1488,11 +1497,14 @@ impl Settings {
         if opacity != WorkspaceOpacity::current(cx) {
             let mut prefs = Preferences::current(cx);
             prefs.workspace_opacity = Some(opacity);
-            self.notice = prefs.save(cx).err().map(|error| {
-                let saved = f32::from(WorkspaceOpacity::current(cx).percent());
-                slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
-                format!("Could not save opacity. {error:#}")
-            });
+            self.notice = match prefs.save(cx) {
+                Ok(outcome) => outcome.into_durability_warning(),
+                Err(error) => {
+                    let saved = f32::from(WorkspaceOpacity::current(cx).percent());
+                    slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
+                    Some(format!("Could not save opacity. {error:#}"))
+                }
+            };
             cx.notify();
         }
         OpacityPreview::set(None, cx);
@@ -1632,9 +1644,12 @@ impl Settings {
                                         return;
                                     }
                                     prefs.agent_side = side;
-                                    this.notice = prefs.save(cx).err().map(|error| {
-                                        format!("Could not save the agent pane position. {error}")
-                                    });
+                                    this.notice = match prefs.save(cx) {
+                                        Ok(outcome) => outcome.into_durability_warning(),
+                                        Err(error) => Some(format!(
+                                            "Could not save the agent pane position. {error}"
+                                        )),
+                                    };
                                     cx.notify();
                                 })),
                         )

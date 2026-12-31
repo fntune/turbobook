@@ -53,12 +53,68 @@ fn snapshot_drive_sync_in_flight(snapshot: &Snapshot) -> bool {
     snapshot.drive_sync_in_flight
 }
 
-fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
-    run.kernel_generation
+// INTEGRATOR_WIRE: return `state.drive_sync_operation_id.as_deref()` once `w11-core` adds `SessionState.drive_sync_operation_id`.
+pub(crate) fn state_drive_sync_operation_id(
+    _state: &turbobook::protocol::SessionState,
+) -> Option<&str> {
+    None
 }
 
-fn run_state_kernel_generation_wired() -> bool {
-    true
+// INTEGRATOR_WIRE: return `snapshot.drive_sync_operation_id.as_deref()` once `w11-core` adds `Snapshot.drive_sync_operation_id`.
+pub(crate) fn snapshot_drive_sync_operation_id(_snapshot: &Snapshot) -> Option<&str> {
+    None
+}
+
+// INTEGRATOR_WIRE: return `state.last_drive_pull_outcome.as_ref().map(|o| (o.operation_id.as_str(), o.committed))` once `w11-core` adds `SessionState.last_drive_pull_outcome`.
+pub(crate) fn state_last_drive_pull_outcome(
+    _state: &turbobook::protocol::SessionState,
+) -> Option<(&str, bool)> {
+    None
+}
+
+// INTEGRATOR_WIRE: return `snapshot.last_drive_pull_outcome.as_ref().map(|o| (o.operation_id.as_str(), o.committed))` once `w11-core` adds `Snapshot.last_drive_pull_outcome`.
+pub(crate) fn snapshot_last_drive_pull_outcome(_snapshot: &Snapshot) -> Option<(&str, bool)> {
+    None
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DriveSyncServerState {
+    pub(crate) in_flight: bool,
+    pub(crate) operation_id: Option<String>,
+    pub(crate) last_pull_outcome: Option<(String, bool)>,
+}
+
+impl DriveSyncServerState {
+    #[cfg(test)]
+    pub(crate) fn from_in_flight(in_flight: bool) -> Self {
+        Self {
+            in_flight,
+            operation_id: None,
+            last_pull_outcome: None,
+        }
+    }
+
+    pub(crate) fn from_session_state(state: &turbobook::protocol::SessionState) -> Self {
+        Self {
+            in_flight: state_drive_sync_in_flight(state),
+            operation_id: state_drive_sync_operation_id(state).map(str::to_owned),
+            last_pull_outcome: state_last_drive_pull_outcome(state)
+                .map(|(op_id, committed)| (op_id.to_owned(), committed)),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            in_flight: snapshot_drive_sync_in_flight(snapshot),
+            operation_id: snapshot_drive_sync_operation_id(snapshot).map(str::to_owned),
+            last_pull_outcome: snapshot_last_drive_pull_outcome(snapshot)
+                .map(|(op_id, committed)| (op_id.to_owned(), committed)),
+        }
+    }
+}
+
+fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
+    run.kernel_generation
 }
 
 mod agents;
@@ -110,7 +166,6 @@ const OUTPUT_OVERDRAW_ROW_MARGIN: usize = 3;
 const MAX_OUTPUT_OVERDRAW_ROW_MARGIN: usize = 8;
 const MAX_CACHED_OUTPUT_OWNERS: usize = 128;
 const MAX_CACHED_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
-const WIDGET_RESUMED_REPLAY_SETTLE: Duration = Duration::from_millis(50);
 
 fn is_output_permanently_expired(error: &anyhow::Error) -> bool {
     use turbobook::protocol::{ErrorCause, SessionRefusal};
@@ -155,19 +210,18 @@ pub(crate) struct FieldSnapshot {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PendingDestructiveDrivePull {
     pub(crate) id: u64,
+    pub(crate) operation_id: String,
     pub(crate) session_id: Option<String>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) disconnected: bool,
-    pub(crate) pre_pull_revision: Option<u64>,
-    pub(crate) pre_pull_draft_generation: Option<u64>,
     pub(crate) drafts: HashMap<String, FieldSnapshot>,
 }
 
 struct PendingResumedWidgetReplay {
     session_id: String,
     target_sequence: Option<u64>,
-    reconcile_pull_on_catchup: Option<(Option<PathBuf>, bool)>,
-    _settle_task: Option<Task<()>>,
+    reconcile_pull_on_catchup: Option<(Option<PathBuf>, DriveSyncServerState)>,
+    deferred_kernel_generation: Option<u64>,
 }
 
 impl Field {
@@ -389,8 +443,12 @@ pub(crate) struct Notebook {
     pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
     next_drive_sync_id: u64,
     pub(crate) active_drive_sync_id: Option<u64>,
+    pub(crate) active_drive_sync_operation_id: Option<String>,
+    pub(crate) active_drive_sync_transport_lost: bool,
     pub(crate) active_local_drive_push_id: Option<u64>,
     pub(crate) server_drive_sync_in_flight: bool,
+    last_drive_sync_state_event: u64,
+    last_kernel_generation_event: u64,
     next_destructive_pull_id: u64,
     pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
     pub(crate) pending_local_drive_meta: Option<(PathBuf, turbobook::drive::DriveSyncMeta)>,
@@ -419,7 +477,9 @@ pub(crate) struct Notebook {
     cached_output_bytes: usize,
     widget_owners: HashMap<String, HashSet<OutputOwner>>,
     pending_reconnect_widget_owners: HashSet<OutputOwner>,
-    pending_reconnect_widget_flush: bool,
+    pub(crate) unverified_widget_owners: HashSet<OutputOwner>,
+    unverified_output_retry_attempts: HashMap<OutputOwner, u8>,
+    pub(crate) pending_reconnect_widget_flush: bool,
     pending_resumed_widget_replay: Option<PendingResumedWidgetReplay>,
     expired_run_outputs: HashSet<String>,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
@@ -457,6 +517,10 @@ pub(crate) struct Notebook {
     pub(crate) test_sent_drafts: Vec<Option<Draft>>,
     #[cfg(test)]
     pub(crate) test_drive_sync_requests: Vec<Request>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_operation_ids: Vec<Option<String>>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_status_requests: usize,
     #[cfg(test)]
     pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
     #[cfg(test)]
@@ -613,8 +677,12 @@ impl Notebook {
             pending_drive_pull_confirm: None,
             next_drive_sync_id: 0,
             active_drive_sync_id: None,
+            active_drive_sync_operation_id: None,
+            active_drive_sync_transport_lost: false,
             active_local_drive_push_id: None,
             server_drive_sync_in_flight: false,
+            last_drive_sync_state_event: 0,
+            last_kernel_generation_event: 0,
             next_destructive_pull_id: 0,
             pending_destructive_pull: None,
             pending_local_drive_meta: None,
@@ -643,6 +711,8 @@ impl Notebook {
             cached_output_bytes: 0,
             widget_owners: HashMap::new(),
             pending_reconnect_widget_owners: HashSet::new(),
+            unverified_widget_owners: HashSet::new(),
+            unverified_output_retry_attempts: HashMap::new(),
             pending_reconnect_widget_flush: false,
             pending_resumed_widget_replay: None,
             expired_run_outputs: HashSet::new(),
@@ -683,6 +753,10 @@ impl Notebook {
             test_sent_drafts: Vec::new(),
             #[cfg(test)]
             test_drive_sync_requests: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_operation_ids: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_status_requests: 0,
             #[cfg(test)]
             test_push_new_copy_paths: Vec::new(),
             #[cfg(test)]
@@ -786,9 +860,13 @@ impl Notebook {
         self.close_editor_in_flight = false;
         self.pending_drive_pull_confirm = None;
         self.active_drive_sync_id = None;
+        self.active_drive_sync_operation_id = None;
+        self.active_drive_sync_transport_lost = false;
         self.server_drive_sync_in_flight = false;
-        // Retain `active_local_drive_push_id` (independent local upload task) and
-        // `pending_destructive_pull` (reconciled on reconnect via `drive_sync_in_flight`).
+        self.unverified_output_retry_attempts.clear();
+        // Retain `active_local_drive_push_id` (independent local upload task),
+        // `unverified_widget_owners` (still unverified across disconnect), and
+        // `pending_destructive_pull` (reconciled on reconnect via authoritative server state).
         if let Some(pending) = &mut self.pending_destructive_pull {
             pending.disconnected = true;
         }
@@ -891,26 +969,32 @@ impl Notebook {
     }
 
     pub(crate) fn is_widget_awaiting_reconnect_verification(&self, widget_id: &str) -> bool {
-        if self.pending_reconnect_widget_owners.is_empty() {
+        if self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
             return false;
         }
         self.widget_owners.get(widget_id).is_some_and(|owners| {
-            owners
-                .iter()
-                .any(|owner| self.pending_reconnect_widget_owners.contains(owner))
+            owners.iter().any(|owner| {
+                self.pending_reconnect_widget_owners.contains(owner)
+                    || self.unverified_widget_owners.contains(owner)
+            })
         })
     }
 
     fn unverified_reconnect_widget_ids(&self) -> HashSet<String> {
-        if self.pending_reconnect_widget_owners.is_empty() {
+        if self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
             return HashSet::new();
         }
         self.widget_owners
             .iter()
             .filter(|(_, owners)| {
-                owners
-                    .iter()
-                    .any(|owner| self.pending_reconnect_widget_owners.contains(owner))
+                owners.iter().any(|owner| {
+                    self.pending_reconnect_widget_owners.contains(owner)
+                        || self.unverified_widget_owners.contains(owner)
+                })
             })
             .map(|(widget_id, _)| widget_id.clone())
             .collect()
@@ -922,28 +1006,11 @@ impl Notebook {
         }
         let unverified = self.unverified_reconnect_widget_ids();
         self.flush_verified_widget_updates(&unverified, window, cx);
-        if unverified.is_empty() && self.pending_reconnect_widget_owners.is_empty() {
+        if unverified.is_empty()
+            && self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
             self.pending_reconnect_widget_flush = false;
-        }
-    }
-
-    fn arm_resumed_replay_settle_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let timer = cx.background_executor().timer(WIDGET_RESUMED_REPLAY_SETTLE);
-        let task = cx.spawn_in(window, async move |weak, cx| {
-            timer.await;
-            let _ = weak.update_in(cx, |this, window, cx| {
-                if this
-                    .pending_resumed_widget_replay
-                    .as_ref()
-                    .is_some_and(|replay| replay.target_sequence.is_none())
-                {
-                    this.pending_resumed_widget_replay = None;
-                    this.try_flush_verified_reconnect_widgets(window, cx);
-                }
-            });
-        });
-        if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
-            replay._settle_task = Some(task);
         }
     }
 
@@ -964,32 +1031,37 @@ impl Notebook {
                 .pending_resumed_widget_replay
                 .take()
                 .expect("caught up resumed replay");
-            if let Some((path, in_flight)) = finished.reconcile_pull_on_catchup {
+            let target = finished.target_sequence.unwrap_or(0);
+            if let Some(next_gen) = finished.deferred_kernel_generation
+                && target >= self.last_kernel_generation_event
+            {
+                self.last_kernel_generation_event = target;
+                self.sync_kernel_generation(next_gen);
+            }
+            if let Some((path, drive_state)) = finished.reconcile_pull_on_catchup
+                && target >= self.last_drive_sync_state_event
+            {
                 self.reconcile_drive_sync_in_flight(
                     &finished.session_id,
                     path.as_deref(),
-                    in_flight,
-                    None,
+                    Some(target),
+                    &drive_state,
                     window,
                     cx,
                 );
             }
+            self.rehydrate_unverified_widget_owners(window, cx);
             self.try_flush_verified_reconnect_widgets(window, cx);
         }
     }
 
     fn on_stream_change_for_resumed_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(has_target) = self
+        if self
             .pending_resumed_widget_replay
             .as_ref()
-            .map(|replay| replay.target_sequence.is_some())
-        else {
-            return;
-        };
-        if has_target {
+            .is_some_and(|replay| replay.target_sequence.is_some())
+        {
             self.maybe_finish_resumed_widget_replay(window, cx);
-        } else {
-            self.arm_resumed_replay_settle_timer(window, cx);
         }
     }
 
@@ -998,89 +1070,152 @@ impl Notebook {
         expected_session: &str,
         snap: Snapshot,
         next_kernel_gen: u64,
-        in_flight: bool,
+        drive_state: DriveSyncServerState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let session_changed = snap.id != expected_session;
-        let kernel_changed = self
-            .kernel_generation
-            .is_some_and(|prev| prev != next_kernel_gen);
         let snap_id = snap.id.clone();
         let snap_path = snap.path.clone();
         let snap_event = snap.event;
-        if session_changed || kernel_changed {
+        // Ignore replies from an even earlier session after we already switched away.
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.id != expected_session && s.id != snap_id)
+        {
+            return;
+        }
+        let session_changed = snap_id != expected_session;
+        if session_changed {
+            if self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.id == snap_id && snap_event < s.event)
+            {
+                return;
+            }
             self.pending_resumed_widget_replay = None;
-            self.receive_with_state_flags(snap, next_kernel_gen, in_flight, window, cx);
+            self.receive_with_state_flags(snap, next_kernel_gen, drive_state.clone(), window, cx);
             self.reconcile_drive_sync_in_flight(
                 &snap_id,
                 snap_path.as_deref(),
-                in_flight,
-                None,
+                Some(snap_event),
+                &drive_state,
                 window,
                 cx,
             );
             return;
         }
+        // Check `snap.event` against `current_event` BEFORE EVERY same-session branch
+        // (including `kernel_changed` and Drive busy-flag / pull reconciliation)!
         let current_event = self.state.as_ref().map_or(0, |s| s.event);
-        if snap_event <= current_event {
-            self.reconcile_drive_sync_in_flight(
-                &snap_id,
-                snap_path.as_deref(),
-                in_flight,
-                None,
-                window,
-                cx,
-            );
+        if snap_event < current_event {
+            // Older same-session snapshot: IGNORE completely without mutating Drive state,
+            // kernel generation, or pull state; finish any pending replay using newest state.
             if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
                 && replay.session_id == snap_id
             {
-                replay.target_sequence = Some(snap_event);
-                replay.reconcile_pull_on_catchup = None;
-                replay._settle_task = None;
+                let target = replay
+                    .target_sequence
+                    .map_or(snap_event, |existing| existing.max(snap_event));
+                replay.target_sequence = Some(target);
             }
             self.maybe_finish_resumed_widget_replay(window, cx);
             return;
         }
-        // `snap_event > current_event`: NEVER jump `self.state.event` ahead of queued
-        // `StreamFrame::Change` frames in `(current_event + 1)..=snap_event`.
-        if in_flight {
-            self.reconcile_drive_sync_in_flight(
-                &snap_id,
-                snap_path.as_deref(),
-                true,
-                None,
-                window,
-                cx,
-            );
-            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
-                && replay.session_id == snap_id
-            {
-                replay.target_sequence = Some(snap_event);
-                replay._settle_task = None;
+        let kernel_changed = self
+            .kernel_generation
+            .is_some_and(|prev| prev != next_kernel_gen);
+        if snap_event == current_event {
+            if kernel_changed {
+                self.pending_resumed_widget_replay = None;
+                self.receive_with_state_flags(
+                    snap,
+                    next_kernel_gen,
+                    drive_state.clone(),
+                    window,
+                    cx,
+                );
+                self.reconcile_drive_sync_in_flight(
+                    &snap_id,
+                    snap_path.as_deref(),
+                    Some(snap_event),
+                    &drive_state,
+                    window,
+                    cx,
+                );
+                return;
             }
-        } else {
-            let needs_pull_reconcile = self
-                .pending_destructive_pull
-                .as_ref()
-                .is_some_and(|pending| pending.disconnected);
-            let deferred_pull = needs_pull_reconcile.then_some((snap_path, false));
+            let higher_target_armed =
+                self.pending_resumed_widget_replay
+                    .as_ref()
+                    .is_some_and(|r| {
+                        r.session_id == snap_id
+                            && r.target_sequence.is_some_and(|target| target > snap_event)
+                    });
+            if !higher_target_armed {
+                self.reconcile_drive_sync_in_flight(
+                    &snap_id,
+                    snap_path.as_deref(),
+                    Some(snap_event),
+                    &drive_state,
+                    window,
+                    cx,
+                );
+            }
             if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
                 && replay.session_id == snap_id
             {
-                replay.target_sequence = Some(snap_event);
+                let target = replay
+                    .target_sequence
+                    .map_or(snap_event, |existing| existing.max(snap_event));
+                replay.target_sequence = Some(target);
+                if target == snap_event {
+                    replay.reconcile_pull_on_catchup = None;
+                }
+            }
+            self.maybe_finish_resumed_widget_replay(window, cx);
+            return;
+        }
+        // `snap_event > current_event` (EVEN when `kernel_changed`!): NEVER jump
+        // `self.state.event` ahead of queued `StreamFrame::Projection` / `Change` frames
+        // in `(current_event + 1)..=snap_event`.
+        if drive_state.in_flight {
+            self.server_drive_sync_in_flight = true;
+        }
+        let needs_pull_reconcile = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.disconnected)
+            || self.active_drive_sync_transport_lost
+            || self.server_drive_sync_in_flight != drive_state.in_flight;
+        let deferred_pull = needs_pull_reconcile.then_some((snap_path, drive_state));
+        let deferred_kgen = kernel_changed.then_some(next_kernel_gen);
+        if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+            && replay.session_id == snap_id
+        {
+            let target = replay
+                .target_sequence
+                .map_or(snap_event, |existing| existing.max(snap_event));
+            let upgrading = replay
+                .target_sequence
+                .is_none_or(|existing| snap_event >= existing);
+            replay.target_sequence = Some(target);
+            if upgrading {
                 if deferred_pull.is_some() {
                     replay.reconcile_pull_on_catchup = deferred_pull;
                 }
-                replay._settle_task = None;
-            } else if deferred_pull.is_some() {
-                self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
-                    session_id: snap_id,
-                    target_sequence: Some(snap_event),
-                    reconcile_pull_on_catchup: deferred_pull,
-                    _settle_task: None,
-                });
+                if deferred_kgen.is_some() {
+                    replay.deferred_kernel_generation = deferred_kgen;
+                }
             }
+        } else if deferred_pull.is_some() || deferred_kgen.is_some() {
+            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
+                session_id: snap_id,
+                target_sequence: Some(snap_event),
+                reconcile_pull_on_catchup: deferred_pull,
+                deferred_kernel_generation: deferred_kgen,
+            });
         }
         self.maybe_finish_resumed_widget_replay(window, cx);
     }
@@ -1091,48 +1226,116 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let has_widget_work = self.widgets.has_reconnect_work();
+        let has_widget_work = self.widgets.has_reconnect_work()
+            || !self.pending_reconnect_widget_owners.is_empty()
+            || !self.unverified_widget_owners.is_empty();
         let has_disconnected_pull = self
             .pending_destructive_pull
             .as_ref()
-            .is_some_and(|pending| pending.disconnected);
+            .is_some_and(|pending| pending.disconnected)
+            || self.active_drive_sync_transport_lost;
         if has_widget_work {
             self.pending_reconnect_widget_flush = true;
             self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
                 session_id: cursor.session.clone(),
                 target_sequence: None,
                 reconcile_pull_on_catchup: None,
-                _settle_task: None,
+                deferred_kernel_generation: None,
             });
         }
         if self.connection.is_some() && (has_widget_work || has_disconnected_pull) {
-            let expected_session = cursor.session;
-            self.request_remote(
-                |client| request(&client, Request::Snapshot),
-                move |this, result, window, cx| match result {
-                    Ok(Reply::Snapshot(snap)) => {
-                        let in_flight = snapshot_drive_sync_in_flight(&snap);
-                        let next_kernel_gen = snapshot_kernel_generation(&snap);
-                        this.finish_resumed_snapshot_reply(
-                            &expected_session,
-                            snap,
-                            next_kernel_gen,
-                            in_flight,
-                            window,
-                            cx,
-                        );
+            self.request_resumed_snapshot_probe(cursor.session, 0, window, cx);
+        }
+    }
+
+    fn request_resumed_snapshot_probe(
+        &mut self,
+        expected_session: String,
+        attempt: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection.is_none() {
+            return;
+        }
+        self.request_remote(
+            |client| request(&client, Request::Snapshot),
+            move |this, result, window, cx| match result {
+                Ok(Reply::Snapshot(snap)) => {
+                    let drive_state = DriveSyncServerState::from_snapshot(&snap);
+                    let next_kernel_gen = snapshot_kernel_generation(&snap);
+                    this.finish_resumed_snapshot_reply(
+                        &expected_session,
+                        snap,
+                        next_kernel_gen,
+                        drive_state,
+                        window,
+                        cx,
+                    );
+                }
+                Ok(_) | Err(_) => {
+                    // NEVER falsely declare resumed replay complete on a failed Snapshot probe;
+                    // retry with bounded backoff while connected and waiting for authoritative state.
+                    const MAX_SNAPSHOT_PROBE_RETRIES: u8 = 3;
+                    let still_waiting_replay = this
+                        .pending_resumed_widget_replay
+                        .as_ref()
+                        .is_some_and(|replay| {
+                            replay.session_id == expected_session
+                                && replay.target_sequence.is_none()
+                        });
+                    let still_waiting_drive = this
+                        .pending_destructive_pull
+                        .as_ref()
+                        .is_some_and(|pending| pending.disconnected)
+                        || this.active_drive_sync_transport_lost;
+                    if attempt < MAX_SNAPSHOT_PROBE_RETRIES
+                        && this.connection.is_some()
+                        && (still_waiting_replay || still_waiting_drive)
+                    {
+                        let delay = Duration::from_millis(250 * u64::from(1u8 << attempt.min(3)));
+                        let generation = this.generation;
+                        let timer = cx.background_executor().timer(delay);
+                        cx.spawn_in(window, async move |weak, cx| {
+                            timer.await;
+                            let _ = weak.update_in(cx, |this, window, cx| {
+                                if this.generation == generation && this.connection.is_some() {
+                                    this.request_resumed_snapshot_probe(
+                                        expected_session,
+                                        attempt + 1,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            });
+                        })
+                        .detach();
                     }
-                    Ok(_) | Err(_) => {
-                        if this.pending_resumed_widget_replay.is_some() {
-                            this.arm_resumed_replay_settle_timer(window, cx);
-                        }
-                    }
-                },
-                window,
-                cx,
-            );
-        } else if has_widget_work {
-            self.arm_resumed_replay_settle_timer(window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn request_drive_sync_status_snapshot(
+        &mut self,
+        expected_session: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.test_drive_sync_status_requests += 1;
+        }
+        let session = expected_session
+            .map(str::to_owned)
+            .or_else(|| self.connection_session_id().map(str::to_owned))
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        if let Some(session_id) = session
+            && self.connection.is_some()
+        {
+            self.request_resumed_snapshot_probe(session_id, 0, window, cx);
         }
     }
 
@@ -1155,12 +1358,56 @@ impl Notebook {
         }
     }
 
+    fn downgrade_cached_widgets_for_owner(&mut self, owner: &OutputOwner) {
+        let Some(entry) = self.outputs.get_mut(owner) else {
+            return;
+        };
+        entry.widget_ids.clear();
+        for item in &mut entry.values {
+            if let OutputItem::Result(presented) = item
+                && let PresentedOutput::Widget(spec) = presented.as_ref()
+            {
+                let replacement = match spec.as_ref() {
+                    crate::widgets::WidgetSpec::Markdown { text } => {
+                        PresentedOutput::Markdown(text.clone().into())
+                    }
+                    other => PresentedOutput::Text(other.plain_summary().into()),
+                };
+                *presented = Arc::new(replacement);
+            }
+        }
+    }
+
+    fn prune_widget_owner_references(&mut self, owner: &OutputOwner) {
+        let mut pruned_widgets = Vec::new();
+        self.widget_owners.retain(|widget_id, owners| {
+            owners.remove(owner);
+            if owners.is_empty() {
+                pruned_widgets.push(widget_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for widget_id in pruned_widgets {
+            self.widgets.prune_id(&widget_id);
+        }
+    }
+
     fn reset_kernel_widgets(&mut self) {
         self.widgets.clear();
         self.widget_owners.clear();
         self.pending_reconnect_widget_owners.clear();
+        self.unverified_widget_owners.clear();
+        self.unverified_output_retry_attempts.clear();
         self.pending_reconnect_widget_flush = false;
-        self.pending_resumed_widget_replay = None;
+        if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
+            if replay.reconcile_pull_on_catchup.is_some() {
+                replay.deferred_kernel_generation = None;
+            } else {
+                self.pending_resumed_widget_replay = None;
+            }
+        }
         self.reset_widget_client_identity();
         self.downgrade_all_cached_widgets();
     }
@@ -1180,12 +1427,34 @@ impl Notebook {
         &mut self,
         session_id: &str,
         path: Option<&Path>,
-        in_flight: bool,
-        change_kind: Option<&str>,
+        source_event: Option<u64>,
+        drive_state: &DriveSyncServerState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.server_drive_sync_in_flight = in_flight;
+        if let Some(ev) = source_event {
+            if ev < self.last_drive_sync_state_event {
+                return;
+            }
+            self.last_drive_sync_state_event = ev;
+        }
+        self.server_drive_sync_in_flight = drive_state.in_flight;
+        if self.active_drive_sync_transport_lost {
+            let sync_still_active = drive_state.in_flight
+                && drive_state
+                    .operation_id
+                    .as_deref()
+                    .is_none_or(|op| self.active_drive_sync_operation_id.as_deref() == Some(op));
+            let same_session = self
+                .state
+                .as_ref()
+                .is_none_or(|state| state.id == session_id);
+            if !same_session || !sync_still_active {
+                self.active_drive_sync_id = None;
+                self.active_drive_sync_operation_id = None;
+                self.active_drive_sync_transport_lost = false;
+            }
+        }
         let Some(pending) = &self.pending_destructive_pull else {
             return;
         };
@@ -1202,31 +1471,41 @@ impl Notebook {
         };
         if !same_session || !same_path {
             self.pending_destructive_pull = None;
+            if self.active_drive_sync_transport_lost {
+                self.active_drive_sync_id = None;
+                self.active_drive_sync_operation_id = None;
+                self.active_drive_sync_transport_lost = false;
+            }
             self.note_draft_sync(window, cx);
             self.drain_pending_replacements(window, cx);
             return;
         }
-        if in_flight {
+        let op_still_active = drive_state.in_flight
+            && drive_state
+                .operation_id
+                .as_deref()
+                .is_none_or(|op| op == pending.operation_id.as_str());
+        if op_still_active {
             return;
         }
         if pending.disconnected {
             let pending = self.pending_destructive_pull.take().expect("pending pull");
-            let committed_pull = self.state.as_ref().is_some_and(|state| {
-                let rev_advanced = pending
-                    .pre_pull_revision
-                    .is_some_and(|prev| state.revision > prev);
-                let draft_gen_advanced = pending
-                    .pre_pull_draft_generation
-                    .is_some_and(|prev| state.draft_generation > prev);
-                let synced_event = matches!(change_kind, Some("drive_synced"));
-                let committed_error_event =
-                    matches!(change_kind, Some("drive_sync_failed")) && rev_advanced;
-                synced_event
-                    || committed_error_event
-                    || (rev_advanced && !state.dirty())
-                    || (draft_gen_advanced && !state.dirty() && state.drafts.is_empty())
-            });
-            if committed_pull {
+            if self.active_drive_sync_transport_lost
+                && self.active_drive_sync_operation_id.as_deref()
+                    == Some(pending.operation_id.as_str())
+            {
+                self.active_drive_sync_id = None;
+                self.active_drive_sync_operation_id = None;
+                self.active_drive_sync_transport_lost = false;
+            }
+            // Discard captured drafts ONLY when the server explicitly confirms our matching
+            // `operation_id` committed (`committed == true`). NEVER infer commit from
+            // `drive_sync_failed` + higher revision or an unknown/mismatched outcome!
+            let confirmed_committed = drive_state
+                .last_pull_outcome
+                .as_ref()
+                .is_some_and(|(op_id, committed)| *committed && op_id == &pending.operation_id);
+            if confirmed_committed {
                 self.discard_local_drafts_after_pull(&pending.drafts, window, cx);
             } else {
                 self.note_draft_sync(window, cx);
@@ -1299,11 +1578,11 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let next_kernel_generation = state_kernel_generation(&projection.state);
-        let next_drive_sync_in_flight = state_drive_sync_in_flight(&projection.state);
+        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
         self.apply_projection_with_state_flags(
             projection,
             next_kernel_generation,
-            next_drive_sync_in_flight,
+            next_drive_sync,
             reconnected,
             window,
             cx,
@@ -1319,11 +1598,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next_drive_sync_in_flight = state_drive_sync_in_flight(&projection.state);
+        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
         self.apply_projection_with_state_flags(
             projection,
             next_kernel_generation,
-            next_drive_sync_in_flight,
+            next_drive_sync,
             reconnected,
             window,
             cx,
@@ -1334,7 +1613,7 @@ impl Notebook {
         &mut self,
         projection: Projection,
         next_kernel_generation: u64,
-        next_drive_sync_in_flight: bool,
+        next_drive_sync: DriveSyncServerState,
         reconnected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1353,13 +1632,42 @@ impl Notebook {
         {
             return;
         }
+        let projection_sequence = projection.cursor.sequence;
         let kernel_changed = !new_session
             && self
                 .kernel_generation
                 .is_some_and(|prev| prev != next_kernel_generation);
         self.kernel_generation = Some(next_kernel_generation);
+        if new_session {
+            self.last_kernel_generation_event = projection_sequence;
+            self.last_drive_sync_state_event = projection_sequence;
+        } else {
+            self.last_kernel_generation_event =
+                self.last_kernel_generation_event.max(projection_sequence);
+        }
         self.connecting = false;
-        self.pending_resumed_widget_replay = None;
+        if new_session
+            || self
+                .pending_resumed_widget_replay
+                .as_ref()
+                .is_some_and(|r| {
+                    r.session_id != projection.cursor.session
+                        || r.target_sequence
+                            .is_none_or(|target| projection_sequence >= target)
+                })
+        {
+            self.pending_resumed_widget_replay = None;
+        }
+        let previous_cell_output_counts: HashMap<OutputOwner, usize> = self
+            .cell_outputs
+            .values()
+            .map(|range| (range.owner.clone(), range.count))
+            .collect();
+        let previous_run_output_counts: HashMap<OutputOwner, usize> = self
+            .runs
+            .values()
+            .map(|view| (view.outputs.owner.clone(), view.outputs.count))
+            .collect();
         self.runs.clear();
         self.run_kernel_generations.clear();
         self.scratch_count = 0;
@@ -1371,50 +1679,77 @@ impl Notebook {
             .iter()
             .map(|cell| (cell.id.as_str(), cell))
             .collect();
-        let live_cell_owners: HashMap<&str, OutputOwner> = projection
+        let live_cell_owners: HashMap<&str, (OutputOwner, usize)> = projection
             .cells
             .iter()
             .filter(|cell| cell.outputs.count > 0)
-            .map(|cell| (cell.id.as_str(), cell.outputs.owner.clone()))
+            .map(|cell| {
+                (
+                    cell.id.as_str(),
+                    (cell.outputs.owner.clone(), cell.outputs.count),
+                )
+            })
             .collect();
         let active_run_id = projection.state.active.as_deref();
-        let live_run_owners: HashSet<&OutputOwner> = projection
-            .runs
-            .iter()
-            .filter(|run| {
-                if run.outputs.count == 0 {
-                    return false;
+        // `projection.runs` is ordered oldest-first, matching `upsert_run`: only the single
+        // latest completed run per cell can produce that cell's current displayed result.
+        let mut latest_completed_run_by_cell: HashMap<&str, &RunState> = HashMap::new();
+        for run in &projection.runs {
+            if let Some(cell_id) = run.cell.as_deref()
+                && run.started
+                && run.outcome.is_some()
+            {
+                latest_completed_run_by_cell.insert(cell_id, run);
+            }
+        }
+        let mut live_run_owners: HashMap<&OutputOwner, usize> = HashMap::new();
+        for run in &projection.runs {
+            if run.outputs.count == 0 {
+                continue;
+            }
+            let keep = match run.cell.as_deref() {
+                // Retain independent scratch runs separately.
+                None => true,
+                Some(cell_id) => {
+                    let Some(cell) = live_cell_states.get(cell_id) else {
+                        continue;
+                    };
+                    // Retain active cell run separately.
+                    if active_run_id == Some(run.id.as_str()) {
+                        true
+                    } else {
+                        // Retain ONLY the single latest completed producing run for this cell.
+                        latest_completed_run_by_cell
+                            .get(cell_id)
+                            .is_some_and(|latest| latest.id == run.id)
+                            && !cell.previous_session
+                            && cell.outputs.count > 0
+                            && cell.result_revision.is_some()
+                            && cell.result_revision == run.revision
+                            && (cell.result_actor.is_none()
+                                || cell
+                                    .result_actor
+                                    .as_ref()
+                                    .is_some_and(|actor| actor.id == run.actor.id))
+                    }
                 }
-                let Some(cell_id) = run.cell.as_deref() else {
-                    return true;
-                };
-                if active_run_id == Some(run.id.as_str()) {
-                    return true;
-                }
-                live_cell_states.get(cell_id).is_some_and(|cell| {
-                    !cell.previous_session
-                        && cell.outputs.count > 0
-                        && cell.result_revision.is_some()
-                        && cell.result_revision == run.revision
-                        && (cell.result_actor.is_none()
-                            || cell
-                                .result_actor
-                                .as_ref()
-                                .is_some_and(|actor| actor.id == run.actor.id))
-                })
-            })
-            .map(|run| &run.outputs.owner)
-            .collect();
+            };
+            if keep {
+                live_run_owners.insert(&run.outputs.owner, run.outputs.count);
+            }
+        }
         self.outputs.clear();
         self.output_lru.clear();
         self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
-        let mut changed_cell_owners: HashSet<OutputOwner> = HashSet::new();
+        let mut changed_owners: HashSet<OutputOwner> = HashSet::new();
         if new_session {
             self.active_drive_sync_id = None;
+            self.active_drive_sync_operation_id = None;
+            self.active_drive_sync_transport_lost = false;
             self.pending_destructive_pull = None;
-            self.server_drive_sync_in_flight = next_drive_sync_in_flight;
+            self.server_drive_sync_in_flight = next_drive_sync.in_flight;
             self.pending_local_drive_meta = None;
             self.expired_run_outputs.clear();
             self.widgets.clear();
@@ -1423,6 +1758,8 @@ impl Notebook {
             }
             self.widget_owners.clear();
             self.pending_reconnect_widget_owners.clear();
+            self.unverified_widget_owners.clear();
+            self.unverified_output_retry_attempts.clear();
             self.pending_reconnect_widget_flush = false;
             self.colab_forms.clear_all();
             self.stdin_input = None;
@@ -1433,23 +1770,34 @@ impl Notebook {
                 self.reset_kernel_widgets();
             } else {
                 // Reconcile surviving widgets across same-session snapshots/reloads even if a
-                // cell's OutputOwner generation changed (e.g. structural undo or plain-text
-                // replacement), updating stored cell owners while tracking any changed owners
-                // so reconnect retries wait for output hydration to verify the widget still exists.
+                // cell's OutputOwner generation or a surviving run's output count changed,
+                // updating stored cell owners while tracking any changed owners so reconnect
+                // retries wait for output hydration to verify the widget still exists.
                 self.widget_owners.retain(|_, owners| {
                     let mut updated = HashSet::with_capacity(owners.len());
                     for owner in owners.iter() {
                         match owner {
                             OutputOwner::Cell { id, .. } => {
-                                if let Some(current_owner) = live_cell_owners.get(id.as_str()) {
-                                    if current_owner != owner {
-                                        changed_cell_owners.insert(current_owner.clone());
+                                if let Some((current_owner, current_count)) =
+                                    live_cell_owners.get(id.as_str())
+                                {
+                                    let count_changed = previous_cell_output_counts
+                                        .get(current_owner)
+                                        .is_some_and(|prev| prev != current_count);
+                                    if current_owner != owner || count_changed {
+                                        changed_owners.insert(current_owner.clone());
                                     }
                                     updated.insert(current_owner.clone());
                                 }
                             }
                             OutputOwner::Run { .. } => {
-                                if live_run_owners.contains(owner) {
+                                if let Some(current_count) = live_run_owners.get(owner) {
+                                    let count_changed = previous_run_output_counts
+                                        .get(owner)
+                                        .is_some_and(|prev| prev != current_count);
+                                    if count_changed {
+                                        changed_owners.insert(owner.clone());
+                                    }
                                     updated.insert(owner.clone());
                                 }
                             }
@@ -1460,15 +1808,35 @@ impl Notebook {
                 });
                 let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
                 self.widgets.retain_ids(&keep_widgets);
-                self.pending_reconnect_widget_owners
-                    .retain(|owner| match owner {
-                        OutputOwner::Cell { id, .. } => {
-                            live_cell_owners.get(id.as_str()) == Some(owner)
+                let migrate_owner_set = |set: &mut HashSet<OutputOwner>| {
+                    let prev = std::mem::take(set);
+                    for owner in prev {
+                        match &owner {
+                            OutputOwner::Cell { id, .. } => {
+                                if let Some((current_owner, _)) = live_cell_owners.get(id.as_str())
+                                {
+                                    set.insert(current_owner.clone());
+                                }
+                            }
+                            OutputOwner::Run { .. } => {
+                                if live_run_owners.contains_key(&owner) {
+                                    set.insert(owner);
+                                }
+                            }
                         }
-                        OutputOwner::Run { .. } => live_run_owners.contains(owner),
-                    });
+                    }
+                };
+                migrate_owner_set(&mut self.pending_reconnect_widget_owners);
+                migrate_owner_set(&mut self.unverified_widget_owners);
                 self.pending_reconnect_widget_owners
-                    .extend(changed_cell_owners.iter().cloned());
+                    .extend(changed_owners.iter().cloned());
+                for owner in &changed_owners {
+                    self.unverified_widget_owners.remove(owner);
+                }
+                self.unverified_output_retry_attempts.retain(|owner, _| {
+                    self.unverified_widget_owners.contains(owner)
+                        || self.pending_reconnect_widget_owners.contains(owner)
+                });
             }
             let live_cells: HashSet<&str> =
                 projection.cells.iter().map(|c| c.id.as_str()).collect();
@@ -1501,7 +1869,7 @@ impl Notebook {
         self.receive_with_state_flags(
             projection.state.into_snapshot(&projection.cursor, cells),
             next_kernel_generation,
-            next_drive_sync_in_flight,
+            next_drive_sync.clone(),
             window,
             cx,
         );
@@ -1509,14 +1877,17 @@ impl Notebook {
             self.reconcile_drive_sync_in_flight(
                 &projection_session,
                 projection_path.as_deref(),
-                next_drive_sync_in_flight,
-                None,
+                Some(projection_sequence),
+                &next_drive_sync,
                 window,
                 cx,
             );
         }
         let needs_reconnect_flush = self.widgets.take_needs_reconnect_flush();
-        if !new_session && !kernel_changed && (reconnected || needs_reconnect_flush) {
+        if !new_session
+            && !kernel_changed
+            && (reconnected || needs_reconnect_flush || !self.unverified_widget_owners.is_empty())
+        {
             if reconnected {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
@@ -1525,21 +1896,18 @@ impl Notebook {
             let owners_to_hydrate: Vec<OutputOwner> = self
                 .pending_reconnect_widget_owners
                 .iter()
+                .chain(self.unverified_widget_owners.iter())
                 .cloned()
                 .collect();
             for owner in owners_to_hydrate {
-                if let OutputOwner::Cell { id, .. } = owner
-                    && let Some(range) = self.cell_outputs.get(&id).cloned()
-                {
+                if let Some(range) = self.output_range_for_owner(&owner) {
                     self.hydrate_output(&range, window, cx);
                 }
             }
             self.try_flush_verified_reconnect_widgets(window, cx);
         } else if !new_session && !kernel_changed && self.pending_reconnect_widget_flush {
-            for owner in &changed_cell_owners {
-                if let OutputOwner::Cell { id, .. } = owner
-                    && let Some(range) = self.cell_outputs.get(id).cloned()
-                {
+            for owner in &changed_owners {
+                if let Some(range) = self.output_range_for_owner(owner) {
                     self.hydrate_output(&range, window, cx);
                 }
             }
@@ -1578,11 +1946,14 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> bool {
         let next_kernel_generation = change.state.as_ref().map(state_kernel_generation);
-        let next_drive_sync_in_flight = change.state.as_ref().map(state_drive_sync_in_flight);
+        let next_drive_sync = change
+            .state
+            .as_ref()
+            .map(DriveSyncServerState::from_session_state);
         self.apply_change_with_state_flags(
             change,
             next_kernel_generation,
-            next_drive_sync_in_flight,
+            next_drive_sync,
             window,
             cx,
         )
@@ -1596,11 +1967,14 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next_drive_sync_in_flight = change.state.as_ref().map(state_drive_sync_in_flight);
+        let next_drive_sync = change
+            .state
+            .as_ref()
+            .map(DriveSyncServerState::from_session_state);
         self.apply_change_with_state_flags(
             change,
             next_kernel_generation,
-            next_drive_sync_in_flight,
+            next_drive_sync,
             window,
             cx,
         )
@@ -1610,7 +1984,7 @@ impl Notebook {
         &mut self,
         change: SessionChange,
         next_kernel_generation: Option<u64>,
-        next_drive_sync_in_flight: Option<bool>,
+        next_drive_sync: Option<DriveSyncServerState>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -1621,6 +1995,7 @@ impl Notebook {
             self.state = Some(state);
             return false;
         }
+        let change_sequence = change.cursor.sequence;
         let change_kind = change.kind.clone();
         if matches!(
             change.kind.as_str(),
@@ -1633,6 +2008,8 @@ impl Notebook {
             self.refresh_reviews(window, cx);
         }
         if let Some(next_gen) = next_kernel_generation {
+            self.last_kernel_generation_event =
+                self.last_kernel_generation_event.max(change_sequence);
             self.sync_kernel_generation(next_gen);
         } else if matches!(
             change.kind.as_str(),
@@ -1662,7 +2039,8 @@ impl Notebook {
                         && old.owner != cell.outputs.owner
                     {
                         let awaiting_reconnect = self.pending_reconnect_widget_flush
-                            || self.pending_resumed_widget_replay.is_some();
+                            || self.pending_resumed_widget_replay.is_some()
+                            || self.unverified_widget_owners.contains(&old.owner);
                         let tracked_for_old = awaiting_reconnect
                             && cell.outputs.count > 0
                             && self
@@ -1676,13 +2054,42 @@ impl Notebook {
                                 }
                             }
                             self.pending_reconnect_widget_owners.remove(&old.owner);
+                            self.unverified_widget_owners.remove(&old.owner);
+                            self.unverified_output_retry_attempts.remove(&old.owner);
                             self.pending_reconnect_widget_owners
                                 .insert(cell.outputs.owner.clone());
                             self.evict_cached_output(&old.owner);
                             reconnect_hydrate_ranges.push(cell.outputs.clone());
                         } else {
                             self.pending_reconnect_widget_owners.remove(&old.owner);
+                            self.unverified_widget_owners.remove(&old.owner);
+                            self.unverified_output_retry_attempts.remove(&old.owner);
                             self.remove_cached_output(&old.owner);
+                        }
+                    }
+                    if cell.outputs.count == 0 {
+                        let cell_run_ids: Vec<String> = self
+                            .runs
+                            .iter()
+                            .filter(|(_, view)| {
+                                view.run.cell.as_deref() == Some(id.as_str())
+                                    && view.run.outcome.is_some()
+                            })
+                            .map(|(run_id, _)| run_id.clone())
+                            .collect();
+                        for run_id in cell_run_ids {
+                            let run_owner = OutputOwner::Run { id: run_id };
+                            self.pending_reconnect_widget_owners.remove(&run_owner);
+                            self.unverified_widget_owners.remove(&run_owner);
+                            self.unverified_output_retry_attempts.remove(&run_owner);
+                            if self.outputs.contains_key(&run_owner)
+                                && !self.output_owner_pinned(&run_owner, window)
+                            {
+                                self.remove_cached_output(&run_owner);
+                            } else {
+                                self.prune_widget_owner_references(&run_owner);
+                                self.downgrade_cached_widgets_for_owner(&run_owner);
+                            }
                         }
                     }
                     let cell = cell.into_cell(Vec::new());
@@ -1705,7 +2112,48 @@ impl Notebook {
                     self.colab_forms.clear_cell(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
                         self.pending_reconnect_widget_owners.remove(&output.owner);
+                        self.unverified_widget_owners.remove(&output.owner);
+                        self.unverified_output_retry_attempts.remove(&output.owner);
                         self.remove_cached_output(&output.owner);
+                    }
+                    // Also prune any remaining `OutputOwner::Cell { id, .. }` generations and
+                    // EVERY `OutputOwner::Run { id: run_id }` belonging to the deleted cell so
+                    // deleted-cell run widgets cannot survive incremental resume or retry!
+                    let extra_cell_owners: Vec<OutputOwner> = self
+                        .widget_owners
+                        .values()
+                        .flatten()
+                        .chain(self.pending_reconnect_widget_owners.iter())
+                        .chain(self.unverified_widget_owners.iter())
+                        .filter(|owner| matches!(owner, OutputOwner::Cell { id: cid, .. } if cid == &id))
+                        .cloned()
+                        .collect();
+                    for cell_owner in extra_cell_owners {
+                        self.pending_reconnect_widget_owners.remove(&cell_owner);
+                        self.unverified_widget_owners.remove(&cell_owner);
+                        self.unverified_output_retry_attempts.remove(&cell_owner);
+                        self.remove_cached_output(&cell_owner);
+                    }
+                    let deleted_run_ids: Vec<String> = self
+                        .runs
+                        .iter()
+                        .filter(|(_, view)| view.run.cell.as_deref() == Some(id.as_str()))
+                        .map(|(run_id, _)| run_id.clone())
+                        .collect();
+                    self.runs_by_cell.remove(&id);
+                    for run_id in deleted_run_ids {
+                        let run_owner = OutputOwner::Run { id: run_id };
+                        self.pending_reconnect_widget_owners.remove(&run_owner);
+                        self.unverified_widget_owners.remove(&run_owner);
+                        self.unverified_output_retry_attempts.remove(&run_owner);
+                        if self.outputs.contains_key(&run_owner)
+                            && !self.output_owner_pinned(&run_owner, window)
+                        {
+                            self.remove_cached_output(&run_owner);
+                        } else {
+                            self.prune_widget_owner_references(&run_owner);
+                            self.downgrade_cached_widgets_for_owner(&run_owner);
+                        }
                     }
                     if let Some(index) = self.positions.get(&id).copied()
                         && state.cells.get(index).is_some_and(|cell| cell.id == id)
@@ -1740,24 +2188,14 @@ impl Notebook {
                     if let Some(old_run_id) = superseded {
                         let old_owner = OutputOwner::Run { id: old_run_id };
                         self.pending_reconnect_widget_owners.remove(&old_owner);
+                        self.unverified_widget_owners.remove(&old_owner);
+                        self.unverified_output_retry_attempts.remove(&old_owner);
                         if self.outputs.contains_key(&old_owner)
                             && !self.output_owner_pinned(&old_owner, window)
                         {
                             self.remove_cached_output(&old_owner);
                         } else {
-                            let mut pruned_widgets = Vec::new();
-                            self.widget_owners.retain(|widget_id, owners| {
-                                owners.remove(&old_owner);
-                                if owners.is_empty() {
-                                    pruned_widgets.push(widget_id.clone());
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                            for widget_id in pruned_widgets {
-                                self.widgets.prune_id(&widget_id);
-                            }
+                            self.prune_widget_owner_references(&old_owner);
                         }
                     }
                 }
@@ -1788,8 +2226,9 @@ impl Notebook {
                 || state.recovered_drafts.len() != meta.recovered_drafts.len()
                 || state.backend != meta.backend
                 || state.drive != meta.drive
-                || next_drive_sync_in_flight
-                    .is_some_and(|flag| flag != self.server_drive_sync_in_flight)
+                || next_drive_sync
+                    .as_ref()
+                    .is_some_and(|ds| ds.in_flight != self.server_drive_sync_in_flight)
                 || stdin_changed
                 || telemetry_changed;
             if state.pause != meta.pause {
@@ -1824,6 +2263,7 @@ impl Notebook {
         }
         let state_session_id = state.id.clone();
         let state_path = state.path.clone();
+        let state_event = state.event;
         let path_changed = self.path != state.path;
         if path_changed {
             self.reset_experiment_history();
@@ -1835,12 +2275,12 @@ impl Notebook {
         } else {
             self.state = Some(state);
         }
-        if let Some(in_flight) = next_drive_sync_in_flight {
+        if let Some(drive_state) = next_drive_sync {
             self.reconcile_drive_sync_in_flight(
                 &state_session_id,
                 state_path.as_deref(),
-                in_flight,
-                Some(change_kind.as_str()),
+                Some(state_event),
+                &drive_state,
                 window,
                 cx,
             );
@@ -2094,32 +2534,20 @@ impl Notebook {
         match owner {
             OutputOwner::Run { id } => {
                 let view = self.runs.get(id)?;
-                if view
-                    .run
-                    .cell
-                    .as_deref()
-                    .and_then(|cell_id| self.cell(cell_id))
-                    .is_some_and(|cell| cell.previous_session)
+                // If this run belongs to a notebook cell that has been deleted, keep static.
+                if let Some(cell_id) = view.run.cell.as_deref()
+                    && self.cell(cell_id).is_none()
                 {
                     return None;
                 }
+                // For `OutputOwner::Run`, check ONLY the producing run's `kernel_generation`
+                // against `self.kernel_generation` — NEVER block a live current-generation run
+                // on `cell.previous_session` (the cell's old saved result still carries
+                // `previous_session == true` until the live run completes).
                 let run_gen = self.run_kernel_generations.get(id).copied().flatten();
                 match (run_gen, self.kernel_generation) {
                     (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
-                    (Some(_), _) => None,
-                    (None, cur) => {
-                        if run_state_kernel_generation_wired()
-                            || self
-                                .outputs
-                                .get(owner)
-                                .and_then(|entry| entry.kernel_generation)
-                                .is_some_and(|loaded| Some(loaded) != cur)
-                        {
-                            None
-                        } else {
-                            Some(cur)
-                        }
-                    }
+                    _ => None,
                 }
             }
             OutputOwner::Cell { id, .. } => {
@@ -2133,7 +2561,8 @@ impl Notebook {
                     .and_then(|idx| idx.latest.as_deref())
                     .filter(|run_id| {
                         self.runs.get(*run_id).is_some_and(|view| {
-                            cell.result_revision.is_some()
+                            view.run.outcome.is_some()
+                                && cell.result_revision.is_some()
                                 && view.run.revision == cell.result_revision
                                 && (cell.result_actor.is_none()
                                     || cell
@@ -2147,6 +2576,7 @@ impl Notebook {
                         self.activity_rows.iter().find_map(|run_id| {
                             let view = self.runs.get(run_id)?;
                             (view.run.cell.as_deref() == Some(id)
+                                && view.run.outcome.is_some()
                                 && view.run.revision == cell.result_revision
                                 && (cell.result_actor.is_none()
                                     || cell
@@ -2164,31 +2594,20 @@ impl Notebook {
                         .flatten();
                     return match (run_gen, self.kernel_generation) {
                         (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
-                        (Some(_), _) => None,
-                        (None, cur) => {
-                            if run_state_kernel_generation_wired()
-                                || self
-                                    .outputs
-                                    .get(owner)
-                                    .and_then(|entry| entry.kernel_generation)
-                                    .is_some_and(|loaded| Some(loaded) != cur)
-                            {
-                                None
-                            } else {
-                                Some(cur)
-                            }
-                        }
+                        _ => None,
                     };
                 }
-                if self
+                // Keep `OutputOwner::Cell` static whenever its producing kernel generation cannot
+                // be proved to match current `self.kernel_generation` (e.g. producing run aged out
+                // before restart or output came from an unknown kernel generation).
+                let loaded_gen = self
                     .outputs
                     .get(owner)
-                    .and_then(|entry| entry.kernel_generation)
-                    .is_some_and(|loaded| self.kernel_generation.is_some_and(|cur| cur != loaded))
-                {
-                    return None;
+                    .and_then(|entry| entry.kernel_generation);
+                match (loaded_gen, self.kernel_generation) {
+                    (Some(loaded), Some(cur)) if loaded == cur => Some(Some(loaded)),
+                    _ => None,
                 }
-                Some(self.kernel_generation)
             }
         }
     }
@@ -2510,6 +2929,12 @@ impl Notebook {
             && is_output_permanently_expired(error)
         {
             self.expired_run_outputs.insert(id.clone());
+            let was_verifying = self.pending_reconnect_widget_owners.remove(owner)
+                || self.unverified_widget_owners.remove(owner);
+            self.unverified_output_retry_attempts.remove(owner);
+            if was_verifying {
+                self.prune_widget_owner_references(owner);
+            }
             self.evict_cached_output(owner);
             if let Some(cell_id) = self.runs.get(id).and_then(|v| v.run.cell.clone()) {
                 if let Some(fallback) = self.cell_fallback_range_for_run(&cell_id, id) {
@@ -2589,13 +3014,15 @@ impl Notebook {
             }
         }
         let had_fetch_error = entry.error.is_some();
-        let fully_loaded_cell_ok = !had_fetch_error
+        let fully_loaded_owner_ok = !had_fetch_error
             && match owner {
                 OutputOwner::Cell { id, .. } => self
                     .cell_outputs
                     .get(id)
                     .is_some_and(|range| range.owner == *owner && entry.received >= range.count),
-                OutputOwner::Run { .. } => false,
+                OutputOwner::Run { id } => self.runs.get(id).is_some_and(|view| {
+                    view.outputs.owner == *owner && entry.received >= view.outputs.count
+                }),
             };
         let stream_only_in_place = all_stream
             && !was_loading
@@ -2604,7 +3031,7 @@ impl Notebook {
             && !had_fetch_error
             && entry.values.len() == before_items;
         let recorded_set: HashSet<&str> = recorded_widgets.iter().map(String::as_str).collect();
-        if fully_loaded_cell_ok {
+        if fully_loaded_owner_ok {
             let mut pruned_widgets = Vec::new();
             self.widget_owners.retain(|widget_id, owners| {
                 if !recorded_set.contains(widget_id.as_str()) {
@@ -2631,17 +3058,26 @@ impl Notebook {
                     .bind_widget_generation(&widget_id, producing_gen);
             }
         }
-        if self.pending_reconnect_widget_owners.contains(owner) {
-            if fully_loaded_cell_ok {
+        let was_awaiting_verification = self.pending_reconnect_widget_owners.contains(owner)
+            || self.unverified_widget_owners.contains(owner);
+        if was_awaiting_verification {
+            if fully_loaded_owner_ok {
                 self.pending_reconnect_widget_owners.remove(owner);
+                self.unverified_widget_owners.remove(owner);
+                self.unverified_output_retry_attempts.remove(owner);
+                self.pending_reconnect_widget_flush = true;
                 self.try_flush_verified_reconnect_widgets(window, cx);
             } else if had_fetch_error {
+                // Keep failed output reads in `unverified_widget_owners` so pending widget updates
+                // for this owner stay blocked (even when other owners finish!) until a subsequent
+                // read succeeds and confirms the widget still exists.
                 self.pending_reconnect_widget_owners.remove(owner);
-                if self.pending_reconnect_widget_owners.is_empty()
-                    && self.pending_resumed_widget_replay.is_none()
-                {
-                    self.pending_reconnect_widget_flush = false;
+                self.unverified_widget_owners.insert(owner.clone());
+                if let Some(err_msg) = self.outputs.get(owner).and_then(|e| e.error.clone()) {
+                    self.message = Some(err_msg);
                 }
+                self.schedule_unverified_output_retry(owner.clone(), window, cx);
+                self.try_flush_verified_reconnect_widgets(window, cx);
             }
         }
         let preview_changed = self.finish_output_preview(owner, window, cx);
@@ -2687,6 +3123,108 @@ impl Notebook {
             }
         }
         cx.notify();
+    }
+
+    fn output_range_for_owner(&self, owner: &OutputOwner) -> Option<OutputRange> {
+        match owner {
+            OutputOwner::Cell { id, .. } => self
+                .cell_outputs
+                .get(id)
+                .filter(|range| range.owner == *owner && range.count > 0)
+                .cloned(),
+            OutputOwner::Run { id } => self
+                .runs
+                .get(id)
+                .map(|view| &view.outputs)
+                .filter(|range| range.owner == *owner && range.count > 0)
+                .cloned(),
+        }
+    }
+
+    pub(crate) fn retry_failed_output(
+        &mut self,
+        range: OutputRange,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return;
+        }
+        self.unverified_output_retry_attempts.remove(&range.owner);
+        if let Some(entry) = self.outputs.get_mut(&range.owner) {
+            if entry.pending.is_some() {
+                return;
+            }
+            entry.requested = entry.received;
+            entry.error = None;
+        }
+        self.hydrate_output(&range, window, cx);
+        cx.notify();
+    }
+
+    fn rehydrate_unverified_widget_owners(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.connection.is_none() || self.unverified_widget_owners.is_empty() {
+            return;
+        }
+        let owners: Vec<OutputOwner> = self.unverified_widget_owners.iter().cloned().collect();
+        for owner in owners {
+            if let Some(range) = self.output_range_for_owner(&owner) {
+                if let Some(entry) = self.outputs.get_mut(&owner) {
+                    if entry.pending.is_some() {
+                        continue;
+                    }
+                    entry.requested = entry.received;
+                    entry.error = None;
+                }
+                self.hydrate_output(&range, window, cx);
+            }
+        }
+    }
+
+    fn schedule_unverified_output_retry(
+        &mut self,
+        owner: OutputOwner,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        const MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES: u8 = 2;
+        if self.connection.is_none() {
+            return;
+        }
+        let attempts = self
+            .unverified_output_retry_attempts
+            .entry(owner.clone())
+            .or_insert(0);
+        if *attempts >= MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES {
+            return;
+        }
+        *attempts += 1;
+        let delay = Duration::from_millis(250 * u64::from(1u8 << attempts.saturating_sub(1)));
+        let generation = self.generation;
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation != generation
+                    || this.connection.is_none()
+                    || !this.unverified_widget_owners.contains(&owner)
+                {
+                    return;
+                }
+                if let Some(range) = this.output_range_for_owner(&owner) {
+                    if let Some(entry) = this.outputs.get_mut(&owner) {
+                        if entry.pending.is_some() {
+                            return;
+                        }
+                        entry.requested = entry.received;
+                    }
+                    this.hydrate_output(&range, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn remote(
@@ -3581,14 +4119,8 @@ impl Notebook {
 
     pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let next_kernel_generation = snapshot_kernel_generation(&state);
-        let next_drive_sync_in_flight = snapshot_drive_sync_in_flight(&state);
-        self.receive_with_state_flags(
-            state,
-            next_kernel_generation,
-            next_drive_sync_in_flight,
-            window,
-            cx,
-        );
+        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
+        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
     }
 
     #[cfg(test)]
@@ -3599,21 +4131,15 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next_drive_sync_in_flight = snapshot_drive_sync_in_flight(&state);
-        self.receive_with_state_flags(
-            state,
-            next_kernel_generation,
-            next_drive_sync_in_flight,
-            window,
-            cx,
-        );
+        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
+        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
     }
 
     pub(crate) fn receive_with_state_flags(
         &mut self,
         mut state: Snapshot,
         next_kernel_generation: u64,
-        next_drive_sync_in_flight: bool,
+        next_drive_sync: DriveSyncServerState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3625,6 +4151,14 @@ impl Notebook {
             return;
         }
         let switching_session = self.state.as_ref().is_some_and(|old| old.id != state.id);
+        let first = self.state.is_none();
+        if switching_session || first {
+            self.last_kernel_generation_event = state.event;
+            self.last_drive_sync_state_event = state.event;
+        } else {
+            self.last_kernel_generation_event = self.last_kernel_generation_event.max(state.event);
+            self.last_drive_sync_state_event = self.last_drive_sync_state_event.max(state.event);
+        }
         if switching_session {
             self.kernel_generation = Some(next_kernel_generation);
             self.reset_kernel_widgets();
@@ -3632,7 +4166,7 @@ impl Notebook {
         } else {
             self.sync_kernel_generation(next_kernel_generation);
         }
-        self.server_drive_sync_in_flight = next_drive_sync_in_flight;
+        self.server_drive_sync_in_flight = next_drive_sync.in_flight;
         self.reconcile_local_drive_meta(&mut state, None);
         let source_changed = self.state.as_ref().is_none_or(|old| {
             old.id != state.id
@@ -6697,14 +7231,31 @@ impl Notebook {
         }
     }
 
-    pub(crate) fn begin_drive_sync(&mut self) -> Option<u64> {
+    pub(crate) fn begin_drive_sync_with_operation_id(
+        &mut self,
+        operation_id: String,
+    ) -> Option<u64> {
         if self.drive_sync_in_flight() {
             return None;
         }
         self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
         let sync_id = self.next_drive_sync_id;
         self.active_drive_sync_id = Some(sync_id);
+        self.active_drive_sync_operation_id = Some(operation_id);
+        self.active_drive_sync_transport_lost = false;
         Some(sync_id)
+    }
+
+    pub(crate) fn mark_drive_sync_transport_lost(&mut self, sync_id: Option<u64>) -> bool {
+        let Some(sync_id) = sync_id else {
+            return false;
+        };
+        if self.active_drive_sync_id == Some(sync_id) {
+            self.active_drive_sync_transport_lost = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn clear_drive_sync(&mut self, sync_id: Option<u64>) -> bool {
@@ -6713,6 +7264,8 @@ impl Notebook {
         };
         if self.active_drive_sync_id == Some(sync_id) {
             self.active_drive_sync_id = None;
+            self.active_drive_sync_operation_id = None;
+            self.active_drive_sync_transport_lost = false;
             true
         } else {
             false
@@ -6741,8 +7294,20 @@ impl Notebook {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_pending_destructive_drive_pull(
         &mut self,
+        cx: &App,
+    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
+        self.begin_pending_destructive_drive_pull_with_operation_id(
+            uuid::Uuid::new_v4().to_string(),
+            cx,
+        )
+    }
+
+    pub(crate) fn begin_pending_destructive_drive_pull_with_operation_id(
+        &mut self,
+        operation_id: String,
         cx: &App,
     ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
         if self.pending_destructive_pull.is_some() {
@@ -6759,19 +7324,33 @@ impl Notebook {
             .path
             .clone()
             .or_else(|| self.state.as_ref().and_then(|s| s.path.clone()));
-        let pre_pull_revision = self.state.as_ref().map(|s| s.revision);
-        let pre_pull_draft_generation = self.state.as_ref().map(|s| s.draft_generation);
         self.draft_timer.take();
         self.pending_destructive_pull = Some(PendingDestructiveDrivePull {
             id: pull_id,
+            operation_id,
             session_id,
             path,
             disconnected: false,
-            pre_pull_revision,
-            pre_pull_draft_generation,
             drafts: drafts.clone(),
         });
         Some((pull_id, drafts))
+    }
+
+    pub(crate) fn mark_pending_destructive_drive_pull_disconnected(
+        &mut self,
+        pull_id: Option<u64>,
+    ) -> bool {
+        let Some(pull_id) = pull_id else {
+            return false;
+        };
+        if let Some(pending) = &mut self.pending_destructive_pull
+            && pending.id == pull_id
+        {
+            pending.disconnected = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn clear_pending_destructive_drive_pull(&mut self, pull_id: Option<u64>) -> bool {

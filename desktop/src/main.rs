@@ -774,8 +774,15 @@ pub(crate) fn adjust_font_size(delta: Option<i8>, cx: &mut App) {
         return;
     }
     prefs.font_size = stored;
-    if let Err(error) = prefs.save(cx) {
-        eprintln!("Turbobook font size: {error:#}");
+    match prefs.save(cx) {
+        Ok(outcome) => {
+            if let Some(warning) = outcome.durability_warning() {
+                eprintln!("Turbobook font size warning: {warning}");
+            }
+        }
+        Err(error) => {
+            eprintln!("Turbobook font size: {error:#}");
+        }
     }
 }
 

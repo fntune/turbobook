@@ -95,17 +95,26 @@ impl Settings {
                     Ok(status) => {
                         let mut prefs = Preferences::current(cx);
                         prefs.remote = Some(host.clone());
-                        if let Err(err) = prefs.save(cx) {
-                            format!("Could not save the connection. {err}")
-                        } else {
-                            if open {
-                                crate::open_remote_notebook(host, path, cx);
+                        match prefs.save(cx) {
+                            Err(err) => format!("Could not save the connection. {err}"),
+                            Ok(outcome) => {
+                                if open {
+                                    crate::open_remote_notebook(host, path, cx);
+                                }
+                                if let Some(warning) = outcome.durability_warning() {
+                                    format!(
+                                        "Connected · Turbobook {} · Agents found {} ({warning})",
+                                        status.version,
+                                        status.agents.len() + usize::from(status.fx.is_some())
+                                    )
+                                } else {
+                                    format!(
+                                        "Connected · Turbobook {} · Agents found {}",
+                                        status.version,
+                                        status.agents.len() + usize::from(status.fx.is_some())
+                                    )
+                                }
                             }
-                            format!(
-                                "Connected · Turbobook {} · Agents found {}",
-                                status.version,
-                                status.agents.len() + usize::from(status.fx.is_some())
-                            )
                         }
                     }
                     Err(err) => format!("SSH connection failed. {err:#}"),
@@ -120,7 +129,10 @@ impl Settings {
         let mut prefs = Preferences::current(cx);
         prefs.default_cli = Some(cli);
         self.connections.local_result = Some(match prefs.save(cx) {
-            Ok(()) => format!("{} is the default for new conversations.", cli.label()),
+            Ok(crate::preferences::PersistOutcome::Synced) => {
+                format!("{} is the default for new conversations.", cli.label())
+            }
+            Ok(crate::preferences::PersistOutcome::ReplacedWithoutDirSync(warning)) => warning,
             Err(error) => format!("Could not save the agent. {error}"),
         });
         cx.notify();
@@ -258,7 +270,7 @@ impl Settings {
                         prefs.adapter = Some(agent.clone());
                         prefs.default_cli = None;
                         match prefs.save(cx) {
-                            Ok(()) => {
+                            Ok(outcome) => {
                                 s.executable.update(cx, |i, cx| {
                                     i.set_value(agent.executable.display().to_string(), w, cx)
                                 });
@@ -267,7 +279,7 @@ impl Settings {
                                     .into_iter()
                                     .map(|arg| Self::argument(arg, w, cx))
                                     .collect();
-                                status
+                                outcome.into_durability_warning().unwrap_or(status)
                             }
                             Err(err) => format!("Failed to save fx. {err}"),
                         }
