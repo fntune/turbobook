@@ -8,10 +8,19 @@ use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::{NamedTempFile, TempPath};
+
+#[cfg(test)]
+mod faults;
+#[cfg(test)]
+pub(crate) use faults::*;
 
 pub(crate) const EXECUTION_HISTORY_KEY: &str = "turbobook_execution_history";
 
@@ -368,103 +377,157 @@ pub(crate) fn write_json_checked(
     path: &Path,
     value: &impl Serialize,
 ) -> std::result::Result<(), AtomicWriteError> {
-    let bytes = json_bytes(value).map_err(|source| AtomicWriteError {
-        replaced: false,
-        external_conflict: false,
-        source,
-    })?;
+    let bytes = json_bytes(value).map_err(AtomicWriteError::pre_replace)?;
     write_atomic_checked(path, &bytes)
 }
 
 #[derive(Debug)]
-pub struct AtomicWriteError {
-    pub replaced: bool,
-    pub external_conflict: bool,
-    pub source: anyhow::Error,
+pub enum AtomicWriteError {
+    PreReplace(anyhow::Error),
+    ExternalConflictRestored {
+        source: anyhow::Error,
+        backup_path: Option<PathBuf>,
+    },
+    PostReplaceDurability(anyhow::Error),
+    PostReplaceExternalConflict {
+        source: anyhow::Error,
+        backup_path: PathBuf,
+    },
 }
 
-#[derive(Debug)]
-pub(crate) struct ExternalConflictRestoreError {
-    pub(crate) backup_path: PathBuf,
-    pub(crate) message: String,
-}
+impl AtomicWriteError {
+    pub fn pre_replace(source: impl Into<anyhow::Error>) -> Self {
+        Self::PreReplace(source.into())
+    }
 
-impl std::fmt::Display for ExternalConflictRestoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+    pub fn post_replace_durability(source: impl Into<anyhow::Error>) -> Self {
+        Self::PostReplaceDurability(source.into())
+    }
+
+    pub fn was_replaced(&self) -> bool {
+        matches!(
+            self,
+            Self::PostReplaceDurability(_) | Self::PostReplaceExternalConflict { .. }
+        )
+    }
+
+    pub fn is_external_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::ExternalConflictRestored { .. } | Self::PostReplaceExternalConflict { .. }
+        )
+    }
+
+    pub fn backup_path(&self) -> Option<&Path> {
+        match self {
+            Self::ExternalConflictRestored { backup_path, .. } => backup_path.as_deref(),
+            Self::PostReplaceExternalConflict { backup_path, .. } => Some(backup_path.as_path()),
+            Self::PreReplace(_) | Self::PostReplaceDurability(_) => None,
+        }
+    }
+
+    pub fn source_error(&self) -> &anyhow::Error {
+        match self {
+            Self::PreReplace(source)
+            | Self::ExternalConflictRestored { source, .. }
+            | Self::PostReplaceDurability(source)
+            | Self::PostReplaceExternalConflict { source, .. } => source,
+        }
+    }
+
+    pub fn into_source(self) -> anyhow::Error {
+        match self {
+            Self::PreReplace(source)
+            | Self::ExternalConflictRestored { source, .. }
+            | Self::PostReplaceDurability(source)
+            | Self::PostReplaceExternalConflict { source, .. } => source,
+        }
     }
 }
 
-impl std::error::Error for ExternalConflictRestoreError {}
-
 impl std::fmt::Display for AtomicWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.source)
+        write!(f, "{:#}", self.source_error())
     }
 }
 
 impl std::error::Error for AtomicWriteError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
+        Some(self.source_error().as_ref())
     }
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    write_atomic_checked(path, bytes).map_err(|err| err.source)
+    write_atomic_checked(path, bytes).map_err(AtomicWriteError::into_source)
+}
+
+/// Atomically write a sensitive file with `0o600` permissions set BEFORE writing secret bytes
+/// and before persisting into place, eliminating any default-umask exposure window.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("path needs a parent")?;
+    let mut file = NamedTempFile::new_in(parent)?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| {
+            format!(
+                "set private permissions on temp file for {}",
+                path.display()
+            )
+        })?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("replace {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set private permissions on {}", path.display()))?;
+    File::open(parent).and_then(|dir| dir.sync_all())?;
+    Ok(())
 }
 
 pub fn write_atomic_checked(
     path: &Path,
     bytes: &[u8],
 ) -> std::result::Result<(), AtomicWriteError> {
-    let pre_err = |source: anyhow::Error| AtomicWriteError {
-        replaced: false,
-        external_conflict: false,
-        source,
-    };
-    let post_err = |source: anyhow::Error| AtomicWriteError {
-        replaced: true,
-        external_conflict: false,
-        source,
-    };
     #[cfg(test)]
     if let Some(err) = take_pre_persist_write_fault(path) {
-        return Err(pre_err(err));
+        return Err(AtomicWriteError::pre_replace(err));
     }
     let parent = path
         .parent()
         .context("path needs a parent")
-        .map_err(pre_err)?;
+        .map_err(AtomicWriteError::pre_replace)?;
     let mut file = match NamedTempFile::new_in(parent) {
         Ok(file) => file,
         // An Open panel can grant access to the file alone. Foundation can stage
         // the atomic replacement without creating a sibling in that directory.
         #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-            return replace_selected_file(path, bytes).map_err(pre_err);
+            return replace_selected_file(path, bytes).map_err(AtomicWriteError::pre_replace);
         }
-        Err(error) => return Err(pre_err(error.into())),
+        Err(error) => return Err(AtomicWriteError::pre_replace(error)),
     };
     if let Ok(metadata) = fs::metadata(path) {
         file.as_file()
             .set_permissions(metadata.permissions())
-            .map_err(|err| pre_err(err.into()))?;
+            .map_err(AtomicWriteError::pre_replace)?;
     }
-    file.write_all(bytes).map_err(|err| pre_err(err.into()))?;
+    file.write_all(bytes)
+        .map_err(AtomicWriteError::pre_replace)?;
     file.as_file()
         .sync_all()
-        .map_err(|err| pre_err(err.into()))?;
+        .map_err(AtomicWriteError::pre_replace)?;
     file.persist(path)
         .with_context(|| format!("replace {}", path.display()))
-        .map_err(pre_err)?;
+        .map_err(AtomicWriteError::pre_replace)?;
     // Only reached AFTER `persist(path)` has atomically replaced the target path.
     #[cfg(test)]
     if let Some(err) = take_post_persist_sync_fault(path) {
-        return Err(post_err(err));
+        return Err(AtomicWriteError::post_replace_durability(err));
     }
     File::open(parent)
         .and_then(|dir| dir.sync_all())
-        .map_err(|err| post_err(err.into()))?;
+        .map_err(AtomicWriteError::post_replace_durability)?;
     Ok(())
 }
 
@@ -478,28 +541,28 @@ pub(crate) enum PreparedAtomicWrite {
 }
 
 fn file_changed_err(message: impl Into<String>) -> AtomicWriteError {
-    AtomicWriteError {
-        replaced: false,
-        external_conflict: false,
-        source: crate::protocol::SessionRefusal {
+    AtomicWriteError::PreReplace(
+        crate::protocol::SessionRefusal {
             cause: Some(crate::protocol::ErrorCause::FileChanged),
             code: "changed".into(),
             message: message.into(),
         }
         .into(),
-    }
+    )
 }
 
-fn external_conflict_changed_err(message: impl Into<String>) -> AtomicWriteError {
-    AtomicWriteError {
-        replaced: false,
-        external_conflict: true,
+fn external_conflict_changed_err(
+    message: impl Into<String>,
+    backup_path: Option<PathBuf>,
+) -> AtomicWriteError {
+    AtomicWriteError::ExternalConflictRestored {
         source: crate::protocol::SessionRefusal {
             cause: Some(crate::protocol::ErrorCause::FileChanged),
             code: "changed".into(),
             message: message.into(),
         }
         .into(),
+        backup_path,
     }
 }
 
@@ -628,19 +691,9 @@ impl PreparedAtomicWrite {
     /// Commit exclusively to a destination that MUST still be absent, failing with `FileChanged`
     /// (never overwriting) if another process created `path` concurrently.
     pub(crate) fn commit_exclusive(self, path: &Path) -> std::result::Result<(), AtomicWriteError> {
-        let pre_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: false,
-            external_conflict: false,
-            source,
-        };
-        let post_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: true,
-            external_conflict: false,
-            source,
-        };
         #[cfg(test)]
         if let Some(err) = take_pre_persist_write_fault(path) {
-            return Err(pre_err(err));
+            return Err(AtomicWriteError::pre_replace(err));
         }
         match self {
             Self::TempFile { parent, file } => {
@@ -652,7 +705,7 @@ impl PreparedAtomicWrite {
                         ));
                     }
                     Err(error) => {
-                        return Err(pre_err(
+                        return Err(AtomicWriteError::pre_replace(
                             anyhow::Error::from(error)
                                 .context(format!("create {}", path.display())),
                         ));
@@ -662,11 +715,11 @@ impl PreparedAtomicWrite {
                 let _ = file.close();
                 #[cfg(test)]
                 if let Some(err) = take_post_persist_sync_fault(path) {
-                    return Err(post_err(err));
+                    return Err(AtomicWriteError::post_replace_durability(err));
                 }
                 File::open(&parent)
                     .and_then(|dir| dir.sync_all())
-                    .map_err(|err| post_err(err.into()))?;
+                    .map_err(AtomicWriteError::post_replace_durability)?;
                 Ok(())
             }
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
@@ -678,11 +731,11 @@ impl PreparedAtomicWrite {
                             "local notebook was created on disk; save a copy or reopen before pulling from Google Drive",
                         ));
                     }
-                    Err(error) => return Err(pre_err(error.into())),
+                    Err(error) => return Err(AtomicWriteError::pre_replace(error)),
                 };
                 if let Err(error) = created.write_all(&bytes).and_then(|()| created.sync_all()) {
                     let _ = fs::remove_file(path);
-                    return Err(pre_err(error.into()));
+                    return Err(AtomicWriteError::pre_replace(error));
                 }
                 Ok(())
             }
@@ -702,19 +755,9 @@ impl PreparedAtomicWrite {
         expected_digest: &str,
         expected_new_digest: &str,
     ) -> std::result::Result<(), AtomicWriteError> {
-        let pre_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: false,
-            external_conflict: false,
-            source,
-        };
-        let post_err = |source: anyhow::Error| AtomicWriteError {
-            replaced: true,
-            external_conflict: false,
-            source,
-        };
         #[cfg(test)]
         if let Some(err) = take_pre_persist_write_fault(path) {
-            return Err(pre_err(err));
+            return Err(AtomicWriteError::pre_replace(err));
         }
         match self {
             Self::TempFile { parent, file } => {
@@ -723,7 +766,7 @@ impl PreparedAtomicWrite {
                         let _ = file.as_file().set_permissions(metadata.permissions());
                         file.as_file()
                             .sync_all()
-                            .map_err(|err| pre_err(err.into()))?;
+                            .map_err(AtomicWriteError::pre_replace)?;
                     }
                     Err(error) if error.kind() == ErrorKind::NotFound => {
                         return Err(file_changed_err(
@@ -731,10 +774,12 @@ impl PreparedAtomicWrite {
                         ));
                     }
                     Err(error) => {
-                        return Err(pre_err(anyhow::Error::from(error).context(format!(
-                            "inspect {} before atomic exchange",
-                            path.display()
-                        ))));
+                        return Err(AtomicWriteError::pre_replace(
+                            anyhow::Error::from(error).context(format!(
+                                "inspect {} before atomic exchange",
+                                path.display()
+                            )),
+                        ));
                     }
                 }
                 let staged = file.into_temp_path();
@@ -761,24 +806,21 @@ impl PreparedAtomicWrite {
                         ));
                     }
                     if is_unsupported_atomic_exchange_error(&error) {
-                        return Err(pre_err(anyhow::anyhow!(
+                        return Err(AtomicWriteError::pre_replace(anyhow::anyhow!(
                             "cannot safely replace {} because the filesystem does not support atomic file exchange ({error}); save a copy or move the notebook to a supported local filesystem",
                             path.display()
                         )));
                     }
-                    return Err(pre_err(
+                    return Err(AtomicWriteError::pre_replace(
                         anyhow::Error::from(error)
                             .context(format!("atomically exchange {}", path.display())),
                     ));
                 }
-                // `staged` now points to the EXACT inode displaced from `path` at the atomic
-                // instant of exchange!
+                // `staged` now points to the exact inode displaced from `path` at exchange time.
                 let displaced_matches = fs::read(&staged)
                     .map(|bytes| digest(&bytes) == expected_digest)
                     .unwrap_or(false);
                 if !displaced_matches {
-                    // Detected a displaced external edit (or could not read the displaced file to
-                    // verify no external edit occurred): always mark `external_conflict: true`!
                     match fs::read(path) {
                         Ok(current_bytes) if digest(&current_bytes) == expected_new_digest => {
                             #[cfg(test)]
@@ -799,9 +841,6 @@ impl PreparedAtomicWrite {
                             };
                             match restore_result {
                                 Ok(()) => {
-                                    // `staged` now points to whatever was at `path` at the atomic
-                                    // instant of swap-back! Verify it STILL matches our pulled
-                                    // bytes; if not, a second external writer raced swap-back!
                                     let swapped_back_ours = fs::read(&staged)
                                         .map(|bytes| digest(&bytes) == expected_new_digest)
                                         .unwrap_or(false);
@@ -810,15 +849,20 @@ impl PreparedAtomicWrite {
                                         let _ = File::open(&parent).and_then(|dir| dir.sync_all());
                                         return Err(external_conflict_changed_err(
                                             "local notebook changed on disk during Google Drive replacement; restored concurrent external changes",
+                                            None,
                                         ));
                                     }
                                     let backup_path =
                                         preserve_conflict_backup(staged, path, &parent);
                                     let _ = File::open(&parent).and_then(|dir| dir.sync_all());
-                                    return Err(external_conflict_changed_err(format!(
+                                    let message = format!(
                                         "local notebook changed concurrently during Google Drive replacement; restored first external version and preserved second external version at {}",
                                         backup_path.display()
-                                    )));
+                                    );
+                                    return Err(external_conflict_changed_err(
+                                        message,
+                                        Some(backup_path),
+                                    ));
                                 }
                                 Err(restore_err) => {
                                     let backup_path =
@@ -828,47 +872,32 @@ impl PreparedAtomicWrite {
                                         "local notebook changed concurrently during Google Drive replacement and restoring displaced file failed ({restore_err}); external bytes preserved at {}",
                                         backup_path.display()
                                     );
-                                    return Err(AtomicWriteError {
-                                        replaced: true,
-                                        external_conflict: true,
-                                        source: ExternalConflictRestoreError {
-                                            backup_path,
-                                            message,
-                                        }
-                                        .into(),
+                                    return Err(AtomicWriteError::PostReplaceExternalConflict {
+                                        source: anyhow::anyhow!(message),
+                                        backup_path,
                                     });
                                 }
                             }
                         }
                         Ok(_) => {
-                            // A second external writer already replaced `path` after our initial
-                            // exchange; preserve the first displaced external edit at a unique
-                            // conflict-backup path so neither version is lost!
                             let backup_path = preserve_conflict_backup(staged, path, &parent);
                             let _ = File::open(&parent).and_then(|dir| dir.sync_all());
-                            return Err(external_conflict_changed_err(format!(
+                            let message = format!(
                                 "local notebook changed concurrently during Google Drive replacement; displaced bytes preserved at {}",
                                 backup_path.display()
-                            )));
+                            );
+                            return Err(external_conflict_changed_err(message, Some(backup_path)));
                         }
                         Err(read_err) => {
-                            // Could not verify `path` after initial exchange; `path` may still
-                            // hold our pulled bytes, so report `replaced: true, external_conflict: true`
-                            // and preserve the displaced bytes at a unique conflict-backup path!
                             let backup_path = preserve_conflict_backup(staged, path, &parent);
                             let _ = File::open(&parent).and_then(|dir| dir.sync_all());
                             let message = format!(
                                 "local notebook changed concurrently during Google Drive replacement and reading destination before restore failed ({read_err}); external bytes preserved at {}",
                                 backup_path.display()
                             );
-                            return Err(AtomicWriteError {
-                                replaced: true,
-                                external_conflict: true,
-                                source: ExternalConflictRestoreError {
-                                    backup_path,
-                                    message,
-                                }
-                                .into(),
+                            return Err(AtomicWriteError::PostReplaceExternalConflict {
+                                source: anyhow::anyhow!(message),
+                                backup_path,
                             });
                         }
                     }
@@ -877,233 +906,21 @@ impl PreparedAtomicWrite {
                 let _ = staged.close();
                 #[cfg(test)]
                 if let Some(err) = take_post_persist_sync_fault(path) {
-                    return Err(post_err(err));
+                    return Err(AtomicWriteError::post_replace_durability(err));
                 }
                 File::open(&parent)
                     .and_then(|dir| dir.sync_all())
-                    .map_err(|err| post_err(err.into()))?;
+                    .map_err(AtomicWriteError::post_replace_durability)?;
                 Ok(())
             }
             #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
-            Self::SelectedFileFallback { .. } => Err(pre_err(anyhow::anyhow!(
-                "cannot safely replace {} without directory access for atomic file exchange; grant folder access or save a copy before replacing from Google Drive",
-                path.display()
-            ))),
+            Self::SelectedFileFallback { .. } => {
+                Err(AtomicWriteError::pre_replace(anyhow::anyhow!(
+                    "cannot safely replace {} without directory access for atomic file exchange; grant folder access or save a copy before replacing from Google Drive",
+                    path.display()
+                )))
+            }
         }
-    }
-}
-
-#[cfg(test)]
-std::thread_local! {
-    static PRE_PERSIST_WRITE_FAULT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    #[allow(clippy::type_complexity)]
-    static POST_PERSIST_SYNC_FAULT: std::cell::RefCell<Option<(PathBuf, bool, Option<Box<dyn FnOnce()>>)>> = const { std::cell::RefCell::new(None) };
-    #[allow(clippy::type_complexity)]
-    static DURING_PREPARE_ATOMIC_WRITE_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
-        const { std::cell::RefCell::new(None) };
-    #[allow(clippy::type_complexity)]
-    static POST_BACKUP_BEFORE_RENAME_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
-        const { std::cell::RefCell::new(None) };
-    #[allow(clippy::type_complexity)]
-    static BEFORE_RESTORE_EXCHANGE_HOOK: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> =
-        const { std::cell::RefCell::new(None) };
-    static ATOMIC_EXCHANGE_UNSUPPORTED_FAULT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-    static ATOMIC_EXCHANGE_RESTORE_FAULT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_during_prepare_atomic_write_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
-    DURING_PREPARE_ATOMIC_WRITE_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some((path, Box::new(hook)));
-    });
-}
-
-#[cfg(test)]
-fn run_during_prepare_atomic_write_hook(path: &Path) {
-    let hook = DURING_PREPARE_ATOMIC_WRITE_HOOK.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches {
-            slot.borrow_mut().take().map(|(_, hook)| hook)
-        } else {
-            None
-        }
-    });
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn set_post_backup_before_rename_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
-    POST_BACKUP_BEFORE_RENAME_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some((path, Box::new(hook)));
-    });
-}
-
-#[cfg(test)]
-fn run_post_backup_before_rename_hook(path: &Path) {
-    let hook = POST_BACKUP_BEFORE_RENAME_HOOK.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches {
-            slot.borrow_mut().take().map(|(_, hook)| hook)
-        } else {
-            None
-        }
-    });
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn set_before_restore_exchange_hook(path: PathBuf, hook: impl FnOnce() + 'static) {
-    BEFORE_RESTORE_EXCHANGE_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some((path, Box::new(hook)));
-    });
-}
-
-#[cfg(test)]
-fn run_before_restore_exchange_hook(path: &Path) {
-    let hook = BEFORE_RESTORE_EXCHANGE_HOOK.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _)| target == path);
-        if matches {
-            slot.borrow_mut().take().map(|(_, hook)| hook)
-        } else {
-            None
-        }
-    });
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn inject_atomic_exchange_unsupported_fault(path: PathBuf) {
-    ATOMIC_EXCHANGE_UNSUPPORTED_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some(path);
-    });
-}
-
-#[cfg(test)]
-fn take_atomic_exchange_unsupported_fault(path: &Path) -> Option<std::io::Error> {
-    ATOMIC_EXCHANGE_UNSUPPORTED_FAULT.with(|slot| {
-        if slot.borrow().as_deref() == Some(path) {
-            slot.borrow_mut().take();
-            Some(std::io::Error::from_raw_os_error(libc::ENOTSUP))
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn inject_atomic_exchange_restore_fault(path: PathBuf) {
-    ATOMIC_EXCHANGE_RESTORE_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some(path);
-    });
-}
-
-#[cfg(test)]
-fn take_atomic_exchange_restore_fault(path: &Path) -> Option<std::io::Error> {
-    ATOMIC_EXCHANGE_RESTORE_FAULT.with(|slot| {
-        if slot.borrow().as_deref() == Some(path) {
-            slot.borrow_mut().take();
-            Some(std::io::Error::new(
-                ErrorKind::PermissionDenied,
-                "simulated swap-back restore failure",
-            ))
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn inject_pre_persist_write_fault(path: PathBuf) {
-    PRE_PERSIST_WRITE_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some(path);
-    });
-}
-
-#[cfg(test)]
-fn take_pre_persist_write_fault(path: &Path) -> Option<anyhow::Error> {
-    PRE_PERSIST_WRITE_FAULT.with(|slot| {
-        let matches = slot.borrow().as_deref() == Some(path);
-        if matches {
-            slot.borrow_mut().take();
-            Some(anyhow::anyhow!(
-                "simulated pre-persist atomic write failure for {}",
-                path.display()
-            ))
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn inject_post_persist_sync_fault(path: PathBuf) {
-    POST_PERSIST_SYNC_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some((path, false, None));
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn inject_post_persist_sync_fault_with_hook(
-    path: PathBuf,
-    hook: impl FnOnce() + 'static,
-) {
-    POST_PERSIST_SYNC_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some((path, false, Some(Box::new(hook))));
-    });
-}
-
-#[cfg(test)]
-pub(crate) fn inject_post_persist_sync_fault_then_pre_fault(path: PathBuf) {
-    POST_PERSIST_SYNC_FAULT.with(|slot| {
-        *slot.borrow_mut() = Some((path, true, None));
-    });
-}
-
-#[cfg(test)]
-fn take_post_persist_sync_fault(path: &Path) -> Option<anyhow::Error> {
-    let triggered = POST_PERSIST_SYNC_FAULT.with(|slot| {
-        let matches = slot
-            .borrow()
-            .as_ref()
-            .is_some_and(|(target, _, _)| target == path);
-        if matches {
-            slot.borrow_mut()
-                .take()
-                .map(|(_, followup, hook)| (followup, hook))
-        } else {
-            None
-        }
-    });
-    if let Some((followup, hook)) = triggered {
-        if let Some(hook) = hook {
-            hook();
-        }
-        if followup {
-            inject_pre_persist_write_fault(path.to_path_buf());
-        }
-        Some(anyhow::anyhow!(
-            "simulated parent directory sync_all failure after atomic persist of {}",
-            path.display()
-        ))
-    } else {
-        None
     }
 }
 
@@ -1295,6 +1112,63 @@ pub(crate) fn add_recent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn rewrite_recent_atomic(replacements: &[(PathBuf, PathBuf)]) -> Result<bool> {
+    rewrite_recent_atomic_in(&state_dir()?, replacements, Duration::from_millis(50))
+}
+
+pub(crate) fn rewrite_recent_atomic_in(
+    state: &Path,
+    replacements: &[(PathBuf, PathBuf)],
+    lock_timeout: Duration,
+) -> Result<bool> {
+    if replacements.is_empty() {
+        return Ok(false);
+    }
+    let map: HashMap<&Path, &Path> = replacements
+        .iter()
+        .map(|(old, new)| (old.as_path(), new.as_path()))
+        .collect();
+    let index = state.join("native-recent.json");
+    let legacy = state.join("recent.json");
+    if !index.exists() && !legacy.exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(state)?;
+    let _lock = lock_with_deadline(
+        &state.join("native-recent.lock"),
+        Instant::now() + lock_timeout,
+    )?;
+    let had_index = index.exists();
+    let entries = match read_optional::<Vec<Recent>>(&index)? {
+        Some(entries) => entries,
+        None => legacy_recent(state)?,
+    };
+    if !had_index && entries.is_empty() {
+        return Ok(false);
+    }
+    let mut changed = false;
+    let mut seen: HashSet<PathBuf> = HashSet::with_capacity(entries.len());
+    let mut updated: Vec<Recent> = Vec::with_capacity(entries.len());
+    for mut entry in entries {
+        if let Some(&replacement) = map.get(entry.path.as_path())
+            && replacement != entry.path
+        {
+            entry.path = replacement.to_path_buf();
+            changed = true;
+        }
+        if seen.insert(entry.path.clone()) {
+            updated.push(entry);
+        } else {
+            changed = true;
+        }
+    }
+    if changed || !had_index {
+        updated.truncate(20);
+        write_json(&index, &updated)?;
+    }
+    Ok(changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1342,20 +1216,68 @@ mod tests {
         let file = dir.path().join("target.tb");
         fs::write(&file, b"original")?;
 
-        // Pre-replace failure reports `replaced == false` and leaves original bytes untouched.
+        // Pre-replace failure reports `was_replaced() == false` and leaves original bytes untouched.
         inject_pre_persist_write_fault(file.clone());
         let pre = write_atomic_checked(&file, b"replacement").unwrap_err();
-        assert!(!pre.replaced, "pre-persist failure must set replaced=false");
+        assert!(
+            !pre.was_replaced(),
+            "pre-persist failure must report was_replaced=false"
+        );
         assert_eq!(fs::read(&file)?, b"original");
 
-        // Post-replace dir-fsync failure reports `replaced == true` and replacement is on disk.
+        // Post-replace dir-fsync failure reports `was_replaced() == true` and replacement is on disk.
         inject_post_persist_sync_fault(file.clone());
         let post = write_atomic_checked(&file, b"replacement").unwrap_err();
         assert!(
-            post.replaced,
-            "post-persist dir-fsync failure must set replaced=true"
+            post.was_replaced(),
+            "post-persist dir-fsync failure must report was_replaced=true"
         );
         assert_eq!(fs::read(&file)?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_private_enforces_0600_and_rewrite_recent_atomic_dedups_and_bounds_lock()
+    -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir()?;
+        let secret = dir.path().join("secret.toml");
+        fs::write(&secret, b"old")?;
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644))?;
+        write_atomic_private(&secret, b"new-secret")?;
+        assert_eq!(fs::symlink_metadata(&secret)?.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&secret)?, b"new-secret");
+
+        let state = dir.path().join("state");
+        let a = dir.path().join("a.tb");
+        let b = dir.path().join("b.tb");
+        let c = dir.path().join("c.tb");
+        update_recent(&state, Some(&a))?;
+        update_recent(&state, Some(&b))?;
+        let changed = rewrite_recent_atomic_in(
+            &state,
+            &[(a.clone(), c.clone()), (b.clone(), c.clone())],
+            Duration::from_millis(50),
+        )?;
+        assert!(changed);
+        let listed: Vec<_> = update_recent(&state, None)?
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(listed, vec![c.clone()]);
+
+        // Busy lock times out cleanly within the bounded budget.
+        let held = lock(&state.join("native-recent.lock"))?;
+        let err =
+            rewrite_recent_atomic_in(&state, &[(c.clone(), a.clone())], Duration::from_millis(20))
+                .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().map(|e| e.kind()),
+            Some(ErrorKind::TimedOut),
+            "{err:#}"
+        );
+        drop(held);
         Ok(())
     }
 
@@ -1493,15 +1415,15 @@ mod tests {
             .commit_replacing_expected_digest(&path, &initial_sha, &replacement_sha)
             .expect_err("atomic exchange MUST detect external temp+rename save");
         assert!(
-            !err.replaced,
-            "restored external edit must set replaced=false"
+            !err.was_replaced(),
+            "restored external edit must report was_replaced=false"
         );
         assert!(
-            err.external_conflict,
-            "external atomic save must set external_conflict=true"
+            err.is_external_conflict(),
+            "external atomic save must report is_external_conflict=true"
         );
         assert_eq!(
-            err.source
+            err.source_error()
                 .downcast_ref::<crate::protocol::SessionRefusal>()
                 .and_then(|r| r.cause),
             Some(crate::protocol::ErrorCause::FileChanged)
@@ -1552,8 +1474,9 @@ mod tests {
         let err = prepared
             .commit_replacing_expected_digest(&path, &initial_sha, &pulled_sha)
             .expect_err("double concurrent edit must fail with conflict");
-        assert!(!err.replaced);
-        assert!(err.external_conflict);
+        assert!(!err.was_replaced());
+        assert!(err.is_external_conflict());
+        assert!(err.backup_path().is_some());
         let (restored, _) = read_notebook(&path)?;
         assert_eq!(restored.cells[0].source, "x = 'external-first'");
         let backup_files: Vec<PathBuf> = fs::read_dir(dir.path())?
@@ -1591,13 +1514,14 @@ mod tests {
             .commit_replacing_expected_digest(&path, &sha_before_2, &pulled_sha)
             .expect_err("restore failure must return error");
         assert!(
-            err_2.replaced,
+            err_2.was_replaced(),
             "pulled bytes remain at path when restore fails"
         );
         assert!(
-            err_2.external_conflict,
-            "restore failure after external edit MUST set external_conflict=true"
+            err_2.is_external_conflict(),
+            "restore failure after external edit MUST report is_external_conflict=true"
         );
+        assert!(err_2.backup_path().is_some());
         let backup_files_2: Vec<PathBuf> = fs::read_dir(dir.path())?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| {
@@ -1617,12 +1541,12 @@ mod tests {
         let err_3 = prepared_3
             .commit_replacing_expected_digest(&path, &sha_before_3, &pulled_sha)
             .expect_err("unsupported filesystem must refuse replacement");
-        assert!(!err_3.replaced);
-        assert!(!err_3.external_conflict);
+        assert!(!err_3.was_replaced());
+        assert!(!err_3.is_external_conflict());
         assert!(
-            format!("{:#}", err_3.source).contains("atomic file exchange"),
+            format!("{:#}", err_3.source_error()).contains("atomic file exchange"),
             "unexpected error: {:#}",
-            err_3.source
+            err_3.source_error()
         );
         let (unchanged, unchanged_sha) = read_notebook(&path)?;
         assert_eq!(unchanged_sha, sha_before_3);

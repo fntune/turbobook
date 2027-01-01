@@ -1101,6 +1101,96 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// Single source of truth for requests permitted inside `Request::AtNotebook`.
+    /// Rejects nested `Request::AtNotebook` and session-control commands (`Stop`, `Attach`, etc.).
+    pub(crate) fn at_notebook_allowed(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyEdit { .. }
+                | Self::Branch { .. }
+                | Self::Explore { .. }
+                | Self::NotebookCells { .. }
+                | Self::RunInline { .. }
+                | Self::RunMetadata { .. }
+                | Self::EvalMetadata { .. }
+                | Self::RunDetails { .. }
+                | Self::GetRunState { .. }
+                | Self::FindReview { .. }
+                | Self::GetReview { .. }
+                | Self::GetEdit { .. }
+                | Self::RestartKernel { .. }
+                | Self::SwitchBackend { .. }
+                | Self::ColabUpload { .. }
+                | Self::ColabDownload { .. }
+                | Self::DriveSync { .. }
+                | Self::Status
+                | Self::Snapshot
+                | Self::ClearOutputs { .. }
+                | Self::RunRange { .. }
+                | Self::MoveCell { .. }
+                | Self::DuplicateCell { .. }
+                | Self::SetCellKind { .. }
+                | Self::SplitCell { .. }
+                | Self::MergeCells { .. }
+                | Self::SetCellCollapsed { .. }
+                | Self::SetSqlMeta { .. }
+                | Self::UndoStructure
+                | Self::RedoStructure
+                | Self::RestartAndRunAll
+                | Self::Variables
+                | Self::Connections
+                | Self::IntrospectSchema { .. }
+                | Self::Complete { .. }
+        )
+    }
+
+    /// True for requests that mutate notebook document, execution, kernel, or sync state
+    /// and therefore must be rejected while pending recovery is unresolved.
+    pub(crate) fn is_mutating(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyEdit { .. }
+                | Self::Add { .. }
+                | Self::Edit { .. }
+                | Self::Delete { .. }
+                | Self::Run { .. }
+                | Self::Eval { .. }
+                | Self::EvalWithImports { .. }
+                | Self::SubmitReview { .. }
+                | Self::ResolveReview { .. }
+                | Self::RestartKernel { .. }
+                | Self::SwitchBackend { .. }
+                | Self::DriveSync { .. }
+                | Self::ClearOutputs { .. }
+                | Self::RunRange { .. }
+                | Self::MoveCell { .. }
+                | Self::DuplicateCell { .. }
+                | Self::SetCellKind { .. }
+                | Self::SplitCell { .. }
+                | Self::MergeCells { .. }
+                | Self::SetCellCollapsed { .. }
+                | Self::SetSqlMeta { .. }
+                | Self::CellBlock { .. }
+                | Self::UndoStructure
+                | Self::RedoStructure
+                | Self::RestartAndRunAll
+                | Self::Keep { .. }
+                | Self::Save { .. }
+                | Self::Draft { .. }
+        )
+    }
+
+    /// True for requests blocked while the session is locked in `reopen_required` state.
+    pub(crate) fn blocked_while_reopen_required(&self) -> bool {
+        self.is_mutating()
+            || matches!(
+                self,
+                Self::WidgetUpdate { .. } | Self::Resume { .. } | Self::Resolve { .. }
+            )
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Event {
     pub sequence: u64,

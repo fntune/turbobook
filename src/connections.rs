@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     env, fmt, fs,
     io::ErrorKind,
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
@@ -438,16 +438,16 @@ fn run_password_cmd_with_deadline(conn_name: &str, cmd: &str, deadline: Instant)
         .with_context(|| format!("spawn password_cmd for connection '{conn_name}'"))?;
 
     let pgid = libc::pid_t::try_from(child.id()).ok().filter(|&p| p > 0);
-    let output = match crate::colab::run_child_with_deadline(&mut child, pgid, None, deadline) {
+    let output = match crate::process::run_child_with_deadline(&mut child, pgid, None, deadline) {
         Ok(output) => output,
-        Err(crate::colab::ChildWaitError::TimedOut) => {
+        Err(crate::process::ChildWaitError::TimedOut) => {
             return Err(std::io::Error::new(
                 ErrorKind::TimedOut,
                 format!("password_cmd for connection '{conn_name}' timed out"),
             )
             .into());
         }
-        Err(crate::colab::ChildWaitError::Io(err)) => return Err(err),
+        Err(crate::process::ChildWaitError::Io(err)) => return Err(err),
     };
 
     if !output.status.success() {
@@ -532,10 +532,10 @@ pub fn load_connections(path: Option<&Path>) -> Result<Vec<ConnectionConfig>> {
     parse_connections(&text).with_context(|| format!("parse connections {}", resolved.display()))
 }
 
-/// Return all effective connections, including the implicit in-memory `local`
-/// DuckDB connection when not overridden in `connections.toml`.
-pub fn list_effective_connections() -> Result<Vec<ConnectionConfig>> {
-    let configured = load_connections(None)?;
+/// Return all effective connections from `path` (or [`default_connections_path`]),
+/// including the implicit in-memory `local` DuckDB connection when not overridden.
+pub fn list_effective_connections_from(path: Option<&Path>) -> Result<Vec<ConnectionConfig>> {
+    let configured = load_connections(path)?;
     let has_local = configured.iter().any(|conn| conn.name == "local");
     let mut all = Vec::with_capacity(configured.len() + usize::from(!has_local));
     if !has_local {
@@ -545,14 +545,23 @@ pub fn list_effective_connections() -> Result<Vec<ConnectionConfig>> {
     Ok(all)
 }
 
-/// Look up a SQL connection by name from `connections.toml`, falling back to
-/// the implicit in-memory `local` DuckDB connection when omitted or `"local"`.
-pub fn resolve_connection_config(name: Option<&str>) -> Result<ConnectionConfig> {
+/// Return all effective connections, including the implicit in-memory `local`
+/// DuckDB connection when not overridden in `connections.toml`.
+pub fn list_effective_connections() -> Result<Vec<ConnectionConfig>> {
+    list_effective_connections_from(None)
+}
+
+/// Look up a SQL connection by name from `path` (or [`default_connections_path`]),
+/// falling back to the implicit in-memory `local` DuckDB connection when omitted or `"local"`.
+pub fn resolve_connection_config_from(
+    path: Option<&Path>,
+    name: Option<&str>,
+) -> Result<ConnectionConfig> {
     let target = name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("local");
-    let configured = load_connections(None)?;
+    let configured = load_connections(path)?;
     if let Some(found) = configured.into_iter().find(|conn| conn.name == target) {
         return Ok(found);
     }
@@ -560,6 +569,12 @@ pub fn resolve_connection_config(name: Option<&str>) -> Result<ConnectionConfig>
         return Ok(default_local_connection());
     }
     bail!("unknown SQL connection '{target}' (configure it in connections.toml or use 'local')")
+}
+
+/// Look up a SQL connection by name from `connections.toml`, falling back to
+/// the implicit in-memory `local` DuckDB connection when omitted or `"local"`.
+pub fn resolve_connection_config(name: Option<&str>) -> Result<ConnectionConfig> {
+    resolve_connection_config_from(None, name)
 }
 
 /// Atomically persist `connections` as TOML to `path` (or [`default_connections_path`]).
@@ -573,8 +588,7 @@ pub fn save_connections(path: Option<&Path>, connections: &[ConnectionConfig]) -
             .with_context(|| format!("create directory {}", parent.display()))?;
     }
     let content = serialize_connections(connections);
-    crate::storage::write_atomic(&resolved, content.as_bytes())?;
-    let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(0o600));
+    crate::storage::write_atomic_private(&resolved, content.as_bytes())?;
     Ok(resolved)
 }
 

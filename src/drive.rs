@@ -1,6 +1,6 @@
 //! Google Drive `.ipynb` URL parsing, shadow-cache management, and conflict-checked sync.
 
-use crate::{colab, storage};
+use crate::{colab, ipc, storage};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -95,9 +95,56 @@ pub struct DriveOpenReport {
     pub drive: DriveSyncMeta,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveSyncAction {
+    Pushed,
+    Pulled,
+    Conflict,
+}
+
+impl DriveSyncAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pushed => "pushed",
+            Self::Pulled => "pulled",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+impl std::fmt::Display for DriveSyncAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for DriveSyncAction {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for DriveSyncAction {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl From<&str> for DriveSyncAction {
+    fn from(value: &str) -> Self {
+        match value {
+            "pushed" => Self::Pushed,
+            "pulled" => Self::Pulled,
+            "conflict" => Self::Conflict,
+            other => panic!("unknown DriveSyncAction: {other:?}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct DriveSyncOutcome {
-    pub action: String,
+    pub action: DriveSyncAction,
     pub conflict: bool,
     pub local_path: PathBuf,
     pub drive: DriveSyncMeta,
@@ -492,31 +539,12 @@ fn manifest_to_meta(
     local_path: &Path,
     session_dirty: bool,
 ) -> DriveSyncMeta {
-    let file_changed = manifest.last_synced_sha256.as_deref().is_some_and(|saved| {
+    let disk_sha = manifest.last_synced_sha256.as_ref().and_then(|_| {
         fs::read(local_path)
-            .map(|bytes| storage::digest(&bytes) != saved)
-            .unwrap_or(false)
+            .ok()
+            .map(|bytes| storage::digest(&bytes))
     });
-    let state = if manifest.conflict {
-        DriveSyncState::Conflict
-    } else if session_dirty || file_changed {
-        DriveSyncState::Dirty
-    } else {
-        DriveSyncState::Synced
-    };
-    DriveSyncMeta {
-        file_id: manifest.file_id.clone(),
-        name: manifest.name.clone(),
-        web_view_link: manifest
-            .web_view_link
-            .as_deref()
-            .and_then(sanitize_web_view_link),
-        last_synced_at: manifest.last_synced_at.clone(),
-        remote_modified_time: manifest.remote_modified_time.clone(),
-        head_revision_id: manifest.head_revision_id.clone(),
-        state,
-        message: manifest.conflict_message.clone(),
-    }
+    status_for_manifest_with_hash(manifest, disk_sha.as_deref(), session_dirty)
 }
 
 pub fn status_for_path(local_path: &Path, session_dirty: bool) -> Option<DriveSyncMeta> {
@@ -583,7 +611,7 @@ fn open_destination_recovery_error(local_path: &Path) -> anyhow::Error {
 /// recovery), `Ok(None)` if `abs_path` does not exist yet (and has no active session or pending
 /// recovery), or an explicit `SessionRefusal` (`DestinationOpen`, `DestinationRecovery`, or
 /// `FileChanged`).
-/// Caller must hold `crate::client::registry_lock(runtime_root)` AND `manifest_lock` (acquired
+/// Caller must hold `crate::ipc::registry_lock(runtime_root)` AND `manifest_lock` (acquired
 /// in that order) continuously across verification, replacement, and manifest write.
 fn ensure_open_destination_safe_locked(
     runtime_root: &Path,
@@ -593,7 +621,7 @@ fn ensure_open_destination_safe_locked(
     expected_file_id: &str,
     manifest_lock: &fs::File,
 ) -> Result<Option<String>> {
-    if crate::client::lookup(runtime_root, abs_path)?.is_some() {
+    if ipc::lookup_live_session_id(runtime_root, abs_path)?.is_some() {
         return Err(open_destination_open_error(abs_path));
     }
     let recovery_file = storage::recovery_path_for_notebook_in(recovery_root, abs_path);
@@ -647,7 +675,7 @@ fn finalize_open_drive_download_in(
 
     // Consistent lock order: session registry lock FIRST, then Drive manifest lock.
     // Hold BOTH locks continuously through final verification, replacement, and manifest write.
-    let _registry = crate::client::registry_lock(runtime_root)?;
+    let _registry = ipc::registry_lock(runtime_root)?;
     let (manifest_path, manifest_lock) = lock_manifest(&abs_path)?;
     let existing_sha = ensure_open_destination_safe_locked(
         runtime_root,
@@ -662,16 +690,16 @@ fn finalize_open_drive_download_in(
     if let Some(expected_sha) = existing_sha {
         prepared_write
             .commit_replacing_expected_digest(&abs_path, &expected_sha, &sha)
-            .map_err(|err| err.source)?;
+            .map_err(storage::AtomicWriteError::into_source)?;
     } else if let Err(err) = prepared_write.commit_exclusive(&abs_path) {
         if err
-            .source
+            .source_error()
             .downcast_ref::<crate::protocol::SessionRefusal>()
             .is_some_and(|refusal| refusal.cause == Some(crate::protocol::ErrorCause::FileChanged))
         {
             return Err(open_destination_file_changed_error(&abs_path));
         }
-        return Err(err.source);
+        return Err(err.into_source());
     }
     let now = chrono::Utc::now().to_rfc3339();
     let manifest = DriveSyncManifest {
@@ -701,7 +729,7 @@ fn finalize_open_drive_download(
     file_id: &str,
     downloaded_meta: DriveFileMeta,
 ) -> Result<DriveOpenReport> {
-    let runtime_root = crate::client::root()?;
+    let runtime_root = ipc::root()?;
     let recovery_root = storage::recovery_dir()?;
     finalize_open_drive_download_in(
         &runtime_root,
@@ -739,12 +767,12 @@ pub fn open_drive_notebook(
     let filename = sanitize_notebook_filename(&meta.name, &file_id);
     let local_path = base_dir.join(&filename);
     let abs_local = storage::absolute(&local_path)?;
-    let runtime_root = crate::client::root()?;
+    let runtime_root = ipc::root()?;
     let recovery_root = storage::recovery_dir()?;
     // Fail fast if an active session, pending recovery journal, or unsynced file already owns
     // this destination; re-verified under the same lock pair immediately before replacement.
     {
-        let _registry = crate::client::registry_lock(&runtime_root)?;
+        let _registry = ipc::registry_lock(&runtime_root)?;
         let (manifest_path, manifest_lock) = lock_manifest(&abs_local)?;
         ensure_open_destination_safe_locked(
             &runtime_root,
@@ -962,7 +990,7 @@ pub(crate) fn finalize_drive_push(
         )?;
         let drive = manifest_to_meta(&staged.manifest, &staged.abs_path, true);
         return Ok(DriveSyncOutcome {
-            action: "conflict".into(),
+            action: DriveSyncAction::Conflict,
             conflict: true,
             local_path: staged.abs_path,
             drive,
@@ -994,7 +1022,7 @@ pub(crate) fn finalize_drive_push(
     )?;
     let drive = manifest_to_meta(&staged.manifest, &staged.abs_path, false);
     Ok(DriveSyncOutcome {
-        action: "pushed".into(),
+        action: DriveSyncAction::Pushed,
         conflict: false,
         local_path: staged.abs_path,
         drive,
@@ -1197,13 +1225,25 @@ pub(crate) fn stage_drive_pull_with_expected_file_id(
     })
 }
 
+pub(crate) enum DrivePullCommitStatus {
+    Clean,
+    ManifestWriteFailed(anyhow::Error),
+    DurabilitySyncFailed {
+        error: anyhow::Error,
+        external_conflict: bool,
+    },
+    ExternalRestoreFailed {
+        error: anyhow::Error,
+        #[allow(dead_code)]
+        backup_path: PathBuf,
+    },
+}
+
 pub(crate) struct CommittedDrivePull {
     pub(crate) outcome: DriveSyncOutcome,
     pub(crate) written_sha256: String,
     pub(crate) notebook: storage::Notebook,
-    pub(crate) durability_error: Option<anyhow::Error>,
-    pub(crate) restore_failed_backup_path: Option<PathBuf>,
-    pub(crate) manifest_error: Option<anyhow::Error>,
+    pub(crate) status: DrivePullCommitStatus,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1295,13 +1335,7 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
     )?;
     let prepared_write = storage::PreparedAtomicWrite::prepare(&staged.abs_path, &prepared_bytes)?;
 
-    let (
-        written_sha256,
-        durability_error,
-        external_write_conflict,
-        restore_failed_backup_path,
-        manifest_error,
-    ) = {
+    let (written_sha256, status) = {
         let (manifest_path, manifest_lock) = lock_manifest(&staged.abs_path)?;
         verify_manifest_linked_with_guard(
             &manifest_path,
@@ -1310,10 +1344,6 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
             !staged.had_manifest,
             &manifest_lock,
         )?;
-        // Verify the on-disk destination state under the manifest lock IMMEDIATELY before
-        // replacement — INCLUDING for confirmed destructive pulls (`discard_local = true`),
-        // because discard only authorizes state already observed at confirmation time, never a
-        // newly created or modified external local file!
         match expected_local {
             ExpectedLocalFile::MustBeAbsent => match fs::symlink_metadata(&staged.abs_path) {
                 Ok(_) => {
@@ -1361,98 +1391,93 @@ pub(crate) fn commit_drive_pull_checked_with_revisions(
         }
         #[cfg(test)]
         run_post_verify_before_replace_hook(&staged.abs_path);
-        let (written_sha256, durability_error, external_write_conflict, restore_failed_backup_path) =
-            replace_local_notebook_from_prepared(
-                &staged.abs_path,
-                prepared_write,
-                &expected_sha,
-                expected_local,
-                &mut staged.parsed_notebook,
-            )?;
-        let manifest_error = if durability_error.is_none() {
-            staged.manifest.name = staged.remote.name.clone();
-            staged.manifest.web_view_link = staged
-                .remote
-                .web_view_link
-                .as_deref()
-                .and_then(sanitize_web_view_link);
-            staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
-            staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
-            staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
-            staged.manifest.last_synced_sha256 = Some(written_sha256.clone());
-            staged.manifest.conflict = false;
-            staged.manifest.conflict_message = None;
-            write_manifest_with_guard(&manifest_path, &staged.manifest, &manifest_lock).err()
-        } else {
-            None
+        let replaced = replace_local_notebook_from_prepared(
+            &staged.abs_path,
+            prepared_write,
+            &expected_sha,
+            expected_local,
+            &mut staged.parsed_notebook,
+        )?;
+        let status = match replaced.status {
+            DrivePullCommitStatus::Clean => {
+                staged.manifest.name = staged.remote.name.clone();
+                staged.manifest.web_view_link = staged
+                    .remote
+                    .web_view_link
+                    .as_deref()
+                    .and_then(sanitize_web_view_link);
+                staged.manifest.head_revision_id = staged.remote.head_revision_id.clone();
+                staged.manifest.remote_modified_time = staged.remote.modified_time.clone();
+                staged.manifest.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
+                staged.manifest.last_synced_sha256 = Some(replaced.written_sha256.clone());
+                staged.manifest.conflict = false;
+                staged.manifest.conflict_message = None;
+                match write_manifest_with_guard(&manifest_path, &staged.manifest, &manifest_lock) {
+                    Ok(()) => DrivePullCommitStatus::Clean,
+                    Err(err) => DrivePullCommitStatus::ManifestWriteFailed(err),
+                }
+            }
+            other => other,
         };
-        (
-            written_sha256,
-            durability_error,
-            external_write_conflict,
-            restore_failed_backup_path,
-            manifest_error,
-        )
+        (replaced.written_sha256, status)
     };
 
-    if let Some(durability_err) = durability_error {
-        let mut drive = unsynced_drive_meta(
-            &staged.abs_path,
-            &previous_manifest,
-            if restore_failed_backup_path.is_some() {
-                format!(
-                    "Drive pull replaced the file during a concurrent external write and restoring the displaced file failed: {durability_err:#}"
-                )
-            } else if external_write_conflict {
-                format!(
-                    "Drive pull replaced the file before directory sync failed, and an external concurrent write modified it: {durability_err:#}"
-                )
-            } else {
-                format!(
-                    "Drive pull committed to disk, but directory sync failed: {durability_err:#}"
-                )
-            },
-        );
-        if external_write_conflict {
-            drive.state = DriveSyncState::Conflict;
+    let (drive, conflict) = match &status {
+        DrivePullCommitStatus::Clean => (
+            manifest_to_meta(&staged.manifest, &staged.abs_path, false),
+            false,
+        ),
+        DrivePullCommitStatus::ManifestWriteFailed(err) => (
+            unsynced_drive_meta(
+                &staged.abs_path,
+                &previous_manifest,
+                format!("Saving local Drive sync manifest failed: {err:#}"),
+            ),
+            false,
+        ),
+        DrivePullCommitStatus::DurabilitySyncFailed {
+            error,
+            external_conflict,
+        } => {
+            let mut drive = unsynced_drive_meta(
+                &staged.abs_path,
+                &previous_manifest,
+                if *external_conflict {
+                    format!(
+                        "Drive pull replaced the file before directory sync failed, and an external concurrent write modified it: {error:#}"
+                    )
+                } else {
+                    format!("Drive pull committed to disk, but directory sync failed: {error:#}")
+                },
+            );
+            if *external_conflict {
+                drive.state = DriveSyncState::Conflict;
+            }
+            (drive, *external_conflict)
         }
-        return Ok(CommittedDrivePull {
-            outcome: DriveSyncOutcome {
-                action: "pulled".into(),
-                conflict: external_write_conflict,
-                local_path: staged.abs_path,
-                drive,
-                remote: Some(staged.remote),
-            },
-            written_sha256,
-            notebook: staged.parsed_notebook,
-            durability_error: Some(durability_err),
-            restore_failed_backup_path,
-            manifest_error: None,
-        });
-    }
-    let drive = if let Some(ref err) = manifest_error {
-        unsynced_drive_meta(
-            &staged.abs_path,
-            &previous_manifest,
-            format!("Saving local Drive sync manifest failed: {err:#}"),
-        )
-    } else {
-        manifest_to_meta(&staged.manifest, &staged.abs_path, false)
+        DrivePullCommitStatus::ExternalRestoreFailed { error, .. } => {
+            let mut drive = unsynced_drive_meta(
+                &staged.abs_path,
+                &previous_manifest,
+                format!(
+                    "Drive pull replaced the file during a concurrent external write and restoring the displaced file failed: {error:#}"
+                ),
+            );
+            drive.state = DriveSyncState::Conflict;
+            (drive, true)
+        }
     };
     Ok(CommittedDrivePull {
         outcome: DriveSyncOutcome {
-            action: "pulled".into(),
-            conflict: false,
+            action: DriveSyncAction::Pulled,
+            conflict,
             local_path: staged.abs_path,
             drive,
             remote: Some(staged.remote),
         },
         written_sha256,
         notebook: staged.parsed_notebook,
-        durability_error: None,
-        restore_failed_backup_path: None,
-        manifest_error,
+        status,
     })
 }
 
@@ -1461,13 +1486,12 @@ pub(crate) fn commit_drive_pull(
     discard_local: bool,
 ) -> Result<DriveSyncOutcome> {
     let committed = commit_drive_pull_checked(staged, discard_local)?;
-    if let Some(error) = committed.durability_error {
-        return Err(error);
+    match committed.status {
+        DrivePullCommitStatus::Clean => Ok(committed.outcome),
+        DrivePullCommitStatus::ManifestWriteFailed(error)
+        | DrivePullCommitStatus::DurabilitySyncFailed { error, .. }
+        | DrivePullCommitStatus::ExternalRestoreFailed { error, .. } => Err(error),
     }
-    if let Some(error) = committed.manifest_error {
-        return Err(error);
-    }
-    Ok(committed.outcome)
 }
 
 fn patch_ipynb_cells(
@@ -1638,86 +1662,90 @@ fn prepare_staged_pull_bytes(
     Ok((bytes, expected_sha))
 }
 
+struct ReplacedLocalNotebook {
+    written_sha256: String,
+    status: DrivePullCommitStatus,
+}
+
 fn replace_local_notebook_from_prepared(
     abs_path: &Path,
     prepared: storage::PreparedAtomicWrite,
     expected_sha: &str,
     expected_local: &ExpectedLocalFile,
     parsed_notebook: &mut storage::Notebook,
-) -> Result<(String, Option<anyhow::Error>, bool, Option<PathBuf>)> {
+) -> Result<ReplacedLocalNotebook> {
     let commit_result = match expected_local {
         ExpectedLocalFile::MustBeAbsent => prepared.commit_exclusive(abs_path),
         ExpectedLocalFile::Digest(expected_hash) => {
             prepared.commit_replacing_expected_digest(abs_path, expected_hash, expected_sha)
         }
     };
-    match commit_result {
-        Ok(()) => Ok((expected_sha.to_owned(), None, false, None)),
-        Err(write_err) => {
-            if !write_err.replaced {
-                return Err(write_err.source);
-            }
-            let external_conflict = write_err.external_conflict;
-            let restore_backup = write_err
-                .source
-                .downcast_ref::<storage::ExternalConflictRestoreError>()
-                .map(|err| err.backup_path.clone());
-            // The replacement already landed on `abs_path` BEFORE parent-dir `sync_all` failed
-            // (or restoring a displaced concurrent external edit failed).
-            // Verify on-disk contents if readable, but NEVER discard the committed replacement
-            // just because a second I/O error makes verification unreadable — and ALWAYS carry
-            // `external_conflict` and `restore_backup` forward so drafts are never discarded and
-            // restore failures are never mislabeled as directory sync failures!
-            match read_post_replace_verification_bytes(abs_path) {
-                Ok(disk_bytes) => {
-                    let actual_sha = storage::digest(&disk_bytes);
-                    if actual_sha == expected_sha {
-                        Ok((
-                            expected_sha.to_owned(),
-                            Some(write_err.source),
-                            external_conflict,
-                            restore_backup,
-                        ))
-                    } else {
-                        match storage::decode_notebook_bytes_for_path(abs_path, &disk_bytes) {
-                            Ok(disk_notebook) => {
-                                *parsed_notebook = disk_notebook;
-                                let conflict_err = anyhow::anyhow!(
-                                    "{:#}; external concurrent write modified {} after atomic replace; resynchronized session to latest on-disk notebook",
-                                    write_err.source,
-                                    abs_path.display()
-                                );
-                                Ok((actual_sha, Some(conflict_err), true, restore_backup))
-                            }
-                            Err(parse_err) => {
-                                let conflict_err = anyhow::anyhow!(
-                                    "{:#}; external concurrent write modified {} after atomic replace (latest on-disk bytes could not be parsed: {parse_err:#})",
-                                    write_err.source,
-                                    abs_path.display()
-                                );
-                                Ok((
-                                    expected_sha.to_owned(),
-                                    Some(conflict_err),
-                                    true,
-                                    restore_backup,
-                                ))
-                            }
-                        }
+    let (write_err, external_conflict, restore_backup) = match commit_result {
+        Ok(()) => {
+            return Ok(ReplacedLocalNotebook {
+                written_sha256: expected_sha.to_owned(),
+                status: DrivePullCommitStatus::Clean,
+            });
+        }
+        Err(storage::AtomicWriteError::PreReplace(source))
+        | Err(storage::AtomicWriteError::ExternalConflictRestored { source, .. }) => {
+            return Err(source);
+        }
+        Err(storage::AtomicWriteError::PostReplaceDurability(source)) => (source, false, None),
+        Err(storage::AtomicWriteError::PostReplaceExternalConflict {
+            source,
+            backup_path,
+        }) => (source, true, Some(backup_path)),
+    };
+    let make_status = |error: anyhow::Error, conflict: bool| match restore_backup {
+        Some(backup_path) => DrivePullCommitStatus::ExternalRestoreFailed { error, backup_path },
+        None => DrivePullCommitStatus::DurabilitySyncFailed {
+            error,
+            external_conflict: conflict,
+        },
+    };
+    match read_post_replace_verification_bytes(abs_path) {
+        Ok(disk_bytes) => {
+            let actual_sha = storage::digest(&disk_bytes);
+            if actual_sha == expected_sha {
+                Ok(ReplacedLocalNotebook {
+                    written_sha256: expected_sha.to_owned(),
+                    status: make_status(write_err, external_conflict),
+                })
+            } else {
+                match storage::decode_notebook_bytes_for_path(abs_path, &disk_bytes) {
+                    Ok(disk_notebook) => {
+                        *parsed_notebook = disk_notebook;
+                        let conflict_err = anyhow::anyhow!(
+                            "{write_err:#}; external concurrent write modified {} after atomic replace; resynchronized session to latest on-disk notebook",
+                            abs_path.display()
+                        );
+                        Ok(ReplacedLocalNotebook {
+                            written_sha256: actual_sha,
+                            status: make_status(conflict_err, true),
+                        })
+                    }
+                    Err(parse_err) => {
+                        let conflict_err = anyhow::anyhow!(
+                            "{write_err:#}; external concurrent write modified {} after atomic replace (latest on-disk bytes could not be parsed: {parse_err:#})",
+                            abs_path.display()
+                        );
+                        Ok(ReplacedLocalNotebook {
+                            written_sha256: expected_sha.to_owned(),
+                            status: make_status(conflict_err, true),
+                        })
                     }
                 }
-                Err(read_err) => {
-                    let combined = anyhow::anyhow!(
-                        "{:#}; verification read after atomic replace also failed: {read_err:#}",
-                        write_err.source
-                    );
-                    Ok((
-                        expected_sha.to_owned(),
-                        Some(combined),
-                        external_conflict,
-                        restore_backup,
-                    ))
-                }
             }
+        }
+        Err(read_err) => {
+            let combined = anyhow::anyhow!(
+                "{write_err:#}; verification read after atomic replace also failed: {read_err:#}"
+            );
+            Ok(ReplacedLocalNotebook {
+                written_sha256: expected_sha.to_owned(),
+                status: make_status(combined, external_conflict),
+            })
         }
     }
 }
@@ -2117,7 +2145,10 @@ mod tests {
 
         let committed = commit_drive_pull_checked(staged, false)?;
         assert!(
-            committed.manifest_error.is_some(),
+            matches!(
+                committed.status,
+                DrivePullCommitStatus::ManifestWriteFailed(_)
+            ),
             "expected manifest save failure to be surfaced"
         );
         let (reloaded, _) = storage::read_notebook(&tb_path)?;
@@ -2481,7 +2512,7 @@ mod tests {
             let expected_local = staged.expected_local.clone();
             let committed =
                 commit_drive_pull_checked_with_revisions(staged, false, &bumped, &expected_local)?;
-            assert!(committed.manifest_error.is_none());
+            assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
 
             let disk_bytes = fs::read(&path)?;
             let disk_sha = storage::digest(&disk_bytes);
@@ -2578,9 +2609,9 @@ mod tests {
             },
         )?;
         let session_id = "0123456789abcdef0123456789abcdef";
-        let sock_path = crate::client::session_socket(&runtime_root, session_id);
+        let sock_path = ipc::session_socket(&runtime_root, session_id);
         let _listener = UnixListener::bind(&sock_path)?;
-        crate::client::write_binding(&runtime_root, &open_nb, session_id)?;
+        ipc::write_binding(&runtime_root, &open_nb, session_id)?;
         let err = finalize_open_drive_download_in(
             &runtime_root,
             &recovery_root,
@@ -2622,7 +2653,7 @@ mod tests {
                 conflict_message: None,
             },
         )?;
-        let lock_guard = crate::client::registry_lock(&runtime_root)?;
+        let lock_guard = ipc::registry_lock(&runtime_root)?;
         let runtime_clone = runtime_root.clone();
         let recovery_clone = recovery_root.clone();
         let race_nb_clone = race_nb.clone();
@@ -2751,8 +2782,7 @@ mod tests {
         let expected_local = staged.expected_local.clone();
         let committed =
             commit_drive_pull_checked_with_revisions(staged, false, &bumped, &expected_local)?;
-        assert!(committed.durability_error.is_none());
-        assert!(committed.manifest_error.is_none());
+        assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
 
         // Cell 0 gets bumped source_revision=3 AND translated fresh result_revision=3;
         // Cell 1 keeps source_revision=1 (NOT bumped!) and persists its normalized unique ID!
@@ -2999,8 +3029,7 @@ mod tests {
         });
 
         let committed = commit_drive_pull_checked(staged, true)?;
-        assert!(committed.durability_error.is_none());
-        assert!(committed.manifest_error.is_none());
+        assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
         assert_eq!(committed.outcome.drive.file_id, "1FileAlphaLock01");
         assert_eq!(
             committed.outcome.drive.head_revision_id.as_deref(),
@@ -3576,8 +3605,7 @@ mod tests {
             &HashMap::new(),
             &ExpectedLocalFile::MustBeAbsent,
         )?;
-        assert!(committed.durability_error.is_none());
-        assert!(committed.manifest_error.is_none());
+        assert!(matches!(committed.status, DrivePullCommitStatus::Clean));
         let (on_disk_3, _) = storage::read_notebook(&nb_path)?;
         assert_eq!(on_disk_3.cells[0].source, "x = 'remote-pull'");
         Ok(())
@@ -3878,7 +3906,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir()?;
-        let real_py = crate::client::resolve_python(None, dir.path())?;
+        let real_py = crate::python::resolve_python(None, dir.path())?;
         let nb_path = storage::absolute(&dir.path().join("public_sync_pull.ipynb"))?;
         let mut initial = storage::Notebook {
             cells: vec![storage::StoredCell::new("x = 'initial-synced'".into())],

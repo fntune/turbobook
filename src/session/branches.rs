@@ -2,7 +2,9 @@
 use super::*;
 use crate::{
     branches::{BranchInfo, BranchRequest, BranchState, CheckpointInfo, Comparison},
+    client,
     colab::KernelBackend,
+    ipc,
     worker::CheckpointCommand,
 };
 use serde::{Deserialize, Serialize};
@@ -71,8 +73,7 @@ struct Point {
 }
 
 fn session_socket_alive(session_root: &Path, session_id: &str) -> bool {
-    executions::valid_id(session_id)
-        && UnixStream::connect(client::session_socket(session_root, session_id)).is_ok()
+    ipc::is_session_alive(session_root, session_id)
 }
 
 impl Point {
@@ -1448,13 +1449,10 @@ impl Session {
         let mut kept = Vec::new();
         match action {
             ListCheckpoints | ListBranches => unreachable!(),
-            CreateCheckpoint { names } => {
-                self.idle()?;
-                if let checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(detail) =
-                    self.capture_inputs(&names)?
-                {
-                    return Err(Fault::from(anyhow::anyhow!("{detail}")));
-                }
+            CreateCheckpoint { .. } | DownloadCheckpoint { .. } | DeleteCheckpoint { .. } => {
+                return Err(Fault::invalid(
+                    "checkpoint operation requires async session dispatch",
+                ));
             }
             MarkCheckpoint { cell, names } => {
                 self.idle()?;
@@ -1513,8 +1511,6 @@ impl Session {
                 point.info.pinned = pinned;
                 self.branch.write(&family)?;
             }
-            DownloadCheckpoint { checkpoint } => self.manage_point(&checkpoint, true)?,
-            DeleteCheckpoint { checkpoint } => self.manage_point(&checkpoint, false)?,
             PruneCheckpoint { checkpoint } => self.prune_point(&checkpoint)?,
             CreateBranch { checkpoint, name } => {
                 let id = self.fork(&checkpoint, name)?;
@@ -1528,7 +1524,7 @@ impl Session {
             KeepCells { token } => kept = self.keep_reviewed(&token, actor)?,
             RestoreDownloaded { branch } => {
                 {
-                    let _registry = client::registry_lock(&self.config.root)?;
+                    let _registry = ipc::registry_lock(&self.config.root)?;
                     let _lock = self.branch.transaction()?;
                     let mut family = self.branch.read()?;
                     let node = family.node(&branch)?;
@@ -1539,7 +1535,7 @@ impl Session {
                             "Choose a direct child with downloaded inputs.",
                         ));
                     }
-                    if client::lookup(
+                    if ipc::lookup_live_session_id(
                         &self.config.root,
                         node.info.path.as_ref().context("Missing branch path.")?,
                     )?

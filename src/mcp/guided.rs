@@ -207,13 +207,16 @@ fn branch_metadata(state: &crate::branches::BranchState, checkpoints: bool) -> V
     }
 }
 
+fn checked_recoverable(reply: Reply) -> Result<Reply> {
+    match reply.checked() {
+        Ok(checked) => Ok(checked),
+        Err(error) if error.is::<SessionRefusal>() => Err(RecoverableError(error).into()),
+        Err(error) => Err(error),
+    }
+}
+
 fn inspect(client: &Client, action: ExploreOp) -> Result<Value> {
-    let reply = client.call(Request::Explore { action })?;
-    let checked = match reply.checked() {
-        Ok(checked) => checked,
-        Err(error) if error.is::<SessionRefusal>() => return Err(RecoverableError(error).into()),
-        Err(error) => return Err(error),
-    };
+    let checked = checked_recoverable(client.call(Request::Explore { action })?)?;
     let Reply::Exploration(result) = checked else {
         bail!("Unexpected experiment response")
     };
@@ -470,21 +473,16 @@ fn recheck_accepted_review(
     complete_review(client, scope_file, scope, turn, session, policy, review)
 }
 
-pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
-    let scope = Scope::read(scope_file)?;
-    let policy = scope
-        .policy
-        .context("No managed notebook turn is active.")?;
-    ensure!(
-        policy.mode != Mode::Ask,
-        RecoverableError(anyhow::anyhow!("Ask can only use the supplied context."))
-    );
-    let turn = scope.turn_id.clone().context("No active turn")?;
-    let session = scope.session.clone().context("No session selected")?;
-    let client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
-    let tool: ManagedTool =
-        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))
-            .map_err(|error| RecoverableError(error.into()))?;
+enum ToolDispatch {
+    Immediate(Value),
+    Review { action: Action, request_id: String },
+}
+
+fn dispatch_tool(
+    client: &Client,
+    policy: crate::guided::Policy,
+    tool: ManagedTool,
+) -> Result<ToolDispatch> {
     let (action, request_id) = match tool {
         ManagedTool::ListBranches {} | ManagedTool::ListCheckpoints {} => {
             let checkpoints = matches!(tool, ManagedTool::ListCheckpoints {});
@@ -493,18 +491,14 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             } else {
                 BranchRequest::ListBranches
             };
-            let reply = client.call(Request::Branch { action })?;
-            let checked = match reply.checked() {
-                Ok(checked) => checked,
-                Err(error) if error.is::<SessionRefusal>() => {
-                    return Err(RecoverableError(error).into());
-                }
-                Err(error) => return Err(error),
-            };
+            let checked = checked_recoverable(client.call(Request::Branch { action })?)?;
             let Reply::Branch(state) = checked else {
                 bail!("Expected notebook branch metadata")
             };
-            return Ok(branch_metadata(&state, checkpoints));
+            return Ok(ToolDispatch::Immediate(branch_metadata(
+                &state,
+                checkpoints,
+            )));
         }
         ManagedTool::CreateCheckpoint { names, request_id } => (
             Action::Branch {
@@ -550,20 +544,18 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             },
             request_id,
         ),
-        ManagedTool::InspectRuntime {} => return inspect(&client, ExploreOp::InspectRuntime),
+        ManagedTool::InspectRuntime {} => {
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
+                ExploreOp::InspectRuntime,
+            )?));
+        }
         ManagedTool::Schema { connection } => {
-            let reply = client.call(Request::IntrospectSchema {
+            let checked = checked_recoverable(client.call(Request::IntrospectSchema {
                 connection,
                 refresh: false,
-            })?;
-            let checked = match reply.checked() {
-                Ok(checked) => checked,
-                Err(error) if error.is::<SessionRefusal>() => {
-                    return Err(RecoverableError(error).into());
-                }
-                Err(error) => return Err(error),
-            };
-            return result_for(checked);
+            })?)?;
+            return Ok(ToolDispatch::Immediate(result_for(checked)?));
         }
         ManagedTool::ProposeCells {
             cells,
@@ -578,16 +570,19 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         }
         ManagedTool::InspectVariable { name, request_id } => (Action::Preview { name }, request_id),
         ManagedTool::CreateExploration {} => {
-            return inspect(
-                &client,
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
                 ExploreOp::CreateExploration {
                     id: Uuid::new_v4().to_string(),
                     sandbox: false,
                 },
-            );
+            )?));
         }
         ManagedTool::CloseExploration { exploration } => {
-            return inspect(&client, ExploreOp::CloseExploration { id: exploration });
+            return Ok(ToolDispatch::Immediate(inspect(
+                client,
+                ExploreOp::CloseExploration { id: exploration },
+            )?));
         }
         ManagedTool::ImportVariables {
             exploration,
@@ -606,28 +601,28 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
             request_id,
         ),
     };
-    // Preserve inherited cell references as read-only positioning anchors;
-    // the session clamps insertions past inherited cells while rejecting edits.
-    let anchor = scope.cell.clone().zip(scope.revision);
-    let item = Submission {
-        turn: turn.clone(),
-        request_id,
-        policy,
-        anchor,
-        action,
-    };
+    Ok(ToolDispatch::Review { action, request_id })
+}
+
+fn submit_and_complete_review(
+    client: &Client,
+    scope_file: &Path,
+    scope: &Scope,
+    turn: &str,
+    session: &str,
+    policy: crate::guided::Policy,
+    item: Submission,
+) -> Result<Value> {
     let mut accepted_review = None;
     let initial = match client.call(Request::SubmitReview { item: item.clone() }) {
-        Ok(reply) => match reply.checked() {
+        Ok(reply) => match checked_recoverable(reply) {
             Ok(Reply::Review(review)) => {
                 accepted_review = Some(review.clone());
-                complete_review(&client, scope_file, &scope, &turn, &session, policy, review)
+                complete_review(client, scope_file, scope, turn, session, policy, review)
             }
             Ok(_) => Err(anyhow::anyhow!("Expected notebook review")),
             // Explicit server refusal on initial SubmitReview proves nothing was applied.
-            Err(error) if error.is::<SessionRefusal>() => {
-                return Err(RecoverableError(error).into());
-            }
+            Err(error) if error.is::<RecoverableError>() => return Err(error),
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -641,14 +636,14 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         return Err(UncertainOutcome(first_error).into());
     }
     let recheck = (|| -> Result<Value> {
-        let retry_client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
+        let retry_client = Client::connect(None, Some(session))?.named(scope.actor.clone());
         if let Some(accepted) = accepted_review {
             return recheck_accepted_review(
                 &retry_client,
                 scope_file,
-                &scope,
-                &turn,
-                &session,
+                scope,
+                turn,
+                session,
                 policy,
                 accepted,
             );
@@ -664,9 +659,9 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         complete_review(
             &retry_client,
             scope_file,
-            &scope,
-            &turn,
-            &session,
+            scope,
+            turn,
+            session,
             policy,
             review,
         )
@@ -676,6 +671,38 @@ pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
         Err(error) if error.is::<UserRejected>() => Err(error),
         Err(_) => Err(UncertainOutcome(first_error).into()),
     }
+}
+
+pub(crate) fn call(params: &Value, scope_file: &Path) -> Result<Value> {
+    let scope = Scope::read(scope_file)?;
+    let policy = scope
+        .policy
+        .context("No managed notebook turn is active.")?;
+    ensure!(
+        policy.mode != Mode::Ask,
+        RecoverableError(anyhow::anyhow!("Ask can only use the supplied context."))
+    );
+    let turn = scope.turn_id.clone().context("No active turn")?;
+    let session = scope.session.clone().context("No session selected")?;
+    let client = Client::connect(None, Some(&session))?.named(scope.actor.clone());
+    let tool: ManagedTool =
+        serde_json::from_value(json!({"name":params["name"],"arguments":params["arguments"]}))
+            .map_err(|error| RecoverableError(error.into()))?;
+    let (action, request_id) = match dispatch_tool(&client, policy, tool)? {
+        ToolDispatch::Immediate(value) => return Ok(value),
+        ToolDispatch::Review { action, request_id } => (action, request_id),
+    };
+    // Preserve inherited cell references as read-only positioning anchors;
+    // the session clamps insertions past inherited cells while rejecting edits.
+    let anchor = scope.cell.clone().zip(scope.revision);
+    let item = Submission {
+        turn: turn.clone(),
+        request_id,
+        policy,
+        anchor,
+        action,
+    };
+    submit_and_complete_review(&client, scope_file, &scope, &turn, &session, policy, item)
 }
 
 #[cfg(test)]
