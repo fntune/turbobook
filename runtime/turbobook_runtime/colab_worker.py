@@ -49,6 +49,7 @@ def _scrub_text(text, extra_secrets=None):
 _TRUNC_MARKER = "\n… [truncated]"
 _TRUNC_MARKER_BYTES = len(_TRUNC_MARKER.encode("utf-8"))
 _DEADLINE_MSG = "Colab operation timed out before deadline."
+_INSP_TO = "Kernel inspection timed out."
 _TL, _sup, _up, _ur, _ue, _hc = threading.local(), contextlib.suppress, urllib.parse, urllib.request, urllib.error, http.client
 _SE, _SO, _ga, _is, _ca, _RE, _VE, _TE, _OE, _EX = _sup(Exception), _sup(OSError), getattr, isinstance, callable, RuntimeError, ValueError, TimeoutError, OSError, Exception
 _K_CLI, _K_TB = (KEYRING_COLAB_CLI_SERVICE, KEYRING_COLAB_CLI_USER), (KEYRING_TB_SERVICE, KEYRING_TB_USER)
@@ -723,13 +724,7 @@ def _http_json(method, url, *, headers=None, body=None, raw_bytes=None, timeout=
   if _has_deadline() and _is_timeout_err(err): _to()
   raise _HttpRequestError(_scrub_text(str(err), secrets_to_scrub)) from None
 def _http_bytes(method, url, *, headers=None, timeout=60.0, secrets_to_scrub=None):
- timeout = _remaining_timeout(timeout)
- try:
-  with _dl_watch(_dl_end(timeout)), _urlopen(_ur.Request(url, headers=dict(headers or {}), method=method), timeout) as resp: return _read_deadline_body(resp, timeout)
- except _ue.HTTPError as err: raise _RE(_http_err_msg(err, secrets_to_scrub, timeout)) from None
- except _EX as err:
-  if _has_deadline() and _is_timeout_err(err): _to()
-  raise _RE(_scrub_text(str(err), secrets_to_scrub)) from None
+ return _http_json(method, url, headers=headers, timeout=timeout, secrets_to_scrub=secrets_to_scrub, raw_response=True)[1]
 class _WebSocketClient:
  def __init__(self, url, headers=None, timeout=15.0):
   timeout, p = _remaining_timeout(timeout), _up.urlsplit(url)
@@ -787,33 +782,22 @@ class _WebSocketClient:
    sk = self._sock
    if dl is None: sk.sendall(data); return
    if (rem := dl - _now()) <= 0: raise _TE(tm)
-   if _is(sk, socket.socket):
-    v, sent, dirty, wr = memoryview(data), 0, False, False
-    while v:
-     if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or _now() >= dl: break
-     wr, prev = False, sk.gettimeout(); sk.settimeout(0.0)
-     try:
-      if _now() >= dl: break
-      if (k := sk.send(v[:8192])) <= 0: raise _OE("WebSocket send closed")
-      sent += k; v = v[k:]
-     except ssl.SSLWantReadError: dirty = wr = True
-     except ssl.SSLWantWriteError: dirty = True
-     except BlockingIOError: pass
-     finally:
-      with _SE: sk.settimeout(prev)
-    if v:
-     if sent or dirty: self._closed = True; _shut_socks([sk])
-     raise _TE(tm)
-   else:
-    st, gt = _ga(sk, "settimeout", None), _ga(sk, "gettimeout", None)
-    prev = gt() if _ca(gt) else None
-    if _ca(st): st(rem)
+   v, sent, dirty, wr = memoryview(data), 0, False, False
+   while v:
+    if (rem := dl - _now()) <= 0 or not select.select([sk] if wr else [], [] if wr else [sk], [], rem)[0 if wr else 1] or _now() >= dl: break
+    wr, prev = False, sk.gettimeout(); sk.settimeout(0.0)
     try:
-     if _now() >= dl: raise _TE(tm)
-     sk.sendall(data)
+     if _now() >= dl: break
+     if (k := sk.send(v[:8192])) <= 0: raise _OE("WebSocket send closed")
+     sent += k; v = v[k:]
+    except ssl.SSLWantReadError: dirty = wr = True
+    except ssl.SSLWantWriteError: dirty = True
+    except BlockingIOError: pass
     finally:
-     if _ca(st):
-      with _SE: st(prev)
+     with _SE: sk.settimeout(prev)
+   if v:
+    if sent or dirty: self._closed = True; _shut_socks([sk])
+    raise _TE(tm)
   finally: self._send_lock.release()
  def send_text(self, text, deadline=None): self._send_frame(0x1, text.encode("utf-8"), deadline=deadline)
  def recv_text(self):
@@ -1054,6 +1038,7 @@ def api_drive_get_meta(params):
  tok, base, hdr = _drive_ctx(params)
  meta = _http_json("GET", f"{base}/drive/v3/files/{_q(str(params['file_id']))}?{_up.urlencode({'fields': _DRIVE_FIELDS})}", headers=hdr, secrets_to_scrub=[tok])
  return {"file": _with_drive_link(meta)}
+def _drive_file_info(raw): return {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 def api_drive_download(params):
  tok, base, hdr = _drive_ctx(params)
  fid = str(params["file_id"])
@@ -1061,7 +1046,7 @@ def api_drive_download(params):
  raw = _http_bytes("GET", f"{base}/drive/v3/files/{_q(fid)}?alt=media", headers=hdr, timeout=60.0, secrets_to_scrub=[tok])
  dest = Path(params["local_path"])
  _write_atomic_file(dest, raw)
- return {"file": meta, "local_path": str(dest), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+ return {"file": meta, "local_path": str(dest), **_drive_file_info(raw)}
 def api_drive_upload_update(params):
  tok, base, hdr = _drive_ctx(params)
  fid, force = str(params["file_id"]), bool(params.get("force", False))
@@ -1074,7 +1059,7 @@ def api_drive_upload_update(params):
  raw = Path(params["local_path"]).read_bytes()
  qs = _up.urlencode({"uploadType": "media", "fields": _DRIVE_FIELDS})
  upd = _http_json("PATCH", f"{base}/upload/drive/v3/files/{_q(fid)}?{qs}", headers={**hdr, "Content-Type": "application/json"}, raw_bytes=raw, timeout=60.0, secrets_to_scrub=[tok])
- return {"conflict": False, "file": _with_drive_link(upd), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+ return {"conflict": False, "file": _with_drive_link(upd), **_drive_file_info(raw)}
 def api_drive_create(params):
  tok, base, hdr = _drive_ctx(params)
  local_path = Path(params["local_path"])
@@ -1086,7 +1071,7 @@ def api_drive_create(params):
  body = b"".join([f"--{b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode(), json.dumps(meta).encode(), f"\r\n--{b}\r\nContent-Type: application/json\r\n\r\n".encode(), raw, f"\r\n--{b}--\r\n".encode()])
  qs = _up.urlencode({"uploadType": "multipart", "fields": _DRIVE_FIELDS})
  created = _http_json("POST", f"{base}/upload/drive/v3/files?{qs}", headers={**hdr, "Content-Type": f"multipart/related; boundary={b}"}, raw_bytes=body, timeout=60.0, secrets_to_scrub=[tok])
- return {"file": _with_drive_link(created), "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+ return {"file": _with_drive_link(created), **_drive_file_info(raw)}
 def run_api_mode():
  _env_dl()
  try:
@@ -1160,7 +1145,7 @@ def _valid_var_entry(e):
  out = _clean_json({"name": nm, "type_name": ty, "module": mod, "shape": sh, "preview": pv, "columns": cs})
  if sz is not None: out["size_bytes"] = sz
  return out
-_REMOTE_SQL_HELPERS = r"""import contextlib as _cl,datetime as _dt,decimal as _dec,json as _j,math as _m,numbers as _num,os as _os,sqlite3 as _sq,sys as _sys,urllib.parse as _up
+_REMOTE_SQL_HELPERS = r"""import contextlib as _cl,datetime as _dt,json as _j,os as _os,sqlite3 as _sq,sys as _sys,urllib.parse as _up
 def _sql_st(s):
  i,n=0,len(s)
  while i<n:
@@ -1249,51 +1234,24 @@ def _infer_t(cols,rows):
    s.add("boolean" if isinstance(v,bool) else "integer" if isinstance(v,int) else "real" if isinstance(v,float) else "blob" if isinstance(v,(bytes,bytearray,memoryview)) else "timestamp" if isinstance(v,(_dt.date,_dt.datetime)) else "text")
   out.append("null" if not s else next(iter(s)) if len(s)==1 else "real" if s=={"integer","real"} else "text")
  return out
-def _clip_s(t,lim):
- e=t[:lim].encode("utf-8",errors="replace")
- if len(t)>lim or len(e)>lim: return e[:max(lim-3,0)].decode("utf-8",errors="ignore")+"…",True
- return e.decode("utf-8"),False
-def _enc_s(v): return _j.dumps(v,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf-8",errors="replace")
-def _scalar_s(v):
- pd=_sys.modules.get("pandas")
- if v is None or v is getattr(pd,"NA",None) or v is getattr(pd,"NaT",None): return None,False
- np=_sys.modules.get("numpy")
- if isinstance(v,bool) or isinstance(v,getattr(np,"bool_",())): return bool(v),False
- if isinstance(v,_num.Integral):
-  iv=int(v)
-  if -(2**53-1)<=iv<=2**53-1: return iv,False
-  return _clip_s(str(iv),1024) if iv.bit_length()<=4096 else (("-…" if iv<0 else "…"),True)
- if isinstance(v,_num.Real): fv=float(v); return (fv if _m.isfinite(fv) else None),False
- if isinstance(v,_dec.Decimal): return _clip_s(str(v),1024)
- if isinstance(v,(_dt.date,_dt.time)): return _clip_s(v.isoformat(),1024)
- if isinstance(v,(bytes,bytearray,memoryview)): raw=bytes(v); c=raw[:256]; t,tr=_clip_s(repr(c),1024); return t,tr or len(raw)>len(c)
- return _clip_s(v if isinstance(v,str) else repr(v),1024)
-def _table_s(tot,ncols,names,types,rows,exact=True):
- cols=[{"name":_clip_s(str(n),256)[0],"dtype":_clip_s(str(t),128)[0]} for n,t in zip(names[:32],types[:32])]
- vals=[]
- p={"total_rows":tot,"total_columns":ncols,"columns":cols,"rows":vals,"omitted_rows":tot,"omitted_columns":max(0,ncols-len(cols)),"truncated_values":0,"row_count_exact":exact,"has_more":not exact}
- av=256*1024-len(_enc_s(p))-32
- for r in rows[:100]:
-  sc=[_scalar_s(v) for v in r[:32]]; cv=[v for v,_ in sc]; av-=len(_enc_s(cv))+1
-  if av<0: break
-  vals.append(cv); p["truncated_values"]+=sum(tr for _,tr in sc)
- p["omitted_rows"]=max(0,tot-len(vals))
- rl=f"{tot:,}" if exact else f"{len(vals):,}+"
- tr=[f"{rl} rows × {ncols:,} columns"," | ".join(_clip_s(c["name"],24)[0] for c in cols[:8])]
- tr.extend(" | ".join(_clip_s("null" if v is None else str(v),24)[0] for v in r[:8]) for r in vals[:8])
- if not exact or tot>8 or ncols>8 or p["truncated_values"]: tr.append("… (preview)")
- return "\n".join(tr),_enc_s(p).decode("utf-8")
 def _ns_dfs(ns):
  ts=tuple(t for t in (getattr(_sys.modules.get(l),c,None) for l,c in (("pandas","DataFrame"),("polars","DataFrame"),("pyarrow","Table"))) if t is not None)
  return {k:v for k,v in list(ns.items()) if k.isidentifier() and not k.startswith("_") and isinstance(v,ts)}
+def _ddb_ok(c): return callable(getattr(c,"extract_statements",None)) and callable(getattr(c,"rollback",None))
 def _ddb_tx(c):
- if not (callable(getattr(c,"extract_statements",None)) and callable(getattr(c,"rollback",None))): return False
+ if not _ddb_ok(c): return False
  try: r1,r2=c.execute("SELECT txid_current()").fetchall(),c.execute("SELECT txid_current()").fetchall(); return len(r1)==1 and len(r2)==1 and r1[0][0]==r2[0][0]
  except Exception as e: m=str(e).lower(); return "transaction" in m or "aborted" in m
 def _ddb_views(c):
- if not (callable(getattr(c,"extract_statements",None)) and callable(getattr(c,"rollback",None))): return None
+ if not _ddb_ok(c): return None
  try: return {str(r[0]) for r in c.execute("SELECT view_name FROM duckdb_views() WHERE database_name='temp' AND schema_name='main'").fetchall()}
  except Exception: return None
+def _ddb_prune(c,unreg,reg,in_tx,errs=None):
+ if unreg and not in_tx:
+  vs=_ddb_views(c)
+  for k in unreg:
+   if vs is None or k not in vs: reg.discard(k)
+   elif errs is not None: errs[k]=RuntimeError("view remained registered in DuckDB catalog")
 def _reconcile_ddb(c,ns,clear_all=False):
  rm=ns.setdefault("__turbobook_duckdb_reg__",{})
  if not (reg:=rm.get(id(c))): return
@@ -1302,10 +1260,7 @@ def _reconcile_ddb(c,ns,clear_all=False):
  for k in list(rem):
   if k in keep: continue
   with _cl.suppress(Exception): c.unregister(k); unreg.add(k)
- if unreg and not in_tx:
-  vs=_ddb_views(c)
-  for k in unreg:
-   if vs is None or k not in vs: rem.discard(k)
+ _ddb_prune(c,unreg,rem,in_tx)
  if rem: rm[id(c)]=rem
  else: rm.pop(id(c),None)
 def _sync_ddb(conn,ns,track):
@@ -1319,11 +1274,7 @@ def _sync_ddb(conn,ns,track):
  for k in list(reg):
   try: conn.unregister(k); unreg.add(k)
   except Exception as e: uerr[k]=e
- if unreg and not in_tx:
-  vs=_ddb_views(conn)
-  for k in unreg:
-   if vs is None or k not in vs: reg.discard(k)
-   else: uerr[k]=RuntimeError("view remained registered in DuckDB catalog")
+ _ddb_prune(conn,unreg,reg,in_tx,uerr)
  for k,v in cur.items():
   try: conn.register(k,v); reg.add(k); uerr.pop(k,None)
   except Exception as e: rerr[k]=e
@@ -1387,17 +1338,18 @@ def _jupyter_output_to_turbobook(msg_type, content, secrets_to_scrub):
  return None
 class _ProxyConnection(NamedTuple):
  url: str; token: str; expire_ts: float | None
+class _RpcSlot:
+ __slots__ = ("done", "stdout", "reply", "idle", "fin", "stale", "stream_size", "truncated")
+ def __init__(self, *, capture_stdout=False):
+  self.done, self.stdout, self.reply = threading.Event(), ([] if capture_stdout else None), None
+  self.idle = self.fin = self.stale = self.truncated = False
+  self.stream_size = 0
 def _colab_connection(spec):
  if spec is None: return {"type": "duckdb", "path": ":memory:", "id": ":memory:"}
  if type(spec) is not dict or spec.keys() - {"type", "path", "name"} or spec.get("type") not in ("duckdb", "sqlite"): raise _VE(_SQL_ERROR)
  path, name = spec.get("path", ":memory:"), spec.get("name")
  if type(path) is not str or not path or (path != ":memory:" and re.search(r"[:?#@\x00]", path)) or (name is not None and type(name) is not str): raise _VE(_SQL_ERROR)
  return {"type": spec["type"], "path": path, "id": hashlib.sha256(name.encode("utf-8")).hexdigest()[:24] if name else ":memory:"}
-def _preview_sql_for_table(entry, limit = 50):
- q = lambda s: '"' + s.replace('"', '""') + '"'
- if _is(tbl := entry.get("table"), str) and tbl:
-  return f"SELECT * FROM {'.'.join(q(p) for p in (entry.get('catalog'), entry.get('schema'), tbl) if _is(p, str) and p)} LIMIT {limit}"
- return f"SELECT * FROM {q(str(entry.get('name') or ''))} LIMIT {limit}"
 def _pprop(f): return property(lambda s: _ga(s._proxy_conn(), f), lambda s, v: s._upd_conn(f, v))
 class _ColabKernelBridge:
  def __init__(self, connection, snapshot_codec="", *, exploration=False, chart_formatter=""):
@@ -1421,6 +1373,14 @@ class _ColabKernelBridge:
   with self._conn_lock: self._conn_state[0] = self._conn_state[0]._replace(**{f: v})
  proxy_url, proxy_token, proxy_expire_ts = _pprop("url"), _pprop("token"), _pprop("expire_ts")
  def _emit(self, ev): self.events.put(ev)
+ def _schema_err(self, rid, msg): self._emit({"event": "schema", "request_id": rid, "tables": [], "error": msg})
+ def _kernel_req(self, method, suffix="", *, conn=None, **kw):
+  c = self._proxy_conn() if conn is None else conn
+  return _http_json(method, f"{c.url}/api/kernels{suffix}", headers=_proxy_headers(c.token), secrets_to_scrub=self._secrets(c.token), **kw)
+ def _table_source(self):
+  sep = "\nregister_table_formatter(shell)\n"
+  if self.chart_formatter and sep in self.chart_formatter: return self.chart_formatter.split(sep, 1)[0]
+  return Path(__file__).with_name("tables.py").read_text(encoding="utf-8")
  def _sc(self, x, pt=None): return _scrub_text(str(x), self._secrets(pt))
  def _secrets(self, proxy_token=None):
   return [s for s in (self.access_token, self._proxy_conn().token if proxy_token is None else proxy_token) if s]
@@ -1454,15 +1414,13 @@ class _ColabKernelBridge:
   if not url or not ptok: raise _RE("Colab runtime connectionInfo missing url or token")
   self._set_proxy_conn(url, ptok, _parse_iso_timestamp(conn.get("expireTime")))
  def _create_kernel(self):
-  conn = self._proxy_conn()
-  resp = _http_json("POST", f"{conn.url}/api/kernels", headers=_proxy_headers(conn.token), body={"name": "python3"}, timeout=KERNEL_CREATE_TIMEOUT, secrets_to_scrub=self._secrets(conn.token))
+  resp = self._kernel_req("POST", body={"name": "python3"}, timeout=KERNEL_CREATE_TIMEOUT)
   kid = resp.get("id") if _is(resp, dict) else None
   if not _is(kid, str) or not kid: raise _HttpRequestError("Colab Jupyter proxy did not return a kernel ID")
   self.kernel_id = kid
  def _open_kernel_and_ws(self, *, restart=False):
   if self.kernel_id and restart:
-   conn = self._proxy_conn()
-   try: _http_json("POST", f"{conn.url}/api/kernels/{_q(self.kernel_id)}/restart", headers=_proxy_headers(conn.token), timeout=20.0, secrets_to_scrub=self._secrets(conn.token))
+   try: self._kernel_req("POST", f"/{_q(self.kernel_id)}/restart", timeout=20.0)
    except _EX: self.kernel_id = ""
   if not self.kernel_id: self._create_kernel()
   def _dial_ws():
@@ -1507,7 +1465,7 @@ class _ColabKernelBridge:
     if not self.exploration: self._emit({"event": "startup_error", "message": self._sc(f"Colab kernel disconnected: {reason}")})
    self._active_done.set()
    with self._lock:
-    for e in self._pending_rpc.values(): e["done"].set()
+    for e in self._pending_rpc.values(): e.done.set()
     self._pending_rpc.clear(); self._busy_ops.clear()
  def _dispatch_jupyter_msg(self, msg):
   hdr, par, cnt = msg.get("header") or {}, msg.get("parent_header") or {}, msg.get("content") or {}
@@ -1516,16 +1474,16 @@ class _ColabKernelBridge:
    rpc, active_run = self._pending_rpc.get(pid), self._active_run if pid == self._active_msg_id else None
    if rpc is not None:
     if mt == "stream" and cnt.get("name", "stdout") == "stdout":
-     if not rpc.get("stale"):
+     if not rpc.stale and rpc.stdout is not None:
       text = str(cnt.get("text", ""))
-      rpc["stream_size"] = rpc.get("stream_size", 0) + len(text.encode("utf-8", errors="replace"))
-      if rpc["stream_size"] <= MAX_TEXT_BYTES: rpc.setdefault("stdout", []).append(text)
-      else: rpc["truncated"] = True
-    elif mt == "complete_reply": rpc["reply"], rpc["fin"] = cnt, True; rpc["done"].set()
-    elif mt == "execute_reply": rpc["reply"] = cnt
-    elif mt == "status" and cnt.get("execution_state") == "idle": rpc["idle"] = True
-    if rpc.get("idle") and rpc["reply"] is not None: rpc["fin"] = True; rpc["done"].set()
-    if rpc.get("fin") and rpc.get("stale"): self._pending_rpc.pop(pid, None); self._busy_ops.discard(pid)
+      rpc.stream_size += len(text.encode("utf-8", errors="replace"))
+      if rpc.stream_size <= MAX_TEXT_BYTES: rpc.stdout.append(text)
+      else: rpc.truncated = True
+    elif mt == "complete_reply": rpc.reply, rpc.fin = cnt, True; rpc.done.set()
+    elif mt == "execute_reply": rpc.reply = cnt
+    elif mt == "status" and cnt.get("execution_state") == "idle": rpc.idle = True
+    if rpc.idle and rpc.reply is not None: rpc.fin = True; rpc.done.set()
+    if rpc.fin and rpc.stale: self._pending_rpc.pop(pid, None); self._busy_ops.discard(pid)
     return
   if active_run is None: return
   if mt == "input_request":
@@ -1555,21 +1513,20 @@ class _ColabKernelBridge:
     with _SE: self._refresh_runtime_connection()
  def _finish_rpc(self, mid, slot, sent):
   with self._lock:
-   if sent and mid in self._pending_rpc and not slot.get("fin"):
-    slot["stale"] = True
-    if "stdout" in slot: slot["stdout"].clear()
+   if sent and mid in self._pending_rpc and not slot.fin:
+    slot.stale = True
+    if slot.stdout is not None: slot.stdout.clear()
     self._busy_ops.add(mid)
    else: self._pending_rpc.pop(mid, None)
  def _silent_exec(self, code, timeout=10.0, *, checked=False, deadline=None):
-  done, mid, sent = threading.Event(), uuid.uuid4().hex, False
-  slot = {"done": done, "stdout": [], "reply": None}
+  slot, mid, sent = _RpcSlot(capture_stdout=True), uuid.uuid4().hex, False
   with self._lock: self._pending_rpc[mid] = slot
   try:
    self._send_jupyter("shell", "execute_request", {"code": code, "silent": not checked, "store_history": False, "user_expressions": {}, "allow_stdin": False, "stop_on_error": True}, msg_id=mid, deadline=deadline)
    sent = True
    w = timeout if deadline is None else min(timeout, max(0.0, deadline - _now()))
-   ok = done.wait(timeout=w) if (deadline is None or w > 0) else done.is_set()
-   with self._lock: idle, reply, trunc, out = slot.get("idle"), slot["reply"], slot.get("truncated"), "".join(slot["stdout"])
+   ok = slot.done.wait(timeout=w) if (deadline is None or w > 0) else slot.done.is_set()
+   with self._lock: idle, reply, trunc, out = slot.idle, slot.reply, slot.truncated, "".join(slot.stdout)
    if checked and not ok: raise _TE("Colab runtime operation timed out.")
    if checked and (not idle or reply is None or reply.get("status") != "ok"): raise _RE("Colab could not complete the runtime operation.")
    if checked and trunc: raise _RE("Colab runtime response exceeded the 1 MiB output limit.")
@@ -1615,7 +1572,7 @@ class _ColabKernelBridge:
     self._interrupt_cv.wait(timeout=rem)
    if self._inflight_interrupts > 0: self._interrupt_unconfirmed = True
    if self._drain_interrupt and not self._interrupt_unconfirmed:
-    if wait_deadline is not None and _now() >= wait_deadline: raise _TE("Kernel inspection expired.")
+    if wait_deadline is not None and _now() >= wait_deadline: raise _TE(_INSP_TO)
     need_drain = True; self._drain_interrupt = False; self._inflight_interrupts += 1
    else: need_drain = False
   if need_drain:
@@ -1707,10 +1664,9 @@ class _ColabKernelBridge:
   return ch
  def _delete_exploration_kernel(self, kid):
   c = self._proxy_conn()
-  u, h, sc = f"{c.url}/api/kernels", _proxy_headers(c.token), self._secrets(c.token)
-  try: _http_json("DELETE", f"{u}/{_q(kid)}", headers=h, timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT, secrets_to_scrub=sc)
+  try: self._kernel_req("DELETE", f"/{_q(kid)}", conn=c, timeout=KERNEL_CHECK_TIMEOUT if self.stop_event.is_set() else KERNEL_DELETE_TIMEOUT)
   except _RE:
-   ks = _http_json("GET", u, headers=h, timeout=KERNEL_CHECK_TIMEOUT, secrets_to_scrub=sc)
+   ks = self._kernel_req("GET", conn=c, timeout=KERNEL_CHECK_TIMEOUT)
    if not _is(ks, list): raise
    ids = set()
    for k in ks:
@@ -1789,17 +1745,17 @@ class _ColabKernelBridge:
   except (KeyError, TypeError): ev["error"] = "Invalid exploration request."
   self._emit(ev)
  def _handle_experiment(self, run, eid, src, nms):
-  ch = None
+  ch, intr = None, lambda: self._emit({"event": "finished", "run": run, "outcome": "interrupted"})
   try:
    if not self.exploration_enabled: raise _RE("Colab Explore is disabled pending verification on your runtime.")
-   if self._consume_pending_interrupt(run): self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
+   if self._consume_pending_interrupt(run): intr(); return
    ch = self._new_exploration() if eid == "" else self._ensure_clean_exploration(eid)
-   if self._consume_pending_interrupt(run): self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
+   if self._consume_pending_interrupt(run): intr(); return
    if nms:
     if eid: raise _VE("Import variables before running a named exploration.")
     if self._import_exploration(ch, nms)["skipped"]: raise _VE("Cannot import all selected variables.")
    with self._lock:
-    if run in self._pending_interrupts: self._pending_interrupts.discard(run); self._emit({"event": "finished", "run": run, "outcome": "interrupted"}); return
+    if run in self._pending_interrupts: self._pending_interrupts.discard(run); intr(); return
     self.active_exploration = (run, ch)
    ch._handle_execute(run, src)
   except (_OE, _VE, _RE) as e:
@@ -1830,9 +1786,8 @@ class _ColabKernelBridge:
  def _interrupt_run(self, run):
   if (target := self._prepare_interrupt(run)) is not None: target._finish_scheduled_interrupt(run)
  def _handle_interrupt(self):
-  conn = self._proxy_conn()
-  if not conn.url or not self.kernel_id: return
-  try: _http_json("POST", f"{conn.url}/api/kernels/{_q(self.kernel_id)}/interrupt", headers=_proxy_headers(conn.token), timeout=INTERRUPT_TIMEOUT, secrets_to_scrub=self._secrets(conn.token))
+  if not (c := self._proxy_conn()).url or not self.kernel_id: return
+  try: self._kernel_req("POST", f"/{_q(self.kernel_id)}/interrupt", conn=c, timeout=INTERRUPT_TIMEOUT)
   except _EX:
    with self._lock: self._interrupt_unconfirmed = True
  def _handle_stdin_reply(self, text, run=None):
@@ -1857,11 +1812,11 @@ class _ColabKernelBridge:
     if self._busy_ops: raise _TE("Colab kernel is busy; remote operation pending.")
   try:
    _chk()
-   if (rem := dl - _now()) <= 0 or not self._kernel_op_lock.acquire(timeout=rem): raise _TE("Kernel inspection timed out.")
+   if (rem := dl - _now()) <= 0 or not self._kernel_op_lock.acquire(timeout=rem): raise _TE(_INSP_TO)
    acq = True
-   if dl - _now() <= 0: raise _TE("Kernel inspection expired.")
+   if dl - _now() <= 0: raise _TE(_INSP_TO)
    _chk(); self._check_kernel_usable(wait_deadline=dl); _chk()
-   if (rem := dl - _now()) <= 0: raise _TE("Kernel inspection expired.")
+   if (rem := dl - _now()) <= 0: raise _TE(_INSP_TO)
    yield rem
   finally:
    if acq: self._kernel_op_lock.release()
@@ -1877,8 +1832,7 @@ class _ColabKernelBridge:
   dl = (_now() + COMPLETE_TIMEOUT) if deadline is None else deadline
   lines = code.splitlines(keepends=True)
   cursor_pos = min(sum(len(lines[i]) for i in range(min(line, len(lines)))) + col, len(code))
-  done, mid, items, reply = threading.Event(), uuid.uuid4().hex, [], {}
-  slot = {"done": done, "reply": None}
+  slot, mid, items, reply = _RpcSlot(), uuid.uuid4().hex, [], {}
   try:
    with self._inspection_slot(dl, _reserved):
     sent = False
@@ -1887,8 +1841,8 @@ class _ColabKernelBridge:
      self._send_jupyter("shell", "complete_request", {"code": code, "cursor_pos": cursor_pos}, msg_id=mid, deadline=dl)
      sent = True
      w = min(3.0, dl - _now())
-     if done.wait(timeout=w) if w > 0 else done.is_set():
-      with self._lock: reply = slot.get("reply") or {}
+     if slot.done.wait(timeout=w) if w > 0 else slot.done.is_set():
+      with self._lock: reply = slot.reply or {}
     finally: self._finish_rpc(mid, slot, sent)
    mt = {e.get("text"): e.get("type", "") for e in (reply.get("metadata") or {}).get("_jupyter_types_experimental", []) if _is(e, dict)}
    items = [{"label": lb, "kind": mt.get(lb, "variable"), "source": "runtime"} for lb in (reply.get("matches") or [])[:80] if _is(lb, str)]
@@ -1914,11 +1868,15 @@ class _ColabKernelBridge:
    self.events.put({"event": "finished", "run": run, "outcome": "failed"})
    return
   payload = json.dumps({"sql": sql, "connection": connection, "into": into})
-  body = _REMOTE_SQL_HELPERS + "\n" + r"""from IPython.display import display as _disp
+  body = self._table_source() + "\n" + _REMOTE_SQL_HELPERS + "\n" + r"""from IPython.display import display as _disp
 req=_j.loads(_req_json); spec=req["connection"]
 kind,path,cid,into=spec["type"],spec["path"],spec["id"],req.get("into")
 bind=bool(into and into.isidentifier())
 cols,types,rows,tot,exact,rc=[],[],[],0,True,-1
+def _fetch(cur):
+ f=[tuple(r) for r in (cur.fetchall() if bind else cur.fetchmany(MAX_TABLE_ROWS+1))]
+ ex=bind or len(f)<=MAX_TABLE_ROWS; rs=f if bind else f[:MAX_TABLE_ROWS]
+ return rs,(len(f) if ex else len(rs)),ex
 stmts=_split_sq(req["sql"]) if kind=="sqlite" else None
 if kind=="duckdb" or stmts:
  c,close=_open_sql(kind,path,notebook_ns,cid=cid)
@@ -1930,8 +1888,7 @@ if kind=="duckdb" or stmts:
      cur.execute(s)
      if cur.description:
       cols=[str(d[0]) for d in cur.description]
-      f=[tuple(r) for r in (cur.fetchall() if bind else cur.fetchmany(101))]
-      exact=bind or len(f)<=100; rows=f if bind else f[:100]; tot=len(f) if exact else len(rows); types=_infer_t(cols,rows)
+      rows,tot,exact=_fetch(cur); types=_infer_t(cols,rows)
      else: rc=cur.rowcount
    finally: cur.close()
    c.commit()
@@ -1943,11 +1900,9 @@ if kind=="duckdb" or stmts:
     if rel is not None and getattr(rel,"description",None):
      cols=[str(d[0]) for d in rel.description]
      types=[str(d[1]) if len(d)>1 and d[1] is not None else "ANY" for d in rel.description]
-     f=[tuple(r) for r in (rel.fetchall() if bind else rel.fetchmany(101))]
-     exact=bind or len(f)<=100
+     rows,tot,exact=_fetch(rel)
      if not exact and callable(getattr(rel,"abort",None)):
       with _cl.suppress(Exception): rel.abort()
-     rows=f if bind else f[:100]; tot=len(f) if exact else len(rows)
     elif rel is not None: rc=getattr(rel,"rowcount",-1)
     if not close and (in_tx or st_t=="TRANSACTION"):
      now_tx=_ddb_tx(c)
@@ -1963,8 +1918,8 @@ if kind=="duckdb" or stmts:
  finally:
   if close: c.close()
  if cols:
-  txt,tbl=_table_s(tot,len(cols),cols,types,rows,exact=exact)
-  _disp({"application/vnd.turbobook.table+json":tbl,"text/plain":txt},raw=True)
+  txt,tbl=_capture_table(tot,len(cols),cols[:MAX_TABLE_COLUMNS],types[:MAX_TABLE_COLUMNS],(r[:MAX_TABLE_COLUMNS] for r in rows[:MAX_TABLE_ROWS]),row_count_exact=exact)
+  _disp({TABLE_MIME:tbl,"text/plain":txt},raw=True)
   if bind:
    try: import pandas as _pd; notebook_ns[into]=_pd.DataFrame(rows,columns=cols)
    except ImportError: notebook_ns[into]=[dict(zip(cols,r)) for r in rows]
@@ -1977,11 +1932,11 @@ if kind=="duckdb" or stmts:
   try: spec = _colab_connection(connection)
   except _EX as err:
    if _reserved: self._release_inspection()
-   self._emit({"event": "schema", "request_id": request_id, "tables": [], "error": _clip(self._sc(err), 1024)})
-   return
+   self._schema_err(request_id, _clip(self._sc(err), 1024)); return
   payload = json.dumps(spec)
   body = _REMOTE_SQL_HELPERS + "\n" + r"""spec=_j.loads(_spec_json)
 kind,path,cid,tables=spec["type"],spec["path"],spec["id"],[]
+_add=lambda ps,cat,sch,t,cs:tables.append({"name":_fmt_tbl(ps),"catalog":cat,"schema":sch,"table":t,"columns":cs})
 c,close=_open_sql(kind,path,notebook_ns,cid=cid,create=False,readonly=True)
 if kind=="sqlite":
  if c is not None:
@@ -1996,7 +1951,7 @@ if kind=="sqlite":
    ms={t.lower() for s,t,_ in raw if s=="main"}; ts={t.lower() for s,t,_ in raw if s=="temp"}
    for src,sn,cs in raw:
     amb=(src=="main" and sn.lower() in ts) or (src=="temp" and sn.lower() in ms)
-    tables.append({"name":_fmt_tbl((src,sn) if amb else (sn,)),"catalog":None,"schema":src,"table":sn,"columns":cs})
+    _add((src,sn) if amb else (sn,),None,src,sn,cs)
   finally:
    if close: c.close()
 else:
@@ -2022,6 +1977,7 @@ else:
  main_m={t.lower() for cat,sch,t in grouped if cat==cur_cat and (sch or "main")=="main"}
  tmp_m={t.lower() for cat,sch,t in grouped if cat=="temp" and (sch or "main")=="main"}
  tmp_p={((sch or "main").lower(),t.lower()) for cat,sch,t in grouped if cat=="temp"}; seen_tmp=set()
+ _tmp_ps=lambda t:("temp","main",t) if "temp" in def_sch else (("temp",t) if t.lower() in (cur_m|main_m) else (t,))
  for (cat,sch,t),cs in grouped.items():
   sn=sch or "main"
   if cat==cur_cat:
@@ -2031,17 +1987,16 @@ else:
     else: parts=(t,)
    else: parts=(cat,sn,t) if (sn.lower() in all_cats or (sn.lower(),t.lower()) in tmp_p) else (sn,t)
   elif cat=="temp":
-   if sn=="main": seen_tmp.add(t.lower()); parts=("temp",sn,t) if "temp" in def_sch else (("temp",t) if t.lower() in (cur_m|main_m) else (t,))
+   if sn=="main": seen_tmp.add(t.lower()); parts=_tmp_ps(t)
    else: parts=("temp",sn,t)
   else: parts=((cat,sn,t) if cat.lower() in (def_sch|tmp_sch) else (cat,t)) if sn=="main" else (cat,sn,t)
-  tables.append({"name":_fmt_tbl(parts),"catalog":cat,"schema":sn,"table":t,"columns":cs})
+  _add(parts,cat,sn,t,cs)
  seen={tb["name"].lower() for tb in tables}|seen_tmp
  if path==":memory:":
   for k,v in sorted(notebook_ns.items()):
    if k.lower() in seen or not k.isidentifier() or k.startswith("_"): continue
-   parts=("temp","main",k) if "temp" in def_sch else (("temp",k) if k.lower() in (cur_m|main_m) else (k,))
-   if hasattr(v,"schema") and hasattr(v.schema,"items"): tables.append({"name":_fmt_tbl(parts),"catalog":"temp","schema":"main","table":k,"columns":[{"name":str(n),"dtype":str(d)} for n,d in list(v.schema.items())[:200]]})
-   elif hasattr(v,"dtypes") and hasattr(v,"columns"): tables.append({"name":_fmt_tbl(parts),"catalog":"temp","schema":"main","table":k,"columns":[{"name":str(n),"dtype":str(d)} for n,d in zip(list(v.columns)[:200],list(v.dtypes)[:200])]})
+   if hasattr(v,"schema") and hasattr(v.schema,"items"): _add(_tmp_ps(k),"temp","main",k,[{"name":str(n),"dtype":str(d)} for n,d in list(v.schema.items())[:200]])
+   elif hasattr(v,"dtypes") and hasattr(v,"columns"): _add(_tmp_ps(k),"temp","main",k,[{"name":str(n),"dtype":str(d)} for n,d in zip(list(v.columns)[:200],list(v.dtypes)[:200])])
 print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
   try:
    with self._inspection_slot(dl, _reserved) as rem:
@@ -2054,7 +2009,7 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
    if tables is None: raise _RE("Colab schema response was incomplete or missing its result marker.")
    self._emit({"event": "schema", "request_id": request_id, "tables": tables})
   except _EX as err:
-   self._emit({"event": "schema", "request_id": request_id, "tables": [], "error": _clip(self._sc(err), 1024)})
+   self._schema_err(request_id, _clip(self._sc(err), 1024))
  def serve(self):
   wr, eq, rd = threading.Thread(target=self._writer_loop, daemon=True), queue.Queue(), self.connection.makefile("rb")
   wr.start()
@@ -2090,9 +2045,9 @@ print("__TB_SCHEMA__"+_j.dumps(tables))""".strip()
      else: self._emit({"event": "completions", "request_id": rid, "items": []})
     elif k == "introspect_schema":
      rid, dl = str(cmd["request_id"]), _insp_dl(cmd, SCHEMA_TIMEOUT, self._t0)
-     if dl <= _now(): self._emit({"event": "schema", "request_id": rid, "tables": [], "error": "Kernel inspection expired."})
+     if dl <= _now(): self._schema_err(rid, _INSP_TO)
      elif self._try_reserve_inspection(): _bg(self._handle_introspect_schema, rid, cmd.get("connection"), dl, True)
-     else: self._emit({"event": "schema", "request_id": rid, "tables": [], "error": "Colab kernel is busy; schema inspection skipped."})
+     else: self._schema_err(rid, "Colab kernel is busy; schema inspection skipped.")
   finally:
    rd.close(); self.stop_event.set()
    with self._lock: self._interrupt_cv.notify_all()

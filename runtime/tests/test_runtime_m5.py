@@ -1626,7 +1626,6 @@ def test_schema_unambiguous_sqlite_temp_and_duckdb_multicatalog(worker: WorkerCl
     # Segment quoting helper quotes each segment individually.
     assert mod._format_sql_table_name(("alpha", "two words")) == 'alpha."two words"'
     assert mod._format_sql_table_name(("a.b",)) == '"a.b"'
-    assert mod._preview_sql_for_table({"catalog": "other", "schema": "main", "table": 'my "tbl"'}) == 'SELECT * FROM "other"."main"."my ""tbl""" LIMIT 50'
 
 
 def test_assigned_widget_receives_updates_after_256_newer_widgets(worker: WorkerClient) -> None:
@@ -1789,10 +1788,6 @@ def test_duckdb_use_schema_qualifies_non_active_tables_and_previews_correctly(
         outs, outc, _ = worker.collect(rid)
         assert outc == "succeeded", (entry, outs)
         assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == expected
-        worker.execute_sql(rid + "-q", mod._preview_sql_for_table(entry), connection=conn)
-        outs2, outc2, _ = worker.collect(rid + "-q")
-        assert outc2 == "succeeded", (entry, outs2)
-        assert json.loads(outs2[0]["data"][TABLE_MIME])["rows"] == expected
 
     # Even with a shadowing TEMP TABLE q, all three remain unambiguous!
     worker.execute_sql("us-tmp", "CREATE TEMP TABLE q (v INTEGER); INSERT INTO temp.main.q VALUES (333);", connection=conn)
@@ -1905,12 +1900,6 @@ def test_sqlite_splitter_trigger_body_end_identifier_and_alias_stay_linear(
 
 def test_reserved_sql_keywords_generate_valid_preview_sql(worker: WorkerClient) -> None:
     pytest.importorskip("duckdb")
-    mod = _load_worker_module()
-
-    assert mod._preview_sql_for_table({"name": "select"}) == 'SELECT * FROM "select" LIMIT 50'
-    assert mod._preview_sql_for_table({"name": "order"}) == 'SELECT * FROM "order" LIMIT 50'
-    assert mod._preview_sql_for_table({"name": "group"}) == 'SELECT * FROM "group" LIMIT 50'
-    assert mod._preview_sql_for_table({"catalog": "memory", "schema": "main", "table": "select"}) == 'SELECT * FROM "memory"."main"."select" LIMIT 50'
 
     for label, conn in [
         ("ddb", {"name": "kw_ddb", "type": "duckdb", "path": ":memory:"}),
@@ -1930,12 +1919,9 @@ def test_reserved_sql_keywords_generate_valid_preview_sql(worker: WorkerClient) 
         for tbl, val in [("select", 7), ("order", 8), ("group", 9)]:
             entry = by_tbl[tbl]
             assert entry["name"] == f'"{tbl}"'
-            for suffix, preview_sql in [
-                ("name", f"SELECT * FROM {entry['name']} LIMIT 50"),
-                ("helper", mod._preview_sql_for_table(entry)),
-            ]:
-                rid = f"kw-{label}-{tbl}-{suffix}"
-                worker.execute_sql(rid, preview_sql, connection=conn)
-                outs, outc, _ = worker.collect(rid)
-                assert outc == "succeeded", (preview_sql, outs)
-                assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[val]]
+            preview_sql = f"SELECT * FROM {entry['name']} LIMIT 50"
+            rid = f"kw-{label}-{tbl}-name"
+            worker.execute_sql(rid, preview_sql, connection=conn)
+            outs, outc, _ = worker.collect(rid)
+            assert outc == "succeeded", (preview_sql, outs)
+            assert json.loads(outs[0]["data"][TABLE_MIME])["rows"] == [[val]]

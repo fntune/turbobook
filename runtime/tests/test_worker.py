@@ -954,3 +954,14 @@ def test_worker_direct_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
         host_end.close()
         proc.kill()
         proc.wait(timeout=5.0)
+
+
+def test_tables_scalar_handles_decimal_bytearray_and_memoryview() -> None:
+    import decimal
+    from runtime.turbobook_runtime import tables
+
+    assert tables._scalar(decimal.Decimal("123.45")) == ("123.45", False)
+    assert tables._scalar(bytearray(b"\xde\xad")) == ("b'\\xde\\xad'", False)
+    assert tables._scalar(memoryview(b"hello")) == ("b'hello'", False)
+    val, truncated = tables._scalar(bytearray(b"x" * 512))
+    assert truncated is True and isinstance(val, str) and val.startswith("b'")

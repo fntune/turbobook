@@ -757,10 +757,27 @@ def test_colab_sql_parity_and_schema_introspection(tmp_path: Path) -> None:
             send({"command": "introspect_schema", "request_id": "sch3", "connection": {"type": "postgres"}})
             sch3 = recv()
             assert sch3["tables"] == [] and "DuckDB and SQLite" in sch3["error"]
+
+            # DuckDB DECIMAL & BLOB (bytearray/memoryview) format cleanly via shared tables.py.
+            ddb_mem = {"type": "duckdb", "path": ":memory:"}
+            outs, outcome = run_sql("s-dec", "SELECT CAST(12.34 AS DECIMAL(10, 2)) AS price, '\\xDE\\xAD'::BLOB AS raw", ddb_mem)
+            assert outcome == "succeeded", outs
+            dec_tbl = json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])
+            assert dec_tbl["rows"][0][0] == "12.34"
+            assert "\\xde\\xad" in dec_tbl["rows"][0][1]
         finally:
             reader.close()
             host.close()
             proc.wait(timeout=5)
+
+    # _table_source extracts tables.py when Rust passes COLAB_FORMATTERS (even without disk fallback).
+    tables_src = WORKER.with_name("tables.py").read_text(encoding="utf-8")
+    charts_src = WORKER.with_name("charts.py").read_text(encoding="utf-8")
+    with socket.socket() as conn:
+        bridge = colab_worker._ColabKernelBridge(
+            conn, chart_formatter=tables_src + "\nregister_table_formatter(shell)\n" + charts_src
+        )
+        assert bridge._table_source() == tables_src
 
 
 def test_colab_png_budget_error_bounds_and_writer_loop_resilience() -> None:
@@ -2207,8 +2224,6 @@ def test_colab_same_cell_duckdb_rollback_use_schema_and_reserved_keywords() -> N
                 entry = by_key[key]
                 outs, outc = run_sql(rid, f"SELECT * FROM {entry['name']} LIMIT 50", us_ddb)
                 assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == expected
-                outs2, outc2 = run_sql(rid + "-q", colab_worker._preview_sql_for_table(entry), us_ddb)
-                assert outc2 == "succeeded" and json.loads(outs2[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == expected
 
             # 3. P3 #8 repro on Colab: CREATE TABLE "select" (x INTEGER) in DuckDB & SQLite!
             for label, conn in [
@@ -2221,8 +2236,6 @@ def test_colab_same_cell_duckdb_rollback_use_schema_and_reserved_keywords() -> N
                 assert entry["name"] == '"select"'
                 outs, outc = run_sql(f"c-kw-{label}-n", f"SELECT * FROM {entry['name']} LIMIT 50", conn)
                 assert outc == "succeeded" and json.loads(outs[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[7]]
-                outs2, outc2 = run_sql(f"c-kw-{label}-p", colab_worker._preview_sql_for_table(entry), conn)
-                assert outc2 == "succeeded" and json.loads(outs2[0]["data"]["application/vnd.turbobook.table+json"])["rows"] == [[7]]
         finally:
             reader.close()
             host.close()
@@ -5376,32 +5389,6 @@ def test_ws_send_frame_deterministic_clock_select_budgets_and_zero_late_sends(
     assert sk7.gettimeout() == 3.5
     assert ws7._closed is True and sk7.shutdowns == [socket.SHUT_RDWR]
 
-    # 8. Non-socket stream branch: deadline hit inside settimeout(rem) sends 0 bytes and restores timeout.
-    class _FakeStream:
-        def __init__(self) -> None:
-            self._timeout: float | None = 2.5
-            self.sent: list[bytes] = []
-
-        def gettimeout(self) -> float | None:
-            return self._timeout
-
-        def settimeout(self, value: float | None) -> None:
-            self._timeout = value
-            if value != 2.5:
-                clock["t"] = 7000.050
-
-        def sendall(self, data: bytes) -> None:
-            self.sent.append(data)
-            raise AssertionError("sendall() MUST NOT run after deadline")
-
-    clock["t"] = 7000.0
-    st8 = _FakeStream()
-    ws8 = object.__new__(colab_worker._WebSocketClient)
-    ws8._sock, ws8._send_lock, ws8._closed, ws8._leftover = st8, threading.Lock(), False, b""
-    with pytest.raises(TimeoutError, match="WebSocket send timed out"):
-        ws8._send_frame(0x1, b"stream-frame", deadline=7000.050)
-    assert st8.sent == [] and st8.gettimeout() == 2.5 and ws8._closed is False
-
 
 def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
     tmp_path: Path,
@@ -5627,7 +5614,7 @@ def test_colab_worker_host_anchored_deadline_offset_384k_stdin_reply_cpu_work(
                 assert recv_msg() == {"event": "completions", "request_id": f"c3-c-{suffix}", "items": []}
                 send_msg({"command": "introspect_schema", "request_id": f"c3-s-{suffix}", "connection": sqlite_conn, "timeout_ms": 5000, "deadline_offset_ms": off})
                 sev = recv_msg()
-                assert sev["event"] == "schema" and sev["tables"] == [] and "expired" in sev.get("error", "").lower()
+                assert sev["event"] == "schema" and sev["tables"] == [] and "timed out" in sev.get("error", "").lower()
             assert sent_inspections == []
 
             outs, outcome = run_cell("chk-2", "(len(answer2), repr_hits, dir_hits, sql_hits)")

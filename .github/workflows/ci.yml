@@ -34,16 +34,7 @@ jobs:
         if: runner.os == 'macOS'
       - name: Install pinned Python test dependencies
         run: |
-          python -m pip install \
-            pytest==9.2.0 \
-            pandas==3.1.2 \
-            polars==2.2.0 \
-            matplotlib==3.11.2 \
-            duckdb==2.0.1 \
-            pyarrow==27.0.0 \
-            ipython==9.19.1 \
-            requests==2.32.5 \
-            google-auth==2.41.1
+          python -m pip install -r requirements-test.txt
           python -c "import requests, google.auth.transport.requests, google.oauth2.credentials"
       - name: Check release and packaging script syntax
         run: |

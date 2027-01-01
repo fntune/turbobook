@@ -6,6 +6,7 @@ The session host embeds tables.py before this script.
 import ast, base64, builtins, codecs, contextlib, datetime, functools, getpass, inspect, io, json, keyword, math, os, queue, re, reprlib, resource, shlex, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, traceback, types, weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from enum import IntEnum
 from typing import Any, NoReturn
 
 if "_capture_table" not in globals():
@@ -164,12 +165,6 @@ def _png(value: Any) -> bytes | None:
     return image
 
 
-def _unwrap_repr_result(raw: Any) -> Any:
-    if isinstance(raw, tuple) and raw:
-        return raw[0]
-    return raw
-
-
 def _call_rich_repr(value: Any, method_name: str) -> Any:
     if isinstance(value, type):
         return None
@@ -177,7 +172,8 @@ def _call_rich_repr(value: Any, method_name: str) -> Any:
     if not callable(method):
         return None
     try:
-        return _unwrap_repr_result(method())
+        raw = method()
+        return raw[0] if isinstance(raw, tuple) and raw else raw
     except Exception:
         return None
 
@@ -209,41 +205,22 @@ def _representation(value: Any) -> dict[str, str]:
         if image is not None:
             data["image/png"] = base64.b64encode(image).decode("ascii")
 
-    svg = _call_rich_repr(value, "_repr_svg_")
-    if isinstance(svg, bytes):
+    if isinstance(svg := _call_rich_repr(value, "_repr_svg_"), bytes):
         svg = svg.decode("utf-8", errors="replace")
-    if isinstance(svg, str) and svg:
-        svg_bytes = svg.encode("utf-8", errors="replace")
-        if len(svg_bytes) <= MAX_SVG_BYTES:
-            data["image/svg+xml"] = svg_bytes.decode("utf-8")
+    if isinstance(svg, str) and svg and len(svg_bytes := svg.encode("utf-8", errors="replace")) <= MAX_SVG_BYTES:
+        data["image/svg+xml"] = svg_bytes.decode("utf-8")
 
-    markdown = _call_rich_repr(value, "_repr_markdown_")
-    if isinstance(markdown, str) and markdown:
-        data["text/markdown"] = _clip(markdown, MAX_RICH_TEXT_BYTES)[0]
+    for method_name, mime in (("_repr_markdown_", "text/markdown"), ("_repr_latex_", "text/latex")):
+        if isinstance(rich := _call_rich_repr(value, method_name), str) and rich:
+            data[mime] = _clip(rich, MAX_RICH_TEXT_BYTES)[0]
 
-    latex = _call_rich_repr(value, "_repr_latex_")
-    if isinstance(latex, str) and latex:
-        data["text/latex"] = _clip(latex, MAX_RICH_TEXT_BYTES)[0]
-
-    json_repr = _call_rich_repr(value, "_repr_json_")
-    if json_repr is not None:
-        try:
-            if isinstance(json_repr, str):
-                encoded_json = json_repr
-            else:
-                encoded_json = json.dumps(
-                    json_repr, ensure_ascii=False, separators=(",", ":"), default=str
-                )
-            enc_json = encoded_json.encode("utf-8", errors="replace")
-            if len(enc_json) <= MAX_JSON_BYTES:
+    if (json_repr := _call_rich_repr(value, "_repr_json_")) is not None:
+        with contextlib.suppress(Exception):
+            encoded_json = json_repr if isinstance(json_repr, str) else json.dumps(json_repr, ensure_ascii=False, separators=(",", ":"), default=str)
+            if len(enc_json := encoded_json.encode("utf-8", errors="replace")) <= MAX_JSON_BYTES:
                 data["application/json"] = enc_json.decode("utf-8")
-        except Exception:
-            pass
 
     return data
-
-
-# Output Capture & Streams
 
 
 class _Capture:
@@ -666,39 +643,22 @@ def _preprocess_source(source: str) -> tuple[str | None, str, str]:
 
             assign_match = _SHELL_ASSIGN_RE.match(stripped_nl)
             if assign_match:
-                indent, var_name, cmd_text = (
-                    assign_match.group(1),
-                    assign_match.group(2),
-                    assign_match.group(3).strip(),
-                )
-                out_lines.append(
-                    f"{indent}{var_name} = {_MAGIC_HELPER}.shell({cmd_text!r}, True){line_ending}"
-                )
+                indent, var_name, cmd_text = assign_match.groups()
+                out_lines.append(f"{indent}{var_name} = {_MAGIC_HELPER}.shell({cmd_text.strip()!r}, True){line_ending}")
                 i += 1
                 continue
 
             magic_assign_match = _MAGIC_ASSIGN_RE.match(stripped_nl)
             if magic_assign_match:
-                indent, var_name, magic_name, magic_arg = (
-                    magic_assign_match.group(1),
-                    magic_assign_match.group(2),
-                    magic_assign_match.group(3),
-                    (magic_assign_match.group(4) or "").strip(),
-                )
-                out_lines.append(
-                    f"{indent}{var_name} = {_MAGIC_HELPER}.line({magic_name!r}, {magic_arg!r}){line_ending}"
-                )
+                indent, var_name, magic_name, magic_arg = magic_assign_match.groups()
+                out_lines.append(f"{indent}{var_name} = {_MAGIC_HELPER}.line({magic_name!r}, {(magic_arg or '').strip()!r}){line_ending}")
                 i += 1
                 continue
 
             magic_match = _LINE_MAGIC_RE.match(stripped_nl)
             if magic_match:
-                indent = magic_match.group(1)
-                magic_name = magic_match.group(2)
-                magic_arg = (magic_match.group(3) or "").strip()
-                out_lines.append(
-                    f"{indent}{_MAGIC_HELPER}.line({magic_name!r}, {magic_arg!r}){line_ending}"
-                )
+                indent, magic_name, magic_arg = magic_match.groups()
+                out_lines.append(f"{indent}{_MAGIC_HELPER}.line({magic_name!r}, {(magic_arg or '').strip()!r}){line_ending}")
                 i += 1
                 continue
 
@@ -768,33 +728,22 @@ def _format_duration(seconds: float) -> str:
 
 def _parse_timeit_args(arg: str) -> tuple[int, int, bool, bool, str]:
     """Parse optional -n N, -r R, -q, -o flags from a %timeit / %%timeit argument line."""
-    number = 0
-    repeat = 5
-    quiet = False
-    return_result = False
-    rest = arg.lstrip()
-
+    number, repeat, quiet, return_result, rest = 0, 5, False, False, arg.lstrip()
     while rest.startswith("-"):
-        m_num = re.match(r"^-n\s*(\d+)(?:\s+(.*)|$)", rest)
-        if m_num:
-            number = max(1, int(m_num.group(1)))
-            rest = (m_num.group(2) or "").lstrip()
-            continue
-        m_rep = re.match(r"^-r\s*(\d+)(?:\s+(.*)|$)", rest)
-        if m_rep:
-            repeat = max(1, int(m_rep.group(1)))
-            rest = (m_rep.group(2) or "").lstrip()
-            continue
-        m_flag = re.match(r"^-([qo])(?:\s+(.*)|$)", rest)
-        if m_flag:
-            if m_flag.group(1) == "q":
+        if m := re.match(r"^-([nr])\s*(\d+)(?:\s+(.*)|$)", rest):
+            if m.group(1) == "n":
+                number = max(1, int(m.group(2)))
+            else:
+                repeat = max(1, int(m.group(2)))
+            rest = (m.group(3) or "").lstrip()
+        elif m := re.match(r"^-([qo])(?:\s+(.*)|$)", rest):
+            if m.group(1) == "q":
                 quiet = True
             else:
                 return_result = True
-            rest = (m_flag.group(2) or "").lstrip()
-            continue
-        break
-
+            rest = (m.group(2) or "").lstrip()
+        else:
+            break
     return number, repeat, quiet, return_result, rest
 
 
@@ -804,24 +753,18 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
     except ProcessLookupError:
         return
     except OSError:
-        try:
+        with contextlib.suppress(OSError):
             proc.terminate()
-        except OSError:
-            return
     try:
         proc.wait(timeout=0.3)
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
 
 
 class _MagicRunner:
@@ -913,39 +856,36 @@ class _MagicRunner:
             return "".join(captured_chunks).splitlines()
         return None
 
+    def _write_stdout(self, text: str, capture: _Capture | None) -> None:
+        if capture is not None:
+            capture.stream("stdout", text)
+        else:
+            sys.stdout.write(text)
+
+    def _split_magic_args(self, arg: str) -> list[str]:
+        expanded = _interpolate_shell(arg, self._worker.namespace)
+        return shlex.split(expanded) if expanded else []
+
     def shell(self, cmd: str, capture_output: bool = False) -> list[str] | None:
         expanded = _interpolate_shell(cmd, self._worker.namespace)
         return self._run_subprocess(expanded, shell=True, capture_output=capture_output)
 
     def _time_source(self, source: str, capture: _Capture | None) -> Any:
-        t_cpu0 = os.times()
-        t_wall0 = time.perf_counter()
+        t_cpu0, t_wall0 = os.times(), time.perf_counter()
         value = self._worker._exec_python(source, capture, display_final=False)
-        t_wall1 = time.perf_counter()
-        t_cpu1 = os.times()
-        user_dt = max(0.0, t_cpu1.user - t_cpu0.user)
-        sys_dt = max(0.0, t_cpu1.system - t_cpu0.system)
-        total_cpu = user_dt + sys_dt
-        wall_dt = max(0.0, t_wall1 - t_wall0)
-        summary = (
+        t_wall1, t_cpu1 = time.perf_counter(), os.times()
+        user_dt, sys_dt = max(0.0, t_cpu1.user - t_cpu0.user), max(0.0, t_cpu1.system - t_cpu0.system)
+        self._write_stdout(
             f"CPU times: user {_format_duration(user_dt)}, sys: {_format_duration(sys_dt)}, "
-            f"total: {_format_duration(total_cpu)}\n"
-            f"Wall time: {_format_duration(wall_dt)}\n"
+            f"total: {_format_duration(user_dt + sys_dt)}\n"
+            f"Wall time: {_format_duration(max(0.0, t_wall1 - t_wall0))}\n",
+            capture,
         )
-        if capture is not None:
-            capture.stream("stdout", summary)
-        else:
-            sys.stdout.write(summary)
         return value
 
     def _timeit_source(self, arg: str, body: str | None, capture: _Capture | None) -> Any:
         number, repeat, quiet, return_result, rest = _parse_timeit_args(arg)
-        setup_src = ""
-        if body is None:
-            stmt_src = rest
-        else:
-            setup_src = rest
-            stmt_src = body
+        setup_src, stmt_src = ("", rest) if body is None else (rest, body)
         if not stmt_src.strip():
             raise ValueError("%timeit requires a statement to time")
 
@@ -962,15 +902,12 @@ class _MagicRunner:
             return time.perf_counter() - start
 
         if number == 0:
-            number = 1
-            for candidate in (1, 10, 100, 1_000, 10_000, 100_000, 1_000_000):
+            for number in (1, 10, 100, 1_000, 10_000, 100_000, 1_000_000):
                 self._worker._interrupt(0, None)
-                elapsed = _run_n(candidate)
-                number = candidate
-                if elapsed >= 0.02:
+                if _run_n(number) >= 0.02:
                     break
 
-        timings: list[float] = []
+        timings = []
         for _ in range(repeat):
             self._worker._interrupt(0, None)
             timings.append(_run_n(number) / number)
@@ -978,23 +915,14 @@ class _MagicRunner:
         mean = statistics.fmean(timings)
         stdev = statistics.stdev(timings) if len(timings) > 1 else 0.0
         loops_word = "loop" if number == 1 else "loops"
-        summary = (
-            f"{_format_duration(mean)} ± {_format_duration(stdev)} per loop "
-            f"(mean ± std. dev. of {repeat} runs, {number:,} {loops_word} each)\n"
-        )
         if not quiet:
-            if capture is not None:
-                capture.stream("stdout", summary)
-            else:
-                sys.stdout.write(summary)
+            self._write_stdout(
+                f"{_format_duration(mean)} ± {_format_duration(stdev)} per loop "
+                f"(mean ± std. dev. of {repeat} runs, {number:,} {loops_word} each)\n",
+                capture,
+            )
         if return_result:
-            return {
-                "mean_seconds": mean,
-                "stdev_seconds": stdev,
-                "loops": number,
-                "repeat": repeat,
-                "timings": timings,
-            }
+            return {"mean_seconds": mean, "stdev_seconds": stdev, "loops": number, "repeat": repeat, "timings": timings}
         return None
 
     def cell(self, name: str, arg: str, body: str, capture: _Capture) -> Any:
@@ -1052,21 +980,13 @@ class _MagicRunner:
         if name == "env":
             if not arg:
                 return dict(os.environ)
-            if "=" in arg:
-                key, val = arg.split("=", 1)
-                key = key.strip()
-                os.environ[key] = val
-                if capture is not None:
-                    capture.stream("stdout", f"env: {key}={val}\n")
-                return None
-            parts = arg.split(None, 1)
+            parts = arg.split("=", 1) if "=" in arg else arg.split(None, 1)
+            key = parts[0].strip()
             if len(parts) == 2:
-                key, val = parts[0], parts[1]
-                os.environ[key] = val
+                os.environ[key] = parts[1]
                 if capture is not None:
-                    capture.stream("stdout", f"env: {key}={val}\n")
+                    capture.stream("stdout", f"env: {key}={parts[1]}\n")
                 return None
-            key = parts[0]
             return os.environ[key]
 
         if name == "whos":
@@ -1094,25 +1014,16 @@ class _MagicRunner:
             return None
 
         if name == "pip":
-            expanded = _interpolate_shell(arg, self._worker.namespace)
-            parsed = shlex.split(expanded) if expanded else []
-            self._run_subprocess([sys.executable, "-m", "pip", *parsed], shell=False)
+            self._run_subprocess([sys.executable, "-m", "pip", *self._split_magic_args(arg)], shell=False)
             return None
 
         if name == "uv":
             uv_bin = shutil.which("uv")
             if uv_bin is None:
                 raise FileNotFoundError("uv executable not found on PATH")
-            expanded = _interpolate_shell(arg, self._worker.namespace)
-            parsed = shlex.split(expanded) if expanded else []
-            env = dict(os.environ)
-            env["UV_PYTHON"] = sys.executable
-            if (
-                len(parsed) >= 2
-                and parsed[0] == "pip"
-                and "--python" not in parsed
-                and "-p" not in parsed
-            ):
+            parsed = self._split_magic_args(arg)
+            env = {**os.environ, "UV_PYTHON": sys.executable}
+            if len(parsed) >= 2 and parsed[0] == "pip" and "--python" not in parsed and "-p" not in parsed:
                 parsed = [parsed[0], parsed[1], "--python", sys.executable, *parsed[2:]]
             self._run_subprocess([uv_bin, *parsed], shell=False, env=env)
             return None
@@ -1127,14 +1038,16 @@ class _MagicRunner:
 # Live Variable Introspection & Runtime Completions
 
 
+def _is_df(value: Any, module: str) -> bool:
+    return isinstance(value, getattr(sys.modules.get(module), "DataFrame", ()))
+
+
 def _is_pandas_df(value: Any) -> bool:
-    pandas = sys.modules.get("pandas")
-    return isinstance(value, getattr(pandas, "DataFrame", ()))
+    return _is_df(value, "pandas")
 
 
 def _is_polars_df(value: Any) -> bool:
-    polars = sys.modules.get("polars")
-    return isinstance(value, getattr(polars, "DataFrame", ()))
+    return _is_df(value, "polars")
 
 
 def _var_columns(value: Any) -> list[list[str]]:
@@ -1192,6 +1105,7 @@ def _safe_preview(value: Any) -> str:
 
 def _inspect_variables(namespace: dict[str, Any]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    u = lambda s: s.encode("utf-8", "replace").decode("utf-8")
     for name in sorted(namespace.keys()):
         if len(result) >= MAX_VARS:
             break
@@ -1200,26 +1114,19 @@ def _inspect_variables(namespace: dict[str, Any]) -> list[dict[str, Any]]:
         value = namespace.get(name)
         if isinstance(value, types.ModuleType):
             continue
-        if isinstance(
-            value,
-            (types.FunctionType, types.BuiltinFunctionType, types.BuiltinMethodType, type),
-        ):
-            if getattr(value, "__module__", None) != "__main__":
-                continue
+        if isinstance(value, (types.FunctionType, types.BuiltinFunctionType, types.BuiltinMethodType, type)) and getattr(value, "__module__", None) != "__main__":
+            continue
         val_type = type(value)
         module_name = getattr(val_type, "__module__", None)
-        u = lambda s: s.encode("utf-8", "replace").decode("utf-8")
-        result.append(
-            {
-                "name": u(name),
-                "type_name": u(val_type.__name__),
-                "module": u(str(module_name)) if module_name else None,
-                "shape": _var_shape(value),
-                "size_bytes": _var_size_bytes(value),
-                "preview": _safe_preview(value),
-                "columns": _var_columns(value),
-            }
-        )
+        result.append({
+            "name": u(name),
+            "type_name": u(val_type.__name__),
+            "module": u(str(module_name)) if module_name else None,
+            "shape": _var_shape(value),
+            "size_bytes": _var_size_bytes(value),
+            "preview": _safe_preview(value),
+            "columns": _var_columns(value),
+        })
     return result
 
 
@@ -1377,29 +1284,18 @@ def _complete_code(
     prefix = ident_match.group(1) if ident_match else ""
     show_private = prefix.startswith("_")
 
-    for name in sorted(namespace.keys()):
-        if len(items) >= MAX_COMPLETIONS:
-            break
-        if name == _MAGIC_HELPER:
-            continue
-        if not show_private and name.startswith("_"):
-            continue
-        if prefix and not name.startswith(prefix):
-            continue
-        kind, detail = _classify_value(namespace[name], on_instance=False)
-        _add(name, kind, detail)
-
-    if prefix:
-        for name in sorted(vars(builtins).keys()):
+    for scope in (namespace, vars(builtins)) if prefix else (namespace,):
+        for name in sorted(scope.keys()):
             if len(items) >= MAX_COMPLETIONS:
                 break
-            if not show_private and name.startswith("_"):
+            if name == _MAGIC_HELPER or (not show_private and name.startswith("_")):
                 continue
-            if not name.startswith(prefix):
+            if prefix and not name.startswith(prefix):
                 continue
-            kind, detail = _classify_value(getattr(builtins, name), on_instance=False)
+            kind, detail = _classify_value(scope[name], on_instance=False)
             _add(name, kind, detail)
 
+    if prefix:
         for kw in sorted(keyword.kwlist):
             if len(items) >= MAX_COMPLETIONS:
                 break
@@ -1482,11 +1378,31 @@ def _sql_tail_state(sql: str) -> int:
     return 0
 
 
+class _TrigState(IntEnum):
+    NONE = -1
+    START = 0
+    CREATE = 1
+    TEMP = 2
+    TRIGGER = 3
+    BODY = 4
+    EXPLAIN = 5
+    QUERY = 6
+
+
+_TRIG_HEADER = (
+    _TrigState.START,
+    _TrigState.CREATE,
+    _TrigState.TEMP,
+    _TrigState.EXPLAIN,
+    _TrigState.QUERY,
+)
+
+
 def _split_sqlite_statements(sql: str) -> list[str]:
     import sqlite3
 
     out: list[str] = []
-    n, i, start, tok, trig, depth, dot, bs = len(sql), 0, 0, False, 0, 0, False, False
+    n, i, start, tok, trig, depth, dot, bs = len(sql), 0, 0, False, _TrigState.START, 0, False, False
     while i < n:
         ch = sql[i]
         if ch.isspace():
@@ -1502,8 +1418,8 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 i = end + 2
         elif ch in ("'", '"', "`"):
             tok, dot, bs = True, False, False
-            if trig in (0, 1, 2, 5, 6):
-                trig = -1
+            if trig in _TRIG_HEADER:
+                trig = _TrigState.NONE
             i += 1
             while i < n:
                 j = sql.find(ch, i)
@@ -1515,8 +1431,8 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                     break
         elif ch == "[":
             tok, dot, bs = True, False, False
-            if trig in (0, 1, 2, 5, 6):
-                trig = -1
+            if trig in _TRIG_HEADER:
+                trig = _TrigState.NONE
             end = sql.find("]", i + 1)
             i = n if end < 0 else end + 1
         elif ch == ";":
@@ -1525,13 +1441,13 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 if depth == 0:
                     if sqlite3.complete_statement(sql[start : i + 1]):
                         out.append(sql[start:i].strip())
-                        start, tok, trig, depth, bs = i + 1, False, 0, 0, False
-                    elif trig == 4:
+                        start, tok, trig, depth, bs = i + 1, False, _TrigState.START, 0, False
+                    elif trig == _TrigState.BODY:
                         depth, bs = 1, True
-                elif trig == 4:
+                elif trig == _TrigState.BODY:
                     depth, bs = 1, True
             else:
-                start, trig, depth, bs = i + 1, 0, 0, False
+                start, trig, depth, bs = i + 1, _TrigState.START, 0, False
             i += 1
         elif ch.isalpha() or ch == "_":
             j = i + 1
@@ -1539,19 +1455,19 @@ def _split_sqlite_statements(sql: str) -> list[str]:
                 j += 1
             w, tok = sql[i:j].upper(), True
             if not dot:
-                if trig == 0:
-                    trig = 1 if w == "CREATE" else (5 if w == "EXPLAIN" else -1)
-                elif trig == 5:
-                    trig = 6 if w == "QUERY" else (1 if w == "CREATE" else -1)
-                elif trig == 6:
-                    trig = 0 if w == "PLAN" else -1
-                elif trig == 1:
-                    trig = 3 if w == "TRIGGER" else (2 if w in ("TEMP", "TEMPORARY") else -1)
-                elif trig == 2:
-                    trig = 3 if w == "TRIGGER" else -1
-                elif trig == 3 and w == "BEGIN":
-                    trig, depth, bs = 4, 1, True
-                elif trig == 4:
+                if trig == _TrigState.START:
+                    trig = _TrigState.CREATE if w == "CREATE" else (_TrigState.EXPLAIN if w == "EXPLAIN" else _TrigState.NONE)
+                elif trig == _TrigState.EXPLAIN:
+                    trig = _TrigState.QUERY if w == "QUERY" else (_TrigState.CREATE if w == "CREATE" else _TrigState.NONE)
+                elif trig == _TrigState.QUERY:
+                    trig = _TrigState.START if w == "PLAN" else _TrigState.NONE
+                elif trig == _TrigState.CREATE:
+                    trig = _TrigState.TRIGGER if w == "TRIGGER" else (_TrigState.TEMP if w in ("TEMP", "TEMPORARY") else _TrigState.NONE)
+                elif trig == _TrigState.TEMP:
+                    trig = _TrigState.TRIGGER if w == "TRIGGER" else _TrigState.NONE
+                elif trig == _TrigState.TRIGGER and w == "BEGIN":
+                    trig, depth, bs = _TrigState.BODY, 1, True
+                elif trig == _TrigState.BODY:
                     if w == "CASE":
                         depth += 1
                     elif w == "END":
@@ -1565,16 +1481,16 @@ def _split_sqlite_statements(sql: str) -> list[str]:
             dot, i = False, j
         elif ch.isdigit():
             tok, dot, bs = True, False, False
-            if trig in (0, 1, 2, 5, 6):
-                trig = -1
+            if trig in _TRIG_HEADER:
+                trig = _TrigState.NONE
             j = i + 1
             while j < n and (sql[j].isalnum() or sql[j] == "_"):
                 j += 1
             i = j
         else:
             tok, dot, bs = True, ch == ".", False
-            if trig in (0, 1, 2, 5, 6):
-                trig = -1
+            if trig in _TRIG_HEADER:
+                trig = _TrigState.NONE
             i += 1
     if tok and start < n:
         out.append(sql[start:].strip())
@@ -1583,7 +1499,8 @@ def _split_sqlite_statements(sql: str) -> list[str]:
 
 def _split_sql_statements(sql: str) -> list[str]:
     stmts, buf, i, n = [], [], 0, len(sql)
-    in_sq = in_dq = in_lc = in_bc = False
+    in_lc = in_bc = False
+    quote: str | None = None
     dtag: str | None = None
     while i < n:
         ch, nxt = sql[i], sql[i + 1] if i + 1 < n else ""
@@ -1606,23 +1523,14 @@ def _split_sql_statements(sql: str) -> list[str]:
             else:
                 buf.append(ch)
                 i += 1
-        elif in_sq:
+        elif quote is not None:
             buf.append(ch)
-            if ch == "'":
-                if nxt == "'":
+            if ch == quote:
+                if nxt == quote:
                     buf.append(nxt)
                     i += 2
                     continue
-                in_sq = False
-            i += 1
-        elif in_dq:
-            buf.append(ch)
-            if ch == '"':
-                if nxt == '"':
-                    buf.append(nxt)
-                    i += 2
-                    continue
-                in_dq = False
+                quote = None
             i += 1
         elif ch == "-" and nxt == "-":
             buf.append("--")
@@ -1630,12 +1538,9 @@ def _split_sql_statements(sql: str) -> list[str]:
         elif ch == "/" and nxt == "*":
             buf.append("/*")
             in_bc, i = True, i + 2
-        elif ch == "'":
+        elif ch in ("'", '"'):
             buf.append(ch)
-            in_sq, i = True, i + 1
-        elif ch == '"':
-            buf.append(ch)
-            in_dq, i = True, i + 1
+            quote, i = ch, i + 1
         elif ch == "$" and (m_tag := re.match(r"^\$[A-Za-z0-9_]*\$", sql[i:])):
             dtag = m_tag.group(0)
             buf.append(dtag)
@@ -1655,36 +1560,21 @@ def _split_sql_statements(sql: str) -> list[str]:
 
 
 def _infer_column_types(col_names: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
-    inferred: list[str] = []
-    sample = rows[:100]
+    inferred, sample = [], rows[:100]
     for col_idx in range(len(col_names)):
-        seen_types: set[str] = set()
+        seen: set[str] = set()
         for row in sample:
-            if col_idx >= len(row):
+            if col_idx >= len(row) or (val := row[col_idx]) is None:
                 continue
-            val = row[col_idx]
-            if val is None:
-                continue
-            if isinstance(val, bool):
-                seen_types.add("boolean")
-            elif isinstance(val, int):
-                seen_types.add("integer")
-            elif isinstance(val, float):
-                seen_types.add("real")
-            elif isinstance(val, bytes):
-                seen_types.add("blob")
-            elif isinstance(val, (datetime.date, datetime.datetime)):
-                seen_types.add("timestamp")
-            else:
-                seen_types.add("text")
-        if not seen_types:
-            inferred.append("null")
-        elif len(seen_types) == 1:
-            inferred.append(next(iter(seen_types)))
-        elif seen_types == {"integer", "real"}:
-            inferred.append("real")
-        else:
-            inferred.append("text")
+            seen.add(
+                "boolean" if isinstance(val, bool)
+                else "integer" if isinstance(val, int)
+                else "real" if isinstance(val, float)
+                else "blob" if isinstance(val, (bytes, bytearray, memoryview))
+                else "timestamp" if isinstance(val, (datetime.date, datetime.datetime))
+                else "text"
+            )
+        inferred.append("null" if not seen else next(iter(seen)) if len(seen) == 1 else "real" if seen == {"integer", "real"} else "text")
     return inferred
 
 
@@ -1764,16 +1654,42 @@ def _format_sql_table_name(parts: tuple[str, ...]) -> str:
     return ".".join(p if _is_plain_sql_ident(p) else _quote_sql_ident(p) for p in parts)
 
 
-def _preview_sql_for_table(entry: dict[str, Any], limit: int = 50) -> str:
-    tbl = entry.get("table")
-    if isinstance(tbl, str) and tbl:
-        parts = [p for p in (entry.get("catalog"), entry.get("schema"), tbl) if isinstance(p, str) and p]
-        return f"SELECT * FROM {'.'.join(_quote_sql_ident(p) for p in parts)} LIMIT {limit}"
-    return f"SELECT * FROM {_quote_sql_ident(str(entry.get('name') or ''))} LIMIT {limit}"
+def _extract_conn_url(spec: dict[str, Any]) -> str | None:
+    extra = dict(spec.get("extra") or {})
+    path_val = spec.get("path")
+    path_url = path_val if isinstance(path_val, str) and "://" in path_val else None
+    return spec.get("url") or spec.get("dsn") or extra.get("url") or extra.get("dsn") or path_url
+
+
+def _close_external(handle: Any, mode: str) -> None:
+    if mode == "sqlalchemy":
+        engine, sa_conn = handle
+        sa_conn.close()
+        engine.dispose()
+    elif hasattr(handle, "close"):
+        handle.close()
+
+
+def _conn_kwargs(host: str, port: Any, user: Any, password: Any, *, user_key: str = "user", **extra: Any) -> dict[str, Any]:
+    kw: dict[str, Any] = {"host": host}
+    if port:
+        kw["port"] = int(port)
+    if user:
+        kw[user_key] = user
+    if password is not None:
+        kw["password"] = password
+    for k, v in extra.items():
+        if v:
+            kw[k] = v
+    return kw
+
+
+def _duckdb_has_tx_api(conn: Any) -> bool:
+    return callable(getattr(conn, "extract_statements", None)) and callable(getattr(conn, "rollback", None))
 
 
 def _duckdb_in_tx(conn: Any) -> bool:
-    if not (callable(getattr(conn, "extract_statements", None)) and callable(getattr(conn, "rollback", None))):
+    if not _duckdb_has_tx_api(conn):
         return False
     try:
         r1 = conn.execute("SELECT txid_current()").fetchall()
@@ -1785,7 +1701,7 @@ def _duckdb_in_tx(conn: Any) -> bool:
 
 
 def _duckdb_temp_views(conn: Any) -> set[str] | None:
-    if not (callable(getattr(conn, "extract_statements", None)) and callable(getattr(conn, "rollback", None))):
+    if not _duckdb_has_tx_api(conn):
         return None
     try:
         rows = conn.execute("SELECT view_name FROM duckdb_views() WHERE database_name='temp' AND schema_name='main'").fetchall()
@@ -1803,6 +1719,21 @@ class _SqlEngine:
         pa_table = getattr(sys.modules.get("pyarrow"), "Table", ())
         return {k: v for k, v in list(namespace.items()) if k.isidentifier() and not k.startswith("_") and (_is_pandas_df(v) or _is_polars_df(v) or isinstance(v, pa_table))}
 
+    def _save_duckdb_tracked(self, conn: Any, tracked: set[str]) -> None:
+        if tracked:
+            self._duckdb_registered[id(conn)] = tracked
+        else:
+            self._duckdb_registered.pop(id(conn), None)
+
+    def _prune_unregistered(self, conn: Any, unreg: set[str], tracked: set[str], in_tx: bool, errors: dict[str, Exception] | None = None) -> None:
+        if unreg and not in_tx:
+            views = _duckdb_temp_views(conn)
+            for name in unreg:
+                if views is None or name not in views:
+                    tracked.discard(name)
+                elif errors is not None:
+                    errors[name] = RuntimeError("view remained registered in DuckDB catalog")
+
     def _reconcile_duckdb(self, conn: Any, namespace: dict[str, Any] | None = None, *, clear_all: bool = False) -> None:
         tracked = self._duckdb_registered.get(id(conn))
         if not tracked:
@@ -1816,33 +1747,27 @@ class _SqlEngine:
             with contextlib.suppress(Exception):
                 conn.unregister(name)
                 unreg.add(name)
-        if unreg and not in_tx:
-            views = _duckdb_temp_views(conn)
-            for name in unreg:
-                if views is None or name not in views:
-                    rem.discard(name)
-        if rem:
-            self._duckdb_registered[id(conn)] = rem
-        else:
-            self._duckdb_registered.pop(id(conn), None)
+        self._prune_unregistered(conn, unreg, rem, in_tx)
+        self._save_duckdb_tracked(conn, rem)
 
     def reset_namespace_bindings(self) -> None:
         for (kind, _), conn in list(self._memory_conns.items()):
             if kind == "duckdb":
                 self._reconcile_duckdb(conn, clear_all=True)
 
+    def _open_local_conn(self, kind: str, spec: dict[str, Any], connect_fn: Callable[[str], Any]) -> tuple[Any, bool]:
+        path = _expand_db_path(spec.get("path") or spec.get("database"))
+        if path == ":memory:":
+            key = (kind, str(spec.get("name") or ":memory:"))
+            if (conn := self._memory_conns.get(key)) is None:
+                conn = self._memory_conns[key] = connect_fn(":memory:")
+            return conn, False
+        return connect_fn(path), True
+
     def _get_sqlite_conn(self, spec: dict[str, Any]) -> tuple[Any, bool]:
         import sqlite3
 
-        path = _expand_db_path(spec.get("path") or spec.get("database"))
-        if path == ":memory:":
-            key = ("sqlite", str(spec.get("name") or ":memory:"))
-            conn = self._memory_conns.get(key)
-            if conn is None:
-                conn = sqlite3.connect(":memory:")
-                self._memory_conns[key] = conn
-            return conn, False
-        return sqlite3.connect(path), True
+        return self._open_local_conn("sqlite", spec, sqlite3.connect)
 
     def _get_duckdb_conn(
         self, spec: dict[str, Any], namespace: dict[str, Any] | None = None
@@ -1854,19 +1779,7 @@ class _SqlEngine:
                 "DuckDB is not installed in this Python environment. "
                 "Install it with '%pip install duckdb' or use a 'sqlite' connection."
             ) from err
-
-        path = _expand_db_path(spec.get("path") or spec.get("database"))
-        if path == ":memory:":
-            key = ("duckdb", str(spec.get("name") or ":memory:"))
-            conn = self._memory_conns.get(key)
-            if conn is None:
-                conn = duckdb.connect(":memory:")
-                self._memory_conns[key] = conn
-            should_close = False
-        else:
-            conn = duckdb.connect(path)
-            should_close = True
-
+        conn, should_close = self._open_local_conn("duckdb", spec, duckdb.connect)
         if namespace is not None:
             self._register_namespace_dataframes(conn, namespace, track=not should_close)
         return conn, should_close
@@ -1878,8 +1791,7 @@ class _SqlEngine:
                 with contextlib.suppress(Exception):
                     conn.register(k, v)
             return
-        tracked = set(self._duckdb_registered.get(id(conn), set()))
-        in_tx = _duckdb_in_tx(conn)
+        tracked, in_tx = set(self._duckdb_registered.get(id(conn), set())), _duckdb_in_tx(conn)
         unreg, unreg_err, reg_err = set(), {}, {}
         for k in list(tracked):
             try:
@@ -1887,13 +1799,7 @@ class _SqlEngine:
                 unreg.add(k)
             except Exception as err:
                 unreg_err[k] = err
-        if unreg and not in_tx:
-            views = _duckdb_temp_views(conn)
-            for k in unreg:
-                if views is None or k not in views:
-                    tracked.discard(k)
-                else:
-                    unreg_err[k] = RuntimeError("view remained registered in DuckDB catalog")
+        self._prune_unregistered(conn, unreg, tracked, in_tx, unreg_err)
         for k, v in current.items():
             try:
                 conn.register(k, v)
@@ -1901,20 +1807,14 @@ class _SqlEngine:
                 unreg_err.pop(k, None)
             except Exception as err:
                 reg_err[k] = err
-        if tracked:
-            self._duckdb_registered[id(conn)] = tracked
-        else:
-            self._duckdb_registered.pop(id(conn), None)
+        self._save_duckdb_tracked(conn, tracked)
         if unreg_err:
             bad = next(iter(unreg_err))
             detail = reg_err.get(bad) or unreg_err[bad]
             raise RuntimeError(f"Failed to synchronize DuckDB DataFrame view {bad!r}: {detail}") from detail
 
     def _open_external_conn(self, spec: dict[str, Any]) -> tuple[Any, str]:
-        kind, extra = spec["type"], dict(spec.get("extra") or {})
-        path_val = spec.get("path")
-        path_url = path_val if isinstance(path_val, str) and "://" in path_val else None
-        url = spec.get("url") or spec.get("dsn") or extra.get("url") or extra.get("dsn") or path_url
+        kind, extra, url = spec["type"], dict(spec.get("extra") or {}), _extract_conn_url(spec)
         host, port, database = spec.get("host") or "localhost", spec.get("port"), spec.get("database") or ""
         user, password, ssl_mode = spec.get("user") or spec.get("username"), spec.get("password"), spec.get("ssl_mode") or spec.get("sslmode")
         if url and kind in {"mysql", "clickhouse"}:
@@ -1933,15 +1833,8 @@ class _SqlEngine:
                 database = parsed.path.lstrip("/")
 
         if kind == "postgres":
-            pg_kwargs: dict[str, Any] = {"host": host, "dbname": database}
-            if port:
-                pg_kwargs["port"] = int(port)
-            if user:
-                pg_kwargs["user"] = user
-            if password is not None:
-                pg_kwargs["password"] = password
-            if ssl_mode:
-                pg_kwargs["sslmode"] = ssl_mode
+            pg_kwargs = _conn_kwargs(host, port, user, password, sslmode=ssl_mode)
+            pg_kwargs["dbname"] = database
             for mod_name in ("psycopg", "psycopg2"):
                 try:
                     mod = __import__(mod_name)
@@ -1951,13 +1844,8 @@ class _SqlEngine:
             return self._open_sqlalchemy(spec, "postgresql", "psycopg[binary]")
 
         if kind == "mysql":
-            my_kwargs: dict[str, Any] = {"host": host, "database": database}
-            if port:
-                my_kwargs["port"] = int(port)
-            if user:
-                my_kwargs["user"] = user
-            if password is not None:
-                my_kwargs["password"] = password
+            my_kwargs = _conn_kwargs(host, port, user, password)
+            my_kwargs["database"] = database
             for mod_name in ("pymysql", "mysql.connector"):
                 try:
                     mod = __import__(mod_name, fromlist=["connect"])
@@ -1989,16 +1877,7 @@ class _SqlEngine:
             try:
                 import clickhouse_connect  # type: ignore[import-not-found]
 
-                kwargs: dict[str, Any] = {"host": host}
-                if port:
-                    kwargs["port"] = int(port)
-                if user:
-                    kwargs["username"] = user
-                if password is not None:
-                    kwargs["password"] = password
-                if database:
-                    kwargs["database"] = database
-                return clickhouse_connect.get_client(**kwargs), "clickhouse_connect"
+                return clickhouse_connect.get_client(**_conn_kwargs(host, port, user, password, user_key="username", database=database)), "clickhouse_connect"
             except ImportError:
                 pass
             return self._open_sqlalchemy(spec, "clickhouse", "clickhouse-connect")
@@ -2011,18 +1890,13 @@ class _SqlEngine:
             import sqlalchemy  # type: ignore[import-not-found]
         except ImportError as err:
             raise RuntimeError(f"No driver installed for {kind!r}. Install with '%pip install {install_hint}' (or '%pip install sqlalchemy {install_hint}').") from err
-        extra = dict(spec.get("extra") or {})
-        path_val = spec.get("path")
-        path_url = path_val if isinstance(path_val, str) and "://" in path_val else None
-        url = spec.get("url") or spec.get("dsn") or extra.get("url") or extra.get("dsn") or path_url
-        if url:
-            engine = sqlalchemy.create_engine(url)
-        else:
-            sa_url = sqlalchemy.engine.URL.create(
+        url = _extract_conn_url(spec)
+        engine = sqlalchemy.create_engine(
+            url or sqlalchemy.engine.URL.create(
                 drivername=dialect, username=spec.get("user") or spec.get("username"), password=spec.get("password"),
                 host=spec.get("host") or "localhost", port=int(spec["port"]) if spec.get("port") else None, database=spec.get("database"),
             )
-            engine = sqlalchemy.create_engine(sa_url)
+        )
         try:
             conn = engine.connect()
         except Exception as err:
@@ -2066,19 +1940,23 @@ class _SqlEngine:
             fetched = [tuple(r) for r in cursor.fetchall()]
             return (fetched if bind_into else fetched[:MAX_TABLE_ROWS]), len(fetched), True
 
+        def _run_cursor(cur: Any) -> None:
+            nonlocal col_names, col_types, rows, total_rows, row_count_exact, rowcount
+            for stmt in statements:
+                cur.execute(stmt)
+                if cur.description:
+                    col_names = [str(desc[0]) for desc in cur.description]
+                    rows, total_rows, row_count_exact = _fetch(cur)
+                    col_types = _infer_column_types(col_names, rows)
+                else:
+                    rowcount = cur.rowcount
+
         if kind == "sqlite":
             conn, should_close = self._get_sqlite_conn(spec)
             cur = conn.cursor()
             try:
                 try:
-                    for stmt in statements:
-                        cur.execute(stmt)
-                        if cur.description:
-                            col_names = [str(desc[0]) for desc in cur.description]
-                            rows, total_rows, row_count_exact = _fetch(cur)
-                            col_types = _infer_column_types(col_names, rows)
-                        else:
-                            rowcount = cur.rowcount
+                    _run_cursor(cur)
                 finally:
                     # Finalize any active statement (e.g. INSERT ... RETURNING >101 rows) before commit.
                     cur.close()
@@ -2106,10 +1984,7 @@ class _SqlEngine:
                     rel = conn.execute(stmt)
                     if rel is not None and getattr(rel, "description", None):
                         col_names = [str(desc[0]) for desc in rel.description]
-                        col_types = [
-                            str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY"
-                            for desc in rel.description
-                        ]
+                        col_types = [str(desc[1]) if len(desc) > 1 and desc[1] is not None else "ANY" for desc in rel.description]
                         rows, total_rows, row_count_exact = _fetch(rel)
                         if not row_count_exact and callable(getattr(rel, "abort", None)):
                             with contextlib.suppress(Exception):
@@ -2142,14 +2017,7 @@ class _SqlEngine:
                 if mode == "dbapi":
                     cur = handle.cursor()
                     try:
-                        for stmt in statements:
-                            cur.execute(stmt)
-                            if cur.description:
-                                col_names = [str(desc[0]) for desc in cur.description]
-                                rows, total_rows, row_count_exact = _fetch(cur)
-                                col_types = _infer_column_types(col_names, rows)
-                            else:
-                                rowcount = cur.rowcount
+                        _run_cursor(cur)
                     finally:
                         with contextlib.suppress(Exception):
                             cur.close()
@@ -2172,52 +2040,32 @@ class _SqlEngine:
                     import itertools
 
                     for stmt in statements:
-                        job = handle.query(stmt)
-                        res = job.result()
+                        res = handle.query(stmt).result()
                         if res.schema:
                             col_names = [field.name for field in res.schema]
                             col_types = [field.field_type for field in res.schema]
                             if bind_into:
                                 rows = [tuple(r.values()) for r in res]
-                                total_rows = len(rows)
-                                row_count_exact = True
+                                total_rows, row_count_exact = len(rows), True
                             else:
-                                fetched = [
-                                    tuple(r.values())
-                                    for r in itertools.islice(res, MAX_TABLE_ROWS + 1)
-                                ]
-                                has_more = len(fetched) > MAX_TABLE_ROWS
-                                rows = fetched[:MAX_TABLE_ROWS]
+                                fetched = [tuple(r.values()) for r in itertools.islice(res, MAX_TABLE_ROWS + 1)]
+                                has_more, rows = len(fetched) > MAX_TABLE_ROWS, fetched[:MAX_TABLE_ROWS]
                                 raw_total = getattr(res, "total_rows", None)
                                 if isinstance(raw_total, int) and raw_total >= len(fetched):
-                                    total_rows = raw_total
-                                    row_count_exact = True
+                                    total_rows, row_count_exact = raw_total, True
                                 else:
-                                    total_rows = len(rows)
-                                    row_count_exact = not has_more
+                                    total_rows, row_count_exact = len(rows), not has_more
                 elif mode == "clickhouse_connect":
                     for stmt in statements:
                         res = handle.query(stmt)
                         if getattr(res, "column_names", None):
                             col_names = [str(c) for c in res.column_names]
-                            col_types = [
-                                str(t.name) if hasattr(t, "name") else str(t)
-                                for t in getattr(res, "column_types", ["ANY"] * len(col_names))
-                            ]
+                            col_types = [str(t.name) if hasattr(t, "name") else str(t) for t in getattr(res, "column_types", ["ANY"] * len(col_names))]
                             result_rows = res.result_rows
-                            total_rows = len(result_rows)
-                            row_count_exact = True
-                            rows = [
-                                tuple(r)
-                                for r in (result_rows if bind_into else result_rows[:MAX_TABLE_ROWS])
-                            ]
+                            total_rows, row_count_exact = len(result_rows), True
+                            rows = [tuple(r) for r in (result_rows if bind_into else result_rows[:MAX_TABLE_ROWS])]
             finally:
-                if mode == "sqlalchemy":
-                    engine, sa_conn = handle
-                    sa_conn.close()
-                    engine.dispose()
-                elif hasattr(handle, "close"):
-                    handle.close()
+                _close_external(handle, mode)
 
         if col_names:
             text, preview = _capture_table(
@@ -2304,6 +2152,7 @@ class _SqlEngine:
                 tmp_main = {t.lower() for c, s, t in grouped if c == "temp" and (s or "main") == "main"}
                 tmp_pairs = {((s or "main").lower(), t.lower()) for c, s, t in grouped if c == "temp"}
                 seen_tmp: set[str] = set()
+                tmp_parts = lambda t: ("temp", "main", t) if "temp" in def_sch else (("temp", t) if t.lower() in (cur_tbls | main_tbls) else (t,))
                 for (cat, sch, tbl), cols in grouped.items():
                     sn = sch or "main"
                     if cat == cur_cat:
@@ -2319,7 +2168,7 @@ class _SqlEngine:
                     elif cat == "temp":
                         if sn == "main":
                             seen_tmp.add(tbl.lower())
-                            parts = ("temp", sn, tbl) if "temp" in def_sch else (("temp", tbl) if tbl.lower() in (cur_tbls | main_tbls) else (tbl,))
+                            parts = tmp_parts(tbl)
                         else:
                             parts = ("temp", sn, tbl)
                     else:
@@ -2329,37 +2178,25 @@ class _SqlEngine:
                 for name, val in sorted(namespace.items()):
                     if name.lower() in seen or not name.isidentifier() or name.startswith("_"):
                         continue
-                    df_cols = _var_columns(val)
-                    if df_cols:
-                        parts = ("temp", "main", name) if "temp" in def_sch else (("temp", name) if name.lower() in (cur_tbls | main_tbls) else (name,))
-                        tables.append({"name": _format_sql_table_name(parts), "catalog": "temp", "schema": "main", "table": name, "columns": [{"name": c, "dtype": dt} for c, dt in df_cols]})
+                    if df_cols := _var_columns(val):
+                        tables.append({"name": _format_sql_table_name(tmp_parts(name)), "catalog": "temp", "schema": "main", "table": name, "columns": [{"name": c, "dtype": dt} for c, dt in df_cols]})
             finally:
                 if should_close:
                     conn.close()
             return tables
 
-        # External databases via information_schema (Postgres, MySQL, Snowflake, ClickHouse) or BigQuery
         handle, mode = self._open_external_conn(spec)
         try:
             if mode == "bigquery":
                 for dataset in handle.list_datasets():
                     for tbl_item in handle.list_tables(dataset.reference):
                         tbl = handle.get_table(tbl_item.reference)
-                        tables.append(
-                            {
-                                "name": f"{dataset.dataset_id}.{tbl.table_id}",
-                                "columns": [
-                                    {"name": f.name, "dtype": f.field_type} for f in tbl.schema
-                                ],
-                            }
-                        )
+                        tables.append({"name": f"{dataset.dataset_id}.{tbl.table_id}", "columns": [{"name": f.name, "dtype": f.field_type} for f in tbl.schema]})
                 return tables
 
             info_query = (
-                "SELECT table_schema, table_name, column_name, data_type "
-                "FROM information_schema.columns "
-                "WHERE table_schema NOT IN "
-                "('information_schema', 'pg_catalog', 'mysql', 'performance_schema', 'sys') "
+                "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE table_schema NOT IN ('information_schema', 'pg_catalog', 'mysql', 'performance_schema', 'sys') "
                 "ORDER BY table_schema, table_name, ordinal_position"
             )
             if mode == "dbapi":
@@ -2369,37 +2206,21 @@ class _SqlEngine:
             elif mode == "sqlalchemy":
                 import sqlalchemy  # type: ignore[import-not-found]
 
-                _engine, sa_conn = handle
-                schema_rows = sa_conn.execute(sqlalchemy.text(info_query)).fetchall()
+                schema_rows = handle[1].execute(sqlalchemy.text(info_query)).fetchall()
             elif mode == "clickhouse_connect":
-                res = handle.query(info_query)
-                schema_rows = res.result_rows
+                schema_rows = handle.query(info_query).result_rows
             else:
                 schema_rows = []
 
             grouped_ext: dict[str, list[dict[str, str]]] = {}
             for row in schema_rows:
-                schema_name, tbl_name, col_name, dtype = (
-                    str(row[0]),
-                    str(row[1]),
-                    str(row[2]),
-                    str(row[3]),
-                )
+                schema_name, tbl_name, col_name, dtype = str(row[0]), str(row[1]), str(row[2]), str(row[3])
                 qualified = tbl_name if schema_name in ("public", "main", "") else f"{schema_name}.{tbl_name}"
                 grouped_ext.setdefault(qualified, []).append({"name": col_name, "dtype": dtype})
-            for tbl, cols in grouped_ext.items():
-                tables.append({"name": tbl, "columns": cols})
+            tables.extend({"name": tbl, "columns": cols} for tbl, cols in grouped_ext.items())
         finally:
-            if mode == "sqlalchemy":
-                engine, sa_conn = handle
-                sa_conn.close()
-                engine.dispose()
-            elif hasattr(handle, "close"):
-                handle.close()
+            _close_external(handle, mode)
         return tables
-
-
-# Worker Core & Entrypoint
 
 
 class _Worker:
@@ -2457,27 +2278,14 @@ class _Worker:
             self._widgets_weak.clear()
         self._sql.reset_namespace_bindings()
         self.namespace.clear()
-        self.namespace.update(
-            {
-                "__name__": "__main__",
-                "display": self._display,
-                "_tb": self._tb_api,
-                _MAGIC_HELPER: self._magic,
-            }
-        )
-
-    def _get_event_loop(self) -> Any:
-        import asyncio
-
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-        return self._loop
+        self.namespace.update({"__name__": "__main__", "display": self._display, "_tb": self._tb_api, _MAGIC_HELPER: self._magic})
 
     def _run_coro(self, coro: Any) -> Any:
         import asyncio
 
-        loop = self._get_event_loop()
+        if self._loop is None or self._loop.is_closed():
+            self._loop = asyncio.new_event_loop()
+        loop = self._loop
         asyncio.set_event_loop(loop)
         task = loop.create_task(coro)
         try:
@@ -2485,12 +2293,10 @@ class _Worker:
         except BaseException:
             if not task.done():
                 task.cancel()
-                saved_run = self.active_run
-                self.active_run = None
+                saved_run, self.active_run = self.active_run, None
                 try:
-                    loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
-                except BaseException:
-                    pass
+                    with contextlib.suppress(BaseException):
+                        loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
                 finally:
                     self.active_run = saved_run
             raise
@@ -2507,14 +2313,7 @@ class _Worker:
             self._stdin_interrupted = False
             self._stdin_event.clear()
             self._stdin_waiting_run = run
-        self.events.put(
-            {
-                "event": "stdin_request",
-                "run": run,
-                "prompt": _clip(prompt, MAX_STDIN_PROMPT_BYTES)[0],
-                "password": password,
-            }
-        )
+        self.events.put({"event": "stdin_request", "run": run, "prompt": _clip(prompt, MAX_STDIN_PROMPT_BYTES)[0], "password": password})
         try:
             while not self._stdin_event.wait(timeout=0.05):
                 self._interrupt(0, None)
@@ -2525,21 +2324,15 @@ class _Worker:
                 text = self._stdin_reply_text
             if text is None:
                 raise EOFError("EOF when reading a line")
-            if text.endswith("\r\n"):
-                text = text[:-2]
-            elif text.endswith("\n"):
-                text = text[:-1]
-            return text
+            return text.removesuffix("\n").removesuffix("\r")
         finally:
             with self._stdin_lock:
-                self._stdin_waiting_run = None
-                self._stdin_reply_text = None
+                self._stdin_waiting_run = self._stdin_reply_text = None
                 self._stdin_interrupted = False
                 self._stdin_event.clear()
 
     def _stdin_input(self, prompt: Any = "") -> str:
-        prompt_str = "" if prompt is None else str(prompt)
-        return self._request_stdin(prompt_str, password=False)
+        return self._request_stdin("" if prompt is None else str(prompt), password=False)
 
     def _stdin_getpass(self, prompt: str = "Password: ", stream: Any = None) -> str:
         del stream
@@ -2678,17 +2471,13 @@ class _Worker:
                                 self._stdin_reply_text = message.get("text")
                                 self._stdin_event.set()
                     elif cmd == "widget_update":
-                        widget_id = message.get("widget_id")
-                        new_value = message.get("value")
+                        widget_id, new_value = message.get("widget_id"), message.get("value")
                         with self._widgets_lock:
-                            widget = self._widgets.get(widget_id)
-                            if widget is not None:
+                            if (widget := self._widgets.get(widget_id)) is not None:
                                 widget._value = new_value
                                 self._widgets.move_to_end(widget_id)
-                            else:
-                                widget = self._widgets_weak.get(widget_id)
-                                if widget is not None:
-                                    widget._value = new_value
+                            elif (widget := self._widgets_weak.get(widget_id)) is not None:
+                                widget._value = new_value
         finally:
             if self.explorer is not None:
                 self.explorer.close()
@@ -2721,6 +2510,11 @@ class _Worker:
             return
         self.events.put({"event": "schema", "request_id": request_id, "tables": tables})
 
+    def _eval_compiled(self, code: types.CodeType, *, is_eval: bool = False) -> Any:
+        if code.co_flags & inspect.CO_COROUTINE:
+            return self._run_coro(eval(code, self.namespace))
+        return eval(code, self.namespace) if is_eval else exec(code, self.namespace)
+
     def _exec_python(
         self, source: str, capture: _Capture | None, *, display_final: bool = True
     ) -> Any:
@@ -2735,83 +2529,43 @@ class _Worker:
         value: Any = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             final = ast.Expression(tree.body.pop().value)
-            statements = compile(tree, "<cell>", "exec", flags, dont_inherit=True)
-            expression = compile(final, "<cell>", "eval", flags, dont_inherit=True)
-            if statements.co_flags & inspect.CO_COROUTINE:
-                self._run_coro(eval(statements, self.namespace))
-            else:
-                exec(statements, self.namespace)
-            value = eval(expression, self.namespace)
-            if expression.co_flags & inspect.CO_COROUTINE:
-                value = self._run_coro(value)
+            self._eval_compiled(compile(tree, "<cell>", "exec", flags, dont_inherit=True))
+            value = self._eval_compiled(compile(final, "<cell>", "eval", flags, dont_inherit=True), is_eval=True)
             if display_final and value is not None and capture is not None:
                 if not (isinstance(value, _Widget) and capture.widget_displayed(value)):
                     capture.display(value)
         else:
-            compiled = compile(tree, "<cell>", "exec", flags, dont_inherit=True)
-            if compiled.co_flags & inspect.CO_COROUTINE:
-                self._run_coro(eval(compiled, self.namespace))
-            else:
-                exec(compiled, self.namespace)
+            self._eval_compiled(compile(tree, "<cell>", "exec", flags, dont_inherit=True))
         return value
 
-    def _execute(self, run: str, source: str) -> None:
-        capture = _Capture(run, self.events.put, self.extension.get("chart_bundle"))
-        stdout = _TextStream(capture, "stdout")
-        stderr = _TextStream(capture, "stderr")
-
-        outcome = "succeeded"
-        self.interrupted_run = None
-        try:
-            try:
-                self.active_run = run
-                self.capture = capture
-                self._interrupt(0, None)
-                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    self._exec_python(source, capture, display_final=True)
-                    self._flush_figures()
-            finally:
-                self.active_run = None
-        except BaseException as error:
-            self.active_run = None
-            self._discard_figures()
-            outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
-            capture.output(_error(error))
-        else:
-            if self.interrupted_run == run:
-                outcome = "interrupted"
-        finally:
-            stdout.buffer.finish()
-            stderr.buffer.finish()
-            capture.finish(outcome)
-            self.capture = None
-
-    def _execute_sql(
+    def _run_cell(
         self,
         run: str,
-        sql: str,
-        connection: dict[str, Any] | None,
-        into: str | None,
+        body: Callable[[_Capture], None],
+        *,
+        chart_bundle: Callable[[Any], dict[str, str]] | None = None,
+        discard_figures: bool = False,
+        scrub_conn: dict[str, Any] | None = None,
     ) -> None:
-        capture = _Capture(run, self.events.put)
-        stdout = _TextStream(capture, "stdout")
-        stderr = _TextStream(capture, "stderr")
-
+        capture = _Capture(run, self.events.put, chart_bundle)
+        stdout, stderr = _TextStream(capture, "stdout"), _TextStream(capture, "stderr")
         outcome = "succeeded"
         self.interrupted_run = None
         try:
             try:
-                self.active_run = run
-                self.capture = capture
+                self.active_run, self.capture = run, capture
                 self._interrupt(0, None)
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    self._sql.execute(sql, connection, self.namespace, into, capture)
+                    body(capture)
             finally:
                 self.active_run = None
         except BaseException as error:
             self.active_run = None
+            if discard_figures:
+                self._discard_figures()
             outcome = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
-            capture.output(_scrub_error_output(_error(error), connection))
+            err_out = _error(error)
+            capture.output(_scrub_error_output(err_out, scrub_conn) if scrub_conn is not None else err_out)
         else:
             if self.interrupted_run == run:
                 outcome = "interrupted"
@@ -2820,6 +2574,22 @@ class _Worker:
             stderr.buffer.finish()
             capture.finish(outcome)
             self.capture = None
+
+    def _execute(self, run: str, source: str) -> None:
+        def _body(capture: _Capture) -> None:
+            self._exec_python(source, capture, display_final=True)
+            self._flush_figures()
+
+        self._run_cell(run, _body, chart_bundle=self.extension.get("chart_bundle"), discard_figures=True)
+
+    def _execute_sql(
+        self, run: str, sql: str, connection: dict[str, Any] | None, into: str | None
+    ) -> None:
+        self._run_cell(
+            run,
+            lambda cap: self._sql.execute(sql, connection, self.namespace, into, cap),
+            scrub_conn=connection or {},
+        )
 
 
 _URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^/\s:@?#]+:)[^/\s@?#]+(@)")

@@ -21,8 +21,7 @@ if [[ -z "$version" ]]; then
     exit 1
 fi
 package="turbobook-v$version-linux-arm64"
-mkdir -p "$stage/source" "$stage/$package"
-git -C "$repo" rev-parse HEAD > "$stage/$package/source-base.txt"
+mkdir -p "$stage/source" "$stage/build"
 
 # Include local source changes. Keep .git, credentials, and host build caches outside Docker.
 git -C "$repo" ls-files --cached --others --exclude-standard --deduplicate -z -- \
@@ -46,7 +45,7 @@ fi
 
 docker run --rm --platform linux/arm64 \
     --mount "type=bind,source=$stage/source,target=/source,readonly" \
-    --mount "type=bind,source=$stage/$package,target=/output" \
+    --mount "type=bind,source=$stage/build,target=/output" \
     --mount "type=volume,source=turbobook-linux-arm64-cargo-registry,target=/usr/local/cargo/registry" \
     --mount "type=volume,source=turbobook-linux-arm64-build-target,target=/build-target" \
     --env TURBOBOOK_POSTHOG_KEY --env TURBOBOOK_POSTHOG_HOST \
@@ -56,10 +55,7 @@ docker run --rm --platform linux/arm64 \
             install -m 755 /build-target/release/turbobook /output/turbobook
             /output/turbobook --version'
 
-bash "$repo/scripts/install-licenses.sh" cli "$stage/$package"
-install -m 644 "$stage/source/README.md" "$stage/$package/README.md"
-install -m 644 "$stage/source/runtime/Dockerfile" "$stage/$package/Dockerfile.runtime"
-COPYFILE_DISABLE=1 tar --no-xattrs -czf "$stage/$package.tar.gz" -C "$stage" "$package"
+bash "$repo/scripts/package-cli.sh" "$stage/build/turbobook" "$stage/$package.tar.gz" >&2
 install -m 644 "$stage/$package.tar.gz" "$output/$package.tar.gz"
 (
     cd "$output"

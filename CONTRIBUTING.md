@@ -57,13 +57,9 @@ cargo build --locked --release --bin turbobook
 Run the Python suite at the repository root. Set `TURBOBOOK_TEST_BINARY` to select the executable under test. CI uses the release build for the integration tests so the 12-second limit on commands with 65 MiB of saved output applies to the same build profile that users download. Rust tests still use the debug build.
 
 ```bash
-# Full Python worker + CLI/session/stream/MCP/terminal suite via uv
+# Full Python worker + CLI/session/stream/MCP/terminal suite via uv (pins live in requirements-test.txt)
 export TURBOBOOK_TEST_BINARY="$PWD/target/release/turbobook"
-uv run --no-project \
-  --with pytest==9.2.0 --with pandas==3.1.2 --with polars==2.2.0 --with matplotlib==3.11.2 \
-  --with duckdb==2.0.1 --with pyarrow==27.0.0 --with ipython==9.19.1 \
-  --with requests==2.32.5 --with google-auth==2.41.1 \
-  python -m pytest
+uv run --no-project --with-requirements requirements-test.txt python -m pytest
 
 # Fast worker-only unit tests
 uv run --no-project --with pytest --with matplotlib --with ipython python -m pytest runtime/tests/test_worker.py
