@@ -415,7 +415,7 @@ enum CellCommand {
         #[arg(long, requires = "run")]
         detach: bool,
     },
-    /// Change a cell's type between code and markdown.
+    /// Change a cell's type between code, markdown, and sql.
     SetType {
         id: String,
         #[arg(long, help = "Cell revision returned by cell get ID")]
@@ -556,6 +556,8 @@ enum RunCommand {
     },
     Wait {
         id: String,
+        #[arg(long)]
+        metadata: bool,
     },
     Keep {
         id: String,
@@ -751,41 +753,23 @@ fn execute(
                 file.is_none() || notebook.is_none(),
                 "specify one notebook path"
             );
+            let kernel_target =
+                build_start_kernel_target(sandbox, runtime, gpu, tpu, colab, high_mem)?;
             let client = Client::open(
                 file.or(notebook).as_deref(),
                 Lifetime::Headless,
                 python.as_deref(),
             )?;
-            let kernel_target = if sandbox {
-                Some(turbobook::colab::KernelTarget::Sandbox)
-            } else if let Some(runtime_name) = runtime {
-                Some(turbobook::colab::KernelTarget::ColabExisting { runtime_name })
-            } else if let Some(accel) = gpu {
-                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else if let Some(accel) = tpu {
-                let spec = turbobook::colab::parse_accelerator_spec(&accel, high_mem)?;
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else if colab {
-                let spec = turbobook::colab::ColabRuntimeSpec::cpu(high_mem);
-                Some(turbobook::colab::KernelTarget::ColabNew {
-                    variant: spec.variant,
-                    accelerator: spec.accelerator,
-                    shape: spec.shape,
-                })
-            } else {
-                None
-            };
             if let Some(target) = kernel_target {
-                client.switch_backend(target)?;
+                client.switch_backend(target).with_context(|| {
+                    let active_backend = get_snapshot(&client)
+                        .map(|snapshot| snapshot.backend.kind_name())
+                        .unwrap_or("unknown");
+                    format!(
+                        "session {} remains active on backend '{active_backend}'",
+                        client.id()
+                    )
+                })?;
             }
             session_status(&client, metadata, false)
         }
@@ -977,6 +961,7 @@ fn execute(
                         id,
                         connection,
                         into,
+                        expected_revision: None,
                     },
                     false,
                 ),
@@ -1011,6 +996,7 @@ fn execute(
                         scope: RunScope::All,
                         cell: None,
                         request_id,
+                        expected_cells: None,
                     },
                     !detach,
                 ),
@@ -1024,6 +1010,7 @@ fn execute(
                         scope: RunScope::Above,
                         cell: Some(id),
                         request_id,
+                        expected_cells: None,
                     },
                     !detach,
                 ),
@@ -1037,6 +1024,7 @@ fn execute(
                         scope: RunScope::Below,
                         cell: Some(id),
                         request_id,
+                        expected_cells: None,
                     },
                     !detach,
                 ),
@@ -1091,7 +1079,15 @@ fn execute(
                 }
                 RunCommand::Get { id } => request(&client, Request::GetRun { id }, false),
                 RunCommand::Preview { id } => request(&client, Request::RunPreview { id }, false),
-                RunCommand::Wait { id } => request(&client, Request::GetRun { id }, true),
+                RunCommand::Wait { id, metadata } => request(
+                    &client,
+                    if metadata {
+                        Request::GetRunState { id }
+                    } else {
+                        Request::GetRun { id }
+                    },
+                    true,
+                ),
                 RunCommand::Keep { id } => request(&client, Request::Keep { id }, false),
                 RunCommand::Resolve {
                     pause,
@@ -1151,16 +1147,19 @@ fn execute(
             path,
             overwrite,
             clean,
-        } => request(
-            &connect()?,
-            Request::Save {
-                revision,
-                path,
-                overwrite,
-                strip_outputs: clean,
-            },
-            false,
-        ),
+        } => {
+            let path = path.as_deref().map(std::path::absolute).transpose()?;
+            request(
+                &connect()?,
+                Request::Save {
+                    revision,
+                    path,
+                    overwrite,
+                    strip_outputs: clean,
+                },
+                false,
+            )
+        }
         Command::Import {
             file,
             output,
@@ -1268,9 +1267,9 @@ fn execute(
             }
             ColabCommand::Start { gpu, tpu, high_mem } => {
                 let spec = if let Some(accel) = gpu {
-                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                    turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?
                 } else if let Some(accel) = tpu {
-                    turbobook::colab::parse_accelerator_spec(&accel, high_mem)?
+                    turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?
                 } else {
                     turbobook::colab::ColabRuntimeSpec::cpu(high_mem)
                 };
@@ -1283,6 +1282,7 @@ fn execute(
             }
             ColabCommand::Attach { runtime } => {
                 let target = if runtime.eq_ignore_ascii_case("local") {
+                    let python = python.as_deref().map(std::path::absolute).transpose()?;
                     turbobook::colab::KernelTarget::Local { python }
                 } else {
                     turbobook::colab::KernelTarget::ColabExisting {
@@ -1291,22 +1291,28 @@ fn execute(
                 };
                 request(&connect()?, Request::SwitchBackend { target }, false)
             }
-            ColabCommand::Upload { local, remote } => request(
-                &connect()?,
-                Request::ColabUpload {
-                    local_path: local,
-                    remote_path: remote,
-                },
-                false,
-            ),
-            ColabCommand::Download { remote, local } => request(
-                &connect()?,
-                Request::ColabDownload {
-                    remote_path: remote,
-                    local_path: local,
-                },
-                false,
-            ),
+            ColabCommand::Upload { local, remote } => {
+                let local_path = std::path::absolute(&local)?;
+                request(
+                    &connect()?,
+                    Request::ColabUpload {
+                        local_path,
+                        remote_path: remote,
+                    },
+                    false,
+                )
+            }
+            ColabCommand::Download { remote, local } => {
+                let local_path = std::path::absolute(&local)?;
+                request(
+                    &connect()?,
+                    Request::ColabDownload {
+                        remote_path: remote,
+                        local_path,
+                    },
+                    false,
+                )
+            }
         },
         Command::Drive { command } => match command {
             DriveCommand::List { query, limit } => {
@@ -1318,26 +1324,88 @@ fn execute(
                 print("drive_files", json!(files))
             }
             DriveCommand::Open { target, dir } => {
-                let report = turbobook::drive::open_drive_notebook(
+                match turbobook::drive::open_drive_notebook(
                     python.as_deref(),
                     &target,
                     dir.as_deref(),
-                )?;
-                print("drive_opened", json!(report))
+                ) {
+                    Ok(report) => print("drive_opened", json!(report)),
+                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                        Some(refusal) => refusal_error(refusal),
+                        None => Err(error),
+                    },
+                }
             }
             DriveCommand::Push { file, name, folder } => {
-                let report = turbobook::drive::push_local_notebook(
+                match turbobook::drive::push_local_notebook(
                     python.as_deref(),
                     &file,
                     name.as_deref(),
                     folder.as_deref(),
-                )?;
-                print("drive_pushed", json!(report))
+                ) {
+                    Ok(report) => print("drive_pushed", json!(report)),
+                    Err(error) => match error.downcast_ref::<SessionRefusal>() {
+                        Some(refusal) => refusal_error(refusal),
+                        None => Err(error),
+                    },
+                }
             }
             DriveCommand::Sync { force, pull } => {
-                request(&connect()?, Request::DriveSync { force, pull }, false)
+                request(&connect()?, build_drive_sync_request(force, pull), false)
             }
         },
+    }
+}
+
+fn build_drive_sync_request(force: bool, pull: bool) -> Request {
+    Request::DriveSync {
+        force,
+        pull,
+        discard_local: false,
+        expected_revision: None,
+        expected_draft_generation: None,
+        expected_file_id: None,
+        operation_id: Some(uuid::Uuid::new_v4().simple().to_string()),
+    }
+}
+
+fn build_start_kernel_target(
+    sandbox: bool,
+    runtime: Option<String>,
+    gpu: Option<String>,
+    tpu: Option<String>,
+    colab: bool,
+    high_mem: bool,
+) -> Result<Option<turbobook::colab::KernelTarget>> {
+    if sandbox {
+        Ok(Some(turbobook::colab::KernelTarget::Sandbox))
+    } else if let Some(runtime_name) = runtime {
+        Ok(Some(turbobook::colab::KernelTarget::ColabExisting {
+            runtime_name,
+        }))
+    } else if let Some(accel) = gpu {
+        let spec = turbobook::colab::parse_gpu_accelerator_spec(&accel, high_mem)?;
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else if let Some(accel) = tpu {
+        let spec = turbobook::colab::parse_tpu_accelerator_spec(&accel, high_mem)?;
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else if colab {
+        let spec = turbobook::colab::ColabRuntimeSpec::cpu(high_mem);
+        Ok(Some(turbobook::colab::KernelTarget::ColabNew {
+            variant: spec.variant,
+            accelerator: spec.accelerator,
+            shape: spec.shape,
+        }))
+    } else {
+        Ok(None)
     }
 }
 
@@ -1452,39 +1520,107 @@ fn rejection(code: &str, message: &str) -> Result<i32> {
     Ok(2)
 }
 
+fn refusal_error(refusal: &SessionRefusal) -> Result<i32> {
+    let mut data = json!({
+        "code": refusal.code,
+        "message": refusal.message,
+    });
+    if let Some(cause) = refusal.cause {
+        data["cause"] = json!(cause);
+    }
+    print("error", data)?;
+    Ok(2)
+}
+
+fn format_reply_output(reply: Reply) -> Result<(Value, i32)> {
+    match reply {
+        Reply::Error { .. } => {
+            let mut value = serde_json::to_value(reply)?;
+            value["version"] = json!(1);
+            Ok((value, 2))
+        }
+        Reply::DriveSyncCommittedWithError { outcome, message } => Ok((
+            json!({
+                "version": 1,
+                "type": "error",
+                "data": {
+                    "code": "drive_sync_incomplete",
+                    "message": message,
+                    "outcome": outcome,
+                },
+            }),
+            2,
+        )),
+        reply => {
+            let mut value = serde_json::to_value(&reply)?;
+            value["version"] = json!(1);
+            Ok((value, 0))
+        }
+    }
+}
+
 fn request(client: &Client, command: Request, wait: bool) -> Result<i32> {
     let reply = client.call(command)?;
-    if let Reply::Error { .. } = &reply {
-        let mut value = serde_json::to_value(reply)?;
-        value["version"] = json!(1);
+    if matches!(
+        reply,
+        Reply::Error { .. } | Reply::DriveSyncCommittedWithError { .. }
+    ) {
+        let (value, code) = format_reply_output(reply)?;
         output(&value)?;
-        return Ok(2);
+        return Ok(code);
     }
     if wait {
         match &reply {
-            Reply::Run(run) => {
-                let (run, pause) = client::wait_for_run(client, &run.id)?;
-                print("run", json!({"run": run, "pause": pause}))?;
-                return Ok(run_exit_code(run.outcome));
-            }
-            Reply::RunState { run, .. } => {
-                let (run, pause) = client::wait_for_run_status(client, &run.id)?;
+            Reply::Run(run) => match client::wait_for_run(client, &run.id) {
+                Ok((run, pause)) => {
+                    print("run", json!({"run": run, "pause": pause}))?;
+                    return Ok(run_exit_code(run.outcome));
+                }
+                Err(error) => {
+                    if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                        return refusal_error(refusal);
+                    }
+                    return Err(error);
+                }
+            },
+            Reply::RunState { run, pause } => {
+                let (run, pause) = if run.outcome.is_some() || pause.is_some() {
+                    (run.clone(), pause.clone())
+                } else {
+                    match client::wait_for_run_status(client, &run.id) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                                return refusal_error(refusal);
+                            }
+                            return Err(error);
+                        }
+                    }
+                };
                 print("run_state", json!({"run": run, "pause": pause}))?;
                 return Ok(run_exit_code(run.outcome));
             }
             Reply::Runs(runs) => {
                 let ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
-                let (runs, pause) = client::wait_for_runs(client, &ids)?;
-                print("runs", json!({"runs": runs, "pause": pause}))?;
-                return Ok(runs_exit_code(&runs));
+                match client::wait_for_runs(client, &ids) {
+                    Ok((runs, pause)) => {
+                        print("runs", json!({"runs": runs, "pause": pause}))?;
+                        return Ok(runs_exit_code(&runs));
+                    }
+                    Err(error) => {
+                        if let Some(refusal) = error.downcast_ref::<SessionRefusal>() {
+                            return refusal_error(refusal);
+                        }
+                        return Err(error);
+                    }
+                }
             }
             _ => {}
         }
     }
-    let mut value = serde_json::to_value(&reply)?;
-    value["version"] = json!(1);
+    let (value, code) = format_reply_output(reply)?;
     output(&value)?;
-    Ok(0)
+    Ok(code)
 }
 
 fn runs_exit_code(runs: &[Run]) -> i32 {
@@ -1538,4 +1674,155 @@ fn output(value: &Value) -> Result<()> {
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use turbobook::branches::BranchRequest;
+
+    #[test]
+    fn start_kernel_target_rejects_invalid_accelerator_before_opening_session() {
+        let err = build_start_kernel_target(
+            false,
+            None,
+            Some("invalid-accel-xyz".into()),
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported Colab accelerator"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn cell_set_type_help_documents_sql() {
+        let mut cmd = Args::command();
+        let cell_cmd = cmd
+            .find_subcommand_mut("cell")
+            .expect("cell subcommand exists");
+        let set_type_cmd = cell_cmd
+            .find_subcommand_mut("set-type")
+            .expect("set-type subcommand exists");
+        let help = set_type_cmd.render_long_help().to_string();
+        assert!(
+            help.contains("sql"),
+            "cell set-type help must mention sql: {help}"
+        );
+    }
+
+    #[test]
+    fn checkpoint_delete_prune_and_local_only_map_to_prune_request() {
+        let args = Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-1", "--prune"])
+            .expect("parse --prune");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::PruneCheckpoint {
+                checkpoint: "cp-1".into()
+            }
+        );
+
+        let args =
+            Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-2", "--local-only"])
+                .expect("parse --local-only");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::PruneCheckpoint {
+                checkpoint: "cp-2".into()
+            }
+        );
+
+        let args = Args::try_parse_from(["turbobook", "checkpoint", "delete", "cp-3"])
+            .expect("parse normal delete");
+        let Some(Command::Checkpoint { command }) = args.command else {
+            panic!("expected checkpoint command");
+        };
+        assert_eq!(
+            BranchRequest::from(command),
+            BranchRequest::DeleteCheckpoint {
+                checkpoint: "cp-3".into()
+            }
+        );
+    }
+
+    #[test]
+    fn cli_drive_sync_reply_exits_two_on_committed_with_error_and_zero_on_synced() {
+        let outcome = turbobook::drive::DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: PathBuf::from("/tmp/demo.ipynb"),
+            drive: turbobook::drive::DriveSyncMeta {
+                file_id: "file-123".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: turbobook::drive::DriveSyncState::Dirty,
+                message: Some("manifest write failed".into()),
+            },
+            remote: None,
+        };
+
+        let (err_value, err_code) = format_reply_output(Reply::DriveSyncCommittedWithError {
+            outcome: outcome.clone(),
+            message: "notebook replaced, but manifest write failed".into(),
+        })
+        .unwrap();
+        assert_eq!(err_code, 2);
+        assert_eq!(err_value["version"], 1);
+        assert_eq!(err_value["type"], "error");
+        assert_eq!(err_value["data"]["code"], "drive_sync_incomplete");
+        assert_eq!(
+            err_value["data"]["message"],
+            "notebook replaced, but manifest write failed"
+        );
+        assert_eq!(err_value["data"]["outcome"]["action"], "pulled");
+        assert_eq!(err_value["data"]["outcome"]["drive"]["file_id"], "file-123");
+
+        let (ok_value, ok_code) = format_reply_output(Reply::DriveSynced(outcome)).unwrap();
+        assert_eq!(ok_code, 0);
+        assert_eq!(ok_value["version"], 1);
+        assert_eq!(ok_value["type"], "drive_synced");
+        assert_eq!(ok_value["data"]["action"], "pulled");
+    }
+
+    #[test]
+    fn cli_drive_sync_request_populates_unique_bounded_operation_id() {
+        let req1 = build_drive_sync_request(false, true);
+        let req2 = build_drive_sync_request(true, false);
+        let Request::DriveSync {
+            operation_id: Some(op1),
+            pull: pull1,
+            force: force1,
+            ..
+        } = req1
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        let Request::DriveSync {
+            operation_id: Some(op2),
+            pull: pull2,
+            force: force2,
+            ..
+        } = req2
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        assert!(pull1 && !force1);
+        assert!(!pull2 && force2);
+        assert!(!op1.is_empty() && op1.len() <= 128);
+        assert!(!op2.is_empty() && op2.len() <= 128);
+        assert_ne!(op1, op2);
+    }
 }

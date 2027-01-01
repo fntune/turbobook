@@ -324,6 +324,17 @@ impl Notebook {
             })
             .child(if configured {
                 self.submission(target, output_ready && has_message(field), colors, cx)
+                    .into_any_element()
+            } else if self.has_remote_agent_choices(cx) {
+                self.choose_remote_agent_button(
+                    if inline {
+                        "inline-choose-agent"
+                    } else {
+                        "draft-choose-agent"
+                    },
+                    cx,
+                )
+                .into_any_element()
             } else {
                 action(
                     "connect-agent",
@@ -335,6 +346,7 @@ impl Notebook {
                 .primary()
                 .h(px(28.))
                 .rounded(px(9.))
+                .into_any_element()
             });
 
         let surface = colors.overlay;

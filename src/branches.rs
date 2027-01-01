@@ -15,6 +15,7 @@ pub enum BranchRequest {
     MarkCheckpoint { cell: String, names: Vec<String> },
     PinCheckpoint { checkpoint: String, pinned: bool },
     DeleteCheckpoint { checkpoint: String },
+    PruneCheckpoint { checkpoint: String },
     DownloadCheckpoint { checkpoint: String },
     SetBudget { bytes: u64 },
     CreateBranch { checkpoint: String, name: String },

@@ -1216,6 +1216,22 @@ pub(crate) fn render_output_item(
     window: &mut Window,
     cx: &mut Context<Notebook>,
 ) -> AnyElement {
+    render_output_item_with_generation(
+        notebook, data, cell_id, item_index, None, colors, window, cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_output_item_with_generation(
+    notebook: &mut Notebook,
+    data: Arc<PresentedOutput>,
+    cell_id: Option<&str>,
+    item_index: usize,
+    interactive_generation: Option<Option<u64>>,
+    colors: Colors,
+    window: &mut Window,
+    cx: &mut Context<Notebook>,
+) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     match data.as_ref() {
         PresentedOutput::Stream(StreamChannel::Stderr, text) => stderr_section(
@@ -1353,9 +1369,8 @@ pub(crate) fn render_output_item(
                         .aspect_ratio(ratio)
                         .max_h(px(MAX_OUTPUT_HEIGHT))
                         .overflow_hidden()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.plot_lightbox = Some(img_zoom_plot.clone());
-                            cx.notify();
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_plot_lightbox(img_zoom_plot.clone(), window, cx);
                         }))
                         .child(
                             img(plot.image.clone())
@@ -1384,9 +1399,8 @@ pub(crate) fn render_output_item(
                                 .text_size(px(10.))
                                 .text_color(colors.foreground)
                                 .hover(|s| s.bg(colors.ink(0.10)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.plot_lightbox = Some(zoom_plot.clone());
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_plot_lightbox(zoom_plot.clone(), window, cx);
                                 }))
                                 .child(Icon::new(IconName::Maximize).size(px(10.)))
                                 .child("Zoom"),
@@ -1603,7 +1617,16 @@ pub(crate) fn render_output_item(
             value: value.clone(),
         }
         .into_any_element(),
-        PresentedOutput::Widget(spec) => notebook.render_widget_output(spec, colors, window, cx),
+        PresentedOutput::Widget(spec) => match interactive_generation {
+            Some(producing_generation) => notebook.render_widget_output_for_generation(
+                spec,
+                producing_generation,
+                colors,
+                window,
+                cx,
+            ),
+            None => Notebook::render_static_widget_output(spec, colors, cx),
+        },
     }
 }
 
@@ -1618,6 +1641,7 @@ fn output_list(
     window: &mut Window,
     cx: &mut Context<Notebook>,
 ) -> gpui_kit::Stateful<Div> {
+    let interactive_generation = notebook.output_owner_interactive_generation(&range.owner);
     let identity = match &range.owner {
         OutputOwner::Cell { id, generation } => format!("cell-{id}-{generation}"),
         OutputOwner::Run { id } => format!("run-{id}"),
@@ -1637,9 +1661,16 @@ fn output_list(
                 ),
             };
             let element = match data {
-                OutputItem::Result(value) => {
-                    render_output_item(notebook, value, cell_id, index, colors, window, cx)
-                }
+                OutputItem::Result(value) => render_output_item_with_generation(
+                    notebook,
+                    value,
+                    cell_id,
+                    index,
+                    interactive_generation,
+                    colors,
+                    window,
+                    cx,
+                ),
                 OutputItem::Stream(StreamChannel::Stderr, transcript) => stderr_section(
                     Transcript::pane(&transcript, pane, cx).into_any_element(),
                     colors,
@@ -1660,6 +1691,12 @@ fn output_list(
             div().id(index).min_w_0().child(element).into_any_element()
         })
         .collect();
+    let can_retry_error = !matches!(
+        &range.owner,
+        OutputOwner::Run { id } if notebook.is_run_output_expired(id)
+    );
+    let retry_range = range.clone();
+    let retry_id = SharedString::from(format!("retry-{identity}"));
     column()
         .id(SharedString::from(identity))
         .min_w_0()
@@ -1667,7 +1704,23 @@ fn output_list(
         .when(view.loading, |column| {
             column.child(label("Loading output…", colors.muted))
         })
-        .children(view.error.map(|error| label(error, colors.warning)))
+        .children(view.error.map(|error| {
+            row()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(label(error, colors.warning)))
+                .when(can_retry_error, |r| {
+                    r.child(
+                        Button::new(retry_id.clone())
+                            .xsmall()
+                            .ghost()
+                            .label("Retry")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.retry_failed_output(retry_range.clone(), window, cx);
+                            })),
+                    )
+                })
+        }))
 }
 
 fn source_change(
@@ -1864,8 +1917,15 @@ impl Notebook {
                             EditingMode::Vim => EditingMode::Standard,
                             EditingMode::Standard => EditingMode::Vim,
                         };
-                        if let Err(error) = prefs.save(cx) {
-                            this.message = Some(error.to_string());
+                        match prefs.save(cx) {
+                            Ok(outcome) => {
+                                if let Some(warning) = outcome.into_durability_warning() {
+                                    this.message = Some(warning);
+                                }
+                            }
+                            Err(error) => {
+                                this.message = Some(error.to_string());
+                            }
                         }
                         this.refresh_editing_mode(cx);
                         cx.notify();
@@ -2091,7 +2151,10 @@ impl Notebook {
         let mut conflicts: Vec<_> = self
             .fields
             .iter()
-            .filter(|(_, field)| field.conflict.is_some())
+            .filter(|(id, field)| {
+                field.conflict.is_some()
+                    || (!id.is_empty() && self.cell(id).is_none() && self.has_cell_draft(id))
+            })
             .map(|(id, _)| (self.row(id), id))
             .collect();
         conflicts.sort_unstable();
@@ -2320,7 +2383,7 @@ impl Notebook {
         let sql_connection = self.cell(&id).and_then(|cell| cell.sql_connection.clone());
         let sql_into = self.cell(&id).and_then(|cell| cell.sql_into.clone());
         let sql_connections = if is_sql {
-            self.available_sql_connections()
+            self.available_sql_connections(window, cx)
         } else {
             Vec::new()
         };
@@ -2434,7 +2497,7 @@ impl Notebook {
                 ))
                 .dropdown_menu_with_anchor(
                     gpui_kit::Anchor::TopRight,
-                    move |menu, _, _| {
+                    move |menu, _, cx| {
                         let insert_above = target.clone();
                         let insert_below = target.clone();
                         let move_up = target.clone();
@@ -2540,11 +2603,18 @@ impl Notebook {
                                     }),
                             )
                             .item(
-                                PopupMenuItem::new(collapse_label).on_click(move |_, _, cx| {
-                                    let _ = w14.update(cx, |this, cx| {
-                                        this.toggle_cell_collapsed(&collapse_id, cx)
-                                    });
-                                }),
+                                PopupMenuItem::new(collapse_label)
+                                    .disabled(
+                                        weak.read_with(cx, |this, _| {
+                                            this.pending_destructive_pull.is_some()
+                                        })
+                                        .unwrap_or(false),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        let _ = w14.update(cx, |this, cx| {
+                                            this.toggle_cell_collapsed(&collapse_id, cx)
+                                        });
+                                    }),
                             )
                             .separator();
                         if cell_kind != CellKind::Code {
@@ -2675,6 +2745,7 @@ impl Notebook {
                 format!("{total_lines} lines")
             };
             let expand_id = id.clone();
+            let pull_blocking = self.pending_destructive_pull.is_some();
             div()
                 .id((
                     ElementId::from("collapsed-cell-preview"),
@@ -2689,11 +2760,14 @@ impl Notebook {
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .cursor_pointer()
-                .hover(|s| s.bg(colors.ink(0.04)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_cell_collapsed(&expand_id, false, cx);
-                }))
+                .when(pull_blocking, |el| el.opacity(0.6))
+                .when(!pull_blocking, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(colors.ink(0.04)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_cell_collapsed(&expand_id, false, cx);
+                        }))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -2836,10 +2910,18 @@ impl Notebook {
             } else {
                 "Edit conflict"
             };
+            let keep_btn_id = (
+                ElementId::from("keep-draft"),
+                SharedString::from(id.clone()),
+            );
+            let discard_btn_id = (
+                ElementId::from("discard-draft"),
+                SharedString::from(id.clone()),
+            );
             let actions = row()
                 .child(
                     make_button(
-                        "keep-draft",
+                        keep_btn_id,
                         if deleted {
                             "Keep as new cell"
                         } else {
@@ -2851,7 +2933,7 @@ impl Notebook {
                     .disabled(!self.connected()),
                 )
                 .child(make_button(
-                    "discard-draft",
+                    discard_btn_id,
                     if deleted {
                         "Discard edits"
                     } else {
@@ -2892,7 +2974,7 @@ impl Notebook {
                     .get(&id)
                     .is_some_and(|range| range.count != 0)
         });
-        let earlier_source = (active && self.has_draft())
+        let earlier_source = self.has_cell_draft(&id)
             || field.conflict.is_some()
             || result.is_some_and(|cell| {
                 cell.result_revision
@@ -2960,16 +3042,7 @@ impl Notebook {
             .flatten();
         let old_range = self.cell_outputs.get(&id).filter(|r| r.count > 0).cloned();
         let previous_result = running.is_some_and(|r| r.outputs.count == 0) && old_range.is_some();
-        let range = (!is_markdown)
-            .then(|| {
-                running
-                    .filter(|_| !previous_result)
-                    .or(matching_run.filter(|_| running.is_none()))
-                    .map(|run| &run.outputs)
-                    .or_else(|| self.cell_outputs.get(&id))
-                    .cloned()
-            })
-            .flatten();
+        let range = self.current_cell_output_range(&id);
         let stdin_prompt = running.and_then(|r| {
             self.state
                 .as_ref()
@@ -3026,6 +3099,15 @@ impl Notebook {
             && let Some(mut range) = output_copy_range.clone()
         {
             let mut view = self.output(&range, window, cx);
+            if interrupt.is_none()
+                && let OutputOwner::Run { id: run_id } = &range.owner
+                && self.is_run_output_expired(run_id)
+                && let Some(fallback) = self.cell_fallback_range_for_run(&id, run_id)
+            {
+                range = fallback;
+                view = self.output(&range, window, cx);
+                output_copy_range = Some(range.clone());
+            }
             if view.loading
                 && interrupt.is_some()
                 && let Some(old) = &old_range
@@ -3065,9 +3147,17 @@ impl Notebook {
             None
         };
         let stdin_bar = stdin_prompt.map(|prompt| {
-            let input_entity =
-                self.ensure_stdin_input(&prompt.run, &prompt.prompt, prompt.password, window, cx);
+            let input_entity = self.ensure_stdin_input(
+                &prompt.run,
+                prompt.sequence,
+                &prompt.prompt,
+                prompt.password,
+                window,
+                cx,
+            );
             let run_id = prompt.run.clone();
+            let prompt_seq = prompt.sequence;
+            let prompt_key = SharedString::from(format!("{}:{}", prompt.run, prompt.sequence));
             let mono = cx.theme().mono_font_family.clone();
             let prompt_label = if prompt.prompt.trim().is_empty() {
                 if prompt.password {
@@ -3079,10 +3169,7 @@ impl Notebook {
                 prompt.prompt.trim().to_owned()
             };
             div()
-                .id((
-                    ElementId::from("stdin-prompt-bar"),
-                    SharedString::from(prompt.run.clone()),
-                ))
+                .id((ElementId::from("stdin-prompt-bar"), prompt_key.clone()))
                 .flex()
                 .items_center()
                 .gap(px(8.))
@@ -3111,10 +3198,7 @@ impl Notebook {
                 )
                 .child(
                     div()
-                        .id((
-                            ElementId::from("stdin-submit"),
-                            SharedString::from(prompt.run),
-                        ))
+                        .id((ElementId::from("stdin-submit"), prompt_key))
                         .h(px(24.))
                         .px_2()
                         .flex()
@@ -3130,7 +3214,7 @@ impl Notebook {
                         .text_color(colors.accent)
                         .hover(|s| s.bg(colors.accent.opacity(0.24)))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.submit_stdin_reply(run_id.clone(), window, cx);
+                            this.submit_stdin_reply(run_id.clone(), prompt_seq, window, cx);
                         }))
                         .child("Send ↩"),
                 )
@@ -3147,6 +3231,7 @@ impl Notebook {
         let mono = cx.theme().mono_font_family.clone();
         let gutter_target = id.clone();
         let collapse_target = id.clone();
+        let pull_active = self.pending_destructive_pull.is_some();
         let mut header_left = row()
             .gap(px(5.))
             .min_w_0()
@@ -3164,7 +3249,9 @@ impl Notebook {
                             SharedString::from(id.clone()),
                         ))
                         .role(gpui_kit::Role::Button)
-                        .aria_label(if cell_collapsed {
+                        .aria_label(if pull_active {
+                            "Waiting for Google Drive pull to finish"
+                        } else if cell_collapsed {
                             "Expand cell source"
                         } else {
                             "Fold cell source"
@@ -3175,15 +3262,20 @@ impl Notebook {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .cursor_pointer()
                         .text_color(if cell_collapsed {
                             colors.accent
                         } else {
                             colors.muted
                         })
-                        .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                        .when(pull_active, |el| el.opacity(0.45))
+                        .when(!pull_active, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(colors.ink(0.09)).text_color(colors.foreground))
+                        })
                         .tooltip(move |w, cx| {
-                            Tooltip::new(if cell_collapsed {
+                            Tooltip::new(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else if cell_collapsed {
                                 "Expand cell (zo)"
                             } else {
                                 "Collapse cell (zc)"
@@ -3191,10 +3283,12 @@ impl Notebook {
                             .build(w, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.toggle_cell_collapsed(&collapse_target, cx);
-                        }))
+                        .when(!pull_active, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_cell_collapsed(&collapse_target, cx);
+                            }))
+                        })
                         .child(
                             Icon::new(if cell_collapsed {
                                 IconName::ChevronRight
@@ -3202,7 +3296,8 @@ impl Notebook {
                                 IconName::ChevronDown
                             })
                             .xsmall(),
-                        ),
+                        )
+                        .test_support(),
                 )
             })
             .child(
@@ -3246,25 +3341,29 @@ impl Notebook {
         }
         if !is_markdown && !deleted && !inherited {
             let run = id.clone();
+            let pull_blocking = interrupt.is_none() && self.pending_destructive_pull.is_some();
             let (icon, title) = if interrupt.is_some() {
                 (IconName::Square, "Interrupt cell")
+            } else if pull_blocking {
+                (IconName::Play, "Waiting for Google Drive pull to finish")
             } else {
                 (IconName::Play, "Run cell (⇧↩ or ⌘↩)")
             };
-            header_left = header_left.child(icon_button("run", icon, title).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if let Some(id) = &interrupt {
-                        this.command(Request::Interrupt { id: id.clone() }, window, cx);
-                    } else {
-                        this.run_cell(&run, window, cx);
-                    }
-                },
-            )));
+            header_left = header_left.child(
+                icon_button("run", icon, title)
+                    .disabled(pull_blocking)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(id) = &interrupt {
+                            this.command(Request::Interrupt { id: id.clone() }, window, cx);
+                        } else {
+                            this.run_cell(&run, window, cx);
+                        }
+                    })),
+            );
         }
         if is_sql && !inherited {
             let active_conn = sql_connection.clone().unwrap_or_else(|| "local".to_owned());
             let sql_cell_id = id.clone();
-            let current_into_for_conn = sql_into.clone();
             let weak_sql = cx.weak_entity();
             header_left = header_left
                 .child(
@@ -3297,8 +3396,13 @@ impl Notebook {
                             .border_color(colors.stroke())
                             .bg(colors.ink(0.04))
                             .dropdown_caret(true)
+                            .disabled(pull_active)
                             .label(format!("@{active_conn}"))
-                            .tooltip("SQL connection")
+                            .tooltip(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else {
+                                "SQL connection"
+                            })
                             .dropdown_menu_with_anchor(
                                 gpui_kit::Anchor::TopLeft,
                                 move |menu, _, _| {
@@ -3306,7 +3410,6 @@ impl Notebook {
                                         let is_cur = *name == active_conn;
                                         let cid = sql_cell_id.clone();
                                         let conn_val = name.clone();
-                                        let into_val = current_into_for_conn.clone();
                                         let wk = weak_sql.clone();
                                         menu.item(
                                             PopupMenuItem::new(if is_cur {
@@ -3316,10 +3419,9 @@ impl Notebook {
                                             })
                                             .on_click(move |_, window, cx| {
                                                 let _ = wk.update(cx, |this, cx| {
-                                                    this.set_sql_meta(
+                                                    this.set_sql_connection(
                                                         cid.clone(),
-                                                        Some(conn_val.clone()),
-                                                        into_val.clone(),
+                                                        conn_val.clone(),
                                                         window,
                                                         cx,
                                                     );
@@ -3331,12 +3433,12 @@ impl Notebook {
                             ),
                         ),
                 );
-            if let Some((_, into_input)) = self
+            if let Some(into_input) = self
                 .sql_into_edit
                 .as_ref()
-                .filter(|(edit_id, _)| *edit_id == id)
+                .filter(|edit| edit.cell_id == id)
+                .map(|edit| edit.input.clone())
             {
-                let into_input = into_input.clone();
                 header_left = header_left.child(
                     div()
                         .flex()
@@ -3381,7 +3483,6 @@ impl Notebook {
                         .border_1()
                         .border_color(colors.hairline())
                         .bg(colors.ink(0.04))
-                        .cursor_pointer()
                         .font_family(mono.clone())
                         .text_size(px(10.))
                         .text_color(if has_into {
@@ -3389,24 +3490,34 @@ impl Notebook {
                         } else {
                             colors.muted
                         })
-                        .hover(|s| {
-                            s.bg(colors.ink(0.09))
-                                .border_color(colors.stroke())
-                                .text_color(colors.foreground)
+                        .when(pull_active, |el| el.opacity(0.45))
+                        .when(!pull_active, |el| {
+                            el.cursor_pointer().hover(|s| {
+                                s.bg(colors.ink(0.09))
+                                    .border_color(colors.stroke())
+                                    .text_color(colors.foreground)
+                            })
                         })
-                        .tooltip(|w, cx| {
-                            Tooltip::new("Assign query result to Python variable").build(w, cx)
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(if pull_active {
+                                "Waiting for Google Drive pull to finish"
+                            } else {
+                                "Assign query result to Python variable"
+                            })
+                            .build(w, cx)
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.start_edit_sql_into(
-                                &edit_cell_id,
-                                current_into.as_deref(),
-                                window,
-                                cx,
-                            );
-                        }))
+                        .when(!pull_active, |el| {
+                            el.on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.start_edit_sql_into(
+                                    &edit_cell_id,
+                                    current_into.as_deref(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        })
                         .child(chip_text),
                 );
             }
@@ -3622,7 +3733,11 @@ impl Notebook {
                                             ElementId::from("toggle-output-collapse"),
                                             SharedString::from(id.clone()),
                                         ),
-                                        "Expand output",
+                                        if pull_active {
+                                            "Waiting for Google Drive pull to finish"
+                                        } else {
+                                            "Expand output"
+                                        },
                                         colors,
                                     )
                                     .role(gpui_kit::Role::DisclosureTriangle)
@@ -3633,10 +3748,14 @@ impl Notebook {
                                     .items_center()
                                     .px_3()
                                     .gap(px(5.))
-                                    .hover(|s| s.bg(colors.ink(0.05)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_output_collapsed(&output_toggle_id, cx);
-                                    }))
+                                    .when(pull_active, |el| el.opacity(0.45).cursor_default())
+                                    .when(!pull_active, |el| {
+                                        el.hover(|s| s.bg(colors.ink(0.05))).on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.toggle_output_collapsed(&output_toggle_id, cx);
+                                            },
+                                        ))
+                                    })
                                     .child(
                                         div()
                                             .text_color(colors.muted)
@@ -3648,7 +3767,8 @@ impl Notebook {
                                             .text_size(px(11.))
                                             .text_color(colors.muted)
                                             .child("Output hidden"),
-                                    ),
+                                    )
+                                    .test_support(),
                                 )
                                 .when(!id.is_empty(), |bar| {
                                     bar.child(
@@ -3754,7 +3874,11 @@ impl Notebook {
                                                     ElementId::from("toggle-output-collapse"),
                                                     SharedString::from(id.clone()),
                                                 ),
-                                                "Collapse output",
+                                                if pull_active {
+                                                    "Waiting for Google Drive pull to finish"
+                                                } else {
+                                                    "Collapse output"
+                                                },
                                                 colors,
                                             )
                                             .role(gpui_kit::Role::DisclosureTriangle)
@@ -3764,16 +3888,31 @@ impl Notebook {
                                             .items_center()
                                             .justify_center()
                                             .text_color(colors.muted)
-                                            .hover(|s| {
-                                                s.bg(colors.ink(0.09)).text_color(colors.foreground)
+                                            .when(pull_active, |el| {
+                                                el.opacity(0.45).cursor_default()
                                             })
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("Collapse output").build(w, cx)
+                                            .when(!pull_active, |el| {
+                                                el.hover(|s| {
+                                                    s.bg(colors.ink(0.09))
+                                                        .text_color(colors.foreground)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_output_collapsed(
+                                                        &output_toggle_id,
+                                                        cx,
+                                                    );
+                                                }))
                                             })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_output_collapsed(&output_toggle_id, cx);
-                                            }))
-                                            .child(Icon::new(IconName::ChevronDown).xsmall()),
+                                            .tooltip(move |w, cx| {
+                                                Tooltip::new(if pull_active {
+                                                    "Waiting for Google Drive pull to finish"
+                                                } else {
+                                                    "Collapse output"
+                                                })
+                                                .build(w, cx)
+                                            })
+                                            .child(Icon::new(IconName::ChevronDown).xsmall())
+                                            .test_support(),
                                         )
                                         .when(!id.is_empty(), |bar| {
                                             bar.child(
@@ -4275,6 +4414,15 @@ impl Notebook {
                 Some(Outcome::Succeeded | Outcome::Failed | Outcome::Interrupted)
             );
         let outputs = view.outputs.clone();
+        let expired_activity_output = self.is_run_output_expired(id);
+        let fallback_activity_outputs = if expired_activity_output {
+            view.run
+                .cell
+                .as_deref()
+                .and_then(|cell_id| self.cell_fallback_range_for_run(cell_id, id))
+        } else {
+            None
+        };
         let header = self.run_title(&view.run);
         let body = column()
             .flex_shrink_0()
@@ -4292,20 +4440,43 @@ impl Notebook {
             )
             .child(self.run_detail_contents(view, colors, cx))
             .when(outputs.count != 0, |detail| {
-                let view = self.output(&outputs, window, cx);
-                detail.child(output_list(
-                    self,
-                    &outputs,
-                    view,
-                    Pane::Activity,
-                    None,
-                    colors,
-                    window,
-                    cx,
-                ))
+                if let Some(fallback) = fallback_activity_outputs {
+                    let view = self.output(&fallback, window, cx);
+                    detail.child(output_list(
+                        self,
+                        &fallback,
+                        view,
+                        Pane::Activity,
+                        None,
+                        colors,
+                        window,
+                        cx,
+                    ))
+                } else if expired_activity_output {
+                    detail.child(label(
+                        crate::notebook::EXPIRED_RUN_OUTPUT_MESSAGE,
+                        colors.muted,
+                    ))
+                } else {
+                    let view = self.output(&outputs, window, cx);
+                    detail.child(output_list(
+                        self,
+                        &outputs,
+                        view,
+                        Pane::Activity,
+                        None,
+                        colors,
+                        window,
+                        cx,
+                    ))
+                }
             })
             .when(keep, |detail| {
-                detail.child(row_button_keep(id.to_owned(), cx))
+                detail.child(row_button_keep(
+                    id.to_owned(),
+                    self.pending_destructive_pull.is_some(),
+                    cx,
+                ))
             });
         self.run_detail_container(id, body, colors, window)
     }
@@ -4470,7 +4641,11 @@ impl Notebook {
                             .child(text),
                     ),
             )
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, cx| {
+                let pull_active = weak
+                    .read_with(cx, |this, _| this.pending_destructive_pull.is_some())
+                    .unwrap_or(false);
+                let run_disabled = !connected || pull_active;
                 let w1 = weak.clone();
                 let w2 = weak.clone();
                 let w3 = weak.clone();
@@ -4482,16 +4657,18 @@ impl Notebook {
                 let below_cell = active_cell.clone();
                 let has_cell = active_cell.is_some();
                 let mut menu = menu
-                    .item(PopupMenuItem::new("Run All").disabled(!connected).on_click(
-                        move |_, window, cx| {
-                            let _ = w1.update(cx, |this, cx| {
-                                this.run_range(RunScope::All, None, window, cx)
-                            });
-                        },
-                    ))
+                    .item(
+                        PopupMenuItem::new("Run All")
+                            .disabled(run_disabled)
+                            .on_click(move |_, window, cx| {
+                                let _ = w1.update(cx, |this, cx| {
+                                    this.run_range(RunScope::All, None, window, cx)
+                                });
+                            }),
+                    )
                     .item(
                         PopupMenuItem::new("Run Above")
-                            .disabled(!connected || !has_cell)
+                            .disabled(run_disabled || !has_cell)
                             .on_click(move |_, window, cx| {
                                 let _ = w2.update(cx, |this, cx| {
                                     this.run_range(RunScope::Above, above_cell.clone(), window, cx)
@@ -4500,7 +4677,7 @@ impl Notebook {
                     )
                     .item(
                         PopupMenuItem::new("Run Below")
-                            .disabled(!connected || !has_cell)
+                            .disabled(run_disabled || !has_cell)
                             .on_click(move |_, window, cx| {
                                 let _ = w3.update(cx, |this, cx| {
                                     this.run_range(RunScope::Below, below_cell.clone(), window, cx)
@@ -4519,7 +4696,7 @@ impl Notebook {
                     .item({
                         let w_rra = weak.clone();
                         PopupMenuItem::new("Restart & Run All")
-                            .disabled(!connected)
+                            .disabled(run_disabled)
                             .on_click(move |_, window, cx| {
                                 let _ = w_rra
                                     .update(cx, |this, cx| this.restart_and_run_all(window, cx));
@@ -4535,7 +4712,6 @@ impl Notebook {
                     )
                     .separator();
 
-                let sandbox = weak.clone();
                 let local = weak.clone();
                 if active_colab_runtime.is_none() {
                     menu = menu.item(
@@ -4552,19 +4728,23 @@ impl Notebook {
                             }),
                     );
                 }
-                menu = menu.item(
-                    PopupMenuItem::new("Local sandbox · No network")
-                        .disabled(!connected)
-                        .on_click(move |_, window, cx| {
-                            let _ = sandbox.update(cx, |this, cx| {
-                                this.switch_backend(
-                                    turbobook::colab::KernelTarget::Sandbox,
-                                    window,
-                                    cx,
-                                )
-                            });
-                        }),
-                );
+                #[cfg(not(feature = "mac-app-store"))]
+                {
+                    let sandbox = weak.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Local sandbox · No network")
+                            .disabled(!connected)
+                            .on_click(move |_, window, cx| {
+                                let _ = sandbox.update(cx, |this, cx| {
+                                    this.switch_backend(
+                                        turbobook::colab::KernelTarget::Sandbox,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    );
+                }
                 // Google Colab section
                 if let Some(current_rt) = active_colab_runtime.clone() {
                     let w_local = weak.clone();
@@ -4676,40 +4856,48 @@ impl Notebook {
                     )
                     .separator();
 
-                if !discovered.is_empty() {
-                    let active_canon = if active_python.as_os_str().is_empty() {
-                        None
-                    } else {
-                        std::fs::canonicalize(&active_python).ok()
-                    };
-                    for item in discovered.iter().take(6) {
-                        let is_active = !is_colab
-                            && !active_python.as_os_str().is_empty()
-                            && (active_python == item.path
-                                || active_canon.as_ref().is_some_and(|canon| {
-                                    std::fs::canonicalize(&item.path)
-                                        .is_ok_and(|other| &other == canon)
-                                }));
-                        let prefix = if is_active { "✓ " } else { "" };
-                        let title = format!("{prefix}Python {} · {}", item.version, item.label);
-                        let target = item.path.clone();
-                        let wk = weak.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(title).on_click(move |_, window, cx| {
-                                let path = target.clone();
-                                let _ = wk.update(cx, |this, cx| {
-                                    this.restart_kernel(Some(path), window, cx)
-                                });
-                            }));
+                #[cfg(not(feature = "mac-app-store"))]
+                {
+                    if !discovered.is_empty() {
+                        let active_canon = if active_python.as_os_str().is_empty() {
+                            None
+                        } else {
+                            std::fs::canonicalize(&active_python).ok()
+                        };
+                        for item in discovered.iter().take(6) {
+                            let is_active = !is_colab
+                                && !active_python.as_os_str().is_empty()
+                                && (active_python == item.path
+                                    || active_canon.as_ref().is_some_and(|canon| {
+                                        std::fs::canonicalize(&item.path)
+                                            .is_ok_and(|other| &other == canon)
+                                    }));
+                            let prefix = if is_active { "✓ " } else { "" };
+                            let title = format!("{prefix}Python {} · {}", item.version, item.label);
+                            let target = item.path.clone();
+                            let wk = weak.clone();
+                            menu = menu.item(PopupMenuItem::new(title).on_click(
+                                move |_, window, cx| {
+                                    let path = target.clone();
+                                    let _ = wk.update(cx, |this, cx| {
+                                        this.restart_kernel(Some(path), window, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        menu = menu.separator();
                     }
-                    menu = menu.separator();
+                    menu = menu.item(PopupMenuItem::new("Switch Interpreter…").on_click(
+                        move |_, window, cx| {
+                            let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
+                        },
+                    ));
                 }
-                menu.item(PopupMenuItem::new("Switch Interpreter…").on_click(
-                    move |_, window, cx| {
-                        let _ = w6.update(cx, |this, cx| this.switch_interpreter(window, cx));
-                    },
-                ))
-                .item(
+                #[cfg(feature = "mac-app-store")]
+                {
+                    let _ = (&discovered, &active_python, is_colab, &w6);
+                }
+                menu.item(
                     PopupMenuItem::new("Session Details…").on_click(move |_, window, cx| {
                         let _ = w7.update(cx, |this, cx| this.session_details(window, cx));
                     }),
@@ -4809,13 +4997,19 @@ impl Notebook {
     }
 }
 
-fn row_button_keep(id: String, cx: &mut Context<Notebook>) -> Div {
-    row().child(command_button(
-        "keep",
-        "Keep as Cell",
-        Request::Keep { id },
-        cx,
-    ))
+fn row_button_keep(id: String, pull_blocking: bool, cx: &mut Context<Notebook>) -> Div {
+    row().child(
+        make_button(
+            "keep",
+            "Keep as Cell",
+            move |this, window, cx| this.keep_run_as_cell(id.clone(), window, cx),
+            cx,
+        )
+        .disabled(pull_blocking)
+        .when(pull_blocking, |btn| {
+            btn.tooltip("Waiting for Google Drive pull to finish")
+        }),
+    )
 }
 
 pub(crate) struct NotebookContent {
@@ -5337,74 +5531,120 @@ impl Render for Notebook {
             .on_action(cx.listener(|this, _: &OpenQuickOpen, window, cx| {
                 this.open_palette(PaletteMode::QuickOpen, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &OpenFind, window, cx| this.open_find_bar(false, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &OpenFindReplace, window, cx| {
-                this.open_find_bar(true, window, cx)
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.open_find_bar(false, window, cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &FindNext, window, cx| this.find_next(window, cx)))
-            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| this.find_prev(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &ToggleOutline, window, cx| this.show_outline(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &OpenFindReplace, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.open_find_bar(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.find_next(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.find_prev(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleOutline, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.show_outline(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SplitCellAtCursor, window, cx| {
-                this.split_active_cell(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.split_active_cell(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &MergeCellBelow, window, cx| {
-                this.merge_active_cell_below(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.merge_active_cell_below(window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &SaveNotebookClean, window, cx| this.save_clean(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SaveNotebookClean, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.save_clean(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ExportAsIpynb, window, cx| {
-                this.export_as(ExportFormat::Ipynb, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Ipynb, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsPy, window, cx| {
-                this.export_as(ExportFormat::Py, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Py, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsMd, window, cx| {
-                this.export_as(ExportFormat::Md, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Md, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportAsHtml, window, cx| {
-                this.export_as(ExportFormat::Html, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.export_as(ExportFormat::Html, window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &AskActiveAgent, window, cx| {
-                    this.ask_active_agent(window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &AskActiveAgent, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.ask_active_agent(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowSessionDetails, window, cx| {
-                this.session_details(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.session_details(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RunAllCells, window, cx| {
-                this.run_range(RunScope::All, None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.run_range(RunScope::All, None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RestartKernel, window, cx| {
-                this.restart_kernel(None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.restart_kernel(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RestartAndRunAll, window, cx| {
-                this.restart_and_run_all(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.restart_and_run_all(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ClearAllOutputs, window, cx| {
-                this.clear_outputs(None, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.clear_outputs(None, window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleRightPane, window, cx| this.toggle_pane(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleRightPane, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.toggle_pane(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ShowProjectAgents, window, cx| {
-                this.show_project_picker(window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.show_project_picker(window, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &OpenProject, window, cx| this.pick_project(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &SaveNotebook, window, cx| {
-                    this.save(false, false, window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &OpenProject, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.pick_project(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveNotebook, window, cx| {
+                if this.plot_lightbox.is_none() {
+                    this.save(false, false, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SaveNotebookAs, window, cx| {
-                this.save(true, false, window, cx)
+                if this.plot_lightbox.is_none() {
+                    this.save(true, false, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CloseNotebook, window, cx| {
                 if this.ask_close(window, cx) {
@@ -5446,8 +5686,13 @@ impl Render for Notebook {
                     .children(picker),
             );
         let disconnected = self.state.is_some() && !self.connected() && !self.connecting;
-        let notice = self.message.as_deref().or_else(|| self.saved_notice());
-        if disconnected || notice.is_some() {
+        let status_recovery_error = self.status_probe_recovery_error.as_deref();
+        let notice = self
+            .message
+            .as_deref()
+            .filter(|msg| status_recovery_error != Some(*msg))
+            .or_else(|| self.saved_notice());
+        if disconnected || status_recovery_error.is_some() || notice.is_some() {
             root = root.child(
                 column()
                     .gap_0()
@@ -5476,6 +5721,20 @@ impl Render for Notebook {
                                 )),
                         )
                     })
+                    .children(status_recovery_error.map(|detail| {
+                        row()
+                            .id("status-recovery-banner")
+                            .px(px(SPACE))
+                            .py_1()
+                            .bg(colors.warning.opacity(0.09))
+                            .child(label(detail.to_owned(), colors.warning).flex_1().min_w_0())
+                            .child(make_button(
+                                "retry-status-recovery",
+                                "Retry",
+                                |this, w, cx| this.retry_resumed_status_recovery(w, cx),
+                                cx,
+                            ))
+                    }))
                     .children(notice.map(|text| {
                         let color = if self.message.is_some() {
                             colors.danger
@@ -5690,7 +5949,7 @@ impl Render for Notebook {
         let lightbox = self
             .plot_lightbox
             .clone()
-            .map(|plot| render_plot_lightbox(plot, colors, cx));
+            .map(|plot| render_plot_lightbox(plot, &self.plot_lightbox_focus, colors, cx));
         let remote_save = self.render_remote_save(colors, cx);
         let drive_modal = self.render_drive_modal(colors, cx);
         let colab_download_modal = self.render_colab_download_modal(colors, cx);
@@ -5726,12 +5985,18 @@ impl Render for Notebook {
     }
 }
 
-fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) -> AnyElement {
+fn render_plot_lightbox(
+    plot: Plot,
+    focus: &gpui_kit::FocusHandle,
+    colors: Colors,
+    cx: &mut Context<Notebook>,
+) -> AnyElement {
     let mono = cx.theme().mono_font_family.clone();
     let copy_bytes = plot.png_bytes.clone();
     let save_bytes = plot.png_bytes.clone();
     div()
         .id("plot-lightbox-backdrop")
+        .track_focus(focus)
         .absolute()
         .inset_0()
         .occlude()
@@ -5742,9 +6007,8 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
         .justify_center()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.plot_lightbox = None;
-                cx.notify();
+            cx.listener(|this, _, window, cx| {
+                this.close_plot_lightbox(window, cx);
             }),
         )
         .child(
@@ -5847,9 +6111,8 @@ fn render_plot_lightbox(plot: Plot, colors: Colors, cx: &mut Context<Notebook>) 
                                         .hover(|s| {
                                             s.bg(colors.ink(0.10)).text_color(colors.foreground)
                                         })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.plot_lightbox = None;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_plot_lightbox(window, cx);
                                         }))
                                         .child(Icon::new(IconName::Close).xsmall()),
                                 ),
@@ -5923,9 +6186,13 @@ impl Notebook {
             }
             Inspector::Output(id) => {
                 let id = id.clone();
-                let status = self.result_status(&id);
+                let range = self.result_range(&id).filter(|r| r.count > 0);
+                let status = match self.result_status(&id) {
+                    "No output" if range.is_some() => "Output",
+                    other => other,
+                };
                 let title = format!("Cell {} · {status}", self.row(&id) + 1);
-                let body = if let Some(range) = self.result_range(&id).filter(|r| r.count > 0) {
+                let body = if let Some(range) = range {
                     let view = self.output(&range, window, cx);
                     output_list(
                         self,
@@ -6363,6 +6630,7 @@ mod tests {
                     run: "run-stdin".into(),
                     prompt: "Password: ".into(),
                     password: true,
+                    sequence: 1,
                 });
                 let owner = OutputOwner::Run {
                     id: "run-stdin".into(),
@@ -6422,6 +6690,124 @@ mod tests {
             let root = root.downcast::<Root>().unwrap();
             let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
             assert!(book.read(cx).plot_lightbox.is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn consecutive_stdin_prompts_reset_input_by_sequence_and_ignore_stale_submit(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::base::Root;
+        use turbobook::protocol::{Run, StdinPrompt};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::appearance::init(cx);
+        });
+
+        let window = cx.open_window(size(px(1100.), px(700.)), |window, cx| {
+            let book = cx.new(|cx| {
+                let mut book = Notebook::unconnected(None, cx);
+                let mut snap = crate::notebook::tests::state(1, "getpass(); input('Name: ')");
+                snap.active = Some("run-stdin".into());
+                snap.stdin_prompt = Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Password: ".into(),
+                    password: true,
+                    sequence: 1,
+                });
+                book.receive(snap, window, cx);
+                book.runs.insert(
+                    "run-stdin".into(),
+                    RunView {
+                        run: Run {
+                            id: "run-stdin".into(),
+                            cell: Some("cell".into()),
+                            revision: Some(1),
+                            source: "getpass(); input('Name: ')".into(),
+                            actor: "mac".into(),
+                            started: true,
+                            outcome: None,
+                            outputs: Vec::new(),
+                            duration_ms: None,
+                        },
+                        kind: ActorKind::Mac,
+                        outputs: OutputRange {
+                            owner: OutputOwner::Run {
+                                id: "run-stdin".into(),
+                            },
+                            count: 0,
+                        },
+                    },
+                );
+                book
+            });
+            Root::new(book, window, cx)
+        });
+
+        // Draw prompt #1 and type a secret into it.
+        cx.update_window(window.into(), |root, window, cx| {
+            window.draw(cx).clear(cx);
+            let root = root.downcast::<Root>().unwrap();
+            let book = root.read(cx).view().clone().downcast::<Notebook>().unwrap();
+            let (run, seq, input1) = book
+                .read(cx)
+                .stdin_input
+                .clone()
+                .expect("prompt 1 stdin input");
+            assert_eq!(run, "run-stdin");
+            assert_eq!(seq, 1);
+            input1.update(cx, |input, cx| input.set_value("s3cr3t", window, cx));
+            assert_eq!(input1.read(cx).value().as_ref(), "s3cr3t");
+
+            // Deliver consecutive prompt #2 on the same run; input must reset cleanly.
+            book.update(cx, |book, cx| {
+                let mut snap = book.state.clone().unwrap();
+                snap.event += 1;
+                snap.stdin_prompt = Some(StdinPrompt {
+                    run: "run-stdin".into(),
+                    prompt: "Name: ".into(),
+                    password: false,
+                    sequence: 2,
+                });
+                book.receive(snap, window, cx);
+                assert!(
+                    book.stdin_input.is_none(),
+                    "advancing prompt sequence must clear previous stdin input"
+                );
+            });
+
+            // Redraw to mount fresh input for prompt #2.
+            window.draw(cx).clear(cx);
+            let (run2, seq2, input2) = book
+                .read(cx)
+                .stdin_input
+                .clone()
+                .expect("prompt 2 stdin input");
+            assert_eq!(run2, "run-stdin");
+            assert_eq!(seq2, 2);
+            assert_eq!(
+                input2.read(cx).value().as_ref(),
+                "",
+                "prompt 2 must start empty instead of reusing prior password"
+            );
+            input2.update(cx, |input, cx| input.set_value("ada", window, cx));
+
+            // A stale submit carrying sequence 1 must NOT consume or clear prompt #2's input.
+            book.update(cx, |book, cx| {
+                book.submit_stdin_reply("run-stdin".into(), 1, window, cx);
+                let (_, kept_seq, kept_input) = book
+                    .stdin_input
+                    .as_ref()
+                    .expect("prompt 2 input must remain intact after stale submit");
+                assert_eq!(*kept_seq, 2);
+                assert_eq!(kept_input.read(cx).value().as_ref(), "ada");
+
+                // Submitting with matching sequence 2 consumes prompt #2 cleanly.
+                book.submit_stdin_reply("run-stdin".into(), 2, window, cx);
+                assert!(book.stdin_input.is_none());
+            });
         })
         .unwrap();
     }

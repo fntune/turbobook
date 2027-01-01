@@ -109,10 +109,17 @@ def main() -> None:
     """Run the package tests with an isolated notebook directory."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--arch",
+        choices=("arm64", "x86_64"),
+        default="arm64",
+        help="expected Linux architecture (default: arm64)",
+    )
     parser.add_argument("--sandbox", action="store_true", help="also test Docker on this Linux host")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    assert platform.system() == "Linux" and platform.machine() in ("aarch64", "arm64")
+    expected_machines = ("aarch64", "arm64") if args.arch == "arm64" else ("x86_64", "amd64")
+    assert platform.system() == "Linux" and platform.machine() in expected_machines
     assert sys.version_info >= (3, 12)
     binary = args.binary.resolve(strict=True)
     logging.info(subprocess.check_output([str(binary), "--version"], text=True).strip())

@@ -35,7 +35,7 @@ Test the native Mac notebook editor with Python included. Try a new notebook and
 
 ## What to test
 
-Open a copy of an existing notebook from Finder. Run its cells with the Python menu. Save, quit, and reopen the notebook. Confirm that the saved results match. Then create a new notebook, enter a Python expression, and press Command-Return. Include the macOS version and file type in any report.
+Open a copy of an existing notebook from Finder. Run its cells with the Kernel menu. Save, quit, and reopen the notebook. Confirm that the saved results match. Then create a new notebook, enter a Python expression, and press Command-Return. Include the macOS version and file type in any report.
 
 ## Review notes
 
@@ -53,4 +53,4 @@ Press Command-Return. The result is 13.0. In a new cell, run `[ms for ms in samp
 
 ## Before entering the listing
 
-Use the [support page](https://github.com/fntune/turbobook/blob/docs/shared-python-session/docs/support.md) and [privacy page](https://github.com/fntune/turbobook/blob/docs/shared-python-session/docs/privacy.md) as drafts. Verify the final public pages, a support contact, and the Store build's data practices before entering permanent URLs. Confirm the copyright holder, review contact, age rating, pricing, territories, and export answers in App Store Connect. No account declarations are implied by this draft.
+Use the [support page](https://github.com/fntune/turbobook/blob/main/docs/support.md) and [privacy page](https://github.com/fntune/turbobook/blob/main/docs/privacy.md) as drafts. Verify the final public pages, a support contact, and the Store build's data practices before entering permanent URLs. Confirm the copyright holder, review contact, age rating, pricing, territories, and export answers in App Store Connect. No account declarations are implied by this draft.

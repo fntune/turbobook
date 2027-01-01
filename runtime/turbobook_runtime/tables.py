@@ -63,13 +63,15 @@ def _capture_table(
     names: Iterable[object],
     types: Iterable[object],
     rows: Iterable[Sequence[object]],
+    *,
+    row_count_exact: bool = True,
 ) -> tuple[str, str]:
     columns = [
         {"name": _clip(str(name), 256)[0], "dtype": _clip(str(dtype), 128)[0]}
         for name, dtype in zip(names, types, strict=True)
     ]
     values: list[list[str | float | int | bool | None]] = []
-    preview = {
+    preview: dict[str, Any] = {
         "total_rows": total_rows,
         "total_columns": total_columns,
         "columns": columns,
@@ -77,6 +79,8 @@ def _capture_table(
         "omitted_rows": total_rows,
         "omitted_columns": total_columns - len(columns),
         "truncated_values": 0,
+        "row_count_exact": row_count_exact,
+        "has_more": not row_count_exact,
     }
     available = MAX_TABLE_BYTES - len(_encode(preview)) - 32
     for row in rows:
@@ -87,15 +91,16 @@ def _capture_table(
             break
         values.append(converted)
         preview["truncated_values"] += sum(truncated for _, truncated in scalars)
-    preview["omitted_rows"] = total_rows - len(values)
+    preview["omitted_rows"] = max(0, total_rows - len(values))
 
-    heading = f"{total_rows:,} rows × {total_columns:,} columns"
+    row_label = f"{total_rows:,}" if row_count_exact else f"{len(values):,}+"
+    heading = f"{row_label} rows × {total_columns:,} columns"
     text_rows = [" | ".join(_clip(column["name"], 24)[0] for column in columns[:8])]
     text_rows.extend(
         " | ".join(_clip("null" if value is None else str(value), 24)[0] for value in row[:8])
         for row in values[:8]
     )
-    if total_rows > 8 or total_columns > 8 or preview["truncated_values"]:
+    if not row_count_exact or total_rows > 8 or total_columns > 8 or preview["truncated_values"]:
         text_rows.append("… (preview)")
     return "\n".join([heading, *text_rows]), _encode(preview).decode("utf-8")
 
@@ -116,14 +121,24 @@ def _pandas_table(value: Any) -> tuple[str, str]:
     return _capture_table(count, width + levels, subset.columns, subset.dtypes, rows)
 
 
+def _polars_table(value: Any) -> tuple[str, str]:
+    count, width = value.shape
+    subset = value.head(MAX_TABLE_ROWS).select(value.columns[:MAX_TABLE_COLUMNS])
+    return _capture_table(count, width, subset.columns, subset.dtypes, subset.iter_rows())
+
+
 def register_table_formatter(shell: Any) -> None:
     """Add a native preview alongside the kernel's normal plain-text result."""
     from IPython.core.formatters import BaseFormatter
 
     class TableFormatter(BaseFormatter):
         def __call__(self, obj: Any) -> dict[str, Any] | None:
-            if not self.enabled or not isinstance(obj, getattr(sys.modules.get("pandas"), "DataFrame", ())):
+            if not self.enabled:
                 return None
-            return json.loads(_pandas_table(obj)[1])
+            if isinstance(obj, getattr(sys.modules.get("pandas"), "DataFrame", ())):
+                return json.loads(_pandas_table(obj)[1])
+            if isinstance(obj, getattr(sys.modules.get("polars"), "DataFrame", ())):
+                return json.loads(_polars_table(obj)[1])
+            return None
 
     shell.display_formatter.formatters[TABLE_MIME] = TableFormatter(format_type=TABLE_MIME)

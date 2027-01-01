@@ -1,4 +1,5 @@
 use crate::connection::explain;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -23,18 +24,164 @@ use turbobook::{
     editor::{Editor, Mode, merge_sources},
     protocol::{
         AcceptedCell, ActorKind, Cell, CellChange, CellKind, CellSubmission, Draft, Lifetime,
-        MoveTarget, OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange, RunScope,
-        RunState, SessionChange, Snapshot, StreamFrame,
+        MoveTarget, Output, OutputOwner, OutputRange, Projection, Reply, Request, Run, RunChange,
+        RunScope, RunState, SessionChange, Snapshot, StreamFrame,
     },
 };
 
 use crate::{
     appearance::PaneTab,
-    connection::{Connection, request},
+    connection::{Connection, ReceivedFrame, request},
     output::{PresentedOutput, StreamChannel},
     preferences::EditingMode,
     transcript::Transcript,
 };
+
+fn state_kernel_generation(state: &turbobook::protocol::SessionState) -> u64 {
+    state.kernel_generation
+}
+
+fn snapshot_kernel_generation(snapshot: &Snapshot) -> u64 {
+    snapshot.kernel_generation
+}
+
+fn state_drive_sync_in_flight(state: &turbobook::protocol::SessionState) -> bool {
+    state.drive_sync_in_flight
+}
+
+fn snapshot_drive_sync_in_flight(snapshot: &Snapshot) -> bool {
+    snapshot.drive_sync_in_flight
+}
+
+pub(crate) fn state_drive_sync_operation_id(
+    state: &turbobook::protocol::SessionState,
+) -> Option<&str> {
+    state.drive_sync_operation_id.as_deref()
+}
+
+pub(crate) fn snapshot_drive_sync_operation_id(snapshot: &Snapshot) -> Option<&str> {
+    snapshot.drive_sync_operation_id.as_deref()
+}
+
+pub(crate) fn drive_pull_completion_fields(
+    outcome: &turbobook::protocol::DrivePullCompletion,
+) -> (&str, bool, bool) {
+    (
+        outcome.operation_id.as_str(),
+        outcome.committed,
+        outcome.discard_drafts,
+    )
+}
+
+pub(crate) fn state_last_drive_pull_outcome(
+    state: &turbobook::protocol::SessionState,
+) -> Option<(&str, bool, bool)> {
+    state
+        .last_drive_pull_outcome
+        .as_ref()
+        .map(drive_pull_completion_fields)
+}
+
+pub(crate) fn snapshot_last_drive_pull_outcome(snapshot: &Snapshot) -> Option<(&str, bool, bool)> {
+    snapshot
+        .last_drive_pull_outcome
+        .as_ref()
+        .map(drive_pull_completion_fields)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DriveSyncReconcileSource {
+    /// Subscription `SessionChange` or non-reconnected `Projection` (may be an earlier queued event).
+    StreamEvent,
+    /// Reconnected `Projection` tagged with the monotonic epoch at which its subscription started.
+    ReconnectedProjection { subscription_epoch: u64 },
+    /// Authoritative `Request::Status` / `Request::Snapshot` probe sent AFTER transport failure or
+    /// reconnect, or a caught-up status reconciliation.
+    AuthoritativeProbe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DrivePullDiscardConfirmation {
+    ConfirmedDiscard,
+    ConfirmedPreserve,
+    Unconfirmed,
+}
+
+pub(crate) fn notebook_path_digest(path: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()))
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DriveSyncServerState {
+    pub(crate) in_flight: bool,
+    pub(crate) operation_id: Option<String>,
+    /// `(operation_id, committed, discard_drafts)` from `DrivePullCompletion`.
+    pub(crate) last_pull_outcome: Option<(String, bool, bool)>,
+}
+
+impl DriveSyncServerState {
+    #[cfg(test)]
+    pub(crate) fn from_in_flight(in_flight: bool) -> Self {
+        Self {
+            in_flight,
+            operation_id: None,
+            last_pull_outcome: None,
+        }
+    }
+
+    pub(crate) fn from_session_state(state: &turbobook::protocol::SessionState) -> Self {
+        Self {
+            in_flight: state_drive_sync_in_flight(state),
+            operation_id: state_drive_sync_operation_id(state).map(str::to_owned),
+            last_pull_outcome: state_last_drive_pull_outcome(state)
+                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
+        }
+    }
+
+    pub(crate) fn from_snapshot(snapshot: &Snapshot) -> Self {
+        Self {
+            in_flight: snapshot_drive_sync_in_flight(snapshot),
+            operation_id: snapshot_drive_sync_operation_id(snapshot).map(str::to_owned),
+            last_pull_outcome: snapshot_last_drive_pull_outcome(snapshot)
+                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NotebookStatusProbe {
+    pub(crate) id: String,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) path_digest: Option<String>,
+    pub(crate) event: u64,
+    pub(crate) kernel_generation: u64,
+    pub(crate) drive_state: DriveSyncServerState,
+}
+
+pub(crate) fn fetch_session_status(client: &Client) -> Result<NotebookStatusProbe> {
+    let status = client.status()?;
+    Ok(NotebookStatusProbe {
+        id: status.id,
+        path: status.path,
+        path_digest: status.path_digest,
+        event: status.event,
+        kernel_generation: status.kernel_generation,
+        drive_state: DriveSyncServerState {
+            in_flight: status.drive_sync_in_flight,
+            operation_id: status.drive_sync_operation_id,
+            last_pull_outcome: status
+                .last_drive_pull_outcome
+                .as_ref()
+                .map(drive_pull_completion_fields)
+                .map(|(op_id, committed, discard)| (op_id.to_owned(), committed, discard)),
+        },
+    })
+}
+
+fn run_state_kernel_generation(run: &RunState) -> Option<u64> {
+    run.kernel_generation
+}
 
 mod agents;
 mod branches;
@@ -76,8 +223,30 @@ struct SharedCellClipboard(Vec<YankedCell>);
 impl gpui_kit::Global for SharedCellClipboard {}
 
 pub(crate) const EMPTY_CELL: &str = "";
+pub(crate) const EXPIRED_RUN_OUTPUT_MESSAGE: &str =
+    "Output expired / unavailable — this run's output is no longer retained in session history.";
 
 const PREVIEW_FIELDS: usize = 64;
+const LIST_OVERDRAW: Pixels = px(260.);
+const OUTPUT_OVERDRAW_ROW_MARGIN: usize = 3;
+const MAX_OUTPUT_OVERDRAW_ROW_MARGIN: usize = 8;
+const MAX_CACHED_OUTPUT_OWNERS: usize = 128;
+const MAX_CACHED_OUTPUT_BYTES: usize = 128 * 1024 * 1024;
+
+fn is_output_permanently_expired(error: &anyhow::Error) -> bool {
+    use turbobook::protocol::{ErrorCause, SessionRefusal};
+    if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<SessionRefusal>()
+            .is_some_and(|r| r.cause == Some(ErrorCause::NotFound) || r.code == "not_found")
+    }) {
+        return true;
+    }
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    msg.contains("no longer available")
+        || msg.contains("output expired")
+        || msg.contains("output does not exist")
+}
 
 pub(crate) struct Field {
     pub input: Entity<EditorState>,
@@ -90,8 +259,54 @@ pub(crate) struct Field {
     wrap_check_pending: bool,
     base: Arc<str>,
     revision: Option<u64>,
+    pub(crate) edit_generation: u64,
+    programmatic_replace_pending: usize,
+    programmatic_replace_text: Option<Arc<str>>,
     pub conflict: Option<Conflict>,
     _subscription: Subscription,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FieldSnapshot {
+    pub(crate) editor_entity_id: gpui_kit::EntityId,
+    pub(crate) text: String,
+    pub(crate) edit_generation: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PendingDestructiveDrivePull {
+    pub(crate) id: u64,
+    pub(crate) operation_id: String,
+    pub(crate) session_id: Option<String>,
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) server_path: Option<PathBuf>,
+    pub(crate) disconnected: bool,
+    pub(crate) initiated_epoch: u64,
+    pub(crate) recovery_epoch: Option<u64>,
+    pub(crate) confirmed_started_at_event: Option<u64>,
+    pub(crate) observed_competing_sync: bool,
+    pub(crate) pending_status_probe_generation: Option<u64>,
+    pub(crate) last_delayed_busy_probe_event: Option<u64>,
+    pub(crate) drafts: HashMap<String, FieldSnapshot>,
+}
+
+struct DeferredDriveStatusReconcile {
+    path: Option<PathBuf>,
+    path_digest: Option<String>,
+    drive_state: DriveSyncServerState,
+    operation_id: Option<String>,
+    recovery_epoch: u64,
+    sync_operation_id: Option<String>,
+    sync_recovery_epoch: Option<u64>,
+    resume_generation: u64,
+}
+
+struct PendingResumedWidgetReplay {
+    session_id: String,
+    target_sequence: Option<u64>,
+    awaiting_widgets: bool,
+    reconcile_pull_on_catchup: Option<DeferredDriveStatusReconcile>,
+    deferred_kernel_generation: Option<u64>,
 }
 
 impl Field {
@@ -117,6 +332,20 @@ impl Field {
     fn dirty(&self, id: &str, cx: &App) -> bool {
         (!id.is_empty() && self.revision.is_none())
             || self.input.read(cx).text() != self.base.as_ref()
+    }
+
+    fn replace_source_programmatic(
+        &mut self,
+        source: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> usize {
+        let (offset, changed) = replace_source_checked(&self.input, source, window, cx);
+        if changed {
+            self.programmatic_replace_pending += 1;
+            self.programmatic_replace_text = Some(Arc::from(source));
+        }
+        offset
     }
 }
 
@@ -151,6 +380,9 @@ struct LoadedOutput {
     received: usize,
     requested: usize,
     error: Option<String>,
+    estimated_bytes: usize,
+    widget_ids: Vec<String>,
+    kernel_generation: Option<u64>,
 }
 
 impl LoadedOutput {
@@ -158,6 +390,14 @@ impl LoadedOutput {
         self.received += outputs.len();
         let mut outputs = outputs.into_iter().peekable();
         while let Some(output) = outputs.next() {
+            self.estimated_bytes = self
+                .estimated_bytes
+                .saturating_add(output.estimated_bytes());
+            if let Some(widget_id) = output.widget_id()
+                && !self.widget_ids.iter().any(|id| id == widget_id)
+            {
+                self.widget_ids.push(widget_id.to_owned());
+            }
             let PresentedOutput::Stream(channel, text) = output else {
                 self.has_copyable_result = self.has_copyable_result || output.has_copyable_text();
                 self.values.push(OutputItem::Result(Arc::new(output)));
@@ -173,14 +413,19 @@ impl LoadedOutput {
                     view
                 }
             };
+            let mut batch = vec![text];
+            while let Some(next_chunk) = outputs.next_if(
+                |output| matches!(output, PresentedOutput::Stream(next, _) if *next == channel),
+            ) {
+                self.estimated_bytes = self
+                    .estimated_bytes
+                    .saturating_add(next_chunk.estimated_bytes());
+                if let PresentedOutput::Stream(_, next_text) = next_chunk {
+                    batch.push(next_text);
+                }
+            }
             view.update(cx, |transcript, cx| {
-                let rest = std::iter::from_fn(|| {
-                    match outputs.next_if(|output| matches!(output, PresentedOutput::Stream(next, _) if *next == channel)) {
-                        Some(PresentedOutput::Stream(_, text)) => Some(text),
-                        _ => None,
-                    }
-                });
-                transcript.extend(std::iter::once(text).chain(rest), cx);
+                transcript.extend(batch.into_iter(), cx);
             });
         }
     }
@@ -220,6 +465,21 @@ struct PublishedAction {
     finish: CellAction,
 }
 
+struct PendingCellReplacement {
+    id: String,
+    base_text: Arc<str>,
+    base_revision: Option<u64>,
+    source: String,
+    run: bool,
+}
+
+pub(crate) struct SqlIntoEdit {
+    pub cell_id: String,
+    pub input: Entity<InputState>,
+    pub initial_value: Option<String>,
+    pub captured_revision: Option<u64>,
+}
+
 pub(crate) struct Notebook {
     #[cfg(target_os = "macos")]
     input_presentation: crate::presentation::InputPresentation,
@@ -227,9 +487,12 @@ pub(crate) struct Notebook {
     pub(crate) remote: Option<crate::workspace_state::RemoteTab>,
     remote_save: Option<remote_save::RemoteSave>,
     generation: u64,
+    subscription_generation: u64,
+    pub(crate) resume_generation: u64,
     branches: branches::Branches,
     pub state: Option<Snapshot>,
     pub runs: HashMap<String, RunView>,
+    run_kernel_generations: HashMap<String, Option<u64>>,
     pub scratch_count: usize,
     pub activity_rows: VecDeque<String>,
     pub activity_scroll: ListState,
@@ -254,14 +517,38 @@ pub(crate) struct Notebook {
     pub schema_panel: crate::schema_panel::SchemaPanelState,
     pub lsp: crate::completion::LspManager,
     pub widgets: crate::widgets::WidgetHost,
+    pub(crate) widget_client_id: String,
+    pub(crate) kernel_generation: Option<u64>,
     pub plot_lightbox: Option<crate::output::Plot>,
+    pub(crate) plot_lightbox_focus: FocusHandle,
+    plot_lightbox_return_focus: Option<FocusHandle>,
     pub colab_runtimes: Vec<turbobook::colab::ColabRuntime>,
     pub colab_loading: bool,
     pub colab_forms: crate::colab_forms::ColabFormUiState,
     pub drive_modal: Option<crate::drive_ui::DriveModalState>,
     pub colab_download_modal: Option<crate::drive_ui::ColabDownloadModalState>,
-    pub stdin_input: Option<(String, Entity<InputState>)>,
-    pub sql_into_edit: Option<(String, Entity<InputState>)>,
+    pub(crate) pending_drive_pull_confirm: Option<crate::drive_ui::PendingDrivePullConfirm>,
+    next_drive_sync_id: u64,
+    pub(crate) active_drive_sync_id: Option<u64>,
+    pub(crate) active_drive_sync_operation_id: Option<String>,
+    pub(crate) active_drive_sync_transport_lost: bool,
+    pub(crate) active_drive_sync_recovery_epoch: Option<u64>,
+    pub(crate) active_drive_sync_confirmed_event: Option<u64>,
+    active_drive_sync_observed_competing: bool,
+    active_drive_sync_pending_probe_generation: Option<u64>,
+    active_drive_sync_delayed_busy_probe_event: Option<u64>,
+    last_drive_sync_status_probe_epoch: Option<u64>,
+    pub(crate) active_local_drive_push_id: Option<u64>,
+    pub(crate) server_drive_sync_in_flight: bool,
+    pub(crate) last_observed_drive_pull_outcome: Option<(String, bool, bool)>,
+    last_drive_sync_state_event: u64,
+    last_kernel_generation_event: u64,
+    next_destructive_pull_id: u64,
+    pub(crate) pending_destructive_pull: Option<PendingDestructiveDrivePull>,
+    pub(crate) pending_local_drive_meta: Option<(PathBuf, turbobook::drive::DriveSyncMeta)>,
+    pub(crate) local_draft_generation: u64,
+    pub stdin_input: Option<(String, u64, Entity<InputState>)>,
+    pub sql_into_edit: Option<SqlIntoEdit>,
     agents: agents::AgentPanel,
     pub scroll: ListState,
     pub rows: Vec<String>,
@@ -280,18 +567,68 @@ pub(crate) struct Notebook {
     viewport_width: Pixels,
     estimate_heights: bool,
     outputs: HashMap<OutputOwner, LoadedOutput>,
+    output_lru: VecDeque<OutputOwner>,
+    cached_output_bytes: usize,
+    widget_owners: HashMap<String, HashSet<OutputOwner>>,
+    pending_reconnect_widget_owners: HashSet<OutputOwner>,
+    pub(crate) unverified_widget_owners: HashSet<OutputOwner>,
+    unverified_output_retry_attempts: HashMap<OutputOwner, u8>,
+    pub(crate) pending_reconnect_widget_flush: bool,
+    pending_resumed_widget_replay: Option<PendingResumedWidgetReplay>,
+    pub(crate) status_probe_recovery_error: Option<String>,
+    status_probe_subscription_recovery_attempted: bool,
+    fresh_subscription_stale_retries: u8,
+    detached_cell_runs: HashMap<String, HashSet<String>>,
+    expired_run_outputs: HashSet<String>,
     pub(crate) stream_lines: HashMap<OutputOwner, usize>,
     stream_text: HashMap<OutputOwner, String>,
     pending_draft: Option<LocalDraft>,
     draft_saved: Option<LocalDraft>,
+    unpublished_fields: HashSet<String>,
     draft_timer: Option<Task<()>>,
     sending_draft: bool,
     stream_task: Option<Task<()>>,
     publishing: bool,
     after_publish: Option<PublishedAction>,
+    pending_replacements: VecDeque<PendingCellReplacement>,
     closing: bool,
     close_after_draft: bool,
+    pending_close: bool,
+    close_attempt_seq: u64,
+    active_close_attempt: Option<u64>,
+    close_editor_in_flight: bool,
     recovering: bool,
+    _prefs_observer: Subscription,
+    #[cfg(test)]
+    force_output_eviction: bool,
+    #[cfg(test)]
+    drain_calls: usize,
+    #[cfg(test)]
+    pub(crate) test_connected_override: bool,
+    #[cfg(test)]
+    pub(crate) test_hold_submitted_cells: bool,
+    #[cfg(test)]
+    test_pending_submit_finish: Option<CellAction>,
+    #[cfg(test)]
+    pub(crate) test_submitted_cells: Vec<CellSubmission>,
+    #[cfg(test)]
+    pub(crate) test_sent_drafts: Vec<Option<Draft>>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_requests: Vec<Request>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_operation_ids: Vec<Option<String>>,
+    #[cfg(test)]
+    pub(crate) test_drive_sync_status_requests: usize,
+    #[cfg(test)]
+    pub(crate) test_status_probe_requests: Vec<(String, u64, u8)>,
+    #[cfg(test)]
+    pub(crate) test_subscription_recovery_attempts: usize,
+    #[cfg(test)]
+    pub(crate) test_retried_output_owners: Vec<OutputOwner>,
+    #[cfg(test)]
+    pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
+    #[cfg(test)]
+    pub(crate) test_commands: Vec<Request>,
 }
 
 impl Notebook {
@@ -341,7 +678,11 @@ impl Notebook {
     }
 
     pub(crate) fn is_pristine_untitled(&self, cx: &App) -> bool {
-        if self.path.is_some() || self.is_dirty() || self.is_running() {
+        if self.path.is_some()
+            || self.is_dirty()
+            || self.is_running()
+            || self.needs_close_confirmation(cx)
+        {
             return false;
         }
         let Some(state) = self.state.as_ref() else {
@@ -382,21 +723,29 @@ impl Notebook {
     }
 
     pub(crate) fn unconnected(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let scroll = ListState::new(0, ListAlignment::Top, px(260.));
+        let scroll = ListState::new(0, ListAlignment::Top, LIST_OVERDRAW);
         let weak = cx.weak_entity();
         scroll.set_scroll_handler(move |_, window, cx| {
             let _ = weak.update(cx, |this, _| {
                 this.controls.reading = Some(window.mouse_position().y);
             });
         });
+        let _prefs_observer = cx.observe_global::<crate::preferences::Preferences>(|this, cx| {
+            if this.sync_lsp_preferences(cx) {
+                cx.notify();
+            }
+        });
         Self {
             connection: None,
             remote: None,
             remote_save: None,
             generation: 0,
+            subscription_generation: 0,
+            resume_generation: 0,
             branches: Default::default(),
             state: None,
             runs: HashMap::new(),
+            run_kernel_generations: HashMap::new(),
             scratch_count: 0,
             activity_rows: VecDeque::new(),
             activity_scroll: ListState::new(0, ListAlignment::Top, px(150.)),
@@ -421,12 +770,36 @@ impl Notebook {
             schema_panel: Default::default(),
             lsp: Default::default(),
             widgets: Default::default(),
+            widget_client_id: uuid::Uuid::new_v4().to_string(),
+            kernel_generation: None,
             plot_lightbox: None,
+            plot_lightbox_focus: cx.focus_handle(),
+            plot_lightbox_return_focus: None,
             colab_runtimes: Vec::new(),
             colab_loading: false,
             colab_forms: Default::default(),
             drive_modal: None,
             colab_download_modal: None,
+            pending_drive_pull_confirm: None,
+            next_drive_sync_id: 0,
+            active_drive_sync_id: None,
+            active_drive_sync_operation_id: None,
+            active_drive_sync_transport_lost: false,
+            active_drive_sync_recovery_epoch: None,
+            active_drive_sync_confirmed_event: None,
+            active_drive_sync_observed_competing: false,
+            active_drive_sync_pending_probe_generation: None,
+            active_drive_sync_delayed_busy_probe_event: None,
+            last_drive_sync_status_probe_epoch: None,
+            active_local_drive_push_id: None,
+            server_drive_sync_in_flight: false,
+            last_observed_drive_pull_outcome: None,
+            last_drive_sync_state_event: 0,
+            last_kernel_generation_event: 0,
+            next_destructive_pull_id: 0,
+            pending_destructive_pull: None,
+            pending_local_drive_meta: None,
+            local_draft_generation: 0,
             stdin_input: None,
             sql_into_edit: None,
             agents: Default::default(),
@@ -447,10 +820,24 @@ impl Notebook {
             viewport_width: px(0.),
             estimate_heights: false,
             outputs: HashMap::new(),
+            output_lru: VecDeque::new(),
+            cached_output_bytes: 0,
+            widget_owners: HashMap::new(),
+            pending_reconnect_widget_owners: HashSet::new(),
+            unverified_widget_owners: HashSet::new(),
+            unverified_output_retry_attempts: HashMap::new(),
+            pending_reconnect_widget_flush: false,
+            pending_resumed_widget_replay: None,
+            status_probe_recovery_error: None,
+            status_probe_subscription_recovery_attempted: false,
+            fresh_subscription_stale_retries: 0,
+            detached_cell_runs: HashMap::new(),
+            expired_run_outputs: HashSet::new(),
             stream_lines: HashMap::new(),
             stream_text: HashMap::new(),
             pending_draft: None,
             draft_saved: None,
+            unpublished_fields: HashSet::new(),
             #[cfg(target_os = "macos")]
             input_presentation: Default::default(),
             draft_timer: None,
@@ -458,9 +845,45 @@ impl Notebook {
             stream_task: None,
             publishing: false,
             after_publish: None,
+            pending_replacements: VecDeque::new(),
             closing: false,
             close_after_draft: false,
+            pending_close: false,
+            close_attempt_seq: 0,
+            active_close_attempt: None,
+            close_editor_in_flight: false,
             recovering: false,
+            _prefs_observer,
+            #[cfg(test)]
+            force_output_eviction: false,
+            #[cfg(test)]
+            drain_calls: 0,
+            #[cfg(test)]
+            test_connected_override: false,
+            #[cfg(test)]
+            test_hold_submitted_cells: false,
+            #[cfg(test)]
+            test_pending_submit_finish: None,
+            #[cfg(test)]
+            test_submitted_cells: Vec::new(),
+            #[cfg(test)]
+            test_sent_drafts: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_requests: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_operation_ids: Vec::new(),
+            #[cfg(test)]
+            test_drive_sync_status_requests: 0,
+            #[cfg(test)]
+            test_status_probe_requests: Vec::new(),
+            #[cfg(test)]
+            test_subscription_recovery_attempts: 0,
+            #[cfg(test)]
+            test_retried_output_owners: Vec::new(),
+            #[cfg(test)]
+            test_push_new_copy_paths: Vec::new(),
+            #[cfg(test)]
+            test_commands: Vec::new(),
         }
     }
 
@@ -511,16 +934,25 @@ impl Notebook {
                 match outcome {
                     Ok((connection, frames)) => {
                         this.generation += 1;
+                        this.resume_generation = this.resume_generation.wrapping_add(1);
+                        this.status_probe_recovery_error = None;
+                        this.status_probe_subscription_recovery_attempted = false;
+                        this.fresh_subscription_stale_retries = 0;
+                        if this.state.is_some() {
+                            this.widgets.mark_reconnect_pending();
+                        }
+                        let reconnected_session_id = connection.session_id().to_owned();
                         if let Some(branch) = &mut this.branches.attached {
-                            branch.session = Some(connection.session_id().into());
+                            branch.session = Some(reconnected_session_id.clone());
                         }
                         if let Some(remote) = &mut this.remote {
-                            remote.session = Some(connection.session_id().into());
+                            remote.session = Some(reconnected_session_id.clone());
                         }
                         this.connection = Some(connection);
                         this.draft_saved = None;
                         this.subscribe(frames, window, cx);
                         this.agent_ssh_reconnected(cx);
+                        this.on_manual_reconnect_connected(&reconnected_session_id, window, cx);
                     }
                     Err(error) => {
                         this.connecting = false;
@@ -542,37 +974,108 @@ impl Notebook {
         });
     }
 
-    fn disconnect_session(&mut self) {
+    pub(crate) fn on_manual_reconnect_connected(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let retains_unresolved_pull = self.pending_destructive_pull.as_ref().is_some_and(|p| {
+            p.disconnected
+                && p.session_id
+                    .as_deref()
+                    .is_none_or(|expected| expected == session_id)
+        });
+        let retains_unresolved_sync = self.active_drive_sync_transport_lost
+            && self
+                .state
+                .as_ref()
+                .is_none_or(|state| state.id == session_id);
+        if retains_unresolved_pull || retains_unresolved_sync {
+            self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
+        }
+    }
+
+    pub(crate) fn disconnect_session(&mut self) {
         self.connection.take();
         self.branches.disconnected();
         self.generation += 1;
+        self.subscription_generation = self.subscription_generation.wrapping_add(1);
+        self.resume_generation = self.resume_generation.wrapping_add(1);
+        self.widgets.requeue_in_flight_on_disconnect();
+        self.pending_reconnect_widget_flush = false;
+        self.pending_resumed_widget_replay = None;
+        self.status_probe_recovery_error = None;
+        self.status_probe_subscription_recovery_attempted = false;
+        self.fresh_subscription_stale_retries = 0;
         self.reset_experiment_history();
         self.sending_draft = false;
         self.close_after_draft = false;
+        self.pending_close = false;
+        self.active_close_attempt = None;
+        self.close_editor_in_flight = false;
+        self.pending_drive_pull_confirm = None;
+        self.active_drive_sync_id = None;
+        self.active_drive_sync_operation_id = None;
+        self.active_drive_sync_transport_lost = false;
+        self.active_drive_sync_recovery_epoch = None;
+        self.active_drive_sync_confirmed_event = None;
+        self.active_drive_sync_observed_competing = false;
+        self.active_drive_sync_pending_probe_generation = None;
+        self.active_drive_sync_delayed_busy_probe_event = None;
+        self.last_drive_sync_status_probe_epoch = None;
+        self.server_drive_sync_in_flight = false;
+        self.unverified_output_retry_attempts.clear();
+        // Retain `active_local_drive_push_id` (independent local upload task),
+        // `unverified_widget_owners` (still unverified across disconnect), and
+        // `pending_destructive_pull` (reconciled on reconnect via authoritative server state).
+        if let Some(pending) = &mut self.pending_destructive_pull {
+            pending.disconnected = true;
+            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
+            pending.pending_status_probe_generation = None;
+            pending.last_delayed_busy_probe_event = None;
+        }
         self.recovering = false;
         self.draft_timer.take();
         self.connecting = false;
+        self.variables_panel.loading = false;
+        self.colab_loading = false;
+        self.pending_replacements.clear();
         self.reset_publish();
+        #[cfg(test)]
+        {
+            self.test_pending_submit_finish = None;
+        }
     }
 
     fn subscribe(
         &mut self,
-        frames: async_channel::Receiver<Result<StreamFrame>>,
+        frames: async_channel::Receiver<Result<ReceivedFrame>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.subscription_generation = self.subscription_generation.wrapping_add(1);
+        let sub_gen = self.subscription_generation;
         let executor = cx.background_executor().clone();
         self.stream_task = Some(cx.spawn_in(window, async move |weak, cx| {
             while let Ok(first) = frames.recv().await {
-                let Ok(interval) = weak.update_in(cx, |_, window, cx| {
-                    window
-                        .refresh_interval(cx)
-                        .unwrap_or(Duration::from_millis(16))
+                let Ok(interval) = weak.update_in(cx, |this, window, cx| {
+                    (this.subscription_generation == sub_gen).then(|| {
+                        window
+                            .refresh_interval(cx)
+                            .unwrap_or(Duration::from_millis(16))
+                    })
                 }) else {
+                    break;
+                };
+                let Some(interval) = interval else {
                     break;
                 };
                 executor.timer(interval).await;
                 let Ok(keep) = weak.update_in(cx, |this, window, cx| {
+                    if this.subscription_generation != sub_gen {
+                        return false;
+                    }
                     let mut changed = false;
                     for frame in std::iter::once(first)
                         .chain(std::iter::from_fn(|| frames.try_recv().ok()).take(63))
@@ -582,6 +1085,12 @@ impl Notebook {
                             return false;
                         };
                         changed |= redraw;
+                        if this.subscription_generation != sub_gen {
+                            if changed {
+                                cx.notify();
+                            }
+                            return false;
+                        }
                     }
                     if changed {
                         cx.notify();
@@ -597,55 +1106,1947 @@ impl Notebook {
         }));
     }
 
-    fn stream_frame(
+    pub(crate) fn stream_frame(
         &mut self,
-        frame: Result<StreamFrame>,
+        frame: Result<ReceivedFrame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
         match frame {
-            Ok(StreamFrame::Projection(projection)) => {
-                self.project(*projection, window, cx);
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Projection(projection),
+                reconnected,
+                subscription_epoch,
+            }) => {
+                self.project_with_reconnect_at_epoch(
+                    *projection,
+                    reconnected,
+                    subscription_epoch,
+                    window,
+                    cx,
+                );
                 Some(true)
             }
-            Ok(StreamFrame::Change(change)) => Some(self.apply(*change, window, cx)),
-            Ok(StreamFrame::Resumed(_)) => {
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Change(change),
+                ..
+            }) => Some(self.apply(*change, window, cx)),
+            Ok(ReceivedFrame {
+                frame: StreamFrame::Resumed(cursor),
+                ..
+            }) => {
                 self.agent_ssh_reconnected(cx);
                 self.retry_failed_experiment_history(window, cx);
+                self.begin_resumed_replay(cursor, window, cx);
                 Some(false)
             }
             Err(error) => {
+                let had_pending_close = self.pending_close || self.close_after_draft;
                 self.disconnect_session();
+                if had_pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
                 self.connection_error(&error);
                 None
             }
         }
     }
 
-    fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
-        let first = self.state.is_none();
-        let new_session = self
+    pub(crate) fn is_resumed_widget_replay_pending(&self) -> bool {
+        self.pending_resumed_widget_replay.is_some()
+    }
+
+    pub(crate) fn widget_unverified_owners(&self, widget_id: &str) -> Vec<OutputOwner> {
+        let Some(owners) = self.widget_owners.get(widget_id) else {
+            return Vec::new();
+        };
+        owners
+            .iter()
+            .filter(|owner| self.unverified_widget_owners.contains(*owner))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn widget_verification_error(&self, widget_id: &str) -> Option<String> {
+        let unverified = self.widget_unverified_owners(widget_id);
+        if unverified.is_empty() {
+            return None;
+        }
+        let detail = unverified
+            .iter()
+            .find_map(|owner| self.outputs.get(owner).and_then(|e| e.error.clone()))
+            .unwrap_or_else(|| {
+                "Could not verify widget output after reconnect. Retry to resume updates.".into()
+            });
+        Some(detail)
+    }
+
+    pub(crate) fn retry_unverified_widget_owners(
+        &mut self,
+        widget_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<OutputOwner> {
+        let Some(owners) = self.widget_owners.get(widget_id) else {
+            return Vec::new();
+        };
+        let unresolved: Vec<OutputOwner> = owners
+            .iter()
+            .filter(|owner| {
+                self.unverified_widget_owners.contains(*owner)
+                    || self.pending_reconnect_widget_owners.contains(*owner)
+            })
+            .cloned()
+            .collect();
+        let mut retried = Vec::new();
+        let mut pruned_any = false;
+        for owner in unresolved {
+            if let Some(range) = self.output_range_for_owner(&owner) {
+                self.retry_failed_output(range, window, cx);
+                retried.push(owner);
+            } else {
+                self.unverified_widget_owners.remove(&owner);
+                self.pending_reconnect_widget_owners.remove(&owner);
+                self.unverified_output_retry_attempts.remove(&owner);
+                self.prune_widget_owner_references(&owner);
+                pruned_any = true;
+            }
+        }
+        if pruned_any {
+            self.try_flush_verified_reconnect_widgets(window, cx);
+            cx.notify();
+        }
+        retried
+    }
+
+    pub(crate) fn is_widget_awaiting_reconnect_verification(&self, widget_id: &str) -> bool {
+        if self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
+            return false;
+        }
+        self.widget_owners.get(widget_id).is_some_and(|owners| {
+            owners.iter().any(|owner| {
+                self.pending_reconnect_widget_owners.contains(owner)
+                    || self.unverified_widget_owners.contains(owner)
+            })
+        })
+    }
+
+    fn unverified_reconnect_widget_ids(&self) -> HashSet<String> {
+        if self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
+            return HashSet::new();
+        }
+        self.widget_owners
+            .iter()
+            .filter(|(_, owners)| {
+                owners.iter().any(|owner| {
+                    self.pending_reconnect_widget_owners.contains(owner)
+                        || self.unverified_widget_owners.contains(owner)
+                })
+            })
+            .map(|(widget_id, _)| widget_id.clone())
+            .collect()
+    }
+
+    fn try_flush_verified_reconnect_widgets(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.pending_resumed_widget_replay.is_some() || !self.pending_reconnect_widget_flush {
+            return;
+        }
+        let unverified = self.unverified_reconnect_widget_ids();
+        self.flush_verified_widget_updates(&unverified, window, cx);
+        if unverified.is_empty()
+            && self.pending_reconnect_widget_owners.is_empty()
+            && self.unverified_widget_owners.is_empty()
+        {
+            self.pending_reconnect_widget_flush = false;
+        }
+    }
+
+    fn deferred_drive_status_matches_active(
+        &self,
+        deferred: &DeferredDriveStatusReconcile,
+    ) -> bool {
+        if deferred.resume_generation != self.resume_generation {
+            return false;
+        }
+        if let Some(pending) = &self.pending_destructive_pull {
+            if !pending.disconnected {
+                return false;
+            }
+            let current_epoch = pending.recovery_epoch.unwrap_or(pending.initiated_epoch);
+            if deferred.operation_id.as_deref() != Some(pending.operation_id.as_str())
+                || deferred.recovery_epoch != current_epoch
+            {
+                return false;
+            }
+        } else if deferred.operation_id.is_some() && !self.active_drive_sync_transport_lost {
+            return false;
+        }
+        if self.active_drive_sync_transport_lost {
+            if deferred.sync_operation_id != self.active_drive_sync_operation_id
+                || deferred.sync_recovery_epoch != self.active_drive_sync_recovery_epoch
+                || self.active_drive_sync_recovery_epoch.is_none()
+            {
+                return false;
+            }
+        } else if self.active_drive_sync_id.is_some()
+            || (deferred.sync_operation_id.is_some() && self.pending_destructive_pull.is_none())
+        {
+            return false;
+        }
+        true
+    }
+
+    fn prune_stale_deferred_drive_status(&mut self) {
+        let stale = self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .and_then(|replay| replay.reconcile_pull_on_catchup.as_ref())
+            .is_some_and(|deferred| !self.deferred_drive_status_matches_active(deferred));
+        if stale {
+            let drop_replay = if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
+                replay.reconcile_pull_on_catchup = None;
+                !replay.awaiting_widgets && replay.deferred_kernel_generation.is_none()
+            } else {
+                false
+            };
+            if drop_replay {
+                self.pending_resumed_widget_replay = None;
+            }
+        }
+    }
+
+    fn record_pending_status_probe_generation(&mut self, probe_generation: u64) {
+        if let Some(pending) = self.pending_destructive_pull.as_mut()
+            && pending.disconnected
+        {
+            pending.pending_status_probe_generation = Some(probe_generation);
+        }
+        if self.active_drive_sync_transport_lost {
+            self.active_drive_sync_pending_probe_generation = Some(probe_generation);
+        }
+    }
+
+    fn clear_completed_status_probe_generation(&mut self, probe_generation: u64) {
+        if let Some(pending) = self.pending_destructive_pull.as_mut()
+            && pending.pending_status_probe_generation == Some(probe_generation)
+        {
+            pending.pending_status_probe_generation = None;
+        }
+        if self.active_drive_sync_pending_probe_generation == Some(probe_generation) {
+            self.active_drive_sync_pending_probe_generation = None;
+        }
+    }
+
+    fn maybe_finish_resumed_widget_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_stale_deferred_drive_status();
+        let caught_up = self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .is_some_and(|replay| {
+                let Some(target) = replay.target_sequence else {
+                    return false;
+                };
+                self.state
+                    .as_ref()
+                    .is_some_and(|state| state.id == replay.session_id && state.event >= target)
+            });
+        if caught_up {
+            let finished = self
+                .pending_resumed_widget_replay
+                .take()
+                .expect("caught up resumed replay");
+            let target = finished.target_sequence.unwrap_or(0);
+            if let Some(next_gen) = finished.deferred_kernel_generation
+                && target >= self.last_kernel_generation_event
+            {
+                self.last_kernel_generation_event = target;
+                self.sync_kernel_generation(next_gen);
+            }
+            if let Some(deferred) = finished.reconcile_pull_on_catchup
+                && target >= self.last_drive_sync_state_event
+                && self.deferred_drive_status_matches_active(&deferred)
+            {
+                self.clear_completed_status_probe_generation(deferred.resume_generation);
+                self.reconcile_drive_sync_in_flight(
+                    &finished.session_id,
+                    deferred.path.as_deref(),
+                    deferred.path_digest.as_deref(),
+                    Some(target),
+                    &deferred.drive_state,
+                    DriveSyncReconcileSource::AuthoritativeProbe,
+                    window,
+                    cx,
+                );
+            }
+            self.rehydrate_unverified_widget_owners(window, cx);
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        }
+    }
+
+    fn on_stream_change_for_resumed_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .is_some_and(|replay| replay.target_sequence.is_some())
+        {
+            self.maybe_finish_resumed_widget_replay(window, cx);
+        }
+    }
+
+    fn clear_status_probe_recovery_state(&mut self) {
+        if self.message.as_deref() == self.status_probe_recovery_error.as_deref() {
+            self.message = None;
+        }
+        self.status_probe_recovery_error = None;
+        self.status_probe_subscription_recovery_attempted = false;
+        self.fresh_subscription_stale_retries = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_resumed_snapshot_reply(
+        &mut self,
+        expected_session: &str,
+        snap: Snapshot,
+        next_kernel_gen: u64,
+        drive_state: DriveSyncServerState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let probe_generation = self.resume_generation;
+        self.finish_resumed_status_reply(
+            expected_session,
+            probe_generation,
+            NotebookStatusProbe {
+                id: snap.id,
+                path: snap.path,
+                path_digest: None,
+                event: snap.event,
+                kernel_generation: next_kernel_gen,
+                drive_state,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn finish_resumed_status_reply(
+        &mut self,
+        expected_session: &str,
+        probe_generation: u64,
+        status: NotebookStatusProbe,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Reject stale replies from earlier resume/probe attempts BEFORE mutating
+        // replay state, kernel generation, or Drive pull state!
+        if probe_generation != self.resume_generation {
+            return;
+        }
+        let status_id = status.id;
+        let status_path = status.path;
+        let status_path_digest = status.path_digest;
+        let status_event = status.event;
+        let next_kernel_gen = status.kernel_generation;
+        let drive_state = status.drive_state;
+        // Ignore replies from an even earlier session after we already switched away.
+        if self
             .state
             .as_ref()
-            .is_none_or(|old| old.id != projection.cursor.session);
+            .is_some_and(|s| s.id != expected_session && s.id != status_id)
+        {
+            return;
+        }
+        self.clear_status_probe_recovery_state();
+        self.prune_stale_deferred_drive_status();
+        let session_changed = status_id != expected_session;
+        if session_changed {
+            if self
+                .state
+                .as_ref()
+                .is_some_and(|s| s.id == status_id && status_event < s.event)
+            {
+                return;
+            }
+            self.clear_completed_status_probe_generation(probe_generation);
+            self.pending_resumed_widget_replay = None;
+            self.reset_kernel_widgets();
+            self.reconcile_drive_sync_in_flight(
+                &status_id,
+                status_path.as_deref(),
+                status_path_digest.as_deref(),
+                Some(status_event),
+                &drive_state,
+                DriveSyncReconcileSource::AuthoritativeProbe,
+                window,
+                cx,
+            );
+            if self.connected() {
+                self.recover_via_fresh_subscription(status_id, window, cx);
+            }
+            return;
+        }
+        // Check `status.event` against `current_event` BEFORE EVERY same-session branch
+        // (including `kernel_changed` and Drive busy-flag / pull reconciliation)!
+        let current_event = self.state.as_ref().map_or(0, |s| s.event);
+        if status_event < current_event {
+            self.clear_completed_status_probe_generation(probe_generation);
+            if drive_state.in_flight {
+                if let Some(pending) = self.pending_destructive_pull.as_mut()
+                    && pending
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|expected| expected == status_id.as_str())
+                {
+                    if drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str()) {
+                        pending.confirmed_started_at_event = Some(
+                            pending
+                                .confirmed_started_at_event
+                                .map_or(status_event, |prev| prev.max(status_event)),
+                        );
+                    } else {
+                        pending.observed_competing_sync = true;
+                    }
+                }
+                if self.active_drive_sync_id.is_some()
+                    && self
+                        .state
+                        .as_ref()
+                        .is_none_or(|state| state.id == status_id)
+                {
+                    if self
+                        .active_drive_sync_operation_id
+                        .as_deref()
+                        .is_some_and(|op| drive_state.operation_id.as_deref() == Some(op))
+                    {
+                        self.active_drive_sync_confirmed_event = Some(
+                            self.active_drive_sync_confirmed_event
+                                .map_or(status_event, |prev| prev.max(status_event)),
+                        );
+                    } else {
+                        self.active_drive_sync_observed_competing = true;
+                    }
+                }
+            }
+            // Older same-session status reply (same `resume_generation`, e.g., an event arrived
+            // over the stream while the status probe was in flight): never overwrite newer
+            // `drive_sync_in_flight: true` or `kernel_generation`, but if this post-failure probe
+            // proves our unconfirmed disconnected pull is NOT running (and current state is also
+            // idle and never confirmed it started), allow reconciling without deadlocking!
+            let safe_idle_reconcile = !drive_state.in_flight
+                && !self.server_drive_sync_in_flight
+                && ((self.pending_destructive_pull.as_ref().is_some_and(|p| {
+                    p.disconnected
+                        && p.confirmed_started_at_event.is_none()
+                        && drive_state.operation_id.as_deref() != Some(p.operation_id.as_str())
+                })) || (self.active_drive_sync_transport_lost
+                    && self.active_drive_sync_confirmed_event.is_none()
+                    && drive_state.operation_id.as_deref()
+                        != self.active_drive_sync_operation_id.as_deref()));
+            if safe_idle_reconcile {
+                self.reconcile_drive_sync_in_flight(
+                    &status_id,
+                    status_path.as_deref(),
+                    status_path_digest.as_deref(),
+                    None,
+                    &drive_state,
+                    DriveSyncReconcileSource::AuthoritativeProbe,
+                    window,
+                    cx,
+                );
+            }
+            // If a delayed busy (or pre-start) status reply arrived for an older event AFTER a
+            // newer idle event was already applied while a disconnected pull or transport-lost
+            // sync is STILL unresolved, schedule ONE deduplicated current Request::Status probe
+            // instead of silently ignoring it!
+            let needs_delayed_followup = !self.server_drive_sync_in_flight
+                && self.connected()
+                && (self.pending_destructive_pull.as_ref().is_some_and(|p| {
+                    p.disconnected
+                        && p.session_id
+                            .as_deref()
+                            .is_none_or(|expected| expected == status_id.as_str())
+                        && p.last_delayed_busy_probe_event != Some(current_event)
+                }) || (self.active_drive_sync_transport_lost
+                    && self
+                        .state
+                        .as_ref()
+                        .is_none_or(|state| state.id == status_id)
+                    && self.active_drive_sync_delayed_busy_probe_event != Some(current_event)));
+            if needs_delayed_followup {
+                if let Some(pending) = self.pending_destructive_pull.as_mut()
+                    && pending.disconnected
+                {
+                    pending.last_delayed_busy_probe_event = Some(current_event);
+                }
+                if self.active_drive_sync_transport_lost {
+                    self.active_drive_sync_delayed_busy_probe_event = Some(current_event);
+                }
+                self.request_drive_sync_status_snapshot(Some(&status_id), window, cx);
+            }
+            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+                && replay.session_id == status_id
+            {
+                let target = replay
+                    .target_sequence
+                    .map_or(status_event, |existing| existing.max(status_event));
+                replay.target_sequence = Some(target);
+            }
+            self.maybe_finish_resumed_widget_replay(window, cx);
+            return;
+        }
+        let kernel_changed = self
+            .kernel_generation
+            .is_some_and(|prev| prev != next_kernel_gen);
+        if status_event == current_event {
+            self.clear_completed_status_probe_generation(probe_generation);
+            let higher_target_armed =
+                self.pending_resumed_widget_replay
+                    .as_ref()
+                    .is_some_and(|r| {
+                        r.session_id == status_id
+                            && r.target_sequence
+                                .is_some_and(|target| target > status_event)
+                    });
+            let higher_drive_target_armed = higher_target_armed
+                && self
+                    .pending_resumed_widget_replay
+                    .as_ref()
+                    .and_then(|r| r.reconcile_pull_on_catchup.as_ref())
+                    .is_some_and(|d| self.deferred_drive_status_matches_active(d));
+            if !higher_target_armed && kernel_changed {
+                self.last_kernel_generation_event =
+                    self.last_kernel_generation_event.max(status_event);
+                self.sync_kernel_generation(next_kernel_gen);
+            }
+            if !higher_drive_target_armed {
+                self.reconcile_drive_sync_in_flight(
+                    &status_id,
+                    status_path.as_deref(),
+                    status_path_digest.as_deref(),
+                    Some(status_event),
+                    &drive_state,
+                    DriveSyncReconcileSource::AuthoritativeProbe,
+                    window,
+                    cx,
+                );
+            }
+            if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+                && replay.session_id == status_id
+            {
+                let target = replay
+                    .target_sequence
+                    .map_or(status_event, |existing| existing.max(status_event));
+                replay.target_sequence = Some(target);
+                if target == status_event {
+                    replay.reconcile_pull_on_catchup = None;
+                    replay.deferred_kernel_generation = None;
+                }
+            }
+            self.maybe_finish_resumed_widget_replay(window, cx);
+            return;
+        }
+        // `status_event > current_event` (EVEN when `kernel_changed`!): NEVER jump
+        // `self.state.event` ahead of queued `StreamFrame::Projection` / `Change` frames
+        // in `(current_event + 1)..=status_event`.
+        if drive_state.in_flight {
+            self.clear_completed_status_probe_generation(probe_generation);
+            self.server_drive_sync_in_flight = true;
+            if let Some(pending) = self.pending_destructive_pull.as_mut()
+                && pending
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|expected| expected == status_id.as_str())
+            {
+                // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
+                // that our own pull is running — treat it as competing/ambiguous!
+                if drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str()) {
+                    pending.confirmed_started_at_event = Some(
+                        pending
+                            .confirmed_started_at_event
+                            .map_or(status_event, |prev| prev.max(status_event)),
+                    );
+                } else {
+                    pending.observed_competing_sync = true;
+                }
+            }
+            if self.active_drive_sync_id.is_some()
+                && self
+                    .state
+                    .as_ref()
+                    .is_none_or(|state| state.id == status_id)
+            {
+                if self
+                    .active_drive_sync_operation_id
+                    .as_deref()
+                    .is_some_and(|op| drive_state.operation_id.as_deref() == Some(op))
+                {
+                    self.active_drive_sync_confirmed_event = Some(
+                        self.active_drive_sync_confirmed_event
+                            .map_or(status_event, |prev| prev.max(status_event)),
+                    );
+                } else {
+                    self.active_drive_sync_observed_competing = true;
+                }
+            }
+        }
+        let needs_pull_reconcile = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.disconnected)
+            || self.active_drive_sync_transport_lost
+            || self.server_drive_sync_in_flight != drive_state.in_flight;
+        if !needs_pull_reconcile {
+            self.clear_completed_status_probe_generation(probe_generation);
+        }
+        let originating_pull = self
+            .pending_destructive_pull
+            .as_ref()
+            .filter(|p| p.disconnected);
+        let originating_sync_op = self
+            .active_drive_sync_transport_lost
+            .then(|| self.active_drive_sync_operation_id.clone())
+            .flatten();
+        let originating_sync_epoch = self
+            .active_drive_sync_transport_lost
+            .then_some(self.active_drive_sync_recovery_epoch)
+            .flatten();
+        let deferred_pull = needs_pull_reconcile.then_some(DeferredDriveStatusReconcile {
+            path: status_path,
+            path_digest: status_path_digest,
+            drive_state,
+            operation_id: originating_pull
+                .map(|p| p.operation_id.clone())
+                .or_else(|| originating_sync_op.clone()),
+            recovery_epoch: originating_pull
+                .map(|p| p.recovery_epoch.unwrap_or(p.initiated_epoch))
+                .or(originating_sync_epoch)
+                .unwrap_or(0),
+            sync_operation_id: originating_sync_op,
+            sync_recovery_epoch: originating_sync_epoch,
+            resume_generation: probe_generation,
+        });
+        let deferred_kgen = kernel_changed.then_some(next_kernel_gen);
+        if let Some(replay) = self.pending_resumed_widget_replay.as_mut()
+            && replay.session_id == status_id
+        {
+            let target = replay
+                .target_sequence
+                .map_or(status_event, |existing| existing.max(status_event));
+            let upgrading = replay
+                .target_sequence
+                .is_none_or(|existing| status_event >= existing);
+            replay.target_sequence = Some(target);
+            if upgrading {
+                if deferred_pull.is_some() {
+                    replay.reconcile_pull_on_catchup = deferred_pull;
+                }
+                if deferred_kgen.is_some() {
+                    replay.deferred_kernel_generation = deferred_kgen;
+                }
+            }
+        } else if deferred_pull.is_some() || deferred_kgen.is_some() {
+            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
+                session_id: status_id,
+                target_sequence: Some(status_event),
+                awaiting_widgets: false,
+                reconcile_pull_on_catchup: deferred_pull,
+                deferred_kernel_generation: deferred_kgen,
+            });
+        }
+        self.maybe_finish_resumed_widget_replay(window, cx);
+    }
+
+    fn begin_resumed_replay(
+        &mut self,
+        cursor: turbobook::protocol::Cursor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Bump `resume_generation` on EVERY `StreamFrame::Resumed` so any delayed status probe
+        // from an earlier resume attempt is rejected before mutating replay or Drive state!
+        self.resume_generation = self.resume_generation.wrapping_add(1);
+        let probe_generation = self.resume_generation;
+        self.status_probe_subscription_recovery_attempted = false;
+        self.fresh_subscription_stale_retries = 0;
+        let has_live_widgets = self.widgets.has_live_widgets() || !self.widget_owners.is_empty();
+        let has_widget_work = has_live_widgets
+            || self.widgets.has_reconnect_work()
+            || !self.pending_reconnect_widget_owners.is_empty()
+            || !self.unverified_widget_owners.is_empty();
+        let has_disconnected_pull = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.disconnected)
+            || self.active_drive_sync_transport_lost;
+        if has_widget_work {
+            self.pending_reconnect_widget_flush = true;
+            self.pending_resumed_widget_replay = Some(PendingResumedWidgetReplay {
+                session_id: cursor.session.clone(),
+                target_sequence: None,
+                awaiting_widgets: true,
+                reconcile_pull_on_catchup: None,
+                deferred_kernel_generation: None,
+            });
+        }
+        if self.connected() && (has_widget_work || has_disconnected_pull) {
+            if has_disconnected_pull {
+                self.last_drive_sync_status_probe_epoch =
+                    Some(crate::connection::next_subscription_epoch());
+                self.record_pending_status_probe_generation(probe_generation);
+            }
+            self.request_resumed_status_probe(cursor.session, probe_generation, 0, window, cx);
+        }
+    }
+
+    fn request_resumed_status_probe(
+        &mut self,
+        expected_session: String,
+        probe_generation: u64,
+        attempt: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.test_status_probe_requests.push((
+                expected_session.clone(),
+                probe_generation,
+                attempt,
+            ));
+            if self.connection.is_none() && self.test_connected_override {
+                return;
+            }
+        }
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let client = connection.client();
+        let generation = self.generation;
+        let task = cx.background_spawn(async move { fetch_session_status(&client) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation != generation || this.resume_generation != probe_generation {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        this.finish_resumed_status_reply(
+                            &expected_session,
+                            probe_generation,
+                            status,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        this.handle_resumed_status_probe_failure(
+                            expected_session,
+                            probe_generation,
+                            attempt,
+                            &error,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_resumed_status_probe_failure(
+        &mut self,
+        expected_session: String,
+        probe_generation: u64,
+        attempt: u8,
+        error: &anyhow::Error,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if probe_generation != self.resume_generation {
+            return;
+        }
+        // NEVER falsely declare resumed replay complete on a failed status probe;
+        // retry with bounded backoff, then fall back to a fresh subscription (which
+        // streams a complete `Projection` supporting >64 MiB notebooks) and surface a
+        // visible Retry recovery action if recovery still fails!
+        const MAX_STATUS_PROBE_RETRIES: u8 = 3;
+        let still_waiting_replay =
+            self.pending_resumed_widget_replay
+                .as_ref()
+                .is_some_and(|replay| {
+                    replay.session_id == expected_session && replay.target_sequence.is_none()
+                });
+        let still_waiting_drive = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.disconnected)
+            || self.active_drive_sync_transport_lost;
+        if !still_waiting_replay && !still_waiting_drive {
+            return;
+        }
+        if attempt < MAX_STATUS_PROBE_RETRIES && self.connected() {
+            let delay = Duration::from_millis(250 * u64::from(1u8 << attempt.min(3)));
+            let generation = self.generation;
+            let timer = cx.background_executor().timer(delay);
+            cx.spawn_in(window, async move |weak, cx| {
+                timer.await;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if this.generation == generation
+                        && this.resume_generation == probe_generation
+                        && this.connected()
+                    {
+                        this.request_resumed_status_probe(
+                            expected_session,
+                            probe_generation,
+                            attempt + 1,
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        if !self.status_probe_subscription_recovery_attempted {
+            self.status_probe_subscription_recovery_attempted = true;
+            self.fresh_subscription_stale_retries = 0;
+            self.recover_via_fresh_subscription(expected_session, window, cx);
+        } else {
+            self.clear_completed_status_probe_generation(probe_generation);
+            let detail = format!(
+                "Unable to verify session status after reconnect ({error:#}). Retry to refresh the notebook."
+            );
+            self.status_probe_recovery_error = Some(detail.clone());
+            self.message = Some(detail);
+            cx.notify();
+        }
+    }
+
+    fn recover_via_fresh_subscription(
+        &mut self,
+        expected_session: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation;
+        let probe_generation = self.resume_generation;
+        #[cfg(test)]
+        {
+            self.test_subscription_recovery_attempts += 1;
+            if self.connection.is_none() && self.test_connected_override {
+                return;
+            }
+        }
+        let Some(starter) = self
+            .connection
+            .as_ref()
+            .map(Connection::fresh_subscription_starter)
+        else {
+            self.finish_fresh_subscription_recovery(
+                &expected_session,
+                generation,
+                probe_generation,
+                Err(anyhow::anyhow!("session is disconnected")),
+                window,
+                cx,
+            );
+            return;
+        };
+        let task = cx.background_spawn(async move { starter.open() });
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation == generation && this.resume_generation == probe_generation {
+                    this.finish_fresh_subscription_recovery(
+                        &expected_session,
+                        generation,
+                        probe_generation,
+                        outcome,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn finish_fresh_subscription_recovery(
+        &mut self,
+        expected_session: &str,
+        expected_generation: u64,
+        expected_probe_generation: u64,
+        outcome: Result<crate::connection::FreshSubscription>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Verify BOTH `generation` AND `resume_generation` before applying EITHER `Ok` or `Err`!
+        if self.generation != expected_generation
+            || self.resume_generation != expected_probe_generation
+        {
+            return;
+        }
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|s| s.id != expected_session)
+            && self.connection_session_id() != Some(expected_session)
+        {
+            return;
+        }
+        match outcome {
+            Ok(fresh) => {
+                // Validate the fresh subscription's initial `Projection` session & event number
+                // BEFORE retiring the existing reader or clearing recovery state! If the existing
+                // reader already advanced past this fresh Projection, drop the stale fresh
+                // subscription cleanly without retiring the existing reader and retry (bounded).
+                let Some(initial_cursor) = fresh.initial_projection_cursor().cloned() else {
+                    drop(fresh);
+                    self.clear_completed_status_probe_generation(expected_probe_generation);
+                    let detail = "Unable to verify session status after reconnect (fresh subscription did not start with a complete Projection). Retry to refresh the notebook.".to_owned();
+                    self.status_probe_recovery_error = Some(detail.clone());
+                    self.message = Some(detail);
+                    cx.notify();
+                    return;
+                };
+                if initial_cursor.session != expected_session {
+                    drop(fresh);
+                    self.clear_completed_status_probe_generation(expected_probe_generation);
+                    let detail = "Unable to verify session status after reconnect (fresh subscription returned a different session). Retry to refresh the notebook.".to_owned();
+                    self.status_probe_recovery_error = Some(detail.clone());
+                    self.message = Some(detail);
+                    cx.notify();
+                    return;
+                }
+                let obsolete_projection = self.state.as_ref().is_some_and(|s| {
+                    s.id == initial_cursor.session && initial_cursor.sequence < s.event
+                });
+                if obsolete_projection {
+                    drop(fresh);
+                    const MAX_FRESH_SUBSCRIPTION_STALE_RETRIES: u8 = 3;
+                    if self.fresh_subscription_stale_retries < MAX_FRESH_SUBSCRIPTION_STALE_RETRIES
+                        && self.connected()
+                    {
+                        self.fresh_subscription_stale_retries += 1;
+                        self.recover_via_fresh_subscription(
+                            expected_session.to_owned(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        self.clear_completed_status_probe_generation(expected_probe_generation);
+                        let detail = "Unable to verify session status after reconnect (fresh subscription returned an obsolete snapshot). Retry to refresh the notebook.".to_owned();
+                        self.status_probe_recovery_error = Some(detail.clone());
+                        self.message = Some(detail);
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                // Replace ONLY the subscription reader handle on `self.connection`:
+                // keep `self.connection`, `self.actor`, `self.attachment`, `self.draft_saved`,
+                // AND `self.generation` UNCHANGED so draft ownership and in-flight RPC replies
+                // continue cleanly!
+                let (first_frame, frames) = if let Some(connection) = self.connection.as_mut() {
+                    connection.install_fresh_subscription(fresh)
+                } else {
+                    #[cfg(test)]
+                    {
+                        if self.test_connected_override {
+                            let mut fresh = fresh;
+                            let first_frame = fresh.take_first_frame_for_test();
+                            let frames = fresh.take_frames_for_test();
+                            (first_frame, frames)
+                        } else {
+                            return;
+                        }
+                    }
+                    #[cfg(not(test))]
+                    {
+                        return;
+                    }
+                };
+                self.clear_status_probe_recovery_state();
+                self.widgets.mark_reconnect_pending();
+                if let Some(session_id) = self.connection_session_id().map(str::to_owned) {
+                    if let Some(branch) = &mut self.branches.attached {
+                        branch.session = Some(session_id.clone());
+                    }
+                    if let Some(remote) = &mut self.remote {
+                        remote.session = Some(session_id);
+                    }
+                }
+                // Bump `subscription_generation` via `subscribe` so any late queued frames from
+                // the retired old reader are ignored while `self.generation` stays unchanged!
+                self.subscribe(frames, window, cx);
+                let _ = self.stream_frame(Ok(first_frame), window, cx);
+                self.agent_ssh_reconnected(cx);
+            }
+            Err(error) => {
+                self.clear_completed_status_probe_generation(expected_probe_generation);
+                let detail = format!(
+                    "Unable to verify session status after reconnect ({error:#}). Retry to refresh the notebook."
+                );
+                self.status_probe_recovery_error = Some(detail.clone());
+                self.message = Some(detail);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn retry_resumed_status_recovery(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_status_probe_recovery_state();
+        self.resume_generation = self.resume_generation.wrapping_add(1);
+        let probe_generation = self.resume_generation;
+        let session_id = self
+            .pending_resumed_widget_replay
+            .as_ref()
+            .map(|r| r.session_id.clone())
+            .or_else(|| self.connection_session_id().map(str::to_owned))
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        if self.connected() {
+            if let Some(session_id) = session_id {
+                self.record_pending_status_probe_generation(probe_generation);
+                self.request_resumed_status_probe(session_id, probe_generation, 0, window, cx);
+            }
+        } else {
+            self.connect(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn request_drive_sync_status_snapshot(
+        &mut self,
+        expected_session: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.test_drive_sync_status_requests += 1;
+        }
+        self.resume_generation = self.resume_generation.wrapping_add(1);
+        let probe_generation = self.resume_generation;
+        self.last_drive_sync_status_probe_epoch =
+            Some(crate::connection::next_subscription_epoch());
+        self.status_probe_subscription_recovery_attempted = false;
+        self.fresh_subscription_stale_retries = 0;
+        let session = expected_session
+            .map(str::to_owned)
+            .or_else(|| self.connection_session_id().map(str::to_owned))
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        if let Some(session_id) = session
+            && self.connected()
+        {
+            self.record_pending_status_probe_generation(probe_generation);
+            self.request_resumed_status_probe(session_id, probe_generation, 0, window, cx);
+        }
+    }
+
+    fn downgrade_all_cached_widgets(&mut self) {
+        for entry in self.outputs.values_mut() {
+            entry.widget_ids.clear();
+            for item in &mut entry.values {
+                if let OutputItem::Result(presented) = item
+                    && let PresentedOutput::Widget(spec) = presented.as_ref()
+                {
+                    let replacement = match spec.as_ref() {
+                        crate::widgets::WidgetSpec::Markdown { text } => {
+                            PresentedOutput::Markdown(text.clone().into())
+                        }
+                        other => PresentedOutput::Text(other.plain_summary().into()),
+                    };
+                    *presented = Arc::new(replacement);
+                }
+            }
+        }
+    }
+
+    fn downgrade_cached_widgets_for_owner(&mut self, owner: &OutputOwner) {
+        let Some(entry) = self.outputs.get_mut(owner) else {
+            return;
+        };
+        entry.widget_ids.clear();
+        for item in &mut entry.values {
+            if let OutputItem::Result(presented) = item
+                && let PresentedOutput::Widget(spec) = presented.as_ref()
+            {
+                let replacement = match spec.as_ref() {
+                    crate::widgets::WidgetSpec::Markdown { text } => {
+                        PresentedOutput::Markdown(text.clone().into())
+                    }
+                    other => PresentedOutput::Text(other.plain_summary().into()),
+                };
+                *presented = Arc::new(replacement);
+            }
+        }
+    }
+
+    fn prune_widget_owner_references(&mut self, owner: &OutputOwner) {
+        let mut pruned_widgets = Vec::new();
+        self.widget_owners.retain(|widget_id, owners| {
+            owners.remove(owner);
+            if owners.is_empty() {
+                pruned_widgets.push(widget_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for widget_id in pruned_widgets {
+            self.widgets.prune_id(&widget_id);
+        }
+    }
+
+    fn reset_kernel_widgets(&mut self) {
+        self.widgets.clear();
+        self.widget_owners.clear();
+        self.pending_reconnect_widget_owners.clear();
+        self.unverified_widget_owners.clear();
+        self.unverified_output_retry_attempts.clear();
+        self.pending_reconnect_widget_flush = false;
+        if let Some(replay) = self.pending_resumed_widget_replay.as_mut() {
+            if replay.reconcile_pull_on_catchup.is_some() {
+                replay.deferred_kernel_generation = None;
+            } else {
+                self.pending_resumed_widget_replay = None;
+            }
+        }
+        self.reset_widget_client_identity();
+        self.downgrade_all_cached_widgets();
+    }
+
+    fn sync_kernel_generation(&mut self, next_generation: u64) -> bool {
+        let changed = self
+            .kernel_generation
+            .is_some_and(|prev| prev != next_generation);
+        self.kernel_generation = Some(next_generation);
+        if changed {
+            self.reset_kernel_widgets();
+        }
+        changed
+    }
+
+    pub(crate) fn drive_pull_direct_reply_confirmation(
+        &self,
+        operation_id: Option<&str>,
+        outcome_conflict: bool,
+    ) -> DrivePullDiscardConfirmation {
+        if outcome_conflict {
+            return DrivePullDiscardConfirmation::ConfirmedPreserve;
+        }
+        let Some(op_id) = operation_id else {
+            return DrivePullDiscardConfirmation::Unconfirmed;
+        };
+        let Some((observed_op, committed, discard_drafts)) =
+            self.last_observed_drive_pull_outcome.as_ref()
+        else {
+            return DrivePullDiscardConfirmation::Unconfirmed;
+        };
+        if observed_op != op_id {
+            return DrivePullDiscardConfirmation::Unconfirmed;
+        }
+        if *committed && *discard_drafts {
+            DrivePullDiscardConfirmation::ConfirmedDiscard
+        } else {
+            DrivePullDiscardConfirmation::ConfirmedPreserve
+        }
+    }
+
+    fn has_pending_drive_recovery_newer_than(&self, subscription_epoch: u64) -> bool {
+        let pending_pull_waiting = self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|p| p.disconnected);
+        let sync_loss_waiting = self.active_drive_sync_transport_lost;
+        if !pending_pull_waiting && !sync_loss_waiting {
+            return false;
+        }
+        let older_than_pull = self.pending_destructive_pull.as_ref().is_some_and(|p| {
+            p.disconnected && subscription_epoch <= p.recovery_epoch.unwrap_or(p.initiated_epoch)
+        });
+        let older_than_sync = sync_loss_waiting
+            && self
+                .active_drive_sync_recovery_epoch
+                .is_some_and(|e| subscription_epoch <= e);
+        let older_than_probe = self
+            .last_drive_sync_status_probe_epoch
+            .is_some_and(|e| subscription_epoch <= e);
+        older_than_pull || older_than_sync || older_than_probe
+    }
+
+    fn pending_pull_matches_path_digest(
+        &self,
+        pending: &PendingDestructiveDrivePull,
+        digest: &str,
+    ) -> bool {
+        for candidate in [pending.server_path.as_deref(), pending.path.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if notebook_path_digest(candidate) == digest {
+                return true;
+            }
+            if self.remote.is_none() {
+                if let Ok(canon) = std::fs::canonicalize(candidate)
+                    && notebook_path_digest(&canon) == digest
+                {
+                    return true;
+                }
+                if let Ok(abs) = turbobook::absolute(candidate)
+                    && notebook_path_digest(&abs) == digest
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconcile_drive_sync_in_flight(
+        &mut self,
+        session_id: &str,
+        path: Option<&Path>,
+        path_digest: Option<&str>,
+        source_event: Option<u64>,
+        drive_state: &DriveSyncServerState,
+        source: DriveSyncReconcileSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ev) = source_event {
+            if ev < self.last_drive_sync_state_event {
+                return;
+            }
+            self.last_drive_sync_state_event = ev;
+        }
+        if let Some(outcome) = &drive_state.last_pull_outcome {
+            self.last_observed_drive_pull_outcome = Some(outcome.clone());
+        }
+        let confirmed_active_floor = self
+            .active_drive_sync_confirmed_event
+            .into_iter()
+            .chain(
+                self.pending_destructive_pull
+                    .as_ref()
+                    .and_then(|pending| pending.confirmed_started_at_event),
+            )
+            .max();
+        let is_earlier_than_confirmed_active =
+            !matches!(source, DriveSyncReconcileSource::AuthoritativeProbe)
+                && source_event
+                    .zip(confirmed_active_floor)
+                    .is_some_and(|(ev, floor)| ev < floor);
+        if !is_earlier_than_confirmed_active || drive_state.in_flight {
+            self.server_drive_sync_in_flight = drive_state.in_flight;
+        }
+        let mut schedule_sync_competing_followup = false;
+        if self.active_drive_sync_id.is_some() {
+            let same_session = self
+                .state
+                .as_ref()
+                .is_none_or(|state| state.id == session_id);
+            let active_op = self.active_drive_sync_operation_id.as_deref();
+            // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
+            // that our own Drive sync is running — treat it as competing/ambiguous!
+            let sync_still_active = drive_state.in_flight
+                && active_op.is_some()
+                && drive_state.operation_id.as_deref() == active_op;
+            let competing_active = same_session && drive_state.in_flight && !sync_still_active;
+            if sync_still_active && same_session {
+                if let Some(ev) = source_event {
+                    self.active_drive_sync_confirmed_event = Some(
+                        self.active_drive_sync_confirmed_event
+                            .map_or(ev, |prev| prev.max(ev)),
+                    );
+                }
+            } else if competing_active {
+                // Record competing or unidentified in-flight ops BOTH before AND after transport
+                // failure is detected.
+                self.active_drive_sync_observed_competing = true;
+            } else if self.active_drive_sync_transport_lost {
+                let matching_pull_completion = active_op.is_some_and(|op| {
+                    drive_state
+                        .last_pull_outcome
+                        .as_ref()
+                        .is_some_and(|(done_op, _, _)| done_op == op)
+                });
+                let confirmed_after_start = self
+                    .active_drive_sync_confirmed_event
+                    .zip(source_event)
+                    .is_some_and(|(start, ev)| ev > start)
+                    && !drive_state.in_flight
+                    && drive_state.operation_id.as_deref() != active_op;
+                let coupled_destructive_pull = self
+                    .pending_destructive_pull
+                    .as_ref()
+                    .is_some_and(|p| active_op == Some(p.operation_id.as_str()));
+                let sync_floor_ok = source_event
+                    .zip(self.active_drive_sync_confirmed_event)
+                    .is_none_or(|(ev, floor)| ev >= floor);
+                let reconnect_after_sync = matches!(
+                    source,
+                    DriveSyncReconcileSource::ReconnectedProjection { subscription_epoch }
+                        if self
+                            .active_drive_sync_recovery_epoch
+                            .is_none_or(|epoch| subscription_epoch > epoch)
+                );
+                let probe_confirms_absent = (source
+                    == DriveSyncReconcileSource::AuthoritativeProbe
+                    || reconnect_after_sync)
+                    && !drive_state.in_flight
+                    && drive_state.operation_id.as_deref() != active_op
+                    && sync_floor_ok;
+                let may_release = !same_session
+                    || matching_pull_completion
+                    || probe_confirms_absent
+                    || (!coupled_destructive_pull && confirmed_after_start);
+                if may_release {
+                    self.active_drive_sync_id = None;
+                    self.active_drive_sync_operation_id = None;
+                    self.active_drive_sync_transport_lost = false;
+                    self.active_drive_sync_recovery_epoch = None;
+                    self.active_drive_sync_confirmed_event = None;
+                    self.active_drive_sync_observed_competing = false;
+                    self.active_drive_sync_pending_probe_generation = None;
+                    self.active_drive_sync_delayed_busy_probe_event = None;
+                    self.prune_stale_deferred_drive_status();
+                } else if same_session
+                    && !drive_state.in_flight
+                    && !coupled_destructive_pull
+                    && sync_floor_ok
+                    && self.active_drive_sync_observed_competing
+                    && self.active_drive_sync_pending_probe_generation
+                        != Some(self.resume_generation)
+                {
+                    schedule_sync_competing_followup = true;
+                }
+            }
+        }
+        let Some(pending) = &self.pending_destructive_pull else {
+            if schedule_sync_competing_followup && self.connected() {
+                self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
+            } else if !self.active_drive_sync_transport_lost {
+                self.last_drive_sync_status_probe_epoch = None;
+            }
+            return;
+        };
+        let same_session = pending
+            .session_id
+            .as_deref()
+            .is_none_or(|expected| expected == session_id);
+        let same_path_by_path = |actual: &Path| {
+            pending.path.as_deref().is_some_and(|expected| {
+                crate::workspace::same_notebook_path(Some(actual), expected)
+            }) || pending.server_path.as_deref().is_some_and(|expected| {
+                crate::workspace::same_notebook_path(Some(actual), expected)
+            })
+        };
+        let same_path = match (path, path_digest) {
+            (Some(actual), Some(digest)) => {
+                same_path_by_path(actual) || self.pending_pull_matches_path_digest(pending, digest)
+            }
+            (Some(actual), None) => same_path_by_path(actual),
+            (None, Some(digest)) => self.pending_pull_matches_path_digest(pending, digest),
+            (None, None) => pending.path.is_none() && pending.server_path.is_none(),
+        };
+        if !same_session || !same_path {
+            self.pending_destructive_pull = None;
+            if self.active_drive_sync_transport_lost {
+                self.active_drive_sync_id = None;
+                self.active_drive_sync_operation_id = None;
+                self.active_drive_sync_transport_lost = false;
+                self.active_drive_sync_recovery_epoch = None;
+                self.active_drive_sync_confirmed_event = None;
+                self.active_drive_sync_observed_competing = false;
+                self.active_drive_sync_pending_probe_generation = None;
+                self.active_drive_sync_delayed_busy_probe_event = None;
+            }
+            self.last_drive_sync_status_probe_epoch = None;
+            self.prune_stale_deferred_drive_status();
+            self.note_draft_sync(window, cx);
+            self.drain_pending_replacements(window, cx);
+            return;
+        }
+        // NEVER treat an unidentified (`operation_id: None`) in-flight op as confirmation
+        // that our own pull is running — require an exact matching `operation_id`!
+        let op_still_active = drive_state.in_flight
+            && drive_state.operation_id.as_deref() == Some(pending.operation_id.as_str());
+        if op_still_active {
+            if let Some(ev) = source_event
+                && let Some(pending) = self.pending_destructive_pull.as_mut()
+            {
+                pending.confirmed_started_at_event = Some(
+                    pending
+                        .confirmed_started_at_event
+                        .map_or(ev, |prev| prev.max(ev)),
+                );
+            }
+            return;
+        }
+        if drive_state.in_flight {
+            // Competing or unidentified (`None`) op observed: record across the pull's entire
+            // lifetime (BOTH before AND after transport failure is detected!).
+            if let Some(pending) = self.pending_destructive_pull.as_mut() {
+                pending.observed_competing_sync = true;
+            }
+            return;
+        }
+        if pending.disconnected {
+            let matching_completion = drive_state
+                .last_pull_outcome
+                .as_ref()
+                .is_some_and(|(op_id, _, _)| op_id == &pending.operation_id);
+            let confirmed_floor_ok = source_event
+                .zip(pending.confirmed_started_at_event)
+                .is_none_or(|(ev, floor)| ev >= floor);
+            let required_epoch = pending.recovery_epoch.unwrap_or(pending.initiated_epoch);
+            let reconnect_proves_after_pending = matches!(
+                source,
+                DriveSyncReconcileSource::ReconnectedProjection { subscription_epoch }
+                    if subscription_epoch > required_epoch
+            );
+            let probe_confirms_not_running = (source
+                == DriveSyncReconcileSource::AuthoritativeProbe
+                || reconnect_proves_after_pending)
+                && !drive_state.in_flight
+                && drive_state.operation_id.as_deref() != Some(pending.operation_id.as_str())
+                && confirmed_floor_ok;
+            // NEVER let an intermediate subscription event (`StreamEvent`) or an earlier queued
+            // reconnect projection without a matching completion release a disconnected /
+            // unconfirmed destructive pull!
+            if !confirmed_floor_ok || (!matching_completion && !probe_confirms_not_running) {
+                if confirmed_floor_ok
+                    && !drive_state.in_flight
+                    && pending.observed_competing_sync
+                    && self.connected()
+                    && pending.pending_status_probe_generation != Some(self.resume_generation)
+                {
+                    self.request_drive_sync_status_snapshot(Some(session_id), window, cx);
+                }
+                return;
+            }
+            let pending = self.pending_destructive_pull.take().expect("pending pull");
+            if self.message.as_deref() == Some("Confirming Google Drive pull status…") {
+                self.message = None;
+            }
+            if self.active_drive_sync_transport_lost
+                && self.active_drive_sync_operation_id.as_deref()
+                    == Some(pending.operation_id.as_str())
+            {
+                self.active_drive_sync_id = None;
+                self.active_drive_sync_operation_id = None;
+                self.active_drive_sync_transport_lost = false;
+                self.active_drive_sync_recovery_epoch = None;
+                self.active_drive_sync_confirmed_event = None;
+                self.active_drive_sync_observed_competing = false;
+                self.active_drive_sync_pending_probe_generation = None;
+                self.active_drive_sync_delayed_busy_probe_event = None;
+            }
+            if !self.active_drive_sync_transport_lost {
+                self.last_drive_sync_status_probe_epoch = None;
+            }
+            self.prune_stale_deferred_drive_status();
+            // Discard captured drafts ONLY when the server explicitly confirms our matching
+            // `operation_id` committed AND `discard_drafts == true`. NEVER infer commit from
+            // `drive_sync_failed`, conflict commits (`discard_drafts == false`), or mismatched IDs!
+            let confirmed_discard_drafts = drive_state.last_pull_outcome.as_ref().is_some_and(
+                |(op_id, committed, discard_drafts)| {
+                    op_id == &pending.operation_id && *committed && *discard_drafts
+                },
+            );
+            if confirmed_discard_drafts {
+                self.discard_local_drafts_after_pull(&pending.drafts, window, cx);
+            } else {
+                self.note_draft_sync(window, cx);
+            }
+            self.drain_pending_replacements(window, cx);
+        }
+    }
+
+    fn reconcile_local_drive_meta(&mut self, state: &mut Snapshot, change_kind: Option<&str>) {
+        if self.remote.is_some() {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        let Some((pushed_path, pushed_meta)) = &self.pending_local_drive_meta else {
+            return;
+        };
+        if !crate::workspace::same_notebook_path(state.path.as_deref(), pushed_path) {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        if state
+            .drive
+            .as_ref()
+            .is_some_and(|drive| drive.file_id == pushed_meta.file_id)
+        {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        let dirty = state.dirty() || self.has_draft();
+        if let Some(disk_meta) = turbobook::drive::status_for_path(pushed_path, dirty) {
+            if disk_meta.file_id != pushed_meta.file_id {
+                self.pending_local_drive_meta = None;
+                if state
+                    .drive
+                    .as_ref()
+                    .is_none_or(|drive| drive.file_id != disk_meta.file_id)
+                {
+                    state.drive = Some(disk_meta);
+                }
+                return;
+            }
+            let mut preserved = disk_meta;
+            if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
+                preserved.state = turbobook::drive::DriveSyncState::Dirty;
+            }
+            state.drive = Some(preserved);
+            return;
+        }
+        if matches!(change_kind, Some("drive_synced")) {
+            self.pending_local_drive_meta = None;
+            return;
+        }
+        let mut preserved = pushed_meta.clone();
+        if preserved.state == turbobook::drive::DriveSyncState::Synced && dirty {
+            preserved.state = turbobook::drive::DriveSyncState::Dirty;
+        }
+        state.drive = Some(preserved);
+    }
+
+    #[cfg(test)]
+    fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_with_reconnect_at_epoch(
+            projection,
+            false,
+            crate::connection::next_subscription_epoch(),
+            window,
+            cx,
+        );
+    }
+
+    fn project_with_reconnect_at_epoch(
+        &mut self,
+        projection: Projection,
+        reconnected: bool,
+        subscription_epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_kernel_generation = state_kernel_generation(&projection.state);
+        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
+        self.apply_projection_with_state_flags_at_epoch(
+            projection,
+            next_kernel_generation,
+            next_drive_sync,
+            reconnected,
+            subscription_epoch,
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_projection_with_kernel_generation(
+        &mut self,
+        projection: Projection,
+        next_kernel_generation: u64,
+        reconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
+        self.apply_projection_with_state_flags_at_epoch(
+            projection,
+            next_kernel_generation,
+            next_drive_sync,
+            reconnected,
+            crate::connection::next_subscription_epoch(),
+            window,
+            cx,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_projection_with_state_flags(
+        &mut self,
+        projection: Projection,
+        next_kernel_generation: u64,
+        next_drive_sync: DriveSyncServerState,
+        reconnected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_projection_with_state_flags_at_epoch(
+            projection,
+            next_kernel_generation,
+            next_drive_sync,
+            reconnected,
+            crate::connection::next_subscription_epoch(),
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_projection_with_state_flags_at_epoch(
+        &mut self,
+        projection: Projection,
+        next_kernel_generation: u64,
+        next_drive_sync: DriveSyncServerState,
+        reconnected: bool,
+        subscription_epoch: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let first = self.state.is_none();
+        let switching_session = self
+            .state
+            .as_ref()
+            .is_some_and(|old| old.id != projection.cursor.session);
+        let new_session = first || switching_session;
+        if !new_session
+            && self
+                .state
+                .as_ref()
+                .is_some_and(|old| projection.cursor.sequence < old.event)
+        {
+            return;
+        }
+        let projection_sequence = projection.cursor.sequence;
+        let kernel_changed = !new_session
+            && self
+                .kernel_generation
+                .is_some_and(|prev| prev != next_kernel_generation);
+        self.kernel_generation = Some(next_kernel_generation);
+        if new_session {
+            self.last_kernel_generation_event = projection_sequence;
+            self.last_drive_sync_state_event = projection_sequence;
+        } else {
+            self.last_kernel_generation_event =
+                self.last_kernel_generation_event.max(projection_sequence);
+        }
         self.connecting = false;
+        let stale_reconnect_for_drive_probe = reconnected
+            && !new_session
+            && self.has_pending_drive_recovery_newer_than(subscription_epoch);
+        // Validate any deferred Drive status reconciliation against the active pull/sync
+        // `(operation_id, recovery_epoch, resume_generation)` BEFORE bumping `resume_generation`!
+        let completed_replay_probe_idle = !new_session
+            && self
+                .pending_resumed_widget_replay
+                .as_ref()
+                .is_some_and(|r| {
+                    r.session_id == projection.cursor.session
+                        && r.target_sequence
+                            .is_some_and(|target| projection_sequence >= target)
+                        && r.reconcile_pull_on_catchup
+                            .as_ref()
+                            .is_some_and(|deferred| {
+                                !deferred.drive_state.in_flight
+                                    && self.deferred_drive_status_matches_active(deferred)
+                            })
+                });
+        if new_session || (reconnected && !stale_reconnect_for_drive_probe) {
+            self.resume_generation = self.resume_generation.wrapping_add(1);
+        }
+        let completed_resumed_replay = !new_session
+            && self
+                .pending_resumed_widget_replay
+                .as_ref()
+                .is_some_and(|r| {
+                    r.session_id == projection.cursor.session
+                        && r.target_sequence
+                            .is_none_or(|target| projection_sequence >= target)
+                });
+        let completed_replay_state = if new_session
+            || self
+                .pending_resumed_widget_replay
+                .as_ref()
+                .is_some_and(|r| {
+                    r.session_id != projection.cursor.session
+                        || r.target_sequence
+                            .is_none_or(|target| projection_sequence >= target)
+                }) {
+            self.pending_resumed_widget_replay.take()
+        } else {
+            None
+        };
+        let _ = completed_replay_state;
+        if new_session
+            || (reconnected && !stale_reconnect_for_drive_probe)
+            || completed_resumed_replay
+        {
+            self.clear_status_probe_recovery_state();
+        }
+        let previous_cell_output_owners: HashMap<String, OutputOwner> = self
+            .cell_outputs
+            .iter()
+            .map(|(cell_id, range)| (cell_id.clone(), range.owner.clone()))
+            .collect();
+        let previous_cell_latest_runs: HashMap<String, String> = self
+            .runs_by_cell
+            .iter()
+            .filter_map(|(cell_id, runs)| {
+                runs.latest
+                    .as_ref()
+                    .map(|run_id| (cell_id.clone(), run_id.clone()))
+            })
+            .collect();
+        let previous_pull_outcome = self.last_observed_drive_pull_outcome.clone();
+        let previous_cell_output_counts: HashMap<OutputOwner, usize> = self
+            .cell_outputs
+            .values()
+            .map(|range| (range.owner.clone(), range.count))
+            .collect();
+        let previous_run_output_counts: HashMap<OutputOwner, usize> = self
+            .runs
+            .values()
+            .map(|view| (view.outputs.owner.clone(), view.outputs.count))
+            .collect();
         self.runs.clear();
+        self.run_kernel_generations.clear();
         self.scratch_count = 0;
         self.activity_rows.clear();
         self.runs_by_cell.clear();
         self.cell_outputs.clear();
+        let live_cell_states: HashMap<&str, &turbobook::protocol::CellState> = projection
+            .cells
+            .iter()
+            .map(|cell| (cell.id.as_str(), cell))
+            .collect();
+        let live_cell_owners: HashMap<&str, (OutputOwner, usize)> = projection
+            .cells
+            .iter()
+            .filter(|cell| cell.outputs.count > 0)
+            .map(|cell| {
+                (
+                    cell.id.as_str(),
+                    (cell.outputs.owner.clone(), cell.outputs.count),
+                )
+            })
+            .collect();
+        let active_run_id = projection.state.active.as_deref();
+        // `projection.runs` is ordered oldest-first, matching `upsert_run`: only the single
+        // latest completed run per cell can produce that cell's current displayed result.
+        let mut latest_completed_run_by_cell: HashMap<&str, &RunState> = HashMap::new();
+        for run in &projection.runs {
+            if let Some(cell_id) = run.cell.as_deref()
+                && run.started
+                && run.outcome.is_some()
+            {
+                latest_completed_run_by_cell.insert(cell_id, run);
+            }
+        }
+        let mut live_run_owners: HashMap<&OutputOwner, usize> = HashMap::new();
+        for run in &projection.runs {
+            if run.outputs.count == 0 {
+                continue;
+            }
+            let keep = match run.cell.as_deref() {
+                // Retain independent scratch runs separately.
+                None => true,
+                Some(cell_id) => {
+                    let Some(cell) = live_cell_states.get(cell_id) else {
+                        continue;
+                    };
+                    // Retain active cell run separately.
+                    if active_run_id == Some(run.id.as_str()) {
+                        true
+                    } else {
+                        // Retain ONLY the single latest completed producing run for this cell.
+                        latest_completed_run_by_cell
+                            .get(cell_id)
+                            .is_some_and(|latest| latest.id == run.id)
+                            && !cell.previous_session
+                            && cell.outputs.count > 0
+                            && cell.result_revision.is_some()
+                            && cell.result_revision == run.revision
+                            && (cell.result_actor.is_none()
+                                || cell
+                                    .result_actor
+                                    .as_ref()
+                                    .is_some_and(|actor| actor.id == run.actor.id))
+                    }
+                }
+            };
+            if keep {
+                live_run_owners.insert(&run.outputs.owner, run.outputs.count);
+            }
+        }
         self.outputs.clear();
+        self.output_lru.clear();
+        self.cached_output_bytes = 0;
         self.stream_lines.clear();
         self.stream_text.clear();
-        self.widgets.clear();
-        self.stdin_input = None;
-        self.plot_lightbox = None;
-        self.lsp.clear_popups();
+        let mut changed_owners: HashSet<OutputOwner> = HashSet::new();
         if new_session {
+            self.active_drive_sync_id = None;
+            self.active_drive_sync_operation_id = None;
+            self.active_drive_sync_transport_lost = false;
+            self.active_drive_sync_recovery_epoch = None;
+            self.active_drive_sync_confirmed_event = None;
+            self.active_drive_sync_observed_competing = false;
+            self.active_drive_sync_pending_probe_generation = None;
+            self.active_drive_sync_delayed_busy_probe_event = None;
+            self.last_drive_sync_status_probe_epoch = None;
+            self.pending_destructive_pull = None;
+            self.server_drive_sync_in_flight = next_drive_sync.in_flight;
+            self.last_observed_drive_pull_outcome = next_drive_sync.last_pull_outcome.clone();
+            self.pending_local_drive_meta = None;
+            self.detached_cell_runs.clear();
+            self.expired_run_outputs.clear();
+            self.widgets.clear();
+            if switching_session {
+                self.reset_widget_client_identity();
+            }
+            self.widget_owners.clear();
+            self.pending_reconnect_widget_owners.clear();
+            self.unverified_widget_owners.clear();
+            self.unverified_output_retry_attempts.clear();
+            self.pending_reconnect_widget_flush = false;
+            self.colab_forms.clear_all();
+            self.stdin_input = None;
             self.controls = keys::Controls::default();
             self.variables_panel.reset();
         } else {
+            if kernel_changed {
+                self.reset_kernel_widgets();
+            } else {
+                // Reconcile surviving widgets across same-session snapshots/reloads even if a
+                // cell's OutputOwner generation or a surviving run's output count changed,
+                // updating stored cell owners while tracking any changed owners so reconnect
+                // retries wait for output hydration to verify the widget still exists.
+                self.widget_owners.retain(|_, owners| {
+                    let mut updated = HashSet::with_capacity(owners.len());
+                    for owner in owners.iter() {
+                        match owner {
+                            OutputOwner::Cell { id, .. } => {
+                                if let Some((current_owner, current_count)) =
+                                    live_cell_owners.get(id.as_str())
+                                {
+                                    let count_changed = previous_cell_output_counts
+                                        .get(current_owner)
+                                        .is_some_and(|prev| prev != current_count);
+                                    if current_owner != owner || count_changed {
+                                        changed_owners.insert(current_owner.clone());
+                                    }
+                                    updated.insert(current_owner.clone());
+                                }
+                            }
+                            OutputOwner::Run { .. } => {
+                                if let Some(current_count) = live_run_owners.get(owner) {
+                                    let count_changed = previous_run_output_counts
+                                        .get(owner)
+                                        .is_some_and(|prev| prev != current_count);
+                                    if count_changed {
+                                        changed_owners.insert(owner.clone());
+                                    }
+                                    updated.insert(owner.clone());
+                                }
+                            }
+                        }
+                    }
+                    *owners = updated;
+                    !owners.is_empty()
+                });
+                let keep_widgets: HashSet<String> = self.widget_owners.keys().cloned().collect();
+                self.widgets.retain_ids(&keep_widgets);
+                let migrate_owner_set = |set: &mut HashSet<OutputOwner>| {
+                    let prev = std::mem::take(set);
+                    for owner in prev {
+                        match &owner {
+                            OutputOwner::Cell { id, .. } => {
+                                if let Some((current_owner, _)) = live_cell_owners.get(id.as_str())
+                                {
+                                    set.insert(current_owner.clone());
+                                }
+                            }
+                            OutputOwner::Run { .. } => {
+                                if live_run_owners.contains_key(&owner) {
+                                    set.insert(owner);
+                                }
+                            }
+                        }
+                    }
+                };
+                migrate_owner_set(&mut self.pending_reconnect_widget_owners);
+                migrate_owner_set(&mut self.unverified_widget_owners);
+                self.pending_reconnect_widget_owners
+                    .extend(changed_owners.iter().cloned());
+                for owner in &changed_owners {
+                    self.unverified_widget_owners.remove(owner);
+                }
+                self.unverified_output_retry_attempts.retain(|owner, _| {
+                    self.unverified_widget_owners.contains(owner)
+                        || self.pending_reconnect_widget_owners.contains(owner)
+                });
+            }
+            let live_cells: HashSet<&str> =
+                projection.cells.iter().map(|c| c.id.as_str()).collect();
+            if let Some(old_state) = &self.state {
+                for old_cell in &old_state.cells {
+                    if !live_cells.contains(old_cell.id.as_str()) {
+                        self.colab_forms.clear_cell(&old_cell.id);
+                    }
+                }
+            }
+            // Leave `self.stdin_input` intact here so `receive()` reconciles it by
+            // `(prompt.run, prompt.sequence)` and preserves typed stdin text when unchanged.
             self.variables_panel.invalidate();
+        }
+        self.plot_lightbox = None;
+        self.plot_lightbox_return_focus = None;
+        self.lsp.clear_popups();
+        // Defense-in-depth (F5): when a same-session Projection replaces a cell's outputs
+        // with an empty result (`outputs.count == 0`) while its output generation advanced
+        // (or a Drive pull committed) and NO new run finished for that cell, detach the
+        // historical in-session run ID so it cannot re-attach to the empty restored cell
+        // even if `(result_revision, result_actor)` happen to match an earlier run.
+        if !new_session {
+            let drive_pull_committed =
+                next_drive_sync
+                    .last_pull_outcome
+                    .as_ref()
+                    .is_some_and(|(op, committed, _)| {
+                        *committed && previous_pull_outcome.as_ref().map(|(p, _, _)| p) != Some(op)
+                    });
+            for cell in &projection.cells {
+                if cell.outputs.count != 0 {
+                    continue;
+                }
+                let Some(next_latest) = latest_completed_run_by_cell
+                    .get(cell.id.as_str())
+                    .map(|run| run.id.as_str())
+                else {
+                    continue;
+                };
+                let same_historical_run =
+                    previous_cell_latest_runs.get(&cell.id).map(String::as_str)
+                        == Some(next_latest);
+                let output_gen_advanced = previous_cell_output_owners
+                    .get(&cell.id)
+                    .is_some_and(|prev_owner| prev_owner != &cell.outputs.owner);
+                if (output_gen_advanced && same_historical_run) || drive_pull_committed {
+                    self.detached_cell_runs
+                        .entry(cell.id.clone())
+                        .or_default()
+                        .insert(next_latest.to_owned());
+                }
+            }
         }
         for run in projection.runs {
             self.upsert_run(run, false);
@@ -657,13 +3058,101 @@ impl Notebook {
                 .insert(cell.id.clone(), cell.outputs.clone());
             cells.push(cell.into_cell(Vec::new()));
         }
-        self.receive(
+        if !new_session {
+            self.detached_cell_runs.retain(|cell_id, run_ids| {
+                run_ids.retain(|run_id| self.runs.contains_key(run_id));
+                self.cell_outputs.contains_key(cell_id) && !run_ids.is_empty()
+            });
+        }
+        let projection_session = projection.cursor.session.clone();
+        let projection_path = projection.state.path.clone();
+        self.receive_with_state_flags(
             projection.state.into_snapshot(&projection.cursor, cells),
+            next_kernel_generation,
+            next_drive_sync.clone(),
             window,
             cx,
         );
+        if !new_session {
+            let projection_reconcile_source = if completed_replay_probe_idle
+                || self.pending_destructive_pull.as_ref().is_some_and(|p| {
+                    p.confirmed_started_at_event
+                        .is_some_and(|start| projection_sequence > start)
+                })
+                || self
+                    .active_drive_sync_confirmed_event
+                    .is_some_and(|start| projection_sequence > start)
+            {
+                DriveSyncReconcileSource::AuthoritativeProbe
+            } else if reconnected {
+                DriveSyncReconcileSource::ReconnectedProjection { subscription_epoch }
+            } else {
+                DriveSyncReconcileSource::StreamEvent
+            };
+            self.reconcile_drive_sync_in_flight(
+                &projection_session,
+                projection_path.as_deref(),
+                None,
+                Some(projection_sequence),
+                &next_drive_sync,
+                projection_reconcile_source,
+                window,
+                cx,
+            );
+            // If a non-reconnected same-session Projection (e.g. manual reconnect) still retains
+            // an unresolved disconnected pull while server state is idle and no post-recovery
+            // status probe has been sent yet, issue a compact Request::Status probe so Run/Save
+            // cannot stay blocked indefinitely.
+            if !reconnected
+                && !next_drive_sync.in_flight
+                && self.connected()
+                && self.pending_resumed_widget_replay.is_none()
+                && self.pending_destructive_pull.as_ref().is_some_and(|p| {
+                    p.disconnected
+                        && p.pending_status_probe_generation != Some(self.resume_generation)
+                        && self
+                            .last_drive_sync_status_probe_epoch
+                            .is_none_or(|e| e <= p.recovery_epoch.unwrap_or(p.initiated_epoch))
+                })
+            {
+                self.request_drive_sync_status_snapshot(Some(&projection_session), window, cx);
+            }
+        }
+        let needs_reconnect_flush = self.widgets.take_needs_reconnect_flush();
+        if !new_session
+            && !kernel_changed
+            && (reconnected
+                || completed_resumed_replay
+                || needs_reconnect_flush
+                || !self.unverified_widget_owners.is_empty())
+        {
+            if reconnected {
+                self.agent_ssh_reconnected(cx);
+                self.retry_failed_experiment_history(window, cx);
+            }
+            self.pending_reconnect_widget_flush = true;
+            let owners_to_hydrate: Vec<OutputOwner> = self
+                .pending_reconnect_widget_owners
+                .iter()
+                .chain(self.unverified_widget_owners.iter())
+                .cloned()
+                .collect();
+            for owner in owners_to_hydrate {
+                if let Some(range) = self.output_range_for_owner(&owner) {
+                    self.hydrate_output(&range, window, cx);
+                }
+            }
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        } else if !new_session && !kernel_changed && self.pending_reconnect_widget_flush {
+            for owner in &changed_owners {
+                if let Some(range) = self.output_range_for_owner(owner) {
+                    self.hydrate_output(&range, window, cx);
+                }
+            }
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        }
         self.refresh_experiment_history(window, cx);
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         self.load_edit_index(new_session, window, cx);
         self.refresh_reviews(window, cx);
         if first {
@@ -695,6 +3184,49 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let next_kernel_generation = change.state.as_ref().map(state_kernel_generation);
+        let next_drive_sync = change
+            .state
+            .as_ref()
+            .map(DriveSyncServerState::from_session_state);
+        self.apply_change_with_state_flags(
+            change,
+            next_kernel_generation,
+            next_drive_sync,
+            window,
+            cx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_change_with_kernel_generation(
+        &mut self,
+        change: SessionChange,
+        next_kernel_generation: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let next_drive_sync = change
+            .state
+            .as_ref()
+            .map(DriveSyncServerState::from_session_state);
+        self.apply_change_with_state_flags(
+            change,
+            next_kernel_generation,
+            next_drive_sync,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn apply_change_with_state_flags(
+        &mut self,
+        change: SessionChange,
+        next_kernel_generation: Option<u64>,
+        next_drive_sync: Option<DriveSyncServerState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(mut state) = self.state.take() else {
             return false;
         };
@@ -702,11 +3234,27 @@ impl Notebook {
             self.state = Some(state);
             return false;
         }
+        let change_sequence = change.cursor.sequence;
+        let change_kind = change.kind.clone();
         if matches!(
             change.kind.as_str(),
-            "review_requested" | "review_closed" | "kernel_restarted" | "worker_lost"
+            "review_requested"
+                | "review_closed"
+                | "kernel_restarted"
+                | "worker_lost"
+                | "backend_switched"
         ) {
             self.refresh_reviews(window, cx);
+        }
+        if let Some(next_gen) = next_kernel_generation {
+            self.last_kernel_generation_event =
+                self.last_kernel_generation_event.max(change_sequence);
+            self.sync_kernel_generation(next_gen);
+        } else if matches!(
+            change.kind.as_str(),
+            "kernel_restarted" | "worker_lost" | "backend_switched"
+        ) {
+            self.reset_kernel_widgets();
         }
         if change.kind == turbobook::branches::CATALOG_CHANGED {
             self.refresh_branches(window, cx);
@@ -720,24 +3268,122 @@ impl Notebook {
         let mut moved_active = false;
         let mut changed_rows = HashSet::new();
         let mut output_changed = None;
+        let mut reconnect_hydrate_ranges = Vec::new();
+        let mut removed_unverified_owner = false;
+        let drive_pull_committed_change = next_drive_sync
+            .as_ref()
+            .and_then(|ds| ds.last_pull_outcome.as_ref())
+            .is_some_and(|(op, committed, _)| {
+                *committed
+                    && self
+                        .last_observed_drive_pull_outcome
+                        .as_ref()
+                        .map(|(p, _, _)| p)
+                        != Some(op)
+            });
+        let run_finished_cell_id: Option<String> = match &change.run {
+            Some(RunChange::Upsert { run }) if run.outcome.is_some() => run.cell.clone(),
+            _ => None,
+        };
         if let Some(cell) = change.cell {
             match cell {
                 CellChange::Upsert { index, cell } => {
                     let id = cell.id.clone();
                     let replaced = self.cell_outputs.insert(id.clone(), cell.outputs.clone());
+                    let output_gen_advanced = replaced
+                        .as_ref()
+                        .is_some_and(|old| old.owner != cell.outputs.owner);
                     if let Some(old) = replaced
                         && old.owner != cell.outputs.owner
                     {
-                        self.outputs.remove(&old.owner);
-                        self.stream_lines.remove(&old.owner);
-                        self.stream_text.remove(&old.owner);
+                        let awaiting_reconnect = self.pending_reconnect_widget_flush
+                            || self.pending_resumed_widget_replay.is_some()
+                            || self.unverified_widget_owners.contains(&old.owner);
+                        let tracked_for_old = awaiting_reconnect
+                            && cell.outputs.count > 0
+                            && self
+                                .widget_owners
+                                .values()
+                                .any(|owners| owners.contains(&old.owner));
+                        if tracked_for_old {
+                            for owners in self.widget_owners.values_mut() {
+                                if owners.remove(&old.owner) {
+                                    owners.insert(cell.outputs.owner.clone());
+                                }
+                            }
+                            self.pending_reconnect_widget_owners.remove(&old.owner);
+                            self.unverified_widget_owners.remove(&old.owner);
+                            self.unverified_output_retry_attempts.remove(&old.owner);
+                            self.pending_reconnect_widget_owners
+                                .insert(cell.outputs.owner.clone());
+                            self.evict_cached_output(&old.owner);
+                            reconnect_hydrate_ranges.push(cell.outputs.clone());
+                        } else {
+                            removed_unverified_owner |=
+                                self.pending_reconnect_widget_owners.remove(&old.owner);
+                            removed_unverified_owner |=
+                                self.unverified_widget_owners.remove(&old.owner);
+                            self.unverified_output_retry_attempts.remove(&old.owner);
+                            self.remove_cached_output(&old.owner);
+                        }
+                    }
+                    if cell.outputs.count == 0 {
+                        let run_just_finished_for_cell = change_kind == "run_finished"
+                            || run_finished_cell_id.as_deref() == Some(id.as_str());
+                        let cell_owner = cell.outputs.owner.clone();
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&cell_owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&cell_owner);
+                        self.unverified_output_retry_attempts.remove(&cell_owner);
+                        self.remove_cached_output(&cell_owner);
+                        let cell_run_ids: Vec<String> = self
+                            .runs
+                            .iter()
+                            .filter(|(_, view)| {
+                                view.run.cell.as_deref() == Some(id.as_str())
+                                    && view.run.outcome.is_some()
+                            })
+                            .map(|(run_id, _)| run_id.clone())
+                            .collect();
+                        if !run_just_finished_for_cell
+                            && (output_gen_advanced
+                                || drive_pull_committed_change
+                                || matches!(
+                                    change_kind.as_str(),
+                                    "drive_sync_completed" | "reloaded"
+                                ))
+                            && !cell_run_ids.is_empty()
+                        {
+                            self.detached_cell_runs
+                                .entry(id.clone())
+                                .or_default()
+                                .extend(cell_run_ids.iter().cloned());
+                        }
+                        for run_id in cell_run_ids {
+                            let run_owner = OutputOwner::Run { id: run_id };
+                            removed_unverified_owner |=
+                                self.pending_reconnect_widget_owners.remove(&run_owner);
+                            removed_unverified_owner |=
+                                self.unverified_widget_owners.remove(&run_owner);
+                            self.unverified_output_retry_attempts.remove(&run_owner);
+                            if self.outputs.contains_key(&run_owner)
+                                && !self.output_owner_pinned(&run_owner, window)
+                            {
+                                self.remove_cached_output(&run_owner);
+                            } else {
+                                self.prune_widget_owner_references(&run_owner);
+                                self.downgrade_cached_widgets_for_owner(&run_owner);
+                            }
+                        }
                     }
                     let cell = cell.into_cell(Vec::new());
                     self.sync_field(&cell, window, cx);
                     self.sync_cell_collapse(&cell);
                     if let Some(current) = state.cells.get_mut(index).filter(|old| old.id == id) {
-                        source_changed =
-                            current.revision != cell.revision || current.kind != cell.kind;
+                        source_changed = current.revision != cell.revision
+                            || current.kind != cell.kind
+                            || current.source != cell.source;
                         *current = cell;
                         changed_rows.insert(id);
                     } else {
@@ -749,16 +3395,63 @@ impl Notebook {
                     self.collapsed_cells.remove(&id);
                     self.collapsed_outputs.remove(&id);
                     self.colab_forms.clear_cell(&id);
+                    self.detached_cell_runs.remove(&id);
                     if let Some(output) = self.cell_outputs.remove(&id) {
-                        self.outputs.remove(&output.owner);
-                        self.stream_lines.remove(&output.owner);
-                        self.stream_text.remove(&output.owner);
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&output.owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&output.owner);
+                        self.unverified_output_retry_attempts.remove(&output.owner);
+                        self.remove_cached_output(&output.owner);
+                    }
+                    // Also prune any remaining `OutputOwner::Cell { id, .. }` generations and
+                    // EVERY `OutputOwner::Run { id: run_id }` belonging to the deleted cell so
+                    // deleted-cell run widgets cannot survive incremental resume or retry!
+                    let extra_cell_owners: Vec<OutputOwner> = self
+                        .widget_owners
+                        .values()
+                        .flatten()
+                        .chain(self.pending_reconnect_widget_owners.iter())
+                        .chain(self.unverified_widget_owners.iter())
+                        .filter(|owner| matches!(owner, OutputOwner::Cell { id: cid, .. } if cid == &id))
+                        .cloned()
+                        .collect();
+                    for cell_owner in extra_cell_owners {
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&cell_owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&cell_owner);
+                        self.unverified_output_retry_attempts.remove(&cell_owner);
+                        self.remove_cached_output(&cell_owner);
+                    }
+                    let deleted_run_ids: Vec<String> = self
+                        .runs
+                        .iter()
+                        .filter(|(_, view)| view.run.cell.as_deref() == Some(id.as_str()))
+                        .map(|(run_id, _)| run_id.clone())
+                        .collect();
+                    self.runs_by_cell.remove(&id);
+                    for run_id in deleted_run_ids {
+                        let run_owner = OutputOwner::Run { id: run_id };
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&run_owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&run_owner);
+                        self.unverified_output_retry_attempts.remove(&run_owner);
+                        if self.outputs.contains_key(&run_owner)
+                            && !self.output_owner_pinned(&run_owner, window)
+                        {
+                            self.remove_cached_output(&run_owner);
+                        } else {
+                            self.prune_widget_owner_references(&run_owner);
+                            self.downgrade_cached_widgets_for_owner(&run_owner);
+                        }
                     }
                     if let Some(index) = self.positions.get(&id).copied()
                         && state.cells.get(index).is_some_and(|cell| cell.id == id)
                     {
                         state.cells.remove(index);
-                        self.retain_deleted_field(&id, cx);
+                        self.retain_deleted_field(&id, window, cx);
                         topology_changed = true;
                     }
                 }
@@ -783,9 +3476,31 @@ impl Notebook {
                     if run.outcome.is_some() && self.should_refresh_branches() {
                         self.refresh_branches(window, cx);
                     }
-                    self.upsert_run(run, true);
+                    let superseded = self.upsert_run(run, true);
+                    if let Some(old_run_id) = superseded {
+                        let old_owner = OutputOwner::Run { id: old_run_id };
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&old_owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&old_owner);
+                        self.unverified_output_retry_attempts.remove(&old_owner);
+                        if self.outputs.contains_key(&old_owner)
+                            && !self.output_owner_pinned(&old_owner, window)
+                        {
+                            self.remove_cached_output(&old_owner);
+                        } else {
+                            self.prune_widget_owner_references(&old_owner);
+                        }
+                    }
                 }
                 RunChange::Output { id, outputs } => {
+                    if outputs.count == 0 {
+                        removed_unverified_owner |=
+                            self.pending_reconnect_widget_owners.remove(&outputs.owner);
+                        removed_unverified_owner |=
+                            self.unverified_widget_owners.remove(&outputs.owner);
+                        self.unverified_output_retry_attempts.remove(&outputs.owner);
+                    }
                     if let Some(view) = self.runs.get_mut(&id) {
                         view.outputs = outputs;
                         output_changed = Some(id);
@@ -812,6 +3527,9 @@ impl Notebook {
                 || state.recovered_drafts.len() != meta.recovered_drafts.len()
                 || state.backend != meta.backend
                 || state.drive != meta.drive
+                || next_drive_sync
+                    .as_ref()
+                    .is_some_and(|ds| ds.in_flight != self.server_drive_sync_in_flight)
                 || stdin_changed
                 || telemetry_changed;
             if state.pause != meta.pause {
@@ -822,7 +3540,15 @@ impl Notebook {
                 }
             }
             if stdin_changed {
-                if meta.stdin_prompt.is_none() {
+                if let Some(prompt) = &meta.stdin_prompt {
+                    if self
+                        .stdin_input
+                        .as_ref()
+                        .is_some_and(|(run, seq, _)| *run != prompt.run || *seq != prompt.sequence)
+                    {
+                        self.stdin_input = None;
+                    }
+                } else {
                     self.stdin_input = None;
                 }
                 for prompt in state.stdin_prompt.iter().chain(&meta.stdin_prompt) {
@@ -832,9 +3558,13 @@ impl Notebook {
                 }
             }
             state = meta.into_snapshot(&change.cursor, state.cells);
+            self.reconcile_local_drive_meta(&mut state, Some(change_kind.as_str()));
         } else {
             state.event = change.cursor.sequence;
         }
+        let state_session_id = state.id.clone();
+        let state_path = state.path.clone();
+        let state_event = state.event;
         let path_changed = self.path != state.path;
         if path_changed {
             self.reset_experiment_history();
@@ -845,6 +3575,21 @@ impl Notebook {
             self.refresh_experiment_history(window, cx);
         } else {
             self.state = Some(state);
+        }
+        if let Some(drive_state) = next_drive_sync {
+            self.reconcile_drive_sync_in_flight(
+                &state_session_id,
+                state_path.as_deref(),
+                None,
+                Some(state_event),
+                &drive_state,
+                DriveSyncReconcileSource::StreamEvent,
+                window,
+                cx,
+            );
+        }
+        for range in reconnect_hydrate_ranges {
+            self.hydrate_output(&range, window, cx);
         }
         if topology_changed {
             self.reconcile_rows();
@@ -889,14 +3634,34 @@ impl Notebook {
         self.finish_agent_navigation(window, cx);
         self.finish_published(window, cx);
         self.finish_block(window, cx);
+        self.on_stream_change_for_resumed_replay(window, cx);
+        if removed_unverified_owner {
+            redraw = true;
+            self.try_flush_verified_reconnect_widgets(window, cx);
+        }
         redraw
     }
 
-    fn upsert_run(&mut self, run: RunState, update_activity_scroll: bool) {
+    fn upsert_run(&mut self, run: RunState, update_activity_scroll: bool) -> Option<String> {
+        let kernel_generation = run_state_kernel_generation(&run);
+        self.upsert_run_with_kernel_generation(run, update_activity_scroll, kernel_generation)
+    }
+
+    pub(crate) fn upsert_run_with_kernel_generation(
+        &mut self,
+        run: RunState,
+        update_activity_scroll: bool,
+        kernel_generation: Option<u64>,
+    ) -> Option<String> {
         let id = run.id.clone();
+        if kernel_generation.is_some() || !self.run_kernel_generations.contains_key(&id) {
+            self.run_kernel_generations
+                .insert(id.clone(), kernel_generation);
+        }
         let previous = self.runs.get(&id).map(|view| &view.run);
         let waiting = !run.started && run.outcome.is_none();
         let previously_waiting = previous.is_some_and(|run| !run.started && run.outcome.is_none());
+        let mut superseded = None;
         if let Some(cell) = &run.cell {
             let index = self.runs_by_cell.entry(cell.clone()).or_default();
             if waiting && !previously_waiting {
@@ -908,7 +3673,10 @@ impl Notebook {
                 && run.outcome.is_some()
                 && previous.is_none_or(|run| run.outcome.is_none())
             {
-                index.latest = Some(id.clone());
+                let prev_latest = index.latest.replace(id.clone());
+                if prev_latest.as_deref() != Some(id.as_str()) {
+                    superseded = prev_latest;
+                }
             }
         } else if previous.is_none() {
             self.scratch_count += 1;
@@ -934,6 +3702,7 @@ impl Notebook {
                 run: run.into_run(Vec::new()),
             },
         );
+        superseded
     }
 
     fn remeasure_activity(&self, id: &str) {
@@ -950,12 +3719,389 @@ impl Notebook {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> OutputView {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return OutputView {
+                values: Vec::new(),
+                loading: false,
+                error: Some(EXPIRED_RUN_OUTPUT_MESSAGE.into()),
+            };
+        }
         self.hydrate_output(range, window, cx);
+        self.touch_output_lru(&range.owner);
         let entry = &self.outputs[&range.owner];
         OutputView {
             values: entry.values.clone(),
             loading: entry.error.is_none() && entry.received == 0 && range.count != 0,
             error: entry.error.clone(),
+        }
+    }
+
+    fn touch_output_lru(&mut self, owner: &OutputOwner) {
+        if let Some(pos) = self
+            .output_lru
+            .iter()
+            .rposition(|existing| existing == owner)
+        {
+            if pos + 1 == self.output_lru.len() {
+                return;
+            }
+            if let Some(moved) = self.output_lru.remove(pos) {
+                self.output_lru.push_back(moved);
+            }
+        } else {
+            self.output_lru.push_back(owner.clone());
+        }
+    }
+
+    pub(crate) fn is_run_output_expired(&self, run_id: &str) -> bool {
+        self.expired_run_outputs.contains(run_id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_owner_has_error(&self, owner: &OutputOwner) -> bool {
+        self.outputs
+            .get(owner)
+            .is_some_and(|entry| entry.error.is_some())
+    }
+
+    pub(crate) fn cell_fallback_range_for_run(
+        &self,
+        cell_id: &str,
+        run_id: &str,
+    ) -> Option<OutputRange> {
+        let view = self.runs.get(run_id)?;
+        if view.run.outcome.is_none() || view.run.cell.as_deref() != Some(cell_id) {
+            return None;
+        }
+        // Only reuse the retained cell result when `run_id` matches the cell's latest completed
+        // run identity, not an earlier superseded run that happened to share the same revision.
+        if self
+            .runs_by_cell
+            .get(cell_id)
+            .and_then(|idx| idx.latest.as_deref())
+            != Some(run_id)
+        {
+            return None;
+        }
+        if self
+            .detached_cell_runs
+            .get(cell_id)
+            .is_some_and(|detached| detached.contains(run_id))
+        {
+            return None;
+        }
+        let cell = self.cell(cell_id)?;
+        if cell.previous_session
+            || cell.result_revision.is_none()
+            || view.run.revision != cell.result_revision
+            || !cell
+                .result_actor
+                .as_ref()
+                .is_some_and(|actor| actor.id == view.run.actor)
+        {
+            return None;
+        }
+        self.cell_outputs
+            .get(cell_id)
+            .filter(|range| range.count > 0)
+            .cloned()
+    }
+
+    /// Return the cell's latest completed run ONLY when it is the cell's current producing run
+    /// (not from a previous session / Drive-replaced saved result, not explicitly cleared via
+    /// `ClearOutputs` which clears `result_revision`/`result_actor`, matching `(result_revision,
+    /// result_actor)`, and carrying at least one output — including post-run persistence/history
+    /// errors appended to `run.outputs` even when the cell itself produced 0 normal outputs).
+    pub(crate) fn current_matching_run_for_cell(&self, cell_id: &str) -> Option<&RunView> {
+        let cell = self.cell(cell_id)?;
+        if cell.kind == CellKind::Markdown {
+            return None;
+        }
+        if cell.previous_session || cell.result_revision.is_none() {
+            return None;
+        }
+        let latest_id = self.runs_by_cell.get(cell_id)?.latest.as_deref()?;
+        if self
+            .detached_cell_runs
+            .get(cell_id)
+            .is_some_and(|detached| detached.contains(latest_id))
+        {
+            return None;
+        }
+        let view = self.runs.get(latest_id)?;
+        let matches_cell_result = view.run.outcome.is_some()
+            && view.outputs.count > 0
+            && view.run.revision == cell.result_revision
+            && cell
+                .result_actor
+                .as_ref()
+                .is_some_and(|actor| actor.id == view.run.actor);
+        matches_cell_result.then_some(view)
+    }
+
+    /// Select the current displayed output range for a cell — shared between the notebook cell
+    /// view and the result inspector (`Space`), so cleared outputs and Drive-pulled saved results
+    /// NEVER fall back to historical runs!
+    pub(crate) fn current_cell_output_range(&self, cell_id: &str) -> Option<OutputRange> {
+        if self
+            .cell(cell_id)
+            .is_some_and(|cell| cell.kind == CellKind::Markdown)
+        {
+            return None;
+        }
+        let running = self.active_run(cell_id);
+        let old_range = self
+            .cell_outputs
+            .get(cell_id)
+            .filter(|r| r.count > 0)
+            .cloned();
+        let previous_result = running.is_some_and(|r| r.outputs.count == 0) && old_range.is_some();
+        running
+            .filter(|_| !previous_result)
+            .or_else(|| {
+                self.current_matching_run_for_cell(cell_id)
+                    .filter(|view| running.is_none() && !self.is_run_output_expired(&view.run.id))
+            })
+            .map(|run| &run.outputs)
+            .filter(|range| range.count > 0)
+            .cloned()
+            .or(old_range)
+    }
+
+    fn displayed_run_id_for_cell(&self, cell_id: &str) -> Option<&str> {
+        if let Some(active_id) = self.state.as_ref().and_then(|s| s.active.as_deref())
+            && self
+                .runs
+                .get(active_id)
+                .is_some_and(|view| view.run.cell.as_deref() == Some(cell_id))
+        {
+            return Some(active_id);
+        }
+        self.current_matching_run_for_cell(cell_id)
+            .filter(|view| !self.is_run_output_expired(&view.run.id))
+            .map(|view| view.run.id.as_str())
+    }
+
+    fn remove_cached_output(&mut self, owner: &OutputOwner) {
+        self.drop_cached_output(owner, true);
+    }
+
+    fn evict_cached_output(&mut self, owner: &OutputOwner) {
+        self.drop_cached_output(owner, false);
+    }
+
+    pub(crate) fn output_owner_interactive_generation(
+        &self,
+        owner: &OutputOwner,
+    ) -> Option<Option<u64>> {
+        match owner {
+            OutputOwner::Run { id } => {
+                let view = self.runs.get(id)?;
+                // If this run belongs to a notebook cell that has been deleted, keep static.
+                if let Some(cell_id) = view.run.cell.as_deref()
+                    && self.cell(cell_id).is_none()
+                {
+                    return None;
+                }
+                // For `OutputOwner::Run`, check ONLY the producing run's `kernel_generation`
+                // against `self.kernel_generation` — NEVER block a live current-generation run
+                // on `cell.previous_session` (the cell's old saved result still carries
+                // `previous_session == true` until the live run completes).
+                let run_gen = self.run_kernel_generations.get(id).copied().flatten();
+                match (run_gen, self.kernel_generation) {
+                    (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
+                    _ => None,
+                }
+            }
+            OutputOwner::Cell { id, .. } => {
+                let cell = self.cell(id)?;
+                if cell.previous_session {
+                    return None;
+                }
+                let matching_run_id = self
+                    .runs_by_cell
+                    .get(id)
+                    .and_then(|idx| idx.latest.as_deref())
+                    .filter(|run_id| {
+                        self.runs.get(*run_id).is_some_and(|view| {
+                            view.run.outcome.is_some()
+                                && cell.result_revision.is_some()
+                                && view.run.revision == cell.result_revision
+                                && (cell.result_actor.is_none()
+                                    || cell
+                                        .result_actor
+                                        .as_ref()
+                                        .is_some_and(|actor| actor.id == view.run.actor))
+                        })
+                    })
+                    .or_else(|| {
+                        cell.result_revision?;
+                        self.activity_rows.iter().find_map(|run_id| {
+                            let view = self.runs.get(run_id)?;
+                            (view.run.cell.as_deref() == Some(id)
+                                && view.run.outcome.is_some()
+                                && view.run.revision == cell.result_revision
+                                && (cell.result_actor.is_none()
+                                    || cell
+                                        .result_actor
+                                        .as_ref()
+                                        .is_some_and(|actor| actor.id == view.run.actor)))
+                            .then_some(run_id.as_str())
+                        })
+                    });
+                if let Some(latest_id) = matching_run_id {
+                    let run_gen = self
+                        .run_kernel_generations
+                        .get(latest_id)
+                        .copied()
+                        .flatten();
+                    return match (run_gen, self.kernel_generation) {
+                        (Some(rg), Some(cur)) if rg == cur => Some(Some(rg)),
+                        _ => None,
+                    };
+                }
+                // Keep `OutputOwner::Cell` static whenever its producing kernel generation cannot
+                // be proved to match current `self.kernel_generation` (e.g. producing run aged out
+                // before restart or output came from an unknown kernel generation).
+                let loaded_gen = self
+                    .outputs
+                    .get(owner)
+                    .and_then(|entry| entry.kernel_generation);
+                match (loaded_gen, self.kernel_generation) {
+                    (Some(loaded), Some(cur)) if loaded == cur => Some(Some(loaded)),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn drop_cached_output(&mut self, owner: &OutputOwner, prune_widgets: bool) {
+        self.output_lru.retain(|existing| existing != owner);
+        self.stream_lines.remove(owner);
+        self.stream_text.remove(owner);
+        let removed_widgets = if let Some(removed) = self.outputs.remove(owner) {
+            self.cached_output_bytes = self
+                .cached_output_bytes
+                .saturating_sub(removed.estimated_bytes);
+            removed.widget_ids
+        } else {
+            Vec::new()
+        };
+        if prune_widgets {
+            let mut pruned_widgets = Vec::new();
+            self.widget_owners.retain(|widget_id, owners| {
+                owners.remove(owner);
+                if owners.is_empty() {
+                    pruned_widgets.push(widget_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for widget_id in pruned_widgets {
+                self.widgets.prune_id(&widget_id);
+            }
+            for widget_id in removed_widgets {
+                if !self.widget_owners.contains_key(&widget_id)
+                    && !self
+                        .outputs
+                        .values()
+                        .any(|entry| entry.widget_ids.iter().any(|id| id == &widget_id))
+                {
+                    self.widgets.prune_id(&widget_id);
+                }
+            }
+        } else {
+            for widget_id in removed_widgets {
+                let still_referenced = self
+                    .outputs
+                    .values()
+                    .any(|entry| entry.widget_ids.iter().any(|id| id == &widget_id));
+                if !still_referenced {
+                    self.widgets.evict_render_cache(&widget_id);
+                }
+            }
+        }
+    }
+
+    fn activity_fallback_output_owner(&self) -> Option<OutputOwner> {
+        let run_id = self.shell.selected_run.as_deref()?;
+        if !self.is_run_output_expired(run_id) {
+            return None;
+        }
+        let cell_id = self.runs.get(run_id)?.run.cell.as_deref()?;
+        self.cell_fallback_range_for_run(cell_id, run_id)
+            .map(|range| range.owner)
+    }
+
+    fn output_owner_pinned(&self, owner: &OutputOwner, window: &Window) -> bool {
+        let Some(entry) = self.outputs.get(owner) else {
+            return false;
+        };
+        if entry.pending.is_some() {
+            return true;
+        }
+        match owner {
+            OutputOwner::Cell { id, .. } => {
+                self.active == *id
+                    || self.cell_within_overdraw(id)
+                    || self.controls.inspecting_cell(id)
+                    || self.activity_fallback_output_owner().as_ref() == Some(owner)
+            }
+            OutputOwner::Run { id } => {
+                if self.shell.selected_run.as_deref() == Some(id.as_str())
+                    || self.reviewing_run(id, window)
+                {
+                    return true;
+                }
+                let Some(view) = self.runs.get(id) else {
+                    return false;
+                };
+                if view.run.outcome.is_none() {
+                    return true;
+                }
+                let Some(cell_id) = view.run.cell.as_deref() else {
+                    return false;
+                };
+                let is_displayed = self.displayed_run_id_for_cell(cell_id) == Some(id.as_str());
+                if !is_displayed {
+                    return false;
+                }
+                self.controls.inspecting_cell(cell_id)
+                    || self.active == cell_id
+                    || self.cell_within_overdraw(cell_id)
+            }
+        }
+    }
+
+    fn prune_output_cache(&mut self, window: &Window) {
+        #[cfg(test)]
+        let allow_evict = self.connected() || self.force_output_eviction;
+        #[cfg(not(test))]
+        let allow_evict = self.connected();
+        if !allow_evict {
+            return;
+        }
+        self.prune_output_cache_inner(window);
+    }
+
+    fn prune_output_cache_inner(&mut self, window: &Window) {
+        while self.outputs.len() > MAX_CACHED_OUTPUT_OWNERS
+            || self.cached_output_bytes > MAX_CACHED_OUTPUT_BYTES
+        {
+            let Some(victim) = self
+                .output_lru
+                .iter()
+                .find(|owner| {
+                    self.outputs.contains_key(*owner) && !self.output_owner_pinned(owner, window)
+                })
+                .cloned()
+            else {
+                break;
+            };
+            self.evict_cached_output(&victim);
         }
     }
 
@@ -1006,6 +4152,14 @@ impl Notebook {
     }
 
     fn hydrate_output(&mut self, range: &OutputRange, window: &Window, cx: &mut Context<Self>) {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return;
+        }
+        let interactive = self
+            .output_owner_interactive_generation(&range.owner)
+            .is_some();
         let entry = self.outputs.entry(range.owner.clone()).or_default();
         if entry.pending.is_none()
             && range.count > entry.requested
@@ -1020,9 +4174,13 @@ impl Notebook {
             let task = cx.background_spawn(async move {
                 (start..output_range.count)
                     .map(|index| {
-                        client
-                            .fetch_output(&output_range, index)
-                            .map(PresentedOutput::prepare)
+                        client.fetch_output(&output_range, index).map(|output| {
+                            if interactive {
+                                PresentedOutput::prepare(output)
+                            } else {
+                                PresentedOutput::prepare_saved(output)
+                            }
+                        })
                     })
                     .collect::<Result<Vec<_>>>()
             });
@@ -1048,6 +4206,61 @@ impl Notebook {
             .is_some_and(|bounds| bounds.intersects(&viewport))
     }
 
+    fn protected_overdraw_row_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let viewport = self.scroll.viewport_bounds();
+        if viewport.size.height <= px(0.) || self.rows.is_empty() {
+            return None;
+        }
+        let extended = gpui_kit::Bounds {
+            origin: gpui_kit::point(viewport.origin.x, viewport.origin.y - LIST_OVERDRAW),
+            size: gpui_kit::size(
+                viewport.size.width,
+                viewport.size.height + LIST_OVERDRAW * 2.,
+            ),
+        };
+        let last_idx = self.rows.len().saturating_sub(1);
+        let top_ix = self.scroll.logical_scroll_top().item_ix.min(last_idx);
+        let mut first_visible: Option<usize> = None;
+        let mut last_visible: Option<usize> = None;
+        let mut last_in_extended: Option<usize> = None;
+        let mut i = top_ix;
+        while i <= last_idx {
+            let Some(bounds) = self.scroll.bounds_for_item(i) else {
+                break;
+            };
+            if bounds.intersects(&viewport) {
+                first_visible.get_or_insert(i);
+                last_visible = Some(i);
+            }
+            if bounds.intersects(&extended) {
+                last_in_extended = Some(i);
+            } else if last_visible.is_some() {
+                break;
+            }
+            i += 1;
+        }
+        let first = first_visible.unwrap_or(top_ix);
+        let last = last_visible.unwrap_or(first);
+        let lower_measured = last_in_extended.unwrap_or(last).saturating_sub(last);
+        let margin =
+            lower_measured.clamp(OUTPUT_OVERDRAW_ROW_MARGIN, MAX_OUTPUT_OVERDRAW_ROW_MARGIN);
+        let start = first.saturating_sub(margin);
+        let end = last.saturating_add(margin).min(last_idx);
+        Some(start..=end)
+    }
+
+    fn cell_within_overdraw(&self, id: &str) -> bool {
+        let viewport = self.scroll.viewport_bounds();
+        if viewport.size.height <= px(0.) {
+            return true;
+        }
+        let Some(&index) = self.positions.get(id) else {
+            return false;
+        };
+        self.protected_overdraw_row_range()
+            .is_some_and(|range| range.contains(&index))
+    }
+
     fn complete_output(
         &mut self,
         owner: &OutputOwner,
@@ -1059,25 +4272,69 @@ impl Notebook {
         const MAX_CACHED_STREAM_BYTES: usize = 256 * 1024;
         const TRANSCRIPT_CAPPED_LINES: usize = 12;
 
+        {
+            let Some(entry) = self.outputs.get_mut(owner) else {
+                return;
+            };
+            if entry
+                .pending
+                .as_ref()
+                .is_none_or(|pending| !Arc::ptr_eq(pending, token))
+            {
+                return;
+            }
+            entry.pending = None;
+        }
+        if let Err(ref error) = result
+            && let OutputOwner::Run { id } = owner
+            && is_output_permanently_expired(error)
+        {
+            self.expired_run_outputs.insert(id.clone());
+            let was_verifying = self.pending_reconnect_widget_owners.remove(owner)
+                || self.unverified_widget_owners.remove(owner);
+            self.unverified_output_retry_attempts.remove(owner);
+            if was_verifying {
+                self.prune_widget_owner_references(owner);
+            }
+            self.evict_cached_output(owner);
+            if let Some(cell_id) = self.runs.get(id).and_then(|v| v.run.cell.clone()) {
+                if let Some(fallback) = self.cell_fallback_range_for_run(&cell_id, id) {
+                    self.hydrate_output(&fallback, window, cx);
+                }
+                self.keep_position(&cell_id);
+                self.remeasure(&cell_id);
+            }
+            self.remeasure_activity(id);
+            cx.notify();
+            return;
+        }
+        let interactive_gen = self.output_owner_interactive_generation(owner);
         let Some(entry) = self.outputs.get_mut(owner) else {
             return;
         };
-        if entry
-            .pending
-            .as_ref()
-            .is_none_or(|pending| !Arc::ptr_eq(pending, token))
-        {
-            return;
-        }
-        entry.pending = None;
         let before_items = entry.values.len();
         let was_loading = entry.error.is_none() && entry.received == 0;
         let had_error = entry.error.is_some();
         let prev_lines = self.stream_lines.get(owner).copied().unwrap_or(0);
         let mut all_stream = false;
         let mut gained_stream_text = false;
+        let mut recorded_widgets = Vec::new();
         match result {
-            Ok(outputs) => {
+            Ok(mut outputs) => {
+                if interactive_gen.is_none() {
+                    for output in &mut outputs {
+                        if let PresentedOutput::Widget(spec) = output {
+                            *output = match spec.as_ref() {
+                                crate::widgets::WidgetSpec::Markdown { text } => {
+                                    PresentedOutput::Markdown(text.clone().into())
+                                }
+                                other => PresentedOutput::Text(other.plain_summary().into()),
+                            };
+                        }
+                    }
+                } else if let Some(producing_gen) = interactive_gen {
+                    entry.kernel_generation = producing_gen;
+                }
                 all_stream = !outputs.is_empty()
                     && outputs
                         .iter()
@@ -1106,18 +4363,93 @@ impl Notebook {
                         }
                     }
                 }
+                let before_bytes = entry.estimated_bytes;
                 entry.append(outputs, owner, cx);
+                let added_bytes = entry.estimated_bytes.saturating_sub(before_bytes);
+                self.cached_output_bytes = self.cached_output_bytes.saturating_add(added_bytes);
+                recorded_widgets = entry.widget_ids.clone();
                 entry.error = None;
             }
-            Err(error) => entry.error = Some(explain(NotebookAction::ReadOutput, &error)),
+            Err(error) => {
+                entry.error = Some(explain(NotebookAction::ReadOutput, &error));
+            }
         }
+        let had_fetch_error = entry.error.is_some();
+        let fully_loaded_owner_ok = !had_fetch_error
+            && match owner {
+                OutputOwner::Cell { id, .. } => self
+                    .cell_outputs
+                    .get(id)
+                    .is_some_and(|range| range.owner == *owner && entry.received >= range.count),
+                OutputOwner::Run { id } => self.runs.get(id).is_some_and(|view| {
+                    view.outputs.owner == *owner && entry.received >= view.outputs.count
+                }),
+            };
         let stream_only_in_place = all_stream
             && !was_loading
             && !had_error
             && !gained_stream_text
-            && entry.error.is_none()
+            && !had_fetch_error
             && entry.values.len() == before_items;
+        let recorded_set: HashSet<&str> = recorded_widgets.iter().map(String::as_str).collect();
+        if fully_loaded_owner_ok {
+            let mut pruned_widgets = Vec::new();
+            self.widget_owners.retain(|widget_id, owners| {
+                if !recorded_set.contains(widget_id.as_str()) {
+                    owners.remove(owner);
+                }
+                if owners.is_empty() {
+                    pruned_widgets.push(widget_id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for widget_id in pruned_widgets {
+                self.widgets.prune_id(&widget_id);
+            }
+        }
+        if let Some(producing_gen) = interactive_gen {
+            for widget_id in recorded_widgets {
+                self.widget_owners
+                    .entry(widget_id.clone())
+                    .or_default()
+                    .insert(owner.clone());
+                self.widgets
+                    .bind_widget_generation(&widget_id, producing_gen);
+            }
+        }
+        let was_awaiting_verification = self.pending_reconnect_widget_owners.contains(owner)
+            || self.unverified_widget_owners.contains(owner);
+        if was_awaiting_verification {
+            if fully_loaded_owner_ok {
+                self.pending_reconnect_widget_owners.remove(owner);
+                self.unverified_widget_owners.remove(owner);
+                self.unverified_output_retry_attempts.remove(owner);
+                self.pending_reconnect_widget_flush = true;
+                self.try_flush_verified_reconnect_widgets(window, cx);
+            } else if had_fetch_error {
+                // Keep failed output reads in `unverified_widget_owners` so pending widget updates
+                // for this owner stay blocked (even when other owners finish!) until a subsequent
+                // read succeeds and confirms the widget still exists.
+                self.pending_reconnect_widget_owners.remove(owner);
+                self.unverified_widget_owners.insert(owner.clone());
+                if let Some(err_msg) = self.outputs.get(owner).and_then(|e| e.error.clone()) {
+                    self.message = Some(err_msg);
+                }
+                self.schedule_unverified_output_retry(owner.clone(), window, cx);
+                self.try_flush_verified_reconnect_widgets(window, cx);
+            }
+        }
         let preview_changed = self.finish_output_preview(owner, window, cx);
+        self.touch_output_lru(owner);
+        self.prune_output_cache(window);
+        if !self.outputs.contains_key(owner) {
+            if preview_changed {
+                cx.notify();
+            }
+            return;
+        }
         // When streaming appends to an already-capped TranscriptPane, Transcript::extend
         // already notified that standalone TranscriptPane entity; skip Notebook-level
         // remeasure/notify so active editors and unrelated cells never redraw during bursts.
@@ -1134,6 +4466,13 @@ impl Notebook {
             OutputOwner::Cell { id, .. } => {
                 self.keep_position(id);
                 self.remeasure(id);
+                if let Some(run_id) = self.shell.selected_run.clone()
+                    && self.is_run_output_expired(&run_id)
+                    && self.runs.get(&run_id).and_then(|v| v.run.cell.as_deref())
+                        == Some(id.as_str())
+                {
+                    self.remeasure_activity(&run_id);
+                }
             }
             OutputOwner::Run { id } => {
                 self.hydrate_visible_stream(id, window, cx);
@@ -1145,6 +4484,110 @@ impl Notebook {
             }
         }
         cx.notify();
+    }
+
+    fn output_range_for_owner(&self, owner: &OutputOwner) -> Option<OutputRange> {
+        match owner {
+            OutputOwner::Cell { id, .. } => self
+                .cell_outputs
+                .get(id)
+                .filter(|range| range.owner == *owner && range.count > 0)
+                .cloned(),
+            OutputOwner::Run { id } => self
+                .runs
+                .get(id)
+                .map(|view| &view.outputs)
+                .filter(|range| range.owner == *owner && range.count > 0)
+                .cloned(),
+        }
+    }
+
+    pub(crate) fn retry_failed_output(
+        &mut self,
+        range: OutputRange,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let OutputOwner::Run { id } = &range.owner
+            && self.expired_run_outputs.contains(id)
+        {
+            return;
+        }
+        #[cfg(test)]
+        self.test_retried_output_owners.push(range.owner.clone());
+        self.unverified_output_retry_attempts.remove(&range.owner);
+        if let Some(entry) = self.outputs.get_mut(&range.owner) {
+            if entry.pending.is_some() {
+                return;
+            }
+            entry.requested = entry.received;
+            entry.error = None;
+        }
+        self.hydrate_output(&range, window, cx);
+        cx.notify();
+    }
+
+    fn rehydrate_unverified_widget_owners(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.connection.is_none() || self.unverified_widget_owners.is_empty() {
+            return;
+        }
+        let owners: Vec<OutputOwner> = self.unverified_widget_owners.iter().cloned().collect();
+        for owner in owners {
+            if let Some(range) = self.output_range_for_owner(&owner) {
+                if let Some(entry) = self.outputs.get_mut(&owner) {
+                    if entry.pending.is_some() {
+                        continue;
+                    }
+                    entry.requested = entry.received;
+                    entry.error = None;
+                }
+                self.hydrate_output(&range, window, cx);
+            }
+        }
+    }
+
+    fn schedule_unverified_output_retry(
+        &mut self,
+        owner: OutputOwner,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        const MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES: u8 = 2;
+        if self.connection.is_none() {
+            return;
+        }
+        let attempts = self
+            .unverified_output_retry_attempts
+            .entry(owner.clone())
+            .or_insert(0);
+        if *attempts >= MAX_UNVERIFIED_OUTPUT_AUTO_RETRIES {
+            return;
+        }
+        *attempts += 1;
+        let delay = Duration::from_millis(250 * u64::from(1u8 << attempts.saturating_sub(1)));
+        let generation = self.generation;
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.generation != generation
+                    || this.connection.is_none()
+                    || !this.unverified_widget_owners.contains(&owner)
+                {
+                    return;
+                }
+                if let Some(range) = this.output_range_for_owner(&owner) {
+                    if let Some(entry) = this.outputs.get_mut(&owner) {
+                        if entry.pending.is_some() {
+                            return;
+                        }
+                        entry.requested = entry.received;
+                    }
+                    this.hydrate_output(&range, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn remote(
@@ -1191,7 +4634,30 @@ impl Notebook {
         .detach();
     }
 
+    pub(crate) fn keep_run_as_cell(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_if_destructive_drive_pull_active("keeping a run as a cell", cx) {
+            return;
+        }
+        self.command(Request::Keep { id }, window, cx);
+    }
+
     pub fn command(&mut self, command: Request, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(command, Request::Keep { .. })
+            && self.block_if_destructive_drive_pull_active("keeping a run as a cell", cx)
+        {
+            return;
+        }
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_commands.push(command);
+            cx.notify();
+            return;
+        }
         let action = NotebookAction::for_request(&command);
         self.remote(
             move |client| request(&client, command),
@@ -1209,14 +4675,35 @@ impl Notebook {
     }
 
     pub fn connected(&self) -> bool {
-        self.connection.is_some()
+        #[cfg(test)]
+        {
+            self.connection.is_some() || self.test_connected_override
+        }
+        #[cfg(not(test))]
+        {
+            self.connection.is_some()
+        }
     }
 
     pub(crate) fn connection_client(&self) -> Option<Client> {
         self.connection.as_ref().map(Connection::client)
     }
 
-    pub(crate) fn note_draft_public(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn connection_session_id(&self) -> Option<&str> {
+        self.connection.as_ref().map(Connection::session_id)
+    }
+
+    pub(crate) fn bump_field_edit_generation(&mut self, id: &str) {
+        if let Some(field) = self.fields.get_mut(id) {
+            field.edit_generation = field.edit_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn note_draft_public(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.note_draft(window, cx)
     }
 
@@ -1233,7 +4720,11 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.publish(run, finish, window, cx);
+        if run {
+            self.publish(true, finish, window, cx);
+        } else {
+            self.publish_all_unpublished(finish, window, cx);
+        }
     }
 
     pub(crate) fn submit_sql_add(
@@ -1260,13 +4751,15 @@ impl Notebook {
     pub(crate) fn ensure_stdin_input(
         &mut self,
         run: &str,
+        sequence: u64,
         prompt: &str,
         password: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some((existing_run, entity)) = &self.stdin_input
+        if let Some((existing_run, existing_seq, entity)) = &self.stdin_input
             && existing_run == run
+            && *existing_seq == sequence
         {
             return entity.clone();
         }
@@ -1290,30 +4783,52 @@ impl Notebook {
             window,
             move |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_stdin_reply(run_id.clone(), window, cx);
+                    this.submit_stdin_reply(run_id.clone(), sequence, window, cx);
                 }
             },
         )
         .detach();
         entity.read(cx).focus_handle(cx).focus(window, cx);
-        self.stdin_input = Some((run.to_owned(), entity.clone()));
+        self.stdin_input = Some((run.to_owned(), sequence, entity.clone()));
         entity
     }
 
     pub(crate) fn submit_stdin_reply(
         &mut self,
         run: String,
+        sequence: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self
-            .stdin_input
-            .take()
-            .filter(|(id, _)| *id == run)
-            .map(|(_, input)| input.read(cx).value().to_string())
-            .unwrap_or_default();
+        let Some((id, seq, input)) = self.stdin_input.take() else {
+            cx.notify();
+            return;
+        };
+        if id != run || seq != sequence {
+            self.stdin_input = Some((id, seq, input));
+            cx.notify();
+            return;
+        }
+        let active_mismatch = self
+            .state
+            .as_ref()
+            .and_then(|s| s.stdin_prompt.as_ref())
+            .is_some_and(|p| p.run != run || p.sequence != sequence);
+        if active_mismatch {
+            cx.notify();
+            return;
+        }
+        let text = input.read(cx).value().to_string();
         if self.connected() {
-            self.command(Request::StdinReply { run, text }, window, cx);
+            self.command(
+                Request::StdinReply {
+                    run,
+                    text,
+                    sequence: (sequence > 0).then_some(sequence),
+                },
+                window,
+                cx,
+            );
         } else {
             cx.notify();
         }
@@ -1326,10 +4841,18 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial = current.unwrap_or_default().to_owned();
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
+            return;
+        }
+        let initial_value = current
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let initial_text = initial_value.clone().unwrap_or_default();
+        let captured_revision = self.cell(id).map(|cell| cell.revision);
         let entity = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(initial)
+                .default_value(initial_text)
                 .placeholder("var")
         });
         let cell_id = id.to_owned();
@@ -1345,8 +4868,39 @@ impl Notebook {
         )
         .detach();
         entity.read(cx).focus_handle(cx).focus(window, cx);
-        self.sql_into_edit = Some((id.to_owned(), entity));
+        self.sql_into_edit = Some(SqlIntoEdit {
+            cell_id: id.to_owned(),
+            input: entity,
+            initial_value,
+            captured_revision,
+        });
         cx.notify();
+    }
+
+    pub(crate) fn plan_commit_sql_into(&mut self, id: &str, cx: &App) -> Option<Request> {
+        if self.pending_destructive_pull.is_some() {
+            return None;
+        }
+        let edit = self.sql_into_edit.take()?;
+        if edit.cell_id != id {
+            self.sql_into_edit = Some(edit);
+            return None;
+        }
+        let raw = edit.input.read(cx).value().trim().to_owned();
+        let next_into = (!raw.is_empty()).then_some(raw);
+        if next_into == edit.initial_value {
+            return None;
+        }
+        let connection = self.cell(id).and_then(|c| c.sql_connection.clone());
+        let expected_revision = edit
+            .captured_revision
+            .or_else(|| self.cell(id).map(|cell| cell.revision));
+        Some(Request::SetSqlMeta {
+            id: id.to_owned(),
+            connection,
+            into: next_into,
+            expected_revision,
+        })
     }
 
     pub(crate) fn commit_sql_into(
@@ -1355,19 +4909,24 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((editing_id, input)) = self.sql_into_edit.take() else {
-            return;
-        };
-        if editing_id != id {
-            self.sql_into_edit = Some((editing_id, input));
+        if self
+            .sql_into_edit
+            .as_ref()
+            .is_none_or(|edit| edit.cell_id != id)
+        {
             return;
         }
-        let raw = input.read(cx).value().trim().to_owned();
-        let next_into = (!raw.is_empty()).then_some(raw);
-        let connection = self.cell(id).and_then(|c| c.sql_connection.clone());
-        let current_into = self.cell(id).and_then(|c| c.sql_into.clone());
-        if next_into != current_into {
-            self.set_sql_meta(id.to_owned(), connection, next_into, window, cx);
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
+            return;
+        }
+        if let Some(Request::SetSqlMeta {
+            id,
+            connection,
+            into,
+            expected_revision,
+        }) = self.plan_commit_sql_into(id, cx)
+        {
+            self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
         }
         cx.notify();
     }
@@ -1464,10 +5023,64 @@ impl Notebook {
 
     pub fn has_draft(&self) -> bool {
         self.pending_draft.is_some()
+            || !self.unpublished_fields.is_empty()
+            || !self.pending_replacements.is_empty()
+    }
+
+    fn has_dirty_live_fields(&self, cx: &App) -> bool {
+        self.has_draft()
+            || self.fields.iter().any(|(id, field)| {
+                let live_text = field.input.read(cx).value();
+                let matches_published = match self.cell(id) {
+                    Some(cell) => live_text.as_ref() == cell.source.as_str(),
+                    None if id.is_empty() => live_text.is_empty(),
+                    None => self.state.is_none(),
+                };
+                field.dirty(id, cx) || field.conflict.is_some() || !matches_published
+            })
+    }
+
+    fn has_live_uncommitted_editor_edits(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.has_dirty_live_fields(cx) {
+            return true;
+        }
+        let inputs: Vec<Entity<EditorState>> = self
+            .fields
+            .values()
+            .map(|field| field.input.clone())
+            .collect();
+        inputs.iter().any(|input| composing(input, window, cx))
+    }
+
+    pub(super) fn has_active_draft(&self) -> bool {
+        self.pending_draft.is_some()
+    }
+
+    pub(crate) fn has_cell_draft(&self, id: &str) -> bool {
+        self.unpublished_fields.contains(id)
+            || (self.active == id && self.pending_draft.is_some())
+            || self.pending_replacements.iter().any(|r| r.id == id)
+    }
+
+    pub(crate) fn has_unsaved_agent_work(&self, cx: &App) -> bool {
+        self.needs_agent_close_confirmation(cx)
+    }
+
+    fn sync_field_dirty_flag(&mut self, id: &str, cx: &App) -> bool {
+        let dirty = self.fields.get(id).is_some_and(|field| field.dirty(id, cx));
+        let changed = if dirty {
+            self.unpublished_fields.insert(id.to_owned())
+        } else {
+            self.unpublished_fields.remove(id)
+        };
+        if changed {
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+        }
+        dirty
     }
 
     pub fn source_readonly(&self, id: &str) -> bool {
-        self.inherited_cell(id) || !self.can_select_cell(id)
+        self.close_editor_in_flight || self.inherited_cell(id) || !self.can_select_cell(id)
     }
 
     fn can_select_cell(&self, id: &str) -> bool {
@@ -1684,9 +5297,30 @@ impl Notebook {
                         this.input_presentation.request(window);
                     }
                     let lines = visual_line_count(input.read(cx));
+                    let is_programmatic = {
+                        let Some(field) = this.fields.get_mut(&key) else {
+                            return;
+                        };
+                        if field.programmatic_replace_pending > 0 {
+                            field.programmatic_replace_pending -= 1;
+                            let matches_expected = field
+                                .programmatic_replace_text
+                                .as_deref()
+                                .is_some_and(|expected| input.read(cx).text() == expected);
+                            if field.programmatic_replace_pending == 0 {
+                                field.programmatic_replace_text = None;
+                            }
+                            matches_expected
+                        } else {
+                            false
+                        }
+                    };
                     let Some(field) = this.fields.get_mut(&key) else {
                         return;
                     };
+                    if !is_programmatic {
+                        field.edit_generation = field.edit_generation.wrapping_add(1);
+                    }
                     let height_changed = std::mem::replace(&mut field.lines, lines) != lines;
                     if height_changed {
                         this.remeasure(&key);
@@ -1695,7 +5329,28 @@ impl Notebook {
                     let hover_cleared = this.lsp.hover.take().is_some();
                     let popover_cleared = this.lsp.popover.take().is_some();
                     this.schedule_lsp_sync(window, cx);
-                    let draft_display_changed = this.active == key && this.note_draft(window, cx);
+                    let draft_display_changed = if is_programmatic {
+                        if this.active == key {
+                            this.note_draft_sync(window, cx)
+                        } else {
+                            let was_unsaved = this.has_draft();
+                            let _ = this.sync_field_dirty_flag(&key, cx);
+                            this.has_draft() != was_unsaved
+                        }
+                    } else if this.active == key {
+                        this.note_draft(window, cx)
+                    } else {
+                        let was_unsaved = this.has_draft();
+                        let _ = this.sync_field_dirty_flag(&key, cx);
+                        this.local_draft_generation = this.local_draft_generation.wrapping_add(1);
+                        if this.close_after_draft
+                            || this.pending_close
+                            || this.active_close_attempt.is_some()
+                        {
+                            this.cancel_pending_close_deferred(cx);
+                        }
+                        this.has_draft() != was_unsaved
+                    };
                     if height_changed || draft_display_changed || hover_cleared || popover_cleared {
                         cx.notify();
                     }
@@ -1734,6 +5389,9 @@ impl Notebook {
                 wrap_check_pending: false,
                 base: source.into(),
                 revision,
+                edit_generation: 0,
+                programmatic_replace_pending: 0,
+                programmatic_replace_text: None,
                 conflict: None,
                 _subscription: subscription,
             },
@@ -1823,6 +5481,31 @@ impl Notebook {
     }
 
     pub(crate) fn receive(&mut self, state: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        let next_kernel_generation = snapshot_kernel_generation(&state);
+        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
+        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn receive_with_kernel_generation(
+        &mut self,
+        state: Snapshot,
+        next_kernel_generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
+        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
+    }
+
+    pub(crate) fn receive_with_state_flags(
+        &mut self,
+        mut state: Snapshot,
+        next_kernel_generation: u64,
+        next_drive_sync: DriveSyncServerState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .state
             .as_ref()
@@ -1830,15 +5513,38 @@ impl Notebook {
         {
             return;
         }
+        let switching_session = self.state.as_ref().is_some_and(|old| old.id != state.id);
+        let first = self.state.is_none();
+        if switching_session || first {
+            self.last_kernel_generation_event = state.event;
+            self.last_drive_sync_state_event = state.event;
+        } else {
+            self.last_kernel_generation_event = self.last_kernel_generation_event.max(state.event);
+            self.last_drive_sync_state_event = self.last_drive_sync_state_event.max(state.event);
+        }
+        if switching_session {
+            self.kernel_generation = Some(next_kernel_generation);
+            self.reset_kernel_widgets();
+            self.pending_local_drive_meta = None;
+            self.last_observed_drive_pull_outcome = next_drive_sync.last_pull_outcome.clone();
+        } else {
+            self.sync_kernel_generation(next_kernel_generation);
+            if let Some(outcome) = &next_drive_sync.last_pull_outcome {
+                self.last_observed_drive_pull_outcome = Some(outcome.clone());
+            }
+        }
+        self.server_drive_sync_in_flight = next_drive_sync.in_flight;
+        self.reconcile_local_drive_meta(&mut state, None);
         let source_changed = self.state.as_ref().is_none_or(|old| {
             old.id != state.id
                 || old.path != state.path
                 || old.cells.len() != state.cells.len()
-                || old
-                    .cells
-                    .iter()
-                    .zip(&state.cells)
-                    .any(|(prior, cell)| prior.id != cell.id || prior.revision != cell.revision)
+                || old.cells.iter().zip(&state.cells).any(|(prior, cell)| {
+                    prior.id != cell.id
+                        || prior.revision != cell.revision
+                        || prior.source != cell.source
+                        || prior.kind != cell.kind
+                })
         });
         let existing: HashSet<_> = state.cells.iter().map(|cell| cell.id.as_str()).collect();
         let missing: Vec<_> = self
@@ -1848,7 +5554,7 @@ impl Notebook {
             .cloned()
             .collect();
         for id in missing {
-            self.retain_deleted_field(&id, cx);
+            self.retain_deleted_field(&id, window, cx);
         }
         self.collapsed_cells
             .retain(|id| existing.contains(id.as_str()));
@@ -1858,9 +5564,21 @@ impl Notebook {
             self.sync_field(cell, window, cx);
             self.sync_cell_collapse(cell);
         }
+        if let Some(prompt) = &state.stdin_prompt {
+            if self
+                .stdin_input
+                .as_ref()
+                .is_some_and(|(run, seq, _)| *run != prompt.run || *seq != prompt.sequence)
+            {
+                self.stdin_input = None;
+            }
+        } else {
+            self.stdin_input = None;
+        }
         self.set_state(state, window, cx);
         self.reconcile_rows();
         if source_changed {
+            self.lsp.note_document_changed();
             self.agent_sources_changed(cx);
         }
     }
@@ -1884,7 +5602,18 @@ impl Notebook {
             }
         }
         let field = self.fields.get_mut(&cell.id).expect("field exists");
-        if field.revision == Some(cell.revision)
+        // If this field held a deleted-cell conflict (`revision == None`) and another editor
+        // undid the deletion, reconcile the conflict against the restored cell's live revision
+        // and source so "Keep my edits" updates the restored cell instead of adding a duplicate.
+        if let Some(conflict) = field.conflict.as_mut()
+            && conflict.revision.is_none()
+        {
+            conflict.published = Some(cell.source.clone());
+            conflict.revision = Some(cell.revision);
+            self.remeasure(&cell.id);
+        }
+        let field = self.fields.get_mut(&cell.id).expect("field exists");
+        if (field.revision == Some(cell.revision) && field.base.as_ref() == cell.source.as_str())
             || field.dirty(&cell.id, cx)
             || field.editor.as_deref().and_then(Editor::prompt).is_some()
             || composing(&field.input, window, cx)
@@ -1894,19 +5623,68 @@ impl Notebook {
         field.base = Arc::from(cell.source.as_str());
         field.revision = Some(cell.revision);
         field.conflict = None;
-        let offset = replace_source(&field.input, &cell.source, window, cx);
+        let offset = field.replace_source_programmatic(&cell.source, window, cx);
         field.lines = visual_line_count(field.input.read(cx));
         field.sync_editor(&cell.source, offset);
+        self.lsp.note_document_changed();
+        self.sync_field_dirty_flag(&cell.id, cx);
+        self.remeasure(&cell.id);
     }
 
-    fn retain_deleted_field(&mut self, id: &str, cx: &App) {
-        if self.fields.get(id).is_some_and(|field| field.dirty(id, cx)) {
-            return;
-        }
+    /// Shared cleanup for a deleted cell across subscription delete, local delete
+    /// reply success, and explicit discard — safe regardless of reply ordering.
+    fn clear_deleted_cell_state(&mut self, id: &str) {
         self.fields.remove(id);
+        let removed_unpublished = self.unpublished_fields.remove(id);
+        let before_repl = self.pending_replacements.len();
+        self.pending_replacements.retain(|entry| entry.id != id);
+        let removed_repl = self.pending_replacements.len() != before_repl;
+        let removed_pending =
+            if self.pending_draft.as_ref().and_then(|d| d.cell.as_deref()) == Some(id) {
+                self.pending_draft = None;
+                true
+            } else {
+                false
+            };
+        if removed_unpublished || removed_repl || removed_pending {
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+        }
+        self.collapsed_cells.remove(id);
+        self.collapsed_outputs.remove(id);
+        self.colab_forms.clear_cell(id);
         if self.editing_markdown.as_deref() == Some(id) {
             self.editing_markdown = None;
         }
+        if self
+            .sql_into_edit
+            .as_ref()
+            .is_some_and(|edit| edit.cell_id == id)
+        {
+            self.sql_into_edit = None;
+        }
+    }
+
+    fn retain_deleted_field(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        let is_composing = self
+            .fields
+            .get(id)
+            .map(|field| field.input.clone())
+            .is_some_and(|input| composing(&input, window, cx));
+        if self
+            .fields
+            .get(id)
+            .is_some_and(|field| field.dirty(id, cx) || field.conflict.is_some() || is_composing)
+        {
+            self.unpublished_fields.insert(id.to_owned());
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: None,
+                    revision: None,
+                });
+            }
+            return;
+        }
+        self.clear_deleted_cell_state(id);
         if self.active == id {
             self.active.clear();
         }
@@ -1915,12 +5693,25 @@ impl Notebook {
     fn reconcile_rows(&mut self) {
         let Some(state) = &self.state else { return };
         let mut ids: Vec<String> = state.cells.iter().map(|cell| cell.id.clone()).collect();
-        if !self.active.is_empty()
-            && !ids.contains(&self.active)
-            && self.fields.contains_key(&self.active)
-        {
-            ids.push(self.active.clone());
-        }
+        let live: HashSet<&str> = state.cells.iter().map(|cell| cell.id.as_str()).collect();
+        let mut retained_deleted: Vec<String> = self
+            .fields
+            .iter()
+            .filter(|(id, field)| {
+                !id.is_empty()
+                    && !live.contains(id.as_str())
+                    && (**id == self.active
+                        || self.unpublished_fields.contains(id.as_str())
+                        || field.conflict.is_some())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        retained_deleted.sort_by(|a, b| {
+            let pos_a = self.positions.get(a).copied().unwrap_or(usize::MAX);
+            let pos_b = self.positions.get(b).copied().unwrap_or(usize::MAX);
+            pos_a.cmp(&pos_b).then_with(|| a.cmp(b))
+        });
+        ids.extend(retained_deleted);
         ids.push(EMPTY_CELL.into());
         if ids == self.rows {
             return;
@@ -1970,21 +5761,48 @@ impl Notebook {
         }
     }
 
-    fn note_draft(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    fn note_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.note_draft_inner(true, window, cx)
+    }
+
+    pub(crate) fn note_draft_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.note_draft_inner(false, window, cx)
+    }
+
+    fn note_draft_inner(
+        &mut self,
+        from_user_edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let was_unsaved = self.has_draft();
-        let next = self.fields.get(&self.active).and_then(|field| {
-            let source = field.input.read(cx).text();
-            field.dirty(&self.active, cx).then(|| LocalDraft {
-                cell: (!self.active.is_empty()).then(|| self.active.clone()),
-                base_revision: field.revision,
-                base: field.base.clone(),
-                source: source.clone(),
-            })
-        });
+        let active_id = self.active.clone();
+        self.sync_field_dirty_flag(&active_id, cx);
+        let suppressed_for_pull =
+            self.field_confirmed_for_destructive_pull_discard(&active_id, window, cx);
+        let next = (!suppressed_for_pull)
+            .then(|| self.fields.get(&self.active))
+            .flatten()
+            .and_then(|field| {
+                let source = field.input.read(cx).text();
+                field.dirty(&self.active, cx).then(|| LocalDraft {
+                    cell: (!self.active.is_empty()).then(|| self.active.clone()),
+                    base_revision: field.revision,
+                    base: field.base.clone(),
+                    source: source.clone(),
+                })
+            });
         if self.pending_draft != next {
             self.pending_draft = next;
-            if self.has_draft() {
-                self.close_after_draft = false;
+            self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+            // Only actual user edits cancel an active Save-and-Close attempt; publication
+            // acknowledgements clearing cell 1 while cell 2 remains dirty must NOT cancel it.
+            if from_user_edit
+                && (self.close_after_draft
+                    || self.pending_close
+                    || self.active_close_attempt.is_some())
+            {
+                self.cancel_pending_close_deferred(cx);
             }
         }
         let changed = self.has_draft() != was_unsaved;
@@ -2005,8 +5823,16 @@ impl Notebook {
         cell_label_changed || !self.connected() || !self.state.as_ref().is_some_and(Snapshot::dirty)
     }
 
-    fn schedule_draft(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.pending_draft == self.draft_saved || self.sending_draft || !self.connected() {
+    fn draft_suppressed_by_destructive_pull(&self) -> bool {
+        self.pending_destructive_pull.is_some()
+    }
+
+    fn schedule_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_suppressed_by_destructive_pull()
+            || self.pending_draft == self.draft_saved
+            || self.sending_draft
+            || !self.connected()
+        {
             self.draft_timer.take();
             return;
         }
@@ -2015,9 +5841,9 @@ impl Notebook {
 
     fn start_draft_timer(
         &mut self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
-        flush: fn(&mut Self, &Window, &mut Context<Self>),
+        flush: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) {
         if self.draft_timer.is_some() {
             return;
@@ -2032,9 +5858,18 @@ impl Notebook {
         }));
     }
 
-    fn send_draft(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_suppressed_by_destructive_pull() {
+            return;
+        }
         let sent = self.pending_draft.clone();
         self.sending_draft = true;
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_sent_drafts.push(sent.clone().map(Draft::from));
+            self.finish_draft_reply(sent, Ok(Reply::Ok), window, cx);
+            return;
+        }
         let draft = sent.clone();
         self.request_remote(
             move |client| match request(
@@ -2047,24 +5882,40 @@ impl Notebook {
                 _ => bail!("The session did not confirm the draft."),
             },
             move |this, result, window, cx| {
-                this.sending_draft = false;
-                match result {
-                    Ok(_) => {
-                        this.draft_saved = sent;
-                        if !this.finish_close_after_save(window, cx) {
-                            this.schedule_draft(window, cx);
-                        }
-                    }
-                    Err(error) => {
-                        this.close_after_draft = false;
-                        this.message = Some(explain(NotebookAction::StoreDraft, &error));
-                        cx.notify();
-                    }
-                }
+                this.finish_draft_reply(sent, result, window, cx);
             },
             window,
             cx,
         );
+    }
+
+    fn finish_draft_reply(
+        &mut self,
+        sent: Option<LocalDraft>,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sending_draft = false;
+        match result {
+            Ok(_) => {
+                self.draft_saved = sent;
+                let closed = self
+                    .active_close_attempt
+                    .is_some_and(|attempt_id| self.finish_close_after_save(attempt_id, window, cx));
+                if !closed {
+                    self.schedule_draft(window, cx);
+                }
+            }
+            Err(error) => {
+                let was_closing = std::mem::take(&mut self.close_after_draft);
+                if was_closing || self.pending_close || self.active_close_attempt.is_some() {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message = Some(explain(NotebookAction::StoreDraft, &error));
+                cx.notify();
+            }
+        }
     }
 
     fn maybe_recover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2143,7 +5994,15 @@ impl Notebook {
         .detach();
     }
 
-    fn open_recovered_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_recovered_draft(
+        &mut self,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_if_destructive_drive_pull_active("opening recovered edits", cx) {
+            return;
+        }
         if !self
             .state
             .as_ref()
@@ -2186,14 +6045,24 @@ impl Notebook {
             revision: None,
         });
         let is_markdown = field.kind == CellKind::Markdown;
-        field
-            .input
-            .update(cx, |input, cx| input.set_value(draft.source, window, cx));
+        let recovered_source = draft.source;
+        field.input.update(cx, |input, cx| {
+            input.set_value(recovered_source.clone(), window, cx);
+        });
+        field.edit_generation = field.edit_generation.wrapping_add(1);
+        field.lines = visual_line_count(field.input.read(cx));
+        let cursor = field.input.read(cx).cursor();
+        field.sync_editor(&recovered_source, cursor);
         self.active.clone_from(&id);
+        self.sync_field_dirty_flag(&id, cx);
         if is_markdown {
             self.editing_markdown = Some(id.clone());
         }
         self.reconcile_rows();
+        self.remeasure(&id);
+        self.lsp.clear_popups();
+        self.lsp.invalidate_diagnostics();
+        self.schedule_lsp_sync(window, cx);
         self.enter_now(&id, true, true, window, cx);
         // Claim exactly the selected recovery text before subsequent typing can change it.
         if self.connected() {
@@ -2239,35 +6108,138 @@ impl Notebook {
     }
 
     pub fn pick_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose Python 3.12 or later".into()),
-        });
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.connect(Some(path), window, cx);
-                    }
-                }
-                Err(error) => {
-                    this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                    cx.notify();
-                }
-                Ok(None) => {}
+        #[cfg(feature = "mac-app-store")]
+        {
+            let _ = window;
+            self.message = Some(
+                "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
+                    .into(),
+            );
+            cx.notify();
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Python 3.12 or later".into()),
             });
-        })
-        .detach();
+            cx.spawn_in(window, async move |weak, cx| {
+                let Ok(result) = result.await else { return };
+                let _ = weak.update_in(cx, |this, window, cx| match result {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.connect(Some(path), window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                });
+            })
+            .detach();
+        }
     }
 
     fn publish(&mut self, run: bool, finish: Action, window: &mut Window, cx: &mut Context<Self>) {
-        if self.publishing {
+        let id = self.active.clone();
+        self.publish_cell(id, run, finish, window, cx);
+    }
+
+    fn next_unpublished_cell(&self, window: &mut Window, cx: &mut App) -> Option<String> {
+        let is_publishable = |id: &str, window: &mut Window, cx: &mut App| {
+            if self.field_confirmed_for_destructive_pull_discard(id, window, cx) {
+                return false;
+            }
+            let Some(field) = self.fields.get(id) else {
+                return false;
+            };
+            if id.is_empty() {
+                !field.input.read(cx).value().trim().is_empty()
+            } else {
+                field.dirty(id, cx)
+            }
+        };
+        for id in &self.rows {
+            if is_publishable(id, window, cx) {
+                return Some(id.clone());
+            }
+        }
+        let mut extras: Vec<String> = self.unpublished_fields.iter().cloned().collect();
+        extras.sort();
+        extras.into_iter().find(|id| is_publishable(id, window, cx))
+    }
+
+    fn publish_all_unpublished(
+        &mut self,
+        finish: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_destructive_pull.is_some() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
+            self.controls.advance = 0;
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before editing, running, or saving cells."
+                    .into(),
+            );
+            cx.notify();
             return;
         }
-        let id = self.active.clone();
+        if self.publishing || !self.pending_replacements.is_empty() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
+            return;
+        }
+        if let Some(id) = self.next_unpublished_cell(window, cx) {
+            self.publish_cell(
+                id,
+                false,
+                Box::new(move |this, window, cx| {
+                    this.publish_all_unpublished(finish, window, cx);
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        finish(self, window, cx);
+    }
+
+    fn publish_cell(
+        &mut self,
+        id: String,
+        run: bool,
+        finish: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_destructive_pull.is_some() {
+            if run {
+                self.controls.advance = 0;
+                if self.pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
+                self.message =
+                    Some("Wait for the Google Drive pull to finish before running a cell.".into());
+                cx.notify();
+            } else {
+                finish(self, window, cx);
+            }
+            return;
+        }
+        if self.publishing || !self.pending_replacements.is_empty() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
+            return;
+        }
         let Some(field) = self.fields.get(&id) else {
             finish(self, window, cx);
             return;
@@ -2283,12 +6255,17 @@ impl Notebook {
             return;
         }
         if composing(&field.input, window, cx) {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             return;
         }
         let run_id = run.then(|| uuid::Uuid::new_v4().to_string());
         let submission = match self.cell(&id) {
             Some(cell) if dirty => {
-                let source = if Some(cell.revision) == field.revision {
+                let source = if Some(cell.revision) == field.revision
+                    && cell.source == field.base.as_ref()
+                {
                     draft.clone()
                 } else if let Ok(merged) = merge_sources(&field.base, &draft, &cell.source) {
                     merged
@@ -2326,6 +6303,9 @@ impl Notebook {
             }
         };
         if !self.connected() {
+            if self.pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("Reconnect before publishing your draft.".into());
             cx.notify();
             return;
@@ -2338,6 +6318,8 @@ impl Notebook {
                 }
                 if this.reconcile_publish_reply(&id, draft, accepted, window, cx) {
                     finish(this, window, cx);
+                } else if this.pending_close {
+                    this.cancel_pending_close(window, cx);
                 }
             }),
             window,
@@ -2345,13 +6327,38 @@ impl Notebook {
         );
     }
 
-    fn submit_cell(
+    pub(crate) fn submit_cell(
         &mut self,
         submission: CellSubmission,
         finish: CellAction,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_destructive_pull.is_some() {
+            if self.pending_close {
+                self.cancel_pending_close_deferred(cx);
+            }
+            self.controls.advance = 0;
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before editing or running cells.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        #[cfg(test)]
+        if self.connection.is_none() && self.test_connected_override {
+            self.test_submitted_cells.push(submission);
+            if self.test_hold_submitted_cells {
+                self.publishing = true;
+                self.test_pending_submit_finish = Some(finish);
+            }
+            return;
+        }
+        if self.connection.is_none() {
+            self.message = Some("Reconnect to the notebook to continue.".into());
+            cx.notify();
+            return;
+        }
         self.publishing = true;
         self.remote(
             move |client| request(&client, Request::SubmitCell { submission }),
@@ -2359,6 +6366,29 @@ impl Notebook {
             window,
             cx,
         );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_held_submit_cell_for_test(
+        &mut self,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let finish = self
+            .test_pending_submit_finish
+            .take()
+            .unwrap_or_else(|| Box::new(|_, _, _, _| {}));
+        self.published(result, finish, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_published_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.finish_published(window, cx);
     }
 
     fn published(
@@ -2374,7 +6404,23 @@ impl Notebook {
         }) {
             Ok(accepted) => accepted,
             Err(error) => {
+                let had_pending_close = self.pending_close;
                 self.reset_publish();
+                // Retain all queued cells in `unpublished_fields` so Save/Close/dirty tracking
+                // never silently drops edits whose queue halted on failure.
+                let halted: Vec<String> = self
+                    .pending_replacements
+                    .drain(..)
+                    .map(|entry| entry.id)
+                    .collect();
+                for cell_id in halted {
+                    self.sync_field_dirty_flag(&cell_id, cx);
+                }
+                let active_id = self.active.clone();
+                self.sync_field_dirty_flag(&active_id, cx);
+                if had_pending_close {
+                    self.cancel_pending_close(window, cx);
+                }
                 if let Some(cell) = self.cell(&self.active).cloned() {
                     self.sync_field(&cell, window, cx);
                 }
@@ -2429,15 +6475,35 @@ impl Notebook {
         field.conflict = None;
         if !keep_input {
             if field.input.read(cx).text() != source.as_str() {
-                let offset = replace_source(&field.input, &source, window, cx);
+                let offset = field.replace_source_programmatic(&source, window, cx);
                 field.lines = visual_line_count(field.input.read(cx));
                 field.sync_editor(&source, offset);
+                self.lsp.note_document_changed();
             }
         } else {
             self.controls.advance = 0;
         }
-        self.note_draft(window, cx);
+        self.sync_field_dirty_flag(id, cx);
+        self.note_draft_sync(window, cx);
         !keep_input
+    }
+
+    pub(super) fn finish_publish_step(
+        &mut self,
+        reset_controls: bool,
+        after: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.publishing = false;
+        if reset_controls {
+            self.after_publish = None;
+            self.controls.reset_requests();
+        }
+        after(self, window, cx);
+        if !self.publishing {
+            self.drain_pending_replacements(window, cx);
+        }
     }
 
     fn finish_published(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2445,7 +6511,19 @@ impl Notebook {
             return;
         };
         if state.id != action.accepted.cursor.session {
+            let had_pending_close = self.pending_close;
             self.reset_publish();
+            let halted: Vec<String> = self
+                .pending_replacements
+                .drain(..)
+                .map(|entry| entry.id)
+                .collect();
+            for cell_id in halted {
+                self.sync_field_dirty_flag(&cell_id, cx);
+            }
+            if had_pending_close {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("The session changed while processing the cell edit.".into());
             return;
         }
@@ -2454,14 +6532,23 @@ impl Notebook {
         }
         let PublishedAction { accepted, finish } =
             self.after_publish.take().expect("accepted cell action");
-        self.publishing = false;
-        if self.cell(&accepted.id).is_some() {
-            self.message = None;
-            finish(self, accepted, window, cx);
-        } else {
-            self.message =
-                Some("The cell was deleted while the session processed the edit.".into());
-        }
+        self.finish_publish_step(
+            false,
+            move |this, window, cx| {
+                if this.cell(&accepted.id).is_some() {
+                    this.message = None;
+                    finish(this, accepted, window, cx);
+                } else {
+                    if this.pending_close {
+                        this.cancel_pending_close(window, cx);
+                    }
+                    this.message =
+                        Some("The cell was deleted while the session processed the edit.".into());
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn reset_publish(&mut self) {
@@ -2477,6 +6564,9 @@ impl Notebook {
         revision: Option<u64>,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close {
+            self.cancel_pending_close_deferred(cx);
+        }
         if let Some(field) = self.fields.get_mut(id) {
             field.conflict = Some(Conflict {
                 published,
@@ -2488,6 +6578,46 @@ impl Notebook {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn plan_resolve_draft_keep_submission(
+        &self,
+        id: &str,
+        cx: &App,
+    ) -> Option<CellSubmission> {
+        let field = self.fields.get(id)?;
+        let conflict_revision = field
+            .conflict
+            .as_ref()
+            .and_then(|conflict| conflict.revision);
+        match conflict_revision {
+            Some(conflict_rev) => {
+                let live_cell = self.cell(id)?;
+                let conflict_published = field
+                    .conflict
+                    .as_ref()
+                    .and_then(|conflict| conflict.published.as_deref());
+                if live_cell.revision != conflict_rev
+                    || conflict_published != Some(live_cell.source.as_str())
+                {
+                    return None;
+                }
+                Some(CellSubmission::Edit {
+                    cell: id.to_owned(),
+                    revision: conflict_rev,
+                    source: field.input.read(cx).value().to_string(),
+                    run: None,
+                })
+            }
+            None if self.cell(id).is_some() => None,
+            None => Some(CellSubmission::Add {
+                kind: field.kind,
+                source: field.input.read(cx).value().to_string(),
+                index: None,
+                run: None,
+            }),
+        }
+    }
+
     pub fn resolve_draft(
         &mut self,
         id: &str,
@@ -2495,25 +6625,75 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.publishing {
+        if self.publishing || !self.pending_replacements.is_empty() {
             return;
         }
-        let Some(field) = self.fields.get_mut(id) else {
+        if !self.fields.contains_key(id) {
             return;
-        };
-        if take_draft && self.connection.is_none() {
+        }
+        if take_draft && self.block_if_destructive_drive_pull_active("keeping your edits", cx) {
+            return;
+        }
+        if take_draft && !self.connected() {
             self.message = Some("Reconnect to Python before keeping your edits.".into());
             cx.notify();
             return;
         }
-        let conflict = field.conflict.as_ref();
-        if conflict.is_none_or(|conflict| conflict.revision.is_none()) {
+        let conflict_revision = self
+            .fields
+            .get(id)
+            .and_then(|field| field.conflict.as_ref())
+            .and_then(|conflict| conflict.revision);
+        let Some(conflict_rev) = conflict_revision else {
+            // Defense-in-depth: if the cell was restored (e.g. delete + undo) while this
+            // conflict still had `revision == None`, reconcile with the live cell rather
+            // than submitting `Add` (which would create a duplicate) or discarding it.
+            if let Some(live_cell) = self.cell(id).cloned() {
+                if !take_draft {
+                    let Some(field) = self.fields.get_mut(id) else {
+                        return;
+                    };
+                    field.conflict = None;
+                    field.revision = Some(live_cell.revision);
+                    field.base = Arc::from(live_cell.source.as_str());
+                    let offset = field.replace_source_programmatic(&live_cell.source, window, cx);
+                    field.lines = visual_line_count(field.input.read(cx));
+                    field.sync_editor(&live_cell.source, offset);
+                    self.lsp.note_document_changed();
+                    self.message = None;
+                    self.sync_field_dirty_flag(id, cx);
+                    self.remeasure(id);
+                    if self.active == id {
+                        self.note_draft_sync(window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if let Some(field) = self.fields.get_mut(id) {
+                    field.conflict = Some(Conflict {
+                        published: Some(live_cell.source),
+                        revision: Some(live_cell.revision),
+                    });
+                }
+                self.remeasure(id);
+                self.message = Some(
+                    "This cell was restored. Review the latest version before keeping your edits."
+                        .into(),
+                );
+                cx.notify();
+                return;
+            }
             if take_draft {
+                let field = &self.fields[id];
+                if composing(&field.input, window, cx) {
+                    return;
+                }
+                let kind = field.kind;
                 let source = field.input.read(cx).value().to_string();
                 let id = id.to_owned();
                 self.submit_cell(
                     CellSubmission::Add {
-                        kind: CellKind::Code,
+                        kind,
                         source,
                         index: None,
                         run: None,
@@ -2532,40 +6712,104 @@ impl Notebook {
                 self.discard_deleted(id, window, cx);
             }
             return;
-        }
-        let conflict = field
-            .conflict
-            .take()
-            .expect("published conflict has a revision");
-        let published = conflict.published.expect("published conflict has source");
-        field.revision = conflict.revision;
-        field.base = Arc::from(published.as_str());
-        self.message = None;
-        if take_draft {
-            self.note_draft(window, cx);
-            self.publish(false, Box::new(|_, _, _| {}), window, cx);
-        } else {
-            let offset = replace_source(&field.input, &published, window, cx);
+        };
+        if !take_draft {
+            let latest = self
+                .cell(id)
+                .map(|cell| (cell.revision, cell.source.clone()));
+            let Some(field) = self.fields.get_mut(id) else {
+                return;
+            };
+            let conflict = field
+                .conflict
+                .take()
+                .expect("published conflict has a revision");
+            let published = conflict.published.expect("published conflict has source");
+            let (revision, source) = latest.unwrap_or((conflict_rev, published));
+            field.revision = Some(revision);
+            field.base = Arc::from(source.as_str());
+            let offset = field.replace_source_programmatic(&source, window, cx);
             field.lines = visual_line_count(field.input.read(cx));
-            field.sync_editor(&published, offset);
+            field.sync_editor(&source, offset);
+            self.lsp.note_document_changed();
+            self.message = None;
+            self.sync_field_dirty_flag(id, cx);
             self.remeasure(id);
-            self.note_draft(window, cx);
+            if self.active == id {
+                self.note_draft_sync(window, cx);
+            }
             cx.notify();
+            return;
         }
+        let field = &self.fields[id];
+        if composing(&field.input, window, cx) {
+            return;
+        }
+        let Some(live_cell) = self.cell(id).cloned() else {
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: None,
+                    revision: None,
+                });
+            }
+            self.remeasure(id);
+            self.message = Some("This cell was deleted while resolving the conflict.".into());
+            cx.notify();
+            return;
+        };
+        let conflict_published = self
+            .fields
+            .get(id)
+            .and_then(|field| field.conflict.as_ref())
+            .and_then(|conflict| conflict.published.as_deref());
+        if live_cell.revision != conflict_rev
+            || conflict_published != Some(live_cell.source.as_str())
+        {
+            if let Some(field) = self.fields.get_mut(id) {
+                field.conflict = Some(Conflict {
+                    published: Some(live_cell.source),
+                    revision: Some(live_cell.revision),
+                });
+            }
+            self.remeasure(id);
+            self.message = Some(
+                "Another edit arrived on this cell. Review the latest version before keeping your edits."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let draft = self.fields[id].input.read(cx).value().to_string();
+        let target_id = id.to_owned();
+        let submitted = draft.clone();
+        self.message = None;
+        self.submit_cell(
+            CellSubmission::Edit {
+                cell: target_id.clone(),
+                revision: conflict_rev,
+                source: draft,
+                run: None,
+            },
+            Box::new(move |this, accepted, window, cx| {
+                this.reconcile_publish_reply(&target_id, submitted, accepted, window, cx);
+                this.remeasure(&target_id);
+            }),
+            window,
+            cx,
+        );
     }
 
     fn discard_deleted(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.fields.remove(id);
-        if self.editing_markdown.as_deref() == Some(id) {
-            self.editing_markdown = None;
-        }
+        self.clear_deleted_cell_state(id);
         if self.active == id {
             self.active.clear();
             self.reconcile_rows();
             self.enter_now(EMPTY_CELL, true, true, window, cx);
+        } else {
+            self.reconcile_rows();
         }
         self.message = None;
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         cx.notify();
     }
 
@@ -2575,22 +6819,22 @@ impl Notebook {
             .pane_focus
             .as_ref()
             .is_some_and(|pane| pane.contains_focused(window, cx));
-        let overlay_focused = self
-            .palette
-            .as_ref()
-            .is_some_and(|palette| palette.has_focus(window, cx))
-            || self
-                .find_bar
+        let overlay_focused =
+            self.palette
                 .as_ref()
-                .is_some_and(|bar| bar.has_focus(window, cx))
-            || self
-                .stdin_input
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
-            || self
-                .sql_into_edit
-                .as_ref()
-                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window));
+                .is_some_and(|palette| palette.has_focus(window, cx))
+                || self
+                    .find_bar
+                    .as_ref()
+                    .is_some_and(|bar| bar.has_focus(window, cx))
+                || self.stdin_input.as_ref().is_some_and(|(_, _, input)| {
+                    input.read(cx).focus_handle(cx).is_focused(window)
+                })
+                || self
+                    .sql_into_edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.input.read(cx).focus_handle(cx).is_focused(window))
+                || self.plot_lightbox.is_some();
         !pane_focused && !overlay_focused && !self.agents.has_focus(window, cx)
     }
 
@@ -2619,6 +6863,9 @@ impl Notebook {
         if id.is_empty() {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("changing cell collapse state", cx) {
+            return;
+        }
         let changed = if collapsed {
             if self.editing_markdown.as_deref() == Some(id) {
                 self.editing_markdown = None;
@@ -2643,6 +6890,15 @@ impl Notebook {
                     );
                 })
                 .detach();
+            } else {
+                #[cfg(test)]
+                if self.test_connected_override {
+                    self.test_commands.push(Request::SetCellCollapsed {
+                        id: id.to_owned(),
+                        collapsed: Some(collapsed),
+                        output_collapsed: None,
+                    });
+                }
             }
             self.remeasure(id);
             cx.notify();
@@ -2656,6 +6912,9 @@ impl Notebook {
 
     pub fn toggle_output_collapsed(&mut self, id: &str, cx: &mut Context<Self>) {
         if id.is_empty() {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("changing output collapse state", cx) {
             return;
         }
         self.keep_position(id);
@@ -2684,6 +6943,15 @@ impl Notebook {
                 );
             })
             .detach();
+        } else {
+            #[cfg(test)]
+            if self.test_connected_override {
+                self.test_commands.push(Request::SetCellCollapsed {
+                    id: id.to_owned(),
+                    collapsed: None,
+                    output_collapsed: Some(output_collapsed),
+                });
+            }
         }
         self.remeasure(id);
         cx.notify();
@@ -2749,6 +7017,9 @@ impl Notebook {
             .get(id)
             .map(|field| field.input.read(cx).cursor())
             .unwrap_or(0);
+        if self.block_if_destructive_drive_pull_active("splitting a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before splitting a cell.".into());
             cx.notify();
@@ -2818,6 +7089,9 @@ impl Notebook {
         if !has_below {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("merging cells", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before merging cells.".into());
             cx.notify();
@@ -2863,47 +7137,198 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.apply_cell_text_replacement_with_run(id, new_source, false, window, cx);
+    }
+
+    pub(crate) fn apply_cell_text_replacement_with_run(
+        &mut self,
+        id: &str,
+        new_source: String,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.inherited_cell(id) {
             return;
         }
         self.ensure_field(id, window, cx);
+        let (base_text, base_revision) = self
+            .fields
+            .get(id)
+            .map(|field| (field.base.clone(), field.revision))
+            .unwrap_or_else(|| (Arc::from(""), None));
         if let Some(field) = self.fields.get_mut(id) {
             let offset = replace_source(&field.input, &new_source, window, cx);
+            field.edit_generation = field.edit_generation.wrapping_add(1);
             field.lines = visual_line_count(field.input.read(cx));
             field.sync_editor(&new_source, offset);
+            self.lsp.note_document_changed();
+        }
+        let dirty = self.sync_field_dirty_flag(id, cx);
+        self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+        if dirty
+            && (self.close_after_draft || self.pending_close || self.active_close_attempt.is_some())
+        {
+            self.cancel_pending_close_deferred(cx);
         }
         self.remeasure(id);
         if self.active == id {
             self.note_draft(window, cx);
         }
-        if self.connected()
-            && let Some(cell) = self.cell(id)
-        {
-            let revision = cell.revision;
-            let cell_id = id.to_owned();
-            let submitted = new_source.clone();
-            let edit_id = cell_id.clone();
-            self.submit_cell(
-                CellSubmission::Edit {
-                    cell: cell_id,
-                    revision,
+        if self.connected() && self.cell(id).is_some() {
+            if let Some(existing) = self
+                .pending_replacements
+                .iter_mut()
+                .find(|entry| entry.id == id)
+            {
+                existing.source = new_source;
+                existing.run |= run;
+            } else {
+                self.pending_replacements.push_back(PendingCellReplacement {
+                    id: id.to_owned(),
+                    base_text,
+                    base_revision,
                     source: new_source,
-                    run: None,
-                },
+                    run,
+                });
+            }
+            self.drain_pending_replacements(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn prepare_replacement_submission(
+        &mut self,
+        next: PendingCellReplacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(CellSubmission, String, String, bool)> {
+        if self.inherited_cell(&next.id) {
+            return None;
+        }
+        let Some(cell) = self.cell(&next.id).cloned() else {
+            if self
+                .fields
+                .get(&next.id)
+                .is_some_and(|f| f.dirty(&next.id, cx))
+            {
+                self.show_conflict(&next.id, None, None, cx);
+            }
+            return None;
+        };
+        let revision = cell.revision;
+        let resolved_source =
+            if next.base_revision == Some(revision) && cell.source == next.base_text.as_ref() {
+                next.source.clone()
+            } else if let Ok(merged) = merge_sources(&next.base_text, &next.source, &cell.source) {
+                merged
+            } else {
+                self.show_conflict(&next.id, Some(cell.source.clone()), Some(revision), cx);
+                return None;
+            };
+        let same_source = cell.source == resolved_source;
+        if same_source && !next.run {
+            if let Some(field) = self.fields.get_mut(&next.id)
+                && field.input.read(cx).text() == next.source.as_str()
+            {
+                field.base = Arc::from(resolved_source.as_str());
+                field.revision = Some(revision);
+                field.conflict = None;
+                if field.input.read(cx).text() != resolved_source.as_str() {
+                    let offset = field.replace_source_programmatic(&resolved_source, window, cx);
+                    field.lines = visual_line_count(field.input.read(cx));
+                    field.sync_editor(&resolved_source, offset);
+                }
+            }
+            self.sync_field_dirty_flag(&next.id, cx);
+            if self.active == next.id {
+                self.note_draft_sync(window, cx);
+            }
+            return None;
+        }
+        let run = next.run;
+        let run_id = run.then(|| uuid::Uuid::new_v4().to_string());
+        let cell_id = next.id;
+        let local_submitted = next.source;
+        let submission = if same_source {
+            CellSubmission::Run {
+                cell: cell_id.clone(),
+                revision,
+                request_id: run_id.expect("run requested"),
+            }
+        } else {
+            CellSubmission::Edit {
+                cell: cell_id.clone(),
+                revision,
+                source: resolved_source,
+                run: run_id,
+            }
+        };
+        Some((submission, cell_id, local_submitted, run))
+    }
+
+    fn advance_same_cell_replacement_base(
+        &mut self,
+        edit_id: &str,
+        submitted: &str,
+        accepted: &AcceptedCell,
+    ) {
+        if let Some(queued) = self
+            .pending_replacements
+            .iter_mut()
+            .find(|entry| entry.id == edit_id)
+        {
+            if accepted.source == submitted {
+                queued.base_revision = Some(accepted.revision);
+                queued.base_text = Arc::from(accepted.source.as_str());
+            } else {
+                queued.base_revision = None;
+                queued.base_text = Arc::from(submitted);
+            }
+        }
+    }
+
+    pub(crate) fn drain_pending_replacements(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.drain_calls += 1;
+        }
+        while !self.publishing && self.connected() && self.pending_destructive_pull.is_none() {
+            let Some(next) = self.pending_replacements.pop_front() else {
+                break;
+            };
+            let Some((submission, edit_id, submitted, run)) =
+                self.prepare_replacement_submission(next, window, cx)
+            else {
+                continue;
+            };
+            self.submit_cell(
+                submission,
                 Box::new(move |this, accepted, window, cx| {
+                    if run {
+                        this.controls.latest = Some(accepted.id.clone());
+                    }
+                    // Advance a queued replacement's base_revision ONLY when the immediately
+                    // preceding accepted replacement came from the same cell's earlier edit.
+                    this.advance_same_cell_replacement_base(&edit_id, &submitted, &accepted);
                     this.reconcile_publish_reply(&edit_id, submitted, accepted, window, cx);
                 }),
                 window,
                 cx,
             );
+            break;
         }
-        cx.notify();
     }
 
     pub fn restart_and_run_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.widgets.clear();
-        self.publish(
-            false,
+        if self.block_if_destructive_drive_pull_active("restarting and running all cells", cx) {
+            return;
+        }
+        self.publish_all_unpublished(
             Box::new(|this, window, cx| {
                 this.command(Request::RestartAndRunAll, window, cx);
             }),
@@ -2981,11 +7406,19 @@ impl Notebook {
                 this.colab_loading = false;
                 match result {
                     Ok(Reply::Snapshot(snapshot)) => {
+                        let stale = this
+                            .state
+                            .as_ref()
+                            .is_some_and(|old| old.id == snapshot.id && old.event > snapshot.event);
                         let label = snapshot
                             .backend
                             .display_label()
                             .unwrap_or_else(|| "Local Python".to_owned());
-                        this.state = Some(snapshot);
+                        if !stale {
+                            this.receive(snapshot, window, cx);
+                        }
+                        this.variables_panel.reset();
+                        this.maybe_refresh_variables(window, cx);
                         this.message = Some(format!("Kernel switched to {label}"));
                         this.refresh_colab_runtimes(window, cx);
                     }
@@ -3069,6 +7502,9 @@ impl Notebook {
     }
 
     pub(crate) fn insert_mount_drive_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_if_destructive_drive_pull_active("inserting a cell", cx) {
+            return;
+        }
         let source = "from google.colab import drive\ndrive.mount('/content/drive')\n".to_owned();
         let index = self.positions_index_after_active();
         self.publish(
@@ -3149,8 +7585,7 @@ impl Notebook {
     }
 
     pub fn undo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.publish(
-            false,
+        self.publish_all_unpublished(
             Box::new(|this, window, cx| {
                 this.command(Request::UndoStructure, window, cx);
             }),
@@ -3160,8 +7595,7 @@ impl Notebook {
     }
 
     pub fn redo_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.publish(
-            false,
+        self.publish_all_unpublished(
             Box::new(|this, window, cx| {
                 this.command(Request::RedoStructure, window, cx);
             }),
@@ -3171,22 +7605,45 @@ impl Notebook {
     }
 
     pub fn save_clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.block_if_destructive_drive_pull_active("saving this notebook", cx) {
+            return;
+        }
         if !self.connected() || self.state.is_none() {
             self.message = Some("Reconnect to Python before saving this notebook.".into());
             cx.notify();
             return;
         }
-        self.publish(
-            false,
+        self.publish_all_unpublished(
             Box::new(|this, window, cx| {
-                this.choose_save_with_options(false, false, true, window, cx);
+                this.choose_save_with_options(false, None, true, window, cx);
             }),
             window,
             cx,
         );
     }
 
+    fn has_unhydrated_outputs(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| {
+            state.cells.iter().any(|cell| {
+                cell.outputs.is_empty()
+                    && self
+                        .cell_outputs
+                        .get(&cell.id)
+                        .is_some_and(|range| range.count > 0)
+            })
+        })
+    }
+
     pub fn export_as(&mut self, format: ExportFormat, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(format, ExportFormat::Ipynb | ExportFormat::Html)
+            && !self.connected()
+            && self.has_unhydrated_outputs()
+        {
+            self.message =
+                Some("Reconnect to Python before exporting full notebook outputs.".into());
+            cx.notify();
+            return;
+        }
         let directory = self
             .path
             .as_deref()
@@ -3204,13 +7661,6 @@ impl Notebook {
         let suggested = format!("{stem}.{}", format.extension());
         let answer = cx.prompt_for_new_path(&directory, Some(&suggested));
         let title = stem.to_owned();
-        let saved_tb_source = self.path.clone().filter(|p| {
-            self.remote.is_none()
-                && !self.is_dirty()
-                && p.is_file()
-                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("tb"))
-        });
-        let live_cells = self.collect_live_cells(cx);
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(answer) = answer.await else { return };
             let dest = match answer {
@@ -3224,20 +7674,17 @@ impl Notebook {
                     return;
                 }
             };
+            let Ok(spec) = weak.update_in(cx, |this, _, cx| this.collect_export_spec(&title, cx))
+            else {
+                return;
+            };
             let export_dest = dest.clone();
             let result = cx
-                .background_spawn(async move {
-                    write_export_file(
-                        &export_dest,
-                        format,
-                        &title,
-                        saved_tb_source.as_deref(),
-                        live_cells,
-                    )
-                })
+                .background_spawn(async move { write_export_file(&export_dest, format, spec) })
                 .await;
             let _ = weak.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
+                    crate::bookmarks::record(&dest, cx);
                     this.message = None;
                     let name = dest
                         .file_name()
@@ -3255,27 +7702,115 @@ impl Notebook {
         .detach();
     }
 
-    fn collect_live_cells(&self, cx: &App) -> Vec<StoredCell> {
-        let Some(state) = &self.state else {
-            return Vec::new();
-        };
-        state
-            .cells
-            .iter()
-            .map(|cell| {
+    fn collect_export_spec(&self, title: &str, cx: &App) -> ExportSpec {
+        let local_source = self
+            .path
+            .clone()
+            .filter(|p| self.remote.is_none() && p.is_file());
+        let client = self.connection_client();
+        let mut cells = Vec::new();
+        if let Some(state) = &self.state {
+            for cell in &state.cells {
                 let source = self
                     .fields
                     .get(&cell.id)
                     .map(|f| f.input.read(cx).value().to_string())
                     .unwrap_or_else(|| cell.source.clone());
+                let source_edited = source != cell.source;
+                let has_outputs = !cell.outputs.is_empty()
+                    || self
+                        .cell_outputs
+                        .get(&cell.id)
+                        .is_some_and(|range| range.count > 0);
                 let mut stored = StoredCell::new_with_kind(cell.kind, source);
                 stored.id.clone_from(&cell.id);
+                let published_rev = cell.revision.max(1);
+                let has_existing_result = cell.result_revision.is_some() || has_outputs;
+                let (export_source_rev, export_result_rev) = if source_edited && has_existing_result
+                {
+                    let preferred = published_rev.saturating_add(1);
+                    let export_source_rev = if cell.result_revision == Some(preferred) {
+                        preferred.checked_add(1).unwrap_or(preferred - 1)
+                    } else {
+                        preferred
+                    };
+                    (export_source_rev, cell.result_revision)
+                } else {
+                    (cell.revision, cell.result_revision)
+                };
+                stored.set_source_revision(export_source_rev);
+                if let Some(result_rev) = export_result_rev {
+                    if let Some(actor) = cell.result_actor.as_ref() {
+                        stored.record_result(result_rev, actor);
+                    } else {
+                        stored.set_result_revision(result_rev);
+                    }
+                } else if source_edited && has_outputs {
+                    // Imported/untracked outputs whose source was edited locally have no
+                    // `result_actor`, so mark `result_revision = 0 != source_revision` for
+                    // HTML stale-output warnings without fabricating an ipynb actor.
+                    stored.set_result_revision(0);
+                }
+                if let Some(exec_count) = cell.exec_count {
+                    stored
+                        .meta
+                        .insert("exec_count".into(), serde_json::Value::from(exec_count));
+                }
+                if let Some(exec_ms) = cell.exec_ms {
+                    stored
+                        .meta
+                        .insert("exec_ms".into(), serde_json::Value::from(exec_ms));
+                }
                 if cell.kind == CellKind::Sql {
                     stored.set_sql_connection(cell.sql_connection.clone());
                     stored.set_sql_into(cell.sql_into.clone());
                 }
-                stored
-            })
+                stored.set_collapsed(self.collapsed_cells.contains(&cell.id) || cell.collapsed);
+                stored.set_output_collapsed(
+                    self.collapsed_outputs.contains(&cell.id) || cell.output_collapsed,
+                );
+                if let Some(view) = &cell.cell_view {
+                    let ipynb = stored
+                        .meta
+                        .entry("ipynb".to_owned())
+                        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                    if let Some(obj) = ipynb.as_object_mut() {
+                        obj.insert("cellView".into(), serde_json::Value::String(view.clone()));
+                    }
+                }
+                let output_range = self.cell_outputs.get(&cell.id).cloned();
+                let inline_outputs = cell.outputs.clone();
+                cells.push(ExportCellSpec {
+                    stored,
+                    output_range,
+                    inline_outputs,
+                });
+            }
+        }
+        if let Some(field) = self.fields.get(EMPTY_CELL) {
+            let draft = field.input.read(cx).value().to_string();
+            if !draft.trim().is_empty() {
+                cells.push(ExportCellSpec {
+                    stored: StoredCell::new_with_kind(CellKind::Code, draft),
+                    output_range: None,
+                    inline_outputs: Vec::new(),
+                });
+            }
+        }
+        ExportSpec {
+            title: title.to_owned(),
+            local_source,
+            client,
+            cells,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn collect_live_cells(&self, cx: &App) -> Vec<StoredCell> {
+        self.collect_export_spec("", cx)
+            .cells
+            .into_iter()
+            .map(|cell| cell.stored)
             .collect()
     }
 
@@ -3397,7 +7932,7 @@ impl Notebook {
                 handle.focus(window, cx);
             }
         }
-        self.note_draft(window, cx);
+        self.note_draft_sync(window, cx);
         cx.notify();
     }
 
@@ -3423,7 +7958,7 @@ impl Notebook {
                     this.ensure_field(&target, window, cx);
                     this.active = target;
                     this.focus.focus(window, cx);
-                    this.note_draft(window, cx);
+                    this.note_draft_sync(window, cx);
                     cx.notify();
                 }),
                 window,
@@ -3574,6 +8109,9 @@ impl Notebook {
             self.finish_markdown_edit(id, false, true, window, cx);
             return;
         }
+        if self.block_if_destructive_drive_pull_active("running a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before running a cell.".into());
             cx.notify();
@@ -3622,6 +8160,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if index.is_some_and(|row| row < self.inherited_count()) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("adding a cell", cx) {
             return;
         }
         self.pending_delete = false;
@@ -3691,6 +8232,9 @@ impl Notebook {
             return;
         }
         self.pending_delete = false;
+        if self.block_if_destructive_drive_pull_active("moving a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before moving a cell.".into());
             cx.notify();
@@ -3726,6 +8270,9 @@ impl Notebook {
 
     pub fn duplicate_cell(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_delete = false;
+        if self.block_if_destructive_drive_pull_active("duplicating a cell", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before duplicating a cell.".into());
             cx.notify();
@@ -3787,6 +8334,9 @@ impl Notebook {
             return;
         }
         if self.cell(id).is_some_and(|cell| cell.kind == kind) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("changing cell type", cx) {
             return;
         }
         if !self.connected() {
@@ -3856,6 +8406,9 @@ impl Notebook {
         if cell.as_deref().is_some_and(|id| self.inherited_cell(id)) {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("clearing outputs", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before clearing outputs.".into());
             cx.notify();
@@ -3871,13 +8424,15 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("running cells", cx) {
+            return;
+        }
         if !self.connected() {
             self.message = Some("Reconnect to Python before running a cell.".into());
             cx.notify();
             return;
         }
-        self.publish(
-            false,
+        self.publish_all_unpublished(
             Box::new(move |this, window, cx| {
                 let request_id = uuid::Uuid::new_v4().to_string();
                 this.command(
@@ -3885,6 +8440,7 @@ impl Notebook {
                         scope,
                         cell,
                         request_id,
+                        expected_cells: None,
                     },
                     window,
                     cx,
@@ -3910,33 +8466,44 @@ impl Notebook {
             }
             return;
         }
-        self.widgets.clear();
         self.command(Request::RestartKernel { python }, window, cx);
     }
 
     pub fn switch_interpreter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose Python 3.12 or later".into()),
-        });
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(result) = result.await else { return };
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(Some(paths)) => {
-                    if let Some(path) = paths.into_iter().next() {
-                        this.restart_kernel(Some(path), window, cx);
-                    }
-                }
-                Err(error) => {
-                    this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                    cx.notify();
-                }
-                Ok(None) => {}
+        #[cfg(feature = "mac-app-store")]
+        {
+            let _ = window;
+            self.message = Some(
+                "Mac App Store builds run inside the sandbox with the bundled Python or Google Colab."
+                    .into(),
+            );
+            cx.notify();
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let result = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: false,
+                prompt: Some("Choose Python 3.12 or later".into()),
             });
-        })
-        .detach();
+            cx.spawn_in(window, async move |weak, cx| {
+                let Ok(result) = result.await else { return };
+                let _ = weak.update_in(cx, |this, window, cx| match result {
+                    Ok(Some(paths)) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            this.restart_kernel(Some(path), window, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                        cx.notify();
+                    }
+                    Ok(None) => {}
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn delete_cell(
@@ -3947,6 +8514,9 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         if self.inherited_cell(&id) {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("deleting a cell", cx) {
             return;
         }
         let answer = window.prompt(
@@ -3967,6 +8537,271 @@ impl Notebook {
         .detach();
     }
 
+    pub(crate) fn capture_field_snapshot(&self, id: &str, cx: &App) -> Option<FieldSnapshot> {
+        self.fields.get(id).map(|field| FieldSnapshot {
+            editor_entity_id: field.input.entity_id(),
+            text: field.input.read(cx).value().to_string(),
+            edit_generation: field.edit_generation,
+        })
+    }
+
+    pub(crate) fn field_matches_snapshot(
+        &self,
+        id: &str,
+        snapshot: &FieldSnapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(field) = self.fields.get(id) else {
+            return false;
+        };
+        if field.input.entity_id() != snapshot.editor_entity_id
+            || field.edit_generation != snapshot.edit_generation
+        {
+            return false;
+        }
+        let input = field.input.clone();
+        if composing(&input, window, cx) {
+            return false;
+        }
+        input.read(cx).text() == snapshot.text.as_str()
+    }
+
+    pub(crate) fn reset_widget_client_identity(&mut self) {
+        self.widget_client_id = uuid::Uuid::new_v4().to_string();
+    }
+
+    pub(crate) fn has_in_flight_cell_or_draft_work(&self) -> bool {
+        self.publishing
+            || self.after_publish.is_some()
+            || !self.pending_replacements.is_empty()
+            || self.sending_draft
+    }
+
+    pub(crate) fn has_pending_cell_submission(&self) -> bool {
+        self.publishing || self.after_publish.is_some() || !self.pending_replacements.is_empty()
+    }
+
+    pub(crate) fn block_if_destructive_drive_pull_active(
+        &mut self,
+        action_desc: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.pending_destructive_pull.is_some() {
+            self.message = Some(format!(
+                "Wait for the Google Drive pull to finish before {action_desc}."
+            ));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn begin_drive_sync_with_operation_id(
+        &mut self,
+        operation_id: String,
+    ) -> Option<u64> {
+        if self.drive_sync_in_flight() {
+            return None;
+        }
+        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
+        let sync_id = self.next_drive_sync_id;
+        self.active_drive_sync_id = Some(sync_id);
+        self.active_drive_sync_operation_id = Some(operation_id);
+        self.active_drive_sync_transport_lost = false;
+        self.active_drive_sync_recovery_epoch = None;
+        self.active_drive_sync_confirmed_event = None;
+        self.active_drive_sync_observed_competing = false;
+        self.active_drive_sync_pending_probe_generation = None;
+        self.active_drive_sync_delayed_busy_probe_event = None;
+        self.prune_stale_deferred_drive_status();
+        Some(sync_id)
+    }
+
+    pub(crate) fn mark_drive_sync_transport_lost(&mut self, sync_id: Option<u64>) -> bool {
+        let Some(sync_id) = sync_id else {
+            return false;
+        };
+        if self.active_drive_sync_id == Some(sync_id) {
+            self.active_drive_sync_transport_lost = true;
+            self.active_drive_sync_recovery_epoch =
+                Some(crate::connection::next_subscription_epoch());
+            self.active_drive_sync_pending_probe_generation = None;
+            self.active_drive_sync_delayed_busy_probe_event = None;
+            self.prune_stale_deferred_drive_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_drive_sync(&mut self, sync_id: Option<u64>) -> bool {
+        let Some(sync_id) = sync_id else {
+            return false;
+        };
+        if self.active_drive_sync_id == Some(sync_id) {
+            self.active_drive_sync_id = None;
+            self.active_drive_sync_operation_id = None;
+            self.active_drive_sync_transport_lost = false;
+            self.active_drive_sync_recovery_epoch = None;
+            self.active_drive_sync_confirmed_event = None;
+            self.active_drive_sync_observed_competing = false;
+            self.active_drive_sync_pending_probe_generation = None;
+            self.active_drive_sync_delayed_busy_probe_event = None;
+            self.prune_stale_deferred_drive_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn begin_local_drive_push(&mut self) -> Option<u64> {
+        if self.drive_sync_in_flight() {
+            return None;
+        }
+        self.next_drive_sync_id = self.next_drive_sync_id.wrapping_add(1).max(1);
+        let push_id = self.next_drive_sync_id;
+        self.active_local_drive_push_id = Some(push_id);
+        Some(push_id)
+    }
+
+    pub(crate) fn clear_local_drive_push(&mut self, push_id: Option<u64>) -> bool {
+        let Some(push_id) = push_id else {
+            return false;
+        };
+        if self.active_local_drive_push_id == Some(push_id) {
+            self.active_local_drive_push_id = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_pending_destructive_drive_pull(
+        &mut self,
+        cx: &App,
+    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
+        self.begin_pending_destructive_drive_pull_with_operation_id(
+            uuid::Uuid::new_v4().to_string(),
+            cx,
+        )
+    }
+
+    pub(crate) fn begin_pending_destructive_drive_pull_with_operation_id(
+        &mut self,
+        operation_id: String,
+        cx: &App,
+    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
+        if self.pending_destructive_pull.is_some() {
+            return None;
+        }
+        self.next_destructive_pull_id = self.next_destructive_pull_id.wrapping_add(1).max(1);
+        let pull_id = self.next_destructive_pull_id;
+        let drafts = self.snapshot_local_drafts_for_pull(cx);
+        let session_id = self
+            .connection_session_id()
+            .map(str::to_owned)
+            .or_else(|| self.state.as_ref().map(|s| s.id.clone()));
+        let server_path = self.state.as_ref().and_then(|s| s.path.clone());
+        let path = self.path.clone().or_else(|| server_path.clone());
+        let initiated_epoch = crate::connection::next_subscription_epoch();
+        self.draft_timer.take();
+        self.pending_destructive_pull = Some(PendingDestructiveDrivePull {
+            id: pull_id,
+            operation_id,
+            session_id,
+            path,
+            server_path,
+            disconnected: false,
+            initiated_epoch,
+            recovery_epoch: None,
+            confirmed_started_at_event: None,
+            observed_competing_sync: false,
+            pending_status_probe_generation: None,
+            last_delayed_busy_probe_event: None,
+            drafts: drafts.clone(),
+        });
+        self.prune_stale_deferred_drive_status();
+        Some((pull_id, drafts))
+    }
+
+    pub(crate) fn mark_pending_destructive_drive_pull_disconnected(
+        &mut self,
+        pull_id: Option<u64>,
+    ) -> bool {
+        let Some(pull_id) = pull_id else {
+            return false;
+        };
+        if let Some(pending) = &mut self.pending_destructive_pull
+            && pending.id == pull_id
+        {
+            pending.disconnected = true;
+            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
+            pending.pending_status_probe_generation = None;
+            pending.last_delayed_busy_probe_event = None;
+            self.prune_stale_deferred_drive_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn mark_pending_destructive_drive_pull_awaiting_confirmation(
+        &mut self,
+        pull_id: Option<u64>,
+    ) -> bool {
+        let Some(pull_id) = pull_id else {
+            return false;
+        };
+        if let Some(pending) = &mut self.pending_destructive_pull
+            && pending.id == pull_id
+        {
+            pending.disconnected = true;
+            pending.recovery_epoch = Some(crate::connection::next_subscription_epoch());
+            pending.pending_status_probe_generation = None;
+            pending.last_delayed_busy_probe_event = None;
+            self.prune_stale_deferred_drive_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn clear_pending_destructive_drive_pull(&mut self, pull_id: Option<u64>) -> bool {
+        let Some(pull_id) = pull_id else {
+            return false;
+        };
+        if self
+            .pending_destructive_pull
+            .as_ref()
+            .is_some_and(|pending| pending.id == pull_id)
+        {
+            self.pending_destructive_pull = None;
+            self.prune_stale_deferred_drive_status();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn field_confirmed_for_destructive_pull_discard(
+        &self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(snapshot) = self
+            .pending_destructive_pull
+            .as_ref()
+            .and_then(|pending| pending.drafts.get(id))
+        else {
+            return false;
+        };
+        self.field_matches_snapshot(id, snapshot, window, cx)
+    }
+
     pub fn delete_cell_immediate(
         &mut self,
         id: String,
@@ -3978,42 +8813,130 @@ impl Notebook {
         if self.inherited_cell(&id) {
             return;
         }
+        if self.block_if_destructive_drive_pull_active("deleting a cell", cx) {
+            return;
+        }
         self.pending_delete = false;
         let row = self.row(&id);
+        let delete_snapshot = self.capture_field_snapshot(&id, cx);
         let cell = id.clone();
         self.remote(
             move |client| request(&client, Request::Delete { cell, revision }),
-            move |this, result, window, cx| match result {
-                Ok(_) => {
-                    this.fields.remove(&id);
-                    if this.editing_markdown.as_deref() == Some(id.as_str()) {
-                        this.editing_markdown = None;
-                    }
-                    if this.active == id {
-                        this.active.clear();
-                        this.reconcile_rows();
-                        let remaining: Vec<&String> =
-                            this.rows.iter().filter(|row_id| *row_id != &id).collect();
-                        let next_id = remaining
-                            .get(row.min(remaining.len().saturating_sub(1)))
-                            .map(|row_id| (*row_id).clone())
-                            .unwrap_or_else(|| EMPTY_CELL.into());
-                        if keep_command_mode {
-                            this.ensure_field(&next_id, window, cx);
-                            this.active = next_id;
-                            this.focus.focus(window, cx);
-                        } else {
-                            this.enter_now(&next_id, next_id.is_empty(), false, window, cx);
-                        }
-                    } else {
-                        this.reconcile_rows();
-                    }
-                }
-                Err(error) => this.message = Some(explain(NotebookAction::Delete, &error)),
+            move |this, result, window, cx| {
+                this.finish_delete_cell_reply(
+                    &id,
+                    row,
+                    revision,
+                    keep_command_mode,
+                    delete_snapshot,
+                    result,
+                    window,
+                    cx,
+                );
             },
             window,
             cx,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_delete_cell_reply(
+        &mut self,
+        id: &str,
+        row: usize,
+        deleted_revision: u64,
+        keep_command_mode: bool,
+        delete_snapshot: Option<FieldSnapshot>,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(_) => {
+                // If a newer restored cell already exists (e.g. delete followed by undo
+                // before this late Delete reply arrived), ignore the stale Delete reply
+                // completely BEFORE comparing editor identities so it neither wipes the
+                // restored cell nor resets its reconciled conflict preview.
+                if self
+                    .cell(id)
+                    .is_some_and(|cell| cell.revision > deleted_revision)
+                {
+                    return;
+                }
+                // Only remove the field if the same editor entity still holds the exact
+                // pre-delete text, has unchanged edit_generation, and has no active IME
+                // composition; otherwise retain local edits as a deleted-cell conflict
+                // (or ignore a stale reply targeting a replaced/restored editor).
+                if let Some(current_input) = self.fields.get(id).map(|field| field.input.clone()) {
+                    let is_composing = composing(&current_input, window, cx);
+                    let current_entity_id = current_input.entity_id();
+                    let current_text = current_input.read(cx).value();
+                    let (retain_as_conflict, ignore_stale_reply) = match &delete_snapshot {
+                        Some(snapshot) if current_entity_id != snapshot.editor_entity_id => {
+                            let field = &self.fields[id];
+                            let edited = field.dirty(id, cx)
+                                || field.edit_generation != 0
+                                || is_composing
+                                || current_text.as_ref() != snapshot.text.as_str();
+                            (edited, !edited)
+                        }
+                        Some(snapshot) => {
+                            let field = &self.fields[id];
+                            let mutated = field.edit_generation != snapshot.edit_generation
+                                || current_text.as_ref() != snapshot.text.as_str()
+                                || is_composing;
+                            (mutated, false)
+                        }
+                        None => {
+                            let field = &self.fields[id];
+                            let mutated =
+                                field.edit_generation != 0 || field.dirty(id, cx) || is_composing;
+                            (mutated, false)
+                        }
+                    };
+                    if ignore_stale_reply {
+                        return;
+                    }
+                    if retain_as_conflict {
+                        if let Some(field) = self.fields.get_mut(id) {
+                            field.revision = None;
+                            field.conflict = Some(Conflict {
+                                published: None,
+                                revision: None,
+                            });
+                        }
+                        self.unpublished_fields.insert(id.to_owned());
+                        self.local_draft_generation = self.local_draft_generation.wrapping_add(1);
+                        self.reconcile_rows();
+                        self.remeasure(id);
+                        self.note_draft_sync(window, cx);
+                        return;
+                    }
+                }
+                self.clear_deleted_cell_state(id);
+                if self.active == id {
+                    self.active.clear();
+                    self.reconcile_rows();
+                    let remaining: Vec<&String> =
+                        self.rows.iter().filter(|row_id| *row_id != id).collect();
+                    let next_id = remaining
+                        .get(row.min(remaining.len().saturating_sub(1)))
+                        .map(|row_id| (*row_id).clone())
+                        .unwrap_or_else(|| EMPTY_CELL.into());
+                    if keep_command_mode {
+                        self.ensure_field(&next_id, window, cx);
+                        self.active = next_id;
+                        self.focus.focus(window, cx);
+                    } else {
+                        self.enter_now(&next_id, next_id.is_empty(), false, window, cx);
+                    }
+                } else {
+                    self.reconcile_rows();
+                }
+                self.note_draft_sync(window, cx);
+            }
+            Err(error) => self.message = Some(explain(NotebookAction::Delete, &error)),
+        }
     }
 
     pub fn refresh_editing_mode(&mut self, cx: &App) {
@@ -4126,9 +9049,34 @@ impl Notebook {
         }
     }
 
-    pub fn source_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_plot_lightbox(
+        &mut self,
+        plot: crate::output::Plot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plot_lightbox.is_none() {
+            self.plot_lightbox_return_focus = window.focused(cx);
+        }
+        self.plot_lightbox = Some(plot);
+        self.plot_lightbox_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_plot_lightbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.plot_lightbox.take().is_some() {
+            if let Some(prior) = self.plot_lightbox_return_focus.take() {
+                prior.focus(window, cx);
+            } else {
+                self.focus_active_cell(window, cx);
+            }
             cx.notify();
+        }
+    }
+
+    pub fn source_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.plot_lightbox.is_some() {
+            self.close_plot_lightbox(window, cx);
             cx.stop_propagation();
         } else if self.sql_into_edit.is_some() {
             self.cancel_sql_into(cx);
@@ -4147,7 +9095,15 @@ impl Notebook {
         let modifiers = key.modifiers;
         let no_mods =
             !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift;
-        if self.branch_dialog_open() && self.palette.is_none() && self.plot_lightbox.is_none() {
+        if self.plot_lightbox.is_some() {
+            if key.key == "escape" && no_mods {
+                self.close_plot_lightbox(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if self.branch_dialog_open() && self.palette.is_none() {
             if self.review_key(event, window, cx) {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -4156,13 +9112,6 @@ impl Notebook {
                 cx.stop_propagation();
                 window.prevent_default();
             }
-            return;
-        }
-        if self.plot_lightbox.is_some() && key.key == "escape" && no_mods {
-            self.plot_lightbox = None;
-            cx.notify();
-            window.prevent_default();
-            cx.stop_propagation();
             return;
         }
         if self.controls.overlay.is_some() {
@@ -4616,8 +9565,10 @@ impl Notebook {
             self.message = Some(explain(NotebookAction::Edit, &error));
         }
         if let Some((source, offset, selection)) = snapshot {
+            let mut text_changed = false;
             input.update(cx, |input, cx| {
                 if input.text() != source.as_str() {
+                    text_changed = true;
                     input.replace_all(source, window, cx);
                 }
                 input.set_selected_range_with_direction(
@@ -4626,11 +9577,18 @@ impl Notebook {
                     cx,
                 );
             });
+            if text_changed {
+                self.bump_field_edit_generation(&active);
+                self.lsp.note_document_changed();
+            }
             redraw |= self.note_draft(window, cx);
             if search_open
-                && let Some(cell) = self
-                    .cell(&active)
-                    .filter(|cell| Some(cell.revision) != field_revision(&self.fields, &active))
+                && let Some(cell) = self.cell(&active).filter(|cell| {
+                    self.fields.get(&active).is_some_and(|field| {
+                        field.revision != Some(cell.revision)
+                            || field.base.as_ref() != cell.source.as_str()
+                    })
+                })
             {
                 let cell = cell.clone();
                 self.sync_field(&cell, window, cx);
@@ -4645,6 +9603,147 @@ impl Notebook {
         }
     }
 
+    pub(crate) fn snapshot_local_drafts_for_pull(
+        &self,
+        cx: &App,
+    ) -> HashMap<String, FieldSnapshot> {
+        let mut drafts = HashMap::new();
+        for (id, field) in &self.fields {
+            if field.dirty(id, cx) || field.conflict.is_some() {
+                drafts.insert(
+                    id.clone(),
+                    FieldSnapshot {
+                        editor_entity_id: field.input.entity_id(),
+                        text: field.input.read(cx).value().to_string(),
+                        edit_generation: field.edit_generation,
+                    },
+                );
+            }
+        }
+        drafts
+    }
+
+    pub(crate) fn discard_local_drafts_after_pull(
+        &mut self,
+        pre_pull_drafts: &HashMap<String, FieldSnapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_timer.take();
+        let mut to_discard: Vec<(String, Option<(u64, String)>)> = Vec::new();
+        for (id, snapshot) in pre_pull_drafts {
+            // Only discard edits that STILL match the exact pre-pull snapshot
+            // (editor_entity_id, edit_generation, live text) and have no active IME
+            // composition; preserve anything typed (including ABA edits) while the
+            // download was in flight.
+            if self.field_matches_snapshot(id, snapshot, window, cx) {
+                let server = self
+                    .cell(id)
+                    .map(|cell| (cell.revision, cell.source.clone()));
+                to_discard.push((id.clone(), server));
+            }
+        }
+        for (id, server) in to_discard {
+            self.pending_replacements.retain(|entry| entry.id != id);
+            if !id.is_empty() && server.is_none() {
+                self.fields.remove(&id);
+                self.unpublished_fields.remove(&id);
+                if self.editing_markdown.as_deref() == Some(id.as_str()) {
+                    self.editing_markdown = None;
+                }
+                if self.active == id {
+                    self.active.clear();
+                }
+                continue;
+            }
+            let Some(field) = self.fields.get_mut(&id) else {
+                continue;
+            };
+            field.conflict = None;
+            let (revision, source) = match server {
+                Some((rev, src)) => (Some(rev), src),
+                None => (None, String::new()),
+            };
+            field.revision = revision;
+            field.base = Arc::from(source.as_str());
+            let offset = field.replace_source_programmatic(&source, window, cx);
+            field.lines = visual_line_count(field.input.read(cx));
+            field.sync_editor(&source, offset);
+            self.lsp.note_document_changed();
+            self.sync_field_dirty_flag(&id, cx);
+            self.remeasure(&id);
+        }
+        let field_ids: Vec<String> = self.fields.keys().cloned().collect();
+        for id in field_ids {
+            self.sync_field_dirty_flag(&id, cx);
+        }
+        self.draft_saved = None;
+        self.reconcile_rows();
+        self.note_draft_sync(window, cx);
+    }
+
+    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
+    pub(crate) fn set_attached_branch_for_test(
+        &mut self,
+        branch: Option<turbobook::branches::BranchInfo>,
+    ) {
+        self.branches.attached = branch;
+    }
+
+    pub(crate) fn record_saved_notebook_bookmark_and_recent(&self, path: &Path, cx: &mut App) {
+        if self.remote.is_none() {
+            crate::bookmarks::record_save(path, cx);
+            if self.branch_id().is_none() && path.is_file() {
+                crate::record_recent_notebook(path, cx);
+            }
+        }
+        crate::refresh_recent(cx);
+    }
+
+    pub(crate) fn save_then(
+        &mut self,
+        after: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_if_destructive_drive_pull_active("saving this notebook", cx) {
+            return;
+        }
+        if !self.connected() || self.state.is_none() {
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
+        self.publish_all_unpublished(
+            Box::new(move |this, window, cx| {
+                let Some(revision) = this.state.as_ref().map(|state| state.revision) else {
+                    return;
+                };
+                let save = Self::save_request(revision, None, false);
+                this.remote(
+                    move |client| request(&client, save),
+                    move |this, result, window, cx| match result {
+                        Ok(Reply::Saved { path, .. }) => {
+                            this.record_saved_notebook_bookmark_and_recent(&path, cx);
+                            this.message = None;
+                            after(this, path, window, cx);
+                        }
+                        Ok(_) => {
+                            this.message = Some("The session did not confirm the save.".into());
+                        }
+                        Err(error) => {
+                            this.message = Some(explain(NotebookAction::Save, &error));
+                        }
+                    },
+                    window,
+                    cx,
+                );
+            }),
+            window,
+            cx,
+        );
+    }
+
     pub fn save(
         &mut self,
         save_as: bool,
@@ -4652,14 +9751,34 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let close_attempt = close.then(|| self.begin_close_attempt());
+        if self.pending_destructive_pull.is_some() {
+            if close_attempt.is_some() {
+                self.cancel_pending_close(window, cx);
+            }
+            self.message = Some(
+                "Wait for the Google Drive pull to finish before saving this notebook.".into(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.connected() || self.state.is_none() {
+            if close_attempt.is_some() {
+                self.cancel_pending_close(window, cx);
+            }
             self.message = Some("Reconnect to Python before saving this notebook.".into());
             cx.notify();
             return;
         }
-        self.publish(
-            false,
-            Box::new(move |this, window, cx| this.choose_save(save_as, close, window, cx)),
+        self.publish_all_unpublished(
+            Box::new(move |this, window, cx| {
+                if let Some(attempt_id) = close_attempt
+                    && !this.is_close_attempt_active(attempt_id)
+                {
+                    return;
+                }
+                this.choose_save(save_as, close_attempt, window, cx);
+            }),
             window,
             cx,
         );
@@ -4668,11 +9787,11 @@ impl Notebook {
     fn choose_save(
         &mut self,
         save_as: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.choose_save_with_options(save_as, close, false, window, cx);
+        self.choose_save_with_options(save_as, close_attempt, false, window, cx);
     }
 
     fn local_save_directory(&self, cx: &App) -> PathBuf {
@@ -4688,13 +9807,18 @@ impl Notebook {
     fn choose_save_with_options(
         &mut self,
         save_as: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(attempt_id) = close_attempt
+            && !self.is_close_attempt_active(attempt_id)
+        {
+            return;
+        }
         if self.remote.is_some() && (save_as || self.path.is_none()) {
-            self.choose_remote_save(close, strip_outputs, window, cx);
+            self.choose_remote_save(close_attempt, strip_outputs, window, cx);
             return;
         }
         if save_as || self.path.is_none() {
@@ -4707,33 +9831,52 @@ impl Notebook {
                 .unwrap_or("Untitled.tb");
             let answer = cx.prompt_for_new_path(&directory, Some(suggested));
             cx.spawn_in(window, async move |weak, cx| {
-                let Ok(answer) = answer.await else { return };
-                let _ = weak.update_in(cx, |this, window, cx| match answer {
-                    Ok(Some(path)) => this.save_snapshot_with_options(
-                        Some(path),
-                        true,
-                        close,
-                        strip_outputs,
-                        window,
-                        cx,
-                    ),
-                    Err(error) => {
-                        if close {
-                            this.cancel_pending_close(window, cx);
-                        }
-                        this.message = Some(explain(NotebookAction::ChooseFile, &error));
-                        cx.notify();
+                let Ok(answer) = answer.await else {
+                    if let Some(attempt_id) = close_attempt {
+                        let _ = weak.update_in(cx, |this, window, cx| {
+                            if this.is_close_attempt_active(attempt_id) {
+                                this.cancel_pending_close(window, cx);
+                            }
+                        });
                     }
-                    Ok(None) => {
-                        if close {
-                            this.cancel_pending_close(window, cx);
+                    return;
+                };
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    if let Some(attempt_id) = close_attempt
+                        && !this.is_close_attempt_active(attempt_id)
+                    {
+                        return;
+                    }
+                    match answer {
+                        Ok(Some(path)) => {
+                            crate::bookmarks::record(&path, cx);
+                            this.save_snapshot_with_options(
+                                Some(path),
+                                true,
+                                close_attempt,
+                                strip_outputs,
+                                window,
+                                cx,
+                            )
+                        }
+                        Err(error) => {
+                            if close_attempt.is_some() {
+                                this.cancel_pending_close(window, cx);
+                            }
+                            this.message = Some(explain(NotebookAction::ChooseFile, &error));
+                            cx.notify();
+                        }
+                        Ok(None) => {
+                            if close_attempt.is_some() {
+                                this.cancel_pending_close(window, cx);
+                            }
                         }
                     }
                 });
             })
             .detach();
         } else {
-            self.save_snapshot_with_options(None, false, close, strip_outputs, window, cx);
+            self.save_snapshot_with_options(None, false, close_attempt, strip_outputs, window, cx);
         }
     }
 
@@ -4750,14 +9893,30 @@ impl Notebook {
         &mut self,
         path: Option<PathBuf>,
         overwrite: bool,
-        close: bool,
+        close_attempt: Option<u64>,
         strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(attempt_id) = close_attempt
+            && !self.is_close_attempt_active(attempt_id)
+        {
+            return;
+        }
         let Some(revision) = self.state.as_ref().map(|state| state.revision) else {
+            if close_attempt.is_some() {
+                self.cancel_pending_close(window, cx);
+            }
             return;
         };
+        if !self.connected() {
+            if close_attempt.is_some() {
+                self.cancel_pending_close(window, cx);
+            }
+            self.message = Some("Reconnect to Python before saving this notebook.".into());
+            cx.notify();
+            return;
+        }
         let mut save = Self::save_request(revision, path, overwrite);
         if let Request::Save {
             strip_outputs: flag,
@@ -4768,43 +9927,50 @@ impl Notebook {
         }
         self.remote(
             move |client| request(&client, save),
-            move |this, result, window, cx| this.saved(result, close, window, cx),
+            move |this, result, window, cx| this.saved(result, close_attempt, window, cx),
             window,
             cx,
         );
     }
 
-    fn saved(
+    pub(crate) fn saved(
         &mut self,
         result: Result<Reply>,
-        close: bool,
+        close_attempt: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
             Ok(Reply::Saved { path, .. }) => {
-                crate::refresh_recent(cx);
+                self.record_saved_notebook_bookmark_and_recent(&path, cx);
                 self.message = None;
                 let name = path
                     .file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy();
                 self.show_timed_notice(format!("Saved {name}"), window, cx);
-                if close && !self.has_draft() {
-                    self.close_after_draft = true;
-                    if !self.finish_close_after_save(window, cx) {
-                        self.schedule_draft(window, cx);
+                if let Some(attempt_id) = close_attempt {
+                    if !self.is_close_attempt_active(attempt_id) {
+                        return;
+                    }
+                    if self.has_live_uncommitted_editor_edits(window, cx) {
+                        self.cancel_pending_close(window, cx);
+                    } else {
+                        self.close_after_draft = true;
+                        if !self.finish_close_after_save(attempt_id, window, cx) {
+                            self.schedule_draft(window, cx);
+                        }
                     }
                 }
             }
             Ok(_) => {
-                if close {
+                if close_attempt.is_some_and(|id| self.is_close_attempt_active(id)) {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message = Some("The session did not confirm the save.".into());
             }
             Err(error) => {
-                if close {
+                if close_attempt.is_some_and(|id| self.is_close_attempt_active(id)) {
                     self.cancel_pending_close(window, cx);
                 }
                 self.message = Some(explain(NotebookAction::Save, &error));
@@ -4812,27 +9978,91 @@ impl Notebook {
         }
     }
 
-    fn cancel_pending_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_close_attempt(&mut self) -> u64 {
+        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1).max(1);
+        let attempt_id = self.close_attempt_seq;
+        self.active_close_attempt = Some(attempt_id);
+        self.pending_close = true;
+        attempt_id
+    }
+
+    pub(super) fn is_close_attempt_active(&self, attempt_id: u64) -> bool {
+        self.pending_close && self.active_close_attempt == Some(attempt_id)
+    }
+
+    pub(crate) fn cancel_pending_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pending_close_deferred(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_close_after_draft_for_test(&mut self) -> u64 {
+        let attempt_id = self.begin_close_attempt();
+        self.close_after_draft = true;
+        attempt_id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_close_after_draft_for_test(&self) -> bool {
+        self.close_after_draft || self.pending_close || self.active_close_attempt.is_some()
+    }
+
+    fn cancel_pending_close_deferred(&mut self, cx: &mut Context<Self>) {
+        let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
+        self.pending_close = false;
+        self.close_after_draft = false;
+        self.active_close_attempt = None;
+        self.close_attempt_seq = self.close_attempt_seq.wrapping_add(1);
+        if was_readonly {
+            cx.notify();
+        }
         crate::cancel_quit(cx);
         if let Some(workspace) = self
             .workspace
             .as_ref()
             .and_then(gpui_kit::WeakEntity::upgrade)
         {
-            window.defer(cx, move |_, cx| {
+            cx.defer(move |cx| {
                 workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
             });
         }
     }
 
-    pub(crate) fn shutdown_lsp(&mut self, cx: &App) {
+    pub(crate) fn cleanup_before_tab_replace(&mut self, window: &Window, cx: &mut App) {
         self.lsp.shutdown(cx);
+        self.detach_agent_window(window, cx);
     }
 
-    fn finish_close_after_save(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_after_draft && self.draft_saved.is_none() && !self.sending_draft {
+    pub(crate) fn needs_close_confirmation(&self, cx: &App) -> bool {
+        if self.closing
+            || self.close_after_draft
+            || self.close_editor_in_flight
+            || self.publishing
+            || !self.pending_replacements.is_empty()
+            || self.needs_agent_close_confirmation(cx)
+        {
+            return true;
+        }
+        self.state.as_ref().is_some_and(|state| {
+            CloseFacts::new(state, self.has_dirty_live_fields(cx), self.connected()).needs_prompt()
+        })
+    }
+
+    fn finish_close_after_save(
+        &mut self,
+        attempt_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.close_after_draft || !self.is_close_attempt_active(attempt_id) {
+            return false;
+        }
+        if self.has_live_uncommitted_editor_edits(window, cx) {
+            self.cancel_pending_close(window, cx);
+            return false;
+        }
+        if self.draft_saved.is_none() && !self.sending_draft {
             self.close_after_draft = false;
-            self.finish_close(window, cx);
+            self.finish_close(attempt_id, true, window, cx);
             true
         } else {
             false
@@ -4840,11 +10070,11 @@ impl Notebook {
     }
 
     pub fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.closing || self.close_after_draft {
+        if self.closing || self.close_after_draft || self.close_editor_in_flight {
             return false;
         }
-        if self.publishing {
-            crate::cancel_quit(cx);
+        if self.publishing || !self.pending_replacements.is_empty() {
+            self.cancel_pending_close(window, cx);
             self.message = Some("The session is publishing the current cell.".into());
             cx.notify();
             return false;
@@ -4852,16 +10082,63 @@ impl Notebook {
         self.closing = true;
         cx.defer_in(window, |this, window, cx| {
             this.closing = false;
-            this.check_agent_before_leaving(window, cx, Box::new(Self::confirm_close));
+            let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+            let entered_flag = entered.clone();
+            this.check_agent_before_leaving(
+                window,
+                cx,
+                Box::new(move |this, window, cx| {
+                    entered_flag.set(true);
+                    this.confirm_close(window, cx);
+                }),
+            );
+            if !entered.get() && !this.closing {
+                this.cancel_pending_close(window, cx);
+            }
         });
         false
     }
 
-    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.check_agent_before_leaving(window, cx, Box::new(Self::remove_window));
+    fn finish_close(
+        &mut self,
+        attempt_id: u64,
+        require_clean_editors: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_close_attempt_active(attempt_id) {
+            return;
+        }
+        if require_clean_editors && self.has_live_uncommitted_editor_edits(window, cx) {
+            self.cancel_pending_close(window, cx);
+            return;
+        }
+        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let entered_flag = entered.clone();
+        self.check_agent_before_leaving(
+            window,
+            cx,
+            Box::new(move |this, window, cx| {
+                entered_flag.set(true);
+                if this.is_close_attempt_active(attempt_id) {
+                    if require_clean_editors && this.has_live_uncommitted_editor_edits(window, cx) {
+                        this.cancel_pending_close(window, cx);
+                        return;
+                    }
+                    this.remove_window(window, cx);
+                }
+            }),
+        );
+        if !entered.get() && !self.closing && self.is_close_attempt_active(attempt_id) {
+            self.cancel_pending_close(window, cx);
+        }
     }
 
     fn remove_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = false;
+        self.close_after_draft = false;
+        self.active_close_attempt = None;
+        self.close_editor_in_flight = false;
         self.lsp.shutdown(cx);
         self.detach_agent_window(window, cx);
         if let Some(workspace) = self
@@ -4881,11 +10158,12 @@ impl Notebook {
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_draft = self.has_live_uncommitted_editor_edits(window, cx);
         let Some(state) = self.state.as_ref() else {
             self.remove_window(window, cx);
             return;
         };
-        let facts = CloseFacts::new(state, self.has_draft(), self.connected());
+        let facts = CloseFacts::new(state, has_draft, self.connected());
         if !facts.needs_prompt() {
             self.remove_window(window, cx);
             return;
@@ -4906,8 +10184,9 @@ impl Notebook {
                 this.closing = false;
                 let will_close =
                     matches!(choice, Some(CloseChoice::Save | CloseChoice::Close { .. }));
+                let live_has_draft = this.has_live_uncommitted_editor_edits(window, cx);
                 if will_close && let Some(state) = this.state.as_ref() {
-                    let now = CloseFacts::new(state, this.has_draft(), this.connected());
+                    let now = CloseFacts::new(state, live_has_draft, this.connected());
                     if now.unsaved && !facts.unsaved
                         || now.active && !facts.active
                         || now.queued > facts.queued
@@ -4919,26 +10198,32 @@ impl Notebook {
                 }
                 match choice {
                     Some(CloseChoice::Save) => this.save(false, true, window, cx),
-                    Some(CloseChoice::Reconnect) => this.connect(None, window, cx),
+                    Some(CloseChoice::Reconnect) => {
+                        this.cancel_pending_close(window, cx);
+                        this.connect(None, window, cx);
+                    }
                     Some(CloseChoice::Close { discard }) => {
                         let discard = *discard;
+                        let attempt_id = this.begin_close_attempt();
+                        let entered = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let entered_flag = entered.clone();
                         this.check_agent_before_leaving(
                             window,
                             cx,
                             Box::new(move |this, window, cx| {
-                                this.close_editor(discard, window, cx);
+                                entered_flag.set(true);
+                                this.close_editor(discard, attempt_id, window, cx);
                             }),
                         );
+                        if !entered.get()
+                            && !this.closing
+                            && this.is_close_attempt_active(attempt_id)
+                        {
+                            this.cancel_pending_close(window, cx);
+                        }
                     }
                     _ => {
-                        if let Some(workspace) = this
-                            .workspace
-                            .as_ref()
-                            .and_then(gpui_kit::WeakEntity::upgrade)
-                        {
-                            workspace.update(cx, |workspace, _| workspace.cancel_closing_window());
-                        }
-                        crate::cancel_quit(cx);
+                        this.cancel_pending_close(window, cx);
                     }
                 }
             });
@@ -4946,21 +10231,74 @@ impl Notebook {
         .detach();
     }
 
-    fn close_editor(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_editor(
+        &mut self,
+        discard: bool,
+        attempt_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_close_attempt_active(attempt_id) {
+            return;
+        }
         if !self.connected() {
             self.remove_window(window, cx);
             return;
         }
+        // Make editors read-only while the irreversible server-side CloseEditor request is
+        // in flight; cancel/error restores writability immediately.
+        self.close_editor_in_flight = true;
+        cx.notify();
         self.remote(
             move |client| request(&client, Request::CloseEditor { discard }),
-            |this, result, window, cx| match result {
-                Ok(Reply::Ok) => this.finish_close(window, cx),
-                Ok(_) => this.message = Some("The session did not confirm the close.".into()),
-                Err(error) => this.message = Some(explain(NotebookAction::Close, &error)),
+            move |this, result, window, cx| {
+                this.finish_close_editor_reply(attempt_id, result, window, cx);
             },
             window,
             cx,
         );
+    }
+
+    fn finish_close_editor_reply(
+        &mut self,
+        attempt_id: u64,
+        result: Result<Reply>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_close_attempt_active(attempt_id) {
+            let was_readonly = std::mem::take(&mut self.close_editor_in_flight);
+            if matches!(result, Ok(Reply::Ok)) {
+                // The server detached the old editor while this close attempt was cancelled
+                // (e.g. due to subsequent typing); keep the notebook open with all drafts intact
+                // and reconnect if the live handle was still attached.
+                if self.connection.is_some() {
+                    self.disconnect_session();
+                    self.connect(None, window, cx);
+                }
+                self.message = Some(
+                    "Close cancelled to preserve your edits; reconnecting to the session.".into(),
+                );
+            }
+            if was_readonly || matches!(result, Ok(Reply::Ok)) {
+                cx.notify();
+            }
+            return;
+        }
+        match result {
+            Ok(Reply::Ok) => {
+                self.close_editor_in_flight = false;
+                self.finish_close(attempt_id, false, window, cx);
+            }
+            Ok(_) => {
+                self.cancel_pending_close(window, cx);
+                self.message = Some("The session did not confirm the close.".into());
+            }
+            Err(error) => {
+                self.cancel_pending_close(window, cx);
+                self.message = Some(explain(NotebookAction::Close, &error));
+            }
+        }
     }
 }
 
@@ -5086,13 +10424,30 @@ fn visual_line_count(input: &EditorState) -> usize {
     }
 }
 
-fn field_revision(fields: &HashMap<String, Field>, id: &str) -> Option<u64> {
-    fields.get(id).and_then(|field| field.revision)
-}
-
 fn composing(input: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
     input.update(cx, |input, cx| {
         input.marked_text_range(window, cx).is_some()
+    })
+}
+
+fn replace_source_checked(
+    input: &Entity<EditorState>,
+    source: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> (usize, bool) {
+    input.update(cx, |input, cx| {
+        let cursor = input.cursor();
+        let changed = input.text() != source;
+        if changed {
+            let selection = input.selected_range();
+            let reversed = cursor == selection.start;
+            let start = source.floor_char_boundary(selection.start.min(source.len()));
+            let end = source.floor_char_boundary(selection.end.min(source.len()));
+            input.replace_all(source.to_owned(), window, cx);
+            input.set_selected_range_with_direction(start..end, reversed, cx);
+        }
+        (input.cursor(), changed)
     })
 }
 
@@ -5102,18 +10457,7 @@ fn replace_source(
     window: &mut Window,
     cx: &mut App,
 ) -> usize {
-    input.update(cx, |input, cx| {
-        let cursor = input.cursor();
-        if input.text() != source {
-            let selection = input.selected_range();
-            let reversed = cursor == selection.start;
-            let start = source.floor_char_boundary(selection.start.min(source.len()));
-            let end = source.floor_char_boundary(selection.end.min(source.len()));
-            input.replace_all(source.to_owned(), window, cx);
-            input.set_selected_range_with_direction(start..end, reversed, cx);
-        }
-        input.cursor()
-    })
+    replace_source_checked(input, source, window, cx).0
 }
 fn editor_key(event: &KeyDownEvent) -> Option<KeyEvent> {
     let key = &event.keystroke;
@@ -5182,35 +10526,140 @@ pub(crate) fn merge_sources_pair(top: &str, bottom: &str) -> String {
     }
 }
 
-fn write_export_file(
-    dest: &Path,
-    format: ExportFormat,
-    title: &str,
-    saved_tb_source: Option<&Path>,
-    cells: Vec<StoredCell>,
-) -> Result<()> {
+struct ExportCellSpec {
+    stored: StoredCell,
+    output_range: Option<OutputRange>,
+    inline_outputs: Vec<Output>,
+}
+
+struct ExportSpec {
+    title: String,
+    local_source: Option<PathBuf>,
+    client: Option<Client>,
+    cells: Vec<ExportCellSpec>,
+}
+
+const MANAGED_CELL_META_KEYS: &[&str] = &[
+    "exec_count",
+    "exec_ms",
+    "turbobook_result_actor",
+    "turbobook_result_revision",
+    "turbobook_source_revision",
+    "connection",
+    "into",
+    "collapsed",
+    "output_collapsed",
+];
+
+fn hydrate_export_notebook(spec: ExportSpec, format: ExportFormat) -> Result<ExportNotebook> {
+    let include_outputs = matches!(format, ExportFormat::Ipynb | ExportFormat::Html);
+    if !include_outputs {
+        return Ok(ExportNotebook {
+            cells: spec.cells.into_iter().map(|cell| cell.stored).collect(),
+            ..ExportNotebook::default()
+        });
+    }
+    let mut notebook = ExportNotebook::default();
+    let mut disk_cells: HashMap<String, StoredCell> = HashMap::new();
+    if let Some(src) = spec.local_source.as_deref()
+        && let Ok((disk, _)) = turbobook::storage::read_notebook(src)
+    {
+        notebook.metadata = disk.metadata;
+        notebook.extra = disk.extra;
+        for cell in disk.cells {
+            disk_cells.insert(cell.id.clone(), cell);
+        }
+    }
+    let mut hydrated_cells = Vec::with_capacity(spec.cells.len());
+    for mut cell_spec in spec.cells {
+        let disk_match = disk_cells.remove(&cell_spec.stored.id);
+        if let Some(ref disk_cell) = disk_match {
+            for (k, v) in &disk_cell.meta {
+                if MANAGED_CELL_META_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                if k == "ipynb"
+                    && let Some(disk_ipynb) = v.as_object()
+                {
+                    let unmanaged_ipynb: serde_json::Map<String, serde_json::Value> = disk_ipynb
+                        .iter()
+                        .filter(|(key, _)| key.as_str() != "cellView")
+                        .map(|(key, val)| (key.clone(), val.clone()))
+                        .collect();
+                    if !unmanaged_ipynb.is_empty() {
+                        let target = cell_spec
+                            .stored
+                            .meta
+                            .entry("ipynb".to_owned())
+                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                        if let Some(obj) = target.as_object_mut() {
+                            for (key, val) in unmanaged_ipynb {
+                                obj.entry(key).or_insert(val);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                cell_spec
+                    .stored
+                    .meta
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+            for (k, v) in &disk_cell.extra {
+                cell_spec
+                    .stored
+                    .extra
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        let outputs = match cell_spec.output_range.as_ref() {
+            // An authoritative session output count of 0 means outputs were cleared:
+            // never fall back to stale disk outputs.
+            Some(range) if range.count == 0 => Vec::new(),
+            Some(range) => {
+                if let Some(client) = spec.client.as_ref() {
+                    let mut fetched = Vec::with_capacity(range.count);
+                    for index in 0..range.count {
+                        fetched.push(client.fetch_output(range, index)?);
+                    }
+                    fetched
+                } else if !cell_spec.inline_outputs.is_empty() {
+                    cell_spec.inline_outputs
+                } else {
+                    bail!(
+                        "Cannot export full cell outputs while disconnected from Python. Reconnect to the session and try exporting again."
+                    );
+                }
+            }
+            None => cell_spec.inline_outputs,
+        };
+        cell_spec.stored.outputs = outputs;
+        hydrated_cells.push(cell_spec.stored);
+    }
+    notebook.cells = hydrated_cells;
+    Ok(notebook)
+}
+
+fn write_export_file(dest: &Path, format: ExportFormat, spec: ExportSpec) -> Result<()> {
+    let title = spec.title.clone();
+    let notebook = hydrate_export_notebook(spec, format)?;
     match format {
         ExportFormat::Ipynb => {
-            if let Some(src) = saved_tb_source {
-                turbobook::ipynb::export_ipynb(src, Some(dest), true)?;
-                return Ok(());
-            }
-            let bytes = turbobook::ipynb::build_ipynb_bytes(&ExportNotebook {
-                cells,
-                ..Default::default()
-            })?;
+            let bytes = turbobook::ipynb::build_ipynb_bytes(&notebook)?;
             turbobook::write_atomic(dest, &bytes)?;
         }
         ExportFormat::Py => {
-            let text = export_cells_py(&cells);
+            let text = export_cells_py(&notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
         ExportFormat::Md => {
-            let text = export_cells_md(&cells);
+            let text = export_cells_md(&notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
         ExportFormat::Html => {
-            let text = export_cells_html(title, &cells);
+            let text = export_cells_html(&title, &notebook.cells);
             turbobook::write_atomic(dest, text.as_bytes())?;
         }
     }
@@ -5301,29 +10750,394 @@ fn escape_html(text: &str) -> String {
     out
 }
 
+fn render_inline_markdown_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            out.push_str("<code>");
+            out.push_str(&escape_html(&after[..end]));
+            out.push_str("</code>");
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            out.push_str("<strong>");
+            out.push_str(&render_inline_markdown_html(&after[..end]));
+            out.push_str("</strong>");
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && !after.starts_with('*')
+            && let Some(end) = after.find('*')
+            && end > 0
+        {
+            out.push_str("<em>");
+            out.push_str(&render_inline_markdown_html(&after[..end]));
+            out.push_str("</em>");
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some(mid) = after.find("](")
+            && let Some(close) = after[mid + 2..].find(')')
+        {
+            let label = &after[..mid];
+            let url = after[mid + 2..mid + 2 + close].trim();
+            let is_external_http = url.starts_with("https://") || url.starts_with("http://");
+            let safe_url = !url.chars().any(char::is_control)
+                && !url.contains('\\')
+                && !url.starts_with("//")
+                && (is_external_http
+                    || url.starts_with("mailto:")
+                    || url.starts_with('#')
+                    || (!url.is_empty() && !url.contains(':')));
+            if safe_url {
+                out.push_str("<a href=\"");
+                out.push_str(&escape_html(url));
+                if is_external_http {
+                    out.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">");
+                } else {
+                    out.push_str("\" rel=\"noopener noreferrer\">");
+                }
+                out.push_str(&escape_html(label));
+                out.push_str("</a>");
+                rest = &after[mid + 2 + close + 1..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn render_markdown_html(source: &str) -> String {
+    let mut out = String::new();
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if let Some(fence_rest) = trimmed.strip_prefix("```") {
+            let lang = fence_rest.trim();
+            i += 1;
+            let mut code = String::new();
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                if !code.is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(lines[i]);
+                i += 1;
+            }
+            if i < lines.len() {
+                i += 1;
+            }
+            if lang.is_empty() {
+                out.push_str("<pre><code>");
+            } else {
+                out.push_str("<pre><code class=\"language-");
+                out.push_str(&escape_html(lang));
+                out.push_str("\">");
+            }
+            out.push_str(&escape_html(&code));
+            out.push_str("</code></pre>\n");
+            continue;
+        }
+        if matches!(trimmed, "---" | "***" | "___") {
+            out.push_str("<hr>\n");
+            i += 1;
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let text = trimmed[hashes + 1..].trim();
+            out.push_str(&format!(
+                "<h{hashes}>{}</h{hashes}>\n",
+                render_inline_markdown_html(text)
+            ));
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("> ") || trimmed == ">" {
+            out.push_str("<blockquote><p>");
+            let mut first = true;
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some(content) = t.strip_prefix("> ").or_else(|| (t == ">").then_some(""))
+                else {
+                    break;
+                };
+                if !first {
+                    out.push_str("<br>");
+                }
+                out.push_str(&render_inline_markdown_html(content));
+                first = false;
+                i += 1;
+            }
+            out.push_str("</p></blockquote>\n");
+            continue;
+        }
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+            out.push_str("<ul>\n");
+            while i < lines.len() {
+                let t = lines[i].trim();
+                let Some(item) = t
+                    .strip_prefix("- ")
+                    .or_else(|| t.strip_prefix("* "))
+                    .or_else(|| t.strip_prefix("+ "))
+                else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_markdown_html(item));
+                out.push_str("</li>\n");
+                i += 1;
+            }
+            out.push_str("</ul>\n");
+            continue;
+        }
+        fn ordered_item(s: &str) -> Option<&str> {
+            let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && s[digits..].starts_with(". ") {
+                Some(&s[digits + 2..])
+            } else {
+                None
+            }
+        }
+        if ordered_item(trimmed).is_some() {
+            out.push_str("<ol>\n");
+            while i < lines.len() {
+                let Some(item) = ordered_item(lines[i].trim()) else {
+                    break;
+                };
+                out.push_str("<li>");
+                out.push_str(&render_inline_markdown_html(item));
+                out.push_str("</li>\n");
+                i += 1;
+            }
+            out.push_str("</ol>\n");
+            continue;
+        }
+        out.push_str("<p>");
+        let mut first = true;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if t.is_empty()
+                || t.starts_with("```")
+                || t.starts_with("> ")
+                || t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("+ ")
+                || ordered_item(t).is_some()
+                || matches!(t, "---" | "***" | "___")
+                || {
+                    let h = t.bytes().take_while(|&b| b == b'#').count();
+                    (1..=6).contains(&h) && t.as_bytes().get(h) == Some(&b' ')
+                }
+            {
+                break;
+            }
+            if !first {
+                out.push_str("<br>");
+            }
+            out.push_str(&render_inline_markdown_html(t));
+            first = false;
+            i += 1;
+        }
+        out.push_str("</p>\n");
+    }
+    out
+}
+
+fn render_output_html(output: &Output) -> String {
+    if let Some(widget_json) = output.data.get("application/vnd.turbobook.widget+json")
+        && let Some(spec) = crate::widgets::WidgetSpec::parse(widget_json)
+    {
+        return format!(
+            "<div class=\"out widget\">{}</div>\n",
+            escape_html(&spec.plain_summary())
+        );
+    }
+    if let Some(table_json) = output.data.get("application/vnd.turbobook.table+json")
+        && let Some(preview) = crate::output::Preview::parse(table_json)
+    {
+        let mut html = String::from("<div class=\"out table-wrap\"><table><thead><tr>");
+        for col in &preview.columns {
+            html.push_str("<th>");
+            html.push_str(&escape_html(&col.name));
+            html.push_str("</th>");
+        }
+        html.push_str("</tr></thead><tbody>");
+        for (row_ix, row) in preview.rows.iter().enumerate() {
+            html.push_str("<tr>");
+            for (col_ix, cell) in row.iter().enumerate() {
+                let shown = preview
+                    .columns
+                    .get(col_ix)
+                    .map(|c| c.display(row_ix, cell))
+                    .unwrap_or_else(|| cell.clone());
+                html.push_str("<td>");
+                html.push_str(&escape_html(shown.as_ref()));
+                html.push_str("</td>");
+            }
+            html.push_str("</tr>");
+        }
+        html.push_str("</tbody></table>");
+        let caption = preview.caption();
+        if !caption.is_empty() {
+            html.push_str("<div class=\"out-caption\">");
+            html.push_str(&escape_html(&caption));
+            html.push_str("</div>");
+        }
+        html.push_str("</div>\n");
+        return html;
+    }
+    if let Some(png_b64) = output.data.get("image/png") {
+        let cleaned: String = png_b64
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if !cleaned.is_empty() {
+            return format!(
+                "<div class=\"out image\"><img src=\"data:image/png;base64,{}\" alt=\"Cell output image\"></div>\n",
+                escape_html(&cleaned)
+            );
+        }
+    }
+    if let Some(svg) = output.data.get("image/svg+xml")
+        && !svg.trim().is_empty()
+    {
+        let encoded = BASE64_STANDARD.encode(svg.as_bytes());
+        return format!(
+            "<div class=\"out image\"><img src=\"data:image/svg+xml;base64,{encoded}\" alt=\"Cell output SVG\"></div>\n"
+        );
+    }
+    if let Some(md) = output.data.get("text/markdown")
+        && !md.trim().is_empty()
+    {
+        return format!("<div class=\"out md\">{}</div>\n", render_markdown_html(md));
+    }
+    if let Some(latex) = output.data.get("text/latex")
+        && !latex.trim().is_empty()
+    {
+        return format!("<pre class=\"out latex\">{}</pre>\n", escape_html(latex));
+    }
+    if let Some(json_str) = output.data.get("application/json") {
+        let pretty = serde_json::from_str::<serde_json::Value>(json_str)
+            .ok()
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_else(|| json_str.clone());
+        return format!("<pre class=\"out json\">{}</pre>\n", escape_html(&pretty));
+    }
+    if output.kind == "error" || !output.traceback.is_empty() || output.ename.is_some() {
+        let text = if !output.traceback.is_empty() {
+            crate::output::strip_ansi(&output.traceback.concat())
+        } else if let (Some(name), Some(val)) = (&output.ename, &output.evalue) {
+            format!("{name}: {val}")
+        } else {
+            output
+                .ename
+                .clone()
+                .or_else(|| output.text.clone())
+                .unwrap_or_else(|| "Error".into())
+        };
+        return format!("<pre class=\"out error\">{}</pre>\n", escape_html(&text));
+    }
+    let text = output
+        .text
+        .as_deref()
+        .or_else(|| output.data.get("text/plain").map(String::as_str))
+        .unwrap_or_default();
+    if text.is_empty() {
+        return String::new();
+    }
+    let clean = crate::output::strip_ansi(text);
+    let class = match (output.kind.as_str(), output.name.as_deref()) {
+        ("stderr", _) | ("stream", Some("stderr")) => "out stream stderr",
+        ("stdout", _) | ("stream", Some("stdout")) => "out stream stdout",
+        _ => "out text",
+    };
+    format!("<pre class=\"{class}\">{}</pre>\n", escape_html(&clean))
+}
+
 pub(crate) fn export_cells_html(title: &str, cells: &[StoredCell]) -> String {
     let mut body = String::new();
-    for StoredCell { kind, source, .. } in cells {
-        match kind {
+    for cell in cells {
+        match cell.kind {
             CellKind::Markdown => {
-                body.push_str("<section class=\"cell md\"><pre class=\"md-src\">");
-                body.push_str(&escape_html(source));
-                body.push_str("</pre></section>\n");
+                body.push_str("<section class=\"cell md\"><div class=\"md-body\">\n");
+                body.push_str(&render_markdown_html(&cell.source));
+                body.push_str("</div></section>\n");
             }
-            CellKind::Code => {
-                body.push_str("<section class=\"cell code\"><pre><code>");
-                body.push_str(&escape_html(source));
-                body.push_str("</code></pre></section>\n");
-            }
-            CellKind::Sql => {
-                body.push_str("<section class=\"cell code sql\"><pre><code>");
-                body.push_str(&escape_html(source));
-                body.push_str("</code></pre></section>\n");
+            CellKind::Code | CellKind::Sql => {
+                let is_sql = cell.kind == CellKind::Sql;
+                let class = if is_sql { "cell code sql" } else { "cell code" };
+                body.push_str(&format!("<section class=\"{class}\">"));
+                let mut meta_parts = Vec::new();
+                if let Some(count) = cell.exec_count() {
+                    meta_parts.push(format!("[{count}]"));
+                }
+                if is_sql {
+                    meta_parts.push("SQL".into());
+                    if let Some(conn) = cell.sql_connection() {
+                        meta_parts.push(format!("connection: {conn}"));
+                    }
+                    if let Some(into) = cell.sql_into() {
+                        meta_parts.push(format!("into: {into}"));
+                    }
+                }
+                if !meta_parts.is_empty() {
+                    body.push_str("<div class=\"cell-meta\">");
+                    body.push_str(&escape_html(&meta_parts.join(" · ")));
+                    body.push_str("</div>");
+                }
+                body.push_str("<pre class=\"source\"><code>");
+                body.push_str(&escape_html(&cell.source));
+                body.push_str("</code></pre>");
+                if !cell.outputs.is_empty() {
+                    let is_stale_output = cell
+                        .result_revision()
+                        .is_some_and(|res_rev| res_rev != cell.source_revision());
+                    let mut rendered_outputs = String::new();
+                    for out in &cell.outputs {
+                        rendered_outputs.push_str(&render_output_html(out));
+                    }
+                    if !rendered_outputs.is_empty() {
+                        if is_stale_output {
+                            body.push_str("<div class=\"outputs stale\">\n");
+                            body.push_str("<div class=\"stale-warning\" role=\"note\">Stale output: cell source was edited after this output was produced.</div>\n");
+                        } else {
+                            body.push_str("<div class=\"outputs\">\n");
+                        }
+                        body.push_str(&rendered_outputs);
+                        body.push_str("</div>");
+                    }
+                }
+                body.push_str("</section>\n");
             }
         }
     }
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff}}.cell{{margin:0 0 12px;border:1px solid rgba(0,0,0,.1);border-radius:0}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code{{background:#f7f7f8}}.md-src{{font-family:inherit;white-space:pre-wrap}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">\n<title>{}</title>\n<style>body{{font-family:-apple-system,system-ui,sans-serif;max-width:900px;margin:2rem auto;padding:0 1.5rem;color:#1f1f22;background:#fff;line-height:1.55}}.cell{{margin:0 0 14px;border:1px solid rgba(0,0,0,.1);border-radius:0}}.cell-meta{{padding:6px 12px;font:11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;color:#666;border-bottom:1px solid rgba(0,0,0,.08);background:#f2f2f4}}pre{{margin:0;padding:12px;overflow:auto;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}}.cell.code>.source{{background:#f7f7f8}}.md-body{{padding:12px 16px}}.md-body h1,.md-body h2,.md-body h3{{margin:.6em 0 .35em}}.md-body p{{margin:.45em 0}}.md-body code{{background:#f2f2f4;padding:1px 4px;font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace}}.md-body pre{{background:#f7f7f8;border:1px solid rgba(0,0,0,.08);margin:.5em 0}}.md-body blockquote{{margin:.5em 0;padding-left:12px;border-left:3px solid rgba(0,0,0,.18);color:#555}}.outputs{{border-top:1px solid rgba(0,0,0,.08);background:#fff}}.stale-warning{{padding:6px 12px;font:11.5px/1.35 -apple-system,system-ui,sans-serif;color:#8a4b00;background:#fff8e6;border-bottom:1px solid rgba(138,75,0,.18)}}.out{{padding:10px 12px;border-top:1px solid rgba(0,0,0,.05)}}.out:first-child{{border-top:none}}.out.stderr{{color:#8a4b00;background:#fffaf0}}.out.error{{color:#a81c1c;background:#fff5f5}}.out.image img{{max-width:100%;height:auto;display:block}}.out.table-wrap{{overflow:auto}}.out.table-wrap table{{border-collapse:collapse;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;width:100%}}.out.table-wrap th,.out.table-wrap td{{border:1px solid rgba(0,0,0,.1);padding:4px 8px;text-align:left}}.out.table-wrap th{{background:#f5f5f7}}.out-caption{{font-size:11px;color:#666;margin-top:6px}}.out.widget{{font-size:12.5px;color:#333;background:#f9f9fb}}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
         escape_html(title)
     )
 }

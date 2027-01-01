@@ -82,13 +82,17 @@ def main() -> None:
 
     verify_tag = publish or (sign_mac and bool(requested_tag or ref_tag))
     _verify_source(ref, commit, tag if verify_tag else None, sign_mac)
+    desktop_version = _package_version(Path("desktop/Cargo.toml"))
     if publish:
-        desktop_version = _package_version(Path("desktop/Cargo.toml"))
         if tag[1:] != root_version or tag[1:] != desktop_version:
             _fail(
                 f"tag {tag} must match Cargo.toml ({root_version}) "
                 f"and desktop/Cargo.toml ({desktop_version})"
             )
+    elif root_version != desktop_version:
+        _fail(
+            f"Cargo.toml ({root_version}) must match desktop/Cargo.toml ({desktop_version})"
+        )
 
     match = VERSION.fullmatch(root_version)
     if not match:

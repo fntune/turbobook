@@ -33,6 +33,7 @@ pub(crate) struct SchemaPanelState {
     pub expanded_tables: HashSet<(String, String)>,
     pub filter: Option<gpui_kit::Entity<InputState>>,
     pub loaded: bool,
+    pub loading: bool,
     pub error: Option<String>,
     filter_sub: Option<Subscription>,
 }
@@ -86,97 +87,168 @@ pub(crate) fn filter_tables<'a>(tables: &'a [TableSchema], query: &str) -> Vec<&
         .collect()
 }
 
-pub(crate) fn preview_sql_for_table(table: &str) -> String {
-    let plain = !table.is_empty()
-        && table
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
-    if plain {
-        format!("SELECT * FROM {table} LIMIT 50")
-    } else {
-        let escaped = table.replace('"', "\"\"");
-        format!("SELECT * FROM \"{escaped}\" LIMIT 50")
+fn parse_sql_identifier_segments(table: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let chars: Vec<char> = table.chars().collect();
+    let mut i = 0;
+
+    while i < chars.len() {
+        if chars[i] == '"' {
+            let mut seg = String::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < chars.len() {
+                if chars[j] == '"' {
+                    if j + 1 < chars.len() && chars[j + 1] == '"' {
+                        seg.push('"');
+                        j += 2;
+                    } else {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                } else {
+                    seg.push(chars[j]);
+                    j += 1;
+                }
+            }
+            if closed && (j == chars.len() || chars[j] == '.') {
+                segments.push(seg);
+                if j == chars.len() {
+                    break;
+                }
+                i = j + 1;
+                if i == chars.len() {
+                    segments.push(String::new());
+                }
+                continue;
+            }
+        }
+        let mut seg = String::new();
+        while i < chars.len() && chars[i] != '.' {
+            seg.push(chars[i]);
+            i += 1;
+        }
+        segments.push(seg);
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            if i == chars.len() {
+                segments.push(String::new());
+            }
+        }
     }
+
+    segments
+}
+
+pub(crate) fn preview_sql_for_table(table: &str) -> String {
+    let segments = parse_sql_identifier_segments(table);
+    if segments.is_empty() {
+        return "SELECT * FROM \"\" LIMIT 50".into();
+    }
+    let quoted: Vec<String> = segments
+        .into_iter()
+        .map(|seg| format!("\"{}\"", seg.replace('"', "\"\"")))
+        .collect();
+    format!("SELECT * FROM {} LIMIT 50", quoted.join("."))
 }
 
 impl Notebook {
-    pub(crate) fn refresh_schema_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (conns, schemas, error) = load_connections_and_schemas(None, None);
-        if self.schema_panel.expanded_connections.is_empty()
-            && let Some(first) = conns.first()
-        {
-            self.schema_panel
-                .expanded_connections
-                .insert(first.name.clone());
+    fn ensure_schema_loaded(
+        &mut self,
+        introspect_after: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.schema_panel.loading && !introspect_after {
+            return;
         }
-        self.schema_panel.connections = conns;
-        self.schema_panel.schemas = schemas;
-        self.schema_panel.error = error;
-        self.schema_panel.loaded = true;
-        if self.connected() {
-            let targets: Vec<String> = self
-                .schema_panel
-                .connections
-                .iter()
-                .filter(|c| self.schema_panel.expanded_connections.contains(&c.name))
-                .map(|c| c.name.clone())
-                .collect();
-            for conn_name in targets {
-                let req_conn = conn_name.clone();
-                self.request_remote(
-                    move |client| {
-                        request(
-                            &client,
-                            Request::IntrospectSchema {
-                                connection: req_conn,
-                                refresh: true,
+        self.schema_panel.loading = true;
+        let bg = cx.background_spawn(async move { load_connections_and_schemas(None, None) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let (conns, schemas, error) = bg.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.schema_panel.loading = false;
+                if this.schema_panel.expanded_connections.is_empty()
+                    && let Some(first) = conns.first()
+                {
+                    this.schema_panel
+                        .expanded_connections
+                        .insert(first.name.clone());
+                }
+                this.schema_panel.connections = conns;
+                this.schema_panel.schemas = schemas;
+                this.schema_panel.error = error;
+                this.schema_panel.loaded = true;
+                if introspect_after && this.connected() {
+                    let targets: Vec<String> = this
+                        .schema_panel
+                        .connections
+                        .iter()
+                        .filter(|c| this.schema_panel.expanded_connections.contains(&c.name))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    for conn_name in targets {
+                        let req_conn = conn_name.clone();
+                        this.request_remote(
+                            move |client| {
+                                request(
+                                    &client,
+                                    Request::IntrospectSchema {
+                                        connection: req_conn,
+                                        refresh: true,
+                                    },
+                                )
                             },
-                        )
-                    },
-                    move |this, result, _, cx| {
-                        match result {
-                            Ok(Reply::Schema(cache)) => {
-                                this.schema_panel.schemas.insert(conn_name, cache);
-                                this.schema_panel.error = None;
-                            }
-                            Ok(_) => {
-                                this.schema_panel.error =
-                                    Some("Unexpected reply introspecting schema.".into());
-                            }
-                            Err(err) => {
-                                this.schema_panel.error = Some(format!("{err:#}"));
-                            }
-                        }
-                        cx.notify();
-                    },
-                    window,
-                    cx,
-                );
-            }
-        }
+                            move |this, result, _, cx| {
+                                match result {
+                                    Ok(Reply::Schema(cache)) => {
+                                        this.schema_panel.schemas.insert(conn_name, cache);
+                                        this.schema_panel.error = None;
+                                    }
+                                    Ok(_) => {
+                                        this.schema_panel.error =
+                                            Some("Unexpected reply introspecting schema.".into());
+                                    }
+                                    Err(err) => {
+                                        this.schema_panel.error = Some(format!("{err:#}"));
+                                    }
+                                }
+                                cx.notify();
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_schema_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_schema_loaded(true, window, cx);
         cx.notify();
     }
 
-    pub(crate) fn available_sql_connections(&mut self) -> Vec<String> {
-        if !self.schema_panel.loaded {
-            let (conns, schemas, error) = load_connections_and_schemas(None, None);
-            if self.schema_panel.expanded_connections.is_empty()
-                && let Some(first) = conns.first()
-            {
-                self.schema_panel
-                    .expanded_connections
-                    .insert(first.name.clone());
-            }
-            self.schema_panel.connections = conns;
-            self.schema_panel.schemas = schemas;
-            self.schema_panel.error = error;
-            self.schema_panel.loaded = true;
+    pub(crate) fn available_sql_connections(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<String> {
+        if !self.schema_panel.loaded && !self.schema_panel.loading {
+            self.ensure_schema_loaded(false, window, cx);
         }
-        self.schema_panel
-            .connections
-            .iter()
-            .map(|c| c.name.clone())
-            .collect()
+        if self.schema_panel.connections.is_empty() {
+            vec!["local".into()]
+        } else {
+            self.schema_panel
+                .connections
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        }
     }
 
     pub(crate) fn insert_sql_preview_cell(
@@ -202,19 +274,8 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.schema_panel.loaded {
-            let (conns, schemas, error) = load_connections_and_schemas(None, None);
-            if self.schema_panel.expanded_connections.is_empty()
-                && let Some(first) = conns.first()
-            {
-                self.schema_panel
-                    .expanded_connections
-                    .insert(first.name.clone());
-            }
-            self.schema_panel.connections = conns;
-            self.schema_panel.schemas = schemas;
-            self.schema_panel.error = error;
-            self.schema_panel.loaded = true;
+        if !self.schema_panel.loaded && !self.schema_panel.loading {
+            self.ensure_schema_loaded(false, window, cx);
         }
         if self.schema_panel.filter.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
@@ -279,6 +340,16 @@ impl Notebook {
                     .text_xs()
                     .text_color(colors.danger)
                     .child(err.clone()),
+            );
+        }
+
+        if self.schema_panel.loading && !self.schema_panel.loaded {
+            tree = tree.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Loading connections…"),
             );
         }
 
@@ -567,6 +638,9 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.block_if_destructive_drive_pull_active("adding a SQL cell", cx) {
+            return;
+        }
         self.pending_delete = false;
         self.publish_and_run(
             false,
@@ -594,6 +668,37 @@ impl Notebook {
         );
     }
 
+    pub(crate) fn plan_set_sql_connection(&self, id: &str, connection: String) -> Option<Request> {
+        let cell = self.cell(id)?;
+        if cell.kind != CellKind::Sql {
+            return None;
+        }
+        Some(Request::SetSqlMeta {
+            id: id.to_owned(),
+            connection: Some(connection),
+            into: cell.sql_into.clone(),
+            expected_revision: Some(cell.revision),
+        })
+    }
+
+    pub(crate) fn set_sql_connection(
+        &mut self,
+        id: String,
+        connection: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Request::SetSqlMeta {
+            id,
+            connection,
+            into,
+            expected_revision,
+        }) = self.plan_set_sql_connection(&id, connection)
+        {
+            self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
+        }
+    }
+
     pub(crate) fn set_sql_meta(
         &mut self,
         id: String,
@@ -602,7 +707,23 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let expected_revision = self.cell(&id).map(|cell| cell.revision);
+        self.set_sql_meta_with_revision(id, connection, into, expected_revision, window, cx);
+    }
+
+    pub(crate) fn set_sql_meta_with_revision(
+        &mut self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+        expected_revision: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.connected() {
+            return;
+        }
+        if self.block_if_destructive_drive_pull_active("updating SQL cell settings", cx) {
             return;
         }
         self.command(
@@ -610,6 +731,7 @@ impl Notebook {
                 id,
                 connection,
                 into,
+                expected_revision,
             },
             window,
             cx,
@@ -680,15 +802,58 @@ mod tests {
 
         assert_eq!(
             preview_sql_for_table("users"),
-            "SELECT * FROM users LIMIT 50"
+            "SELECT * FROM \"users\" LIMIT 50"
         );
         assert_eq!(
             preview_sql_for_table("public.events"),
-            "SELECT * FROM public.events LIMIT 50"
+            "SELECT * FROM \"public\".\"events\" LIMIT 50"
         );
         assert_eq!(
             preview_sql_for_table("my table"),
             "SELECT * FROM \"my table\" LIMIT 50"
+        );
+    }
+
+    #[test]
+    fn preview_sql_quotes_multi_segment_table_names_individually() {
+        assert_eq!(preview_sql_for_table("t"), "SELECT * FROM \"t\" LIMIT 50");
+        assert_eq!(
+            preview_sql_for_table("temp.t"),
+            "SELECT * FROM \"temp\".\"t\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("order"),
+            "SELECT * FROM \"order\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("select"),
+            "SELECT * FROM \"select\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("alpha.select"),
+            "SELECT * FROM \"alpha\".\"select\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("alpha.two words"),
+            "SELECT * FROM \"alpha\".\"two words\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("other.main.my \"tbl\""),
+            "SELECT * FROM \"other\".\"main\".\"my \"\"tbl\"\"\" LIMIT 50"
+        );
+        // Already-quoted segments (including dots or escaped quotes) remain intact.
+        assert_eq!(
+            preview_sql_for_table("\"alpha\".\"two words\""),
+            "SELECT * FROM \"alpha\".\"two words\" LIMIT 50"
+        );
+        assert_eq!(
+            preview_sql_for_table("\"my.schema\".\"my \"\"tbl\"\"\""),
+            "SELECT * FROM \"my.schema\".\"my \"\"tbl\"\"\" LIMIT 50"
+        );
+        // Leading-digit segments require quoting.
+        assert_eq!(
+            preview_sql_for_table("2026_sales"),
+            "SELECT * FROM \"2026_sales\" LIMIT 50"
         );
     }
 

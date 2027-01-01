@@ -6,6 +6,17 @@ set -euo pipefail
 [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ && "$STORE_BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 2
 cd "$(dirname "$0")/.."
 repo="$PWD"
+desktop_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' desktop/Cargo.toml | head -n 1)"
+if [[ ! "$desktop_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+  echo "Unsupported desktop/Cargo.toml version: $desktop_version" >&2
+  exit 1
+fi
+desktop_core="${BASH_REMATCH[1]}"
+plist_short_version="$(plutil -extract CFBundleShortVersionString raw -o - desktop/Info.plist)"
+if [[ "$plist_short_version" != "$desktop_core" ]]; then
+  echo "desktop/Info.plist CFBundleShortVersionString ($plist_short_version) does not match desktop/Cargo.toml core version ($desktop_core)" >&2
+  exit 1
+fi
 out="${OUTPUT_DIR:-$repo/desktop/target/store}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd -P)"
@@ -39,13 +50,13 @@ cargo build --locked --release --manifest-path desktop/Cargo.toml --features mac
 cp desktop/store/{project.yml,App.entitlements,Helper.entitlements} desktop/Info.plist "$stage"
 info="$stage/Info.plist"
 plutil -replace CFBundleVersion -string "$STORE_BUILD_NUMBER" "$info"
-plutil -insert LSApplicationCategoryType -string public.app-category.developer-tools "$info"
-plutil -insert CFBundleIconFile -string AppIcon "$info"
+plutil -replace LSApplicationCategoryType -string public.app-category.developer-tools "$info"
+plutil -replace CFBundleIconFile -string AppIcon "$info"
 payload="$stage/payload"
 assets="$payload/Resources"
 runtime="$assets/lib/python3.13"
 tools="$payload/Helpers"
-mkdir -p "$payload/MacOS" "$tools" "$runtime" "$stage/AppIcon.iconset"
+mkdir -p "$payload/MacOS" "$tools" "$runtime"
 install -m 755 desktop/target/release/turbobook-mac "$payload/MacOS/Turbobook"
 install -m 755 target/release/turbobook "$tools/turbobook"
 install -m 755 "$python_home/bin/python3.13" "$tools/python3.13"
@@ -69,15 +80,7 @@ if list(map(Path, sys.path)) != [Path(sys.argv[1]).resolve()]:
     sys.exit("Python did not isolate the bundled standard library")' "$runtime"
 plutil -lint desktop/store/PrivacyInfo.xcprivacy
 cp desktop/store/PrivacyInfo.xcprivacy examples/{demo,checkpoints}.tb "$assets"
-for size in 16 32 128 256 512; do
-  for scale in 1 2; do
-    suffix=""
-    [[ "$scale" = 1 ]] || suffix="@2x"
-    rsvg-convert -w "$((size * scale))" desktop/store/Icon.svg \
-      -o "$stage/AppIcon.iconset/icon_${size}x${size}${suffix}.png"
-  done
-done
-iconutil -c icns "$stage/AppIcon.iconset" -o "$assets/AppIcon.icns"
+"$repo/scripts/build-mac-icon.sh" "$repo/desktop/store/Icon.svg" "$assets/AppIcon.icns"
 chmod -R a+rX "$payload"
 cd "$stage"
 xcodegen generate --spec project.yml

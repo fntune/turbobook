@@ -1,8 +1,13 @@
 use super::*;
+#[cfg(not(feature = "mac-app-store"))]
 use std::path::PathBuf;
+#[cfg(not(feature = "mac-app-store"))]
 use turbobook::agent_runtime::CliAgent;
-use turbobook::{guided::fx, hosting::SshConnection};
+#[cfg(not(feature = "mac-app-store"))]
+use turbobook::guided::fx;
+use turbobook::hosting::SshConnection;
 
+#[cfg(not(feature = "mac-app-store"))]
 pub(super) struct Connections {
     path: Option<PathBuf>,
     installed: Vec<AdapterConfig>,
@@ -14,39 +19,51 @@ pub(super) struct Connections {
     remote_result: Option<String>,
 }
 
+#[cfg(feature = "mac-app-store")]
+pub(super) struct Connections;
+
 impl Connections {
     pub(super) fn new(
         remote: Option<SshConnection>,
         window: &mut Window,
         cx: &mut Context<Settings>,
     ) -> Self {
-        let (host, program) = remote
-            .map(|r| (r.destination, r.executable.display().to_string()))
-            .unwrap_or_default();
-        Self {
-            path: fx::detect(),
-            installed: CliAgent::installed(),
-            destination: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("user@host or Tailscale name")
-                    .default_value(host)
-            }),
-            executable: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Absolute Turbobook path on host")
-                    .default_value(program)
-            }),
-            notebook: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Absolute notebook path or blank for a new notebook")
-            }),
-            busy: false,
-            local_result: None,
-            remote_result: None,
+        #[cfg(feature = "mac-app-store")]
+        {
+            let _ = (remote, window, cx);
+            Self
+        }
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let (host, program) = remote
+                .map(|r| (r.destination, r.executable.display().to_string()))
+                .unwrap_or_default();
+            Self {
+                path: fx::detect(),
+                installed: CliAgent::installed(),
+                destination: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("user@host or Tailscale name")
+                        .default_value(host)
+                }),
+                executable: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Absolute Turbobook path on host")
+                        .default_value(program)
+                }),
+                notebook: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("Absolute notebook path or blank for a new notebook")
+                }),
+                busy: false,
+                local_result: None,
+                remote_result: None,
+            }
         }
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 impl Settings {
     fn ssh_location(&self, cx: &App) -> SshConnection {
         SshConnection {
@@ -78,17 +95,26 @@ impl Settings {
                     Ok(status) => {
                         let mut prefs = Preferences::current(cx);
                         prefs.remote = Some(host.clone());
-                        if let Err(err) = prefs.save(cx) {
-                            format!("Could not save the connection. {err}")
-                        } else {
-                            if open {
-                                crate::open_remote_notebook(host, path, cx);
+                        match prefs.save(cx) {
+                            Err(err) => format!("Could not save the connection. {err}"),
+                            Ok(outcome) => {
+                                if open {
+                                    crate::open_remote_notebook(host, path, cx);
+                                }
+                                if let Some(warning) = outcome.durability_warning() {
+                                    format!(
+                                        "Connected · Turbobook {} · Agents found {} ({warning})",
+                                        status.version,
+                                        status.agents.len() + usize::from(status.fx.is_some())
+                                    )
+                                } else {
+                                    format!(
+                                        "Connected · Turbobook {} · Agents found {}",
+                                        status.version,
+                                        status.agents.len() + usize::from(status.fx.is_some())
+                                    )
+                                }
                             }
-                            format!(
-                                "Connected · Turbobook {} · Agents found {}",
-                                status.version,
-                                status.agents.len() + usize::from(status.fx.is_some())
-                            )
                         }
                     }
                     Err(err) => format!("SSH connection failed. {err:#}"),
@@ -103,7 +129,10 @@ impl Settings {
         let mut prefs = Preferences::current(cx);
         prefs.default_cli = Some(cli);
         self.connections.local_result = Some(match prefs.save(cx) {
-            Ok(()) => format!("{} is the default for new conversations.", cli.label()),
+            Ok(crate::preferences::PersistOutcome::Synced) => {
+                format!("{} is the default for new conversations.", cli.label())
+            }
+            Ok(crate::preferences::PersistOutcome::ReplacedWithoutDirSync(warning)) => warning,
             Err(error) => format!("Could not save the agent. {error}"),
         });
         cx.notify();
@@ -241,7 +270,7 @@ impl Settings {
                         prefs.adapter = Some(agent.clone());
                         prefs.default_cli = None;
                         match prefs.save(cx) {
-                            Ok(()) => {
+                            Ok(outcome) => {
                                 s.executable.update(cx, |i, cx| {
                                     i.set_value(agent.executable.display().to_string(), w, cx)
                                 });
@@ -250,7 +279,7 @@ impl Settings {
                                     .into_iter()
                                     .map(|arg| Self::argument(arg, w, cx))
                                     .collect();
-                                status
+                                outcome.into_durability_warning().unwrap_or(status)
                             }
                             Err(err) => format!("Failed to save fx. {err}"),
                         }
@@ -321,9 +350,10 @@ impl Settings {
         );
         cx.notify();
     }
+}
 
+impl Settings {
     pub(super) fn connections_view(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
-        let busy = self.connections.busy;
         let hint = |s: &'static str| div().text_xs().text_color(colors.muted).child(s);
         let section = || {
             div()
@@ -337,46 +367,83 @@ impl Settings {
                 .border_1()
                 .border_color(colors.hairline())
         };
-        let status = |text: &String| {
-            div()
-                .text_xs()
-                .text_color(colors.foreground)
-                .child(text.clone())
-        };
         let buttons = || div().flex().flex_wrap().items_center().gap_2();
-        div().flex().flex_col().gap_2()
-        .child(section().child("Notebook agents · This Mac")
-            .child(self.cli_rows(colors, cx))
-            .child(hint("Test sends a short connection check to the model. It excludes notebook data. Grok Build uses a separate sign-in."))
-            .child(div().h(px(1.)).bg(colors.hairline()))
-            .child(div().text_xs().text_color(colors.muted).child(self.connections.path.as_ref().map_or_else(||"Install fx from fx.sh to connect.".into(),|p|format!("fx · {}",p.display()))))
-            .child(buttons()
-                .child(Button::new("connect-fx").small().primary().disabled(busy).label("Connect").on_click(cx.listener(|s,_,w,cx|s.test_fx(true,w,cx))))
-                .child(Button::new("test-fx").small().disabled(busy).label("Test connection").on_click(cx.listener(|s,_,w,cx|s.test_fx(false,w,cx))))
-                .child(Button::new("sign-in-fx").small().disabled(busy).label("Sign in").on_click(cx.listener(|s,_,_,cx|s.sign_in_fx(cx)))))
-            .children(self.connections.local_result.as_ref().map(status))
-            .child(hint("The model receives the context you share and requested results. Turbo remembers each project and connection.")))
-        .child(section().child("Compute")
-            .child(hint("Choose Python, Local sandbox or Colab in the notebook kernel menu. A separate process can still share files, network access and GPU resources. The local Docker sandbox has no host folder or external network."))
-            .child(buttons().child(Button::new("connect-colab").small().label("Colab settings").on_click(cx.listener(|s,_,_,cx|s.select_page(SettingsPage::Colab,cx))))))
-        .child(section().child("Remote computer · SSH")
-            .child(hint("Use a trusted host. The agent and sign-in stay there. Choose a detected agent in the notebook."))
-            .child(Input::new(&self.connections.destination).aria_label("SSH host"))
-            .child(Input::new(&self.connections.executable).aria_label("Host executable"))
-            .child(Input::new(&self.connections.notebook).aria_label("Host notebook path"))
-            .child(buttons().child(Button::new("test-host").small().disabled(busy).label("Test host").on_click(cx.listener(|s,_,_,cx|s.test_host(false,cx))))
-                .child(Button::new("open-host").small().disabled(busy).label("Open remote notebook").on_click(cx.listener(|s,_,_,cx|s.test_host(true,cx))))
-                .child(Button::new("test-host-fx").small().disabled(busy).label("Test remote fx").on_click(cx.listener(|s,_,_,cx|s.test_host_fx(false,cx))))
-                .child(Button::new("sign-in-host-fx").small().disabled(busy).label("Sign in on host").on_click(cx.listener(|s,_,_,cx|s.test_host_fx(true,cx)))))
-            .children(self.connections.remote_result.as_ref().map(status)))
-        .child(section().child(self.local_agent(colors,cx)).children(self.notice.as_ref().map(status)))
+
+        #[cfg(feature = "mac-app-store")]
+        {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    section()
+                        .child("Compute")
+                        .child(hint(
+                            "The Mac App Store edition runs inside the macOS App Sandbox using the bundled Python runtime or Google Colab.",
+                        ))
+                        .child(buttons().child(
+                            Button::new("connect-colab")
+                                .small()
+                                .label("Colab settings")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.select_page(SettingsPage::Colab, cx)
+                                })),
+                        )),
+                )
+                .child(
+                    section()
+                        .child("Sandboxed edition")
+                        .child(hint(
+                            "Local CLI agents, Terminal sign-in, Docker sandboxes, external Python interpreters, and SSH host connections require the direct macOS download.",
+                        )),
+                )
+        }
+
+        #[cfg(not(feature = "mac-app-store"))]
+        {
+            let busy = self.connections.busy;
+            let status = |text: &String| {
+                div()
+                    .text_xs()
+                    .text_color(colors.foreground)
+                    .child(text.clone())
+            };
+            div().flex().flex_col().gap_2()
+            .child(section().child("Notebook agents · This Mac")
+                .child(self.cli_rows(colors, cx))
+                .child(hint("Test sends a short connection check to the model. It excludes notebook data. Grok Build uses a separate sign-in."))
+                .child(div().h(px(1.)).bg(colors.hairline()))
+                .child(div().text_xs().text_color(colors.muted).child(self.connections.path.as_ref().map_or_else(||"Install fx from fx.sh to connect.".into(),|p|format!("fx · {}",p.display()))))
+                .child(buttons()
+                    .child(Button::new("connect-fx").small().primary().disabled(busy).label("Connect").on_click(cx.listener(|s,_,w,cx|s.test_fx(true,w,cx))))
+                    .child(Button::new("test-fx").small().disabled(busy).label("Test connection").on_click(cx.listener(|s,_,w,cx|s.test_fx(false,w,cx))))
+                    .child(Button::new("sign-in-fx").small().disabled(busy).label("Sign in").on_click(cx.listener(|s,_,_,cx|s.sign_in_fx(cx)))))
+                .children(self.connections.local_result.as_ref().map(status))
+                .child(hint("The model receives the context you share and requested results. Turbo remembers each project and connection.")))
+            .child(section().child("Compute")
+                .child(hint("Choose Python, Local sandbox or Colab in the notebook kernel menu. A separate process can still share files, network access and GPU resources. The local Docker sandbox has no host folder or external network."))
+                .child(buttons().child(Button::new("connect-colab").small().label("Colab settings").on_click(cx.listener(|s,_,_,cx|s.select_page(SettingsPage::Colab,cx))))))
+            .child(section().child("Remote computer · SSH")
+                .child(hint("Use a trusted host. The agent and sign-in stay there. Choose a detected agent in the notebook."))
+                .child(Input::new(&self.connections.destination).aria_label("SSH host"))
+                .child(Input::new(&self.connections.executable).aria_label("Host executable"))
+                .child(Input::new(&self.connections.notebook).aria_label("Host notebook path"))
+                .child(buttons().child(Button::new("test-host").small().disabled(busy).label("Test host").on_click(cx.listener(|s,_,_,cx|s.test_host(false,cx))))
+                    .child(Button::new("open-host").small().disabled(busy).label("Open remote notebook").on_click(cx.listener(|s,_,_,cx|s.test_host(true,cx))))
+                    .child(Button::new("test-host-fx").small().disabled(busy).label("Test remote fx").on_click(cx.listener(|s,_,_,cx|s.test_host_fx(false,cx))))
+                    .child(Button::new("sign-in-host-fx").small().disabled(busy).label("Sign in on host").on_click(cx.listener(|s,_,_,cx|s.test_host_fx(true,cx)))))
+                .children(self.connections.remote_result.as_ref().map(status)))
+            .child(section().child(self.local_agent(colors,cx)).children(self.notice.as_ref().map(status)))
+        }
     }
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
+#[cfg(not(feature = "mac-app-store"))]
 fn open_login_terminal(name: &str, command: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let script = crate::preferences::data_dir()?.join(name);
@@ -397,6 +464,7 @@ mod tests {
     use super::*;
     use gpui_kit::{TestAppContext, test::TestWindowExt as _};
 
+    #[cfg(not(feature = "mac-app-store"))]
     #[gpui_kit::test]
     fn connections_show_remote_open_and_agent_controls(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -407,6 +475,29 @@ mod tests {
             window.render_frame(cx);
             for id in ["test-host", "open-host", "test-host-fx", "sign-in-host-fx"] {
                 assert!(window.try_find(id).is_some(), "{id}");
+            }
+        })
+        .unwrap();
+    }
+
+    #[cfg(feature = "mac-app-store")]
+    #[gpui_kit::test]
+    fn connections_hide_unsandboxed_controls_in_mac_app_store(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let handle = cx.open_window(size(px(680.), px(780.)), |window, cx| {
+            Settings::new(SettingsPage::LocalAgent, window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("connect-colab").is_some());
+            for id in [
+                "test-host",
+                "open-host",
+                "test-host-fx",
+                "sign-in-host-fx",
+                "connect-fx",
+            ] {
+                assert!(window.try_find(id).is_none(), "{id} should be hidden");
             }
         })
         .unwrap();

@@ -1,9 +1,9 @@
-use std::{cell::Cell, ops::Range};
+use std::{cell::Cell, ops::Range, time::Duration};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Role,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme as _, Disableable as _, Sizable as _,
@@ -138,6 +138,9 @@ pub(crate) fn replace_all_in_text(
     (out, count)
 }
 
+const LARGE_NOTEBOOK_FIND_THRESHOLD: usize = 64;
+const LARGE_NOTEBOOK_FIND_DEBOUNCE: Duration = Duration::from_millis(120);
+
 pub(crate) struct FindBar {
     pub find_input: Entity<InputState>,
     pub replace_input: Entity<InputState>,
@@ -151,6 +154,8 @@ pub(crate) struct FindBar {
     return_cell: String,
     selection: Option<FindSelection>,
     pub(crate) reveal_pending: Cell<bool>,
+    search_seq: u64,
+    search_task: Option<Task<()>>,
 }
 
 struct FindSelection {
@@ -227,7 +232,7 @@ impl Notebook {
             window,
             |notebook, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    notebook.refresh_find_matches(window, cx);
+                    notebook.schedule_find_refresh(window, cx);
                 }
             },
         );
@@ -245,6 +250,8 @@ impl Notebook {
             return_cell: self.active.clone(),
             selection: None,
             reveal_pending: Cell::new(false),
+            search_seq: 0,
+            search_task: None,
         });
         self.refresh_find_matches(window, cx);
         cx.notify();
@@ -313,18 +320,84 @@ impl Notebook {
         cells
     }
 
-    fn refresh_find_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bar) = &self.find_bar else {
+    fn schedule_find_refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cell_count = self.state.as_ref().map_or(0, |s| s.cells.len());
+        if cell_count <= LARGE_NOTEBOOK_FIND_THRESHOLD {
+            self.refresh_find_matches(window, cx);
             return;
+        }
+        let empty_query = {
+            let Some(bar) = &mut self.find_bar else {
+                return;
+            };
+            bar.search_seq = bar.search_seq.wrapping_add(1);
+            let query = bar.find_input.read(cx).value().to_string();
+            if query.is_empty() {
+                bar.search_task = None;
+                bar.matches.clear();
+                bar.current = None;
+                true
+            } else {
+                false
+            }
         };
-        let query = bar.find_input.read(cx).value().to_string();
-        let case_sensitive = bar.case_sensitive;
-        let previous = bar.current_match().cloned();
-        let matches = if query.is_empty() {
-            Vec::new()
-        } else {
-            find_matches(&self.searchable_cells(cx), &query, case_sensitive)
+        if empty_query {
+            self.show_find_match(window, cx);
+            return;
+        }
+        let (seq, query, case_sensitive, previous) = {
+            let Some(bar) = &self.find_bar else {
+                return;
+            };
+            (
+                bar.search_seq,
+                bar.find_input.read(cx).value().to_string(),
+                bar.case_sensitive,
+                bar.current_match().cloned(),
+            )
         };
+        let timer = cx.background_executor().timer(LARGE_NOTEBOOK_FIND_DEBOUNCE);
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            let Ok(Some(cells)) = weak.update_in(cx, |this, _, cx| {
+                let stale = this
+                    .find_bar
+                    .as_ref()
+                    .is_none_or(|bar| bar.search_seq != seq);
+                if stale {
+                    None
+                } else {
+                    Some(this.searchable_cells(cx))
+                }
+            }) else {
+                return;
+            };
+            let matches = cx
+                .background_spawn(async move { find_matches(&cells, &query, case_sensitive) })
+                .await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this
+                    .find_bar
+                    .as_ref()
+                    .is_none_or(|bar| bar.search_seq != seq)
+                {
+                    return;
+                }
+                this.apply_find_matches(matches, previous, window, cx);
+            });
+        });
+        if let Some(bar) = &mut self.find_bar {
+            bar.search_task = Some(task);
+        }
+    }
+
+    fn apply_find_matches(
+        &mut self,
+        matches: Vec<FindMatch>,
+        previous: Option<FindMatch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next_current = if matches.is_empty() {
             None
         } else if let Some(prev) = previous {
@@ -347,6 +420,27 @@ impl Notebook {
             bar.current = next_current;
         }
         self.show_find_match(window, cx);
+    }
+
+    fn refresh_find_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (query, case_sensitive, previous) = {
+            let Some(bar) = &mut self.find_bar else {
+                return;
+            };
+            bar.search_seq = bar.search_seq.wrapping_add(1);
+            bar.search_task = None;
+            (
+                bar.find_input.read(cx).value().to_string(),
+                bar.case_sensitive,
+                bar.current_match().cloned(),
+            )
+        };
+        let matches = if query.is_empty() {
+            Vec::new()
+        } else {
+            find_matches(&self.searchable_cells(cx), &query, case_sensitive)
+        };
+        self.apply_find_matches(matches, previous, window, cx);
     }
 
     fn show_find_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,7 +552,14 @@ impl Notebook {
     }
 
     pub(crate) fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (matched, replacement) = {
+        if self
+            .find_bar
+            .as_ref()
+            .is_some_and(|bar| bar.search_task.is_some())
+        {
+            self.refresh_find_matches(window, cx);
+        }
+        let (matched, query, replacement, case_sensitive) = {
             let Some(bar) = &self.find_bar else {
                 return;
             };
@@ -468,8 +569,9 @@ impl Notebook {
             let Some(matched) = bar.matches.get(idx).cloned() else {
                 return;
             };
+            let query = bar.find_input.read(cx).value().to_string();
             let replacement = bar.replace_input.read(cx).value().to_string();
-            (matched, replacement)
+            (matched, query, replacement, bar.case_sensitive)
         };
         self.ensure_field(&matched.cell_id, window, cx);
         let current_text = self
@@ -477,6 +579,21 @@ impl Notebook {
             .get(&matched.cell_id)
             .map(|f| f.input.read(cx).value().to_string())
             .unwrap_or_default();
+        let valid_match = matched.byte_range.end <= current_text.len()
+            && current_text.is_char_boundary(matched.byte_range.start)
+            && current_text.is_char_boundary(matched.byte_range.end)
+            && {
+                let slice = &current_text[matched.byte_range.clone()];
+                if case_sensitive {
+                    slice == query
+                } else {
+                    slice.to_lowercase() == query.to_lowercase()
+                }
+            };
+        if !valid_match {
+            self.refresh_find_matches(window, cx);
+            return;
+        }
         let updated = replace_single(&current_text, matched.byte_range.clone(), &replacement);
         self.apply_cell_text_replacement(&matched.cell_id, updated, window, cx);
         self.refresh_find_matches(window, cx);

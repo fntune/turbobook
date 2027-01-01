@@ -36,7 +36,7 @@ impl ReplyRecovery {
         let mut ids = self.unprotected_ids();
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
-            Err(error) if missing(&error) => return Ok(ids),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(ids),
             Err(error) => return Err(error.into()),
         };
         self.validate_folder()?;
@@ -51,6 +51,23 @@ impl ReplyRecovery {
         Ok(ids)
     }
 
+    pub(super) fn is_present(&self, id: &str) -> Result<bool> {
+        Uuid::parse_str(id).context("invalid local thread ID")?;
+        if self
+            .unsaved
+            .lock()
+            .expect("unsaved replies")
+            .contains_key(id)
+        {
+            return Ok(true);
+        }
+        match fs::symlink_metadata(self.root.join(format!("{id}.json"))) {
+            Ok(meta) => Ok(meta.is_file()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub(super) fn get(&self, id: &str) -> Result<Option<Arc<AgentThread>>> {
         Uuid::parse_str(id).context("invalid local thread ID")?;
         if let Some(entry) = self.unsaved.lock().expect("unsaved replies").get(id) {
@@ -62,7 +79,7 @@ impl ReplyRecovery {
             .open(self.root.join(format!("{id}.json")))
         {
             Ok(file) => file,
-            Err(error) if missing(&error) => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         self.validate_folder()?;
@@ -171,14 +188,20 @@ impl ReplyRecovery {
     pub(super) fn clear(&self, id: &str) -> Result<()> {
         match fs::remove_file(self.root.join(format!("{id}.json"))) {
             Ok(()) => {}
-            Err(error) if missing(&error) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         match File::open(&self.root) {
-            Ok(dir) => dir.sync_all()?,
-            Err(error) if missing(&error) => {}
+            Ok(dir) => {
+                if !dir.metadata()?.is_dir() {
+                    return Err(std::io::Error::from(ErrorKind::NotADirectory).into());
+                }
+                dir.sync_all()?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        self.unsaved.lock().expect("unsaved replies").remove(id);
         Ok(())
     }
 }
@@ -208,10 +231,6 @@ fn finished(row: &AgentThread) -> Result<&TurnRecord> {
     Uuid::parse_str(&turn.id).context("invalid recovered turn ID")?;
     ensure!(!turn.running(), "recovered turn is still running");
     Ok(turn)
-}
-
-fn missing(error: &std::io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn validate_private_dir(path: &Path) -> Result<()> {

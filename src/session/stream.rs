@@ -36,7 +36,7 @@ impl Batch {
         matches!(self, Self::Frames { frames, .. } if frames.is_empty())
     }
 
-    fn write(self, stream: &mut UnixStream) -> Result<u64> {
+    pub(super) fn write(self, stream: &mut UnixStream) -> Result<u64> {
         match self {
             Self::Frames { sequence, frames } => {
                 for frame in frames {
@@ -500,12 +500,25 @@ impl Session {
     }
 
     pub(super) fn state(&self) -> SessionState {
-        let drive = self.drive.clone().map(|mut meta| {
-            if meta.state == crate::drive::DriveSyncState::Synced && self.revision != self.saved {
+        let session_dirty = self.revision != self.saved;
+        let mut drive = self.drive.clone().map(|mut meta| {
+            if meta.state == crate::drive::DriveSyncState::Synced && session_dirty {
                 meta.state = crate::drive::DriveSyncState::Dirty;
             }
             meta
         });
+        if let Some(path) = self.config.path.as_deref()
+            && let Ok(Some(manifest)) = crate::drive::load_manifest(path)
+            && drive
+                .as_ref()
+                .is_none_or(|cached| cached.file_id != manifest.file_id)
+        {
+            drive = Some(crate::drive::status_for_manifest_with_hash(
+                &manifest,
+                self.file_hash.as_deref(),
+                session_dirty,
+            ));
+        }
         SessionState {
             path: self.config.path.clone(),
             lifetime: self.config.lifetime,
@@ -527,10 +540,15 @@ impl Session {
             vars_generation: self.vars_generation,
             backend: self.backend.clone(),
             drive,
+            draft_generation: self.draft_generation,
+            kernel_generation: self.kernel_generation,
+            drive_sync_in_flight: self.drive_sync_in_flight,
+            drive_sync_operation_id: self.drive_sync_operation_id.clone(),
+            last_drive_pull_outcome: self.last_drive_pull_outcome.clone(),
         }
     }
 
-    fn cell_generation(&self, id: &str) -> u64 {
+    pub(super) fn cell_generation(&self, id: &str) -> u64 {
         self.cell_output_generations
             .get(id)
             .copied()
@@ -547,7 +565,8 @@ impl Session {
             outputs: self.cell_output_range(cell),
             result_revision: result.or_else(|| cell.result_revision()),
             result_actor: cell.result_actor(),
-            previous_session: result.is_none() && !cell.outputs.is_empty(),
+            previous_session: result.is_none()
+                && (!cell.outputs.is_empty() || cell.result_revision().is_some()),
             exec_count: cell.exec_count(),
             exec_ms: cell.exec_ms(),
             collapsed: cell.collapsed(),
@@ -582,6 +601,7 @@ impl Session {
             outcome: run.outcome,
             outputs: Self::run_output_range(run),
             duration_ms: run.duration_ms,
+            kernel_generation: self.run_kernel_generations.get(&run.id).copied(),
         }
     }
 
@@ -776,6 +796,11 @@ mod tests {
                 vars_generation: 0,
                 backend: crate::colab::KernelBackend::Local,
                 drive: None,
+                draft_generation: 0,
+                kernel_generation: 0,
+                drive_sync_in_flight: false,
+                drive_sync_operation_id: None,
+                last_drive_pull_outcome: None,
             },
             cells: vec![CellState {
                 id: "cell".into(),

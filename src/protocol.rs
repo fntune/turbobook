@@ -285,6 +285,34 @@ pub struct StdinPrompt {
     pub prompt: String,
     #[serde(default)]
     pub password: bool,
+    #[serde(default)]
+    pub sequence: u64,
+}
+
+pub const MAX_DRIVE_SYNC_OPERATION_ID_BYTES: usize = 128;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DrivePullCompletion {
+    pub operation_id: String,
+    pub committed: bool,
+    #[serde(default)]
+    pub discard_drafts: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SessionStatus {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_digest: Option<String>,
+    pub event: u64,
+    pub kernel_generation: u64,
+    pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -319,6 +347,16 @@ pub struct Snapshot {
     pub backend: crate::colab::KernelBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<crate::drive::DriveSyncMeta>,
+    #[serde(default)]
+    pub draft_generation: u64,
+    #[serde(default)]
+    pub kernel_generation: u64,
+    #[serde(default)]
+    pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 impl Snapshot {
@@ -476,6 +514,8 @@ pub struct RunState {
     pub outputs: OutputRange,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_generation: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -554,6 +594,16 @@ pub struct SessionState {
     pub backend: crate::colab::KernelBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drive: Option<crate::drive::DriveSyncMeta>,
+    #[serde(default)]
+    pub draft_generation: u64,
+    #[serde(default)]
+    pub kernel_generation: u64,
+    #[serde(default)]
+    pub drive_sync_in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drive_sync_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_drive_pull_outcome: Option<DrivePullCompletion>,
 }
 
 impl SessionState {
@@ -582,6 +632,11 @@ impl SessionState {
             vars_generation: self.vars_generation,
             backend: self.backend,
             drive: self.drive,
+            draft_generation: self.draft_generation,
+            kernel_generation: self.kernel_generation,
+            drive_sync_in_flight: self.drive_sync_in_flight,
+            drive_sync_operation_id: self.drive_sync_operation_id,
+            last_drive_pull_outcome: self.last_drive_pull_outcome,
         }
     }
 }
@@ -739,8 +794,14 @@ pub enum Request {
     SubmitReview {
         item: crate::guided::Submission,
     },
+    FindReview {
+        item: crate::guided::Submission,
+    },
     PendingReviews,
     ReviewStatus {
+        id: String,
+    },
+    GetReview {
         id: String,
     },
     ReviewedData {
@@ -779,6 +840,7 @@ pub enum Request {
         operation: EditOperation,
     },
     Ping,
+    Status,
     HoldSession,
     Snapshot,
     BranchSnapshot {
@@ -804,6 +866,9 @@ pub enum Request {
     Runs,
     RunIndex,
     GetRun {
+        id: String,
+    },
+    GetRunState {
         id: String,
     },
     ExperimentEvidence {
@@ -884,6 +949,16 @@ pub enum Request {
         force: bool,
         #[serde(default)]
         pull: bool,
+        #[serde(default)]
+        discard_local: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_draft_generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_file_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_id: Option<String>,
     },
     ClearOutputs {
         cell: Option<String>,
@@ -892,6 +967,8 @@ pub enum Request {
         scope: RunScope,
         cell: Option<String>,
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_cells: Option<Vec<(String, u64)>>,
     },
     MoveCell {
         cell: String,
@@ -931,6 +1008,8 @@ pub enum Request {
         connection: Option<String>,
         #[serde(default)]
         into: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     UndoStructure,
     RedoStructure,
@@ -952,10 +1031,18 @@ pub enum Request {
     StdinReply {
         run: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
     },
     WidgetUpdate {
         widget_id: String,
         value: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kernel_generation: Option<u64>,
     },
     Keep {
         id: String,
@@ -1059,6 +1146,7 @@ pub enum Reply {
         edit: Option<String>,
     },
     Snapshot(Snapshot),
+    Status(SessionStatus),
     Cell(Cell),
     AcceptedCell(AcceptedCell),
     CellRevision {
@@ -1098,6 +1186,10 @@ pub enum Reply {
     Completions(Vec<CompletionItem>),
     ColabTransfer(crate::colab::ColabTransferReport),
     DriveSynced(crate::drive::DriveSyncOutcome),
+    DriveSyncCommittedWithError {
+        outcome: crate::drive::DriveSyncOutcome,
+        message: String,
+    },
     Ok,
     Error {
         code: String,
@@ -1170,6 +1262,12 @@ impl Reply {
                 cause,
             }
             .into()),
+            Self::DriveSyncCommittedWithError { message, .. } => Err(SessionRefusal {
+                code: "drive_sync_incomplete".into(),
+                message,
+                cause: None,
+            }
+            .into()),
             reply => Ok(reply),
         }
     }
@@ -1198,6 +1296,23 @@ mod tests {
                 path: None,
                 overwrite: false,
                 strip_outputs: false,
+            }
+        );
+
+        let legacy_range = json!({
+            "command": "run_range",
+            "scope": "above",
+            "cell": "c2",
+            "request_id": "req-1"
+        });
+        let parsed_range: Request = serde_json::from_value(legacy_range).unwrap();
+        assert_eq!(
+            parsed_range,
+            Request::RunRange {
+                scope: RunScope::Above,
+                cell: Some("c2".into()),
+                request_id: "req-1".into(),
+                expected_cells: None,
             }
         );
     }
@@ -1274,6 +1389,170 @@ mod tests {
                 connection: "prod".into(),
                 refresh: false,
             }
+        );
+    }
+
+    #[test]
+    fn drive_sync_committed_with_error_round_trips_and_checked_maps_to_refusal() {
+        let outcome = crate::drive::DriveSyncOutcome {
+            action: "pulled".into(),
+            conflict: false,
+            local_path: PathBuf::from("/tmp/demo.ipynb"),
+            drive: crate::drive::DriveSyncMeta {
+                file_id: "file-123".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: None,
+                last_synced_at: None,
+                remote_modified_time: None,
+                head_revision_id: None,
+                state: crate::drive::DriveSyncState::Dirty,
+                message: Some("manifest failed".into()),
+            },
+            remote: None,
+        };
+        let reply = Reply::DriveSyncCommittedWithError {
+            outcome: outcome.clone(),
+            message: "notebook was replaced, but manifest write failed".into(),
+        };
+        let encoded = serde_json::to_value(&reply).unwrap();
+        let decoded: Reply = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, reply);
+
+        let err = decoded.checked().unwrap_err();
+        let refusal = err
+            .downcast_ref::<SessionRefusal>()
+            .expect("expected SessionRefusal");
+        assert_eq!(refusal.code, "drive_sync_incomplete");
+        assert_eq!(refusal.cause, None);
+        assert!(refusal.message.contains("manifest write failed"));
+    }
+
+    #[test]
+    fn drive_sync_operation_id_and_pull_completion_are_backwards_compatible() {
+        let legacy_req: Request = serde_json::from_value(json!({
+            "command": "drive_sync",
+            "pull": true,
+            "discard_local": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_req,
+            Request::DriveSync {
+                force: false,
+                pull: true,
+                discard_local: true,
+                expected_revision: None,
+                expected_draft_generation: None,
+                expected_file_id: None,
+                operation_id: None,
+            }
+        );
+
+        let with_op = Request::DriveSync {
+            force: false,
+            pull: true,
+            discard_local: true,
+            expected_revision: Some(3),
+            expected_draft_generation: Some(1),
+            expected_file_id: Some("file-1".into()),
+            operation_id: Some("op-uuid-1".into()),
+        };
+        let encoded_req = serde_json::to_value(&with_op).unwrap();
+        assert_eq!(encoded_req["operation_id"], "op-uuid-1");
+        let decoded_req: Request = serde_json::from_value(encoded_req).unwrap();
+        assert_eq!(decoded_req, with_op);
+
+        let completion = DrivePullCompletion {
+            operation_id: "op-uuid-1".into(),
+            committed: true,
+            discard_drafts: true,
+        };
+        let encoded_comp = serde_json::to_value(&completion).unwrap();
+        assert_eq!(
+            encoded_comp,
+            json!({
+                "operation_id": "op-uuid-1",
+                "committed": true,
+                "discard_drafts": true
+            })
+        );
+        let decoded_comp: DrivePullCompletion = serde_json::from_value(encoded_comp).unwrap();
+        assert_eq!(decoded_comp, completion);
+
+        // Legacy payload without `discard_drafts` MUST default safely to `false`.
+        let legacy_comp: DrivePullCompletion = serde_json::from_value(json!({
+            "operation_id": "op-legacy",
+            "committed": true
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_comp,
+            DrivePullCompletion {
+                operation_id: "op-legacy".into(),
+                committed: true,
+                discard_drafts: false,
+            }
+        );
+
+        let status_req: Request = serde_json::from_value(json!({"command": "status"})).unwrap();
+        assert_eq!(status_req, Request::Status);
+        assert_eq!(
+            serde_json::to_value(&status_req).unwrap(),
+            json!({"command": "status"})
+        );
+
+        let status = SessionStatus {
+            id: "sess-123".into(),
+            path: None,
+            path_digest: Some(crate::storage::digest(b"/tmp/huge.ipynb")),
+            event: 42,
+            kernel_generation: 3,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: Some(completion),
+        };
+        let status_reply = Reply::Status(status.clone());
+        let encoded_status = serde_json::to_value(&status_reply).unwrap();
+        let decoded_status: Reply = serde_json::from_value(encoded_status).unwrap();
+        assert_eq!(decoded_status, status_reply);
+
+        let minimal_status: SessionStatus = serde_json::from_value(json!({
+            "id": "sess-min",
+            "path": null,
+            "event": 0,
+            "kernel_generation": 0,
+            "drive_sync_in_flight": false
+        }))
+        .unwrap();
+        assert_eq!(minimal_status.path, None);
+        assert_eq!(minimal_status.path_digest, None);
+        assert_eq!(minimal_status.drive_sync_operation_id, None);
+        assert_eq!(minimal_status.last_drive_pull_outcome, None);
+
+        // Worst-case `SessionStatus` with all fields at maximum permitted sizes and a 4,096-byte
+        // notebook path MUST serialize strictly within <= 1,024 bytes!
+        let long_path = format!("/{}", "a".repeat(4095));
+        assert_eq!(long_path.len(), 4096);
+        let max_op_id = "o".repeat(MAX_DRIVE_SYNC_OPERATION_ID_BYTES);
+        let max_status = SessionStatus {
+            id: "i".repeat(64),
+            path: None,
+            path_digest: Some(crate::storage::digest(long_path.as_bytes())),
+            event: u64::MAX,
+            kernel_generation: u64::MAX,
+            drive_sync_in_flight: true,
+            drive_sync_operation_id: Some(max_op_id.clone()),
+            last_drive_pull_outcome: Some(DrivePullCompletion {
+                operation_id: max_op_id,
+                committed: true,
+                discard_drafts: true,
+            }),
+        };
+        let encoded_max = serde_json::to_vec(&Reply::Status(max_status)).unwrap();
+        assert!(
+            encoded_max.len() <= 1024,
+            "worst-case Reply::Status MUST stay <= 1024 bytes, got {} bytes",
+            encoded_max.len()
         );
     }
 }

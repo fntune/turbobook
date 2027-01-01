@@ -9,14 +9,54 @@ use serde::{Deserialize, Serialize};
 use std::{fs::File, os::unix::ffi::OsStrExt};
 
 mod changes;
-mod checkpoints;
+pub(in crate::session) mod checkpoints;
 mod compare;
 mod deletion;
 mod queue;
+pub(in crate::session) use checkpoints::{
+    DeferredBranchOp, PendingCapture, PendingReconnectCheckpoint, ReconnectWorkerOutcome,
+};
 use compare::peer_snapshot;
 pub(super) use deletion::DeletionTarget;
 
 const DEFAULT_BUDGET: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PendingOpKind {
+    Downloading,
+    Deleting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingPointOp {
+    kind: PendingOpKind,
+    session: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unresolved: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    remote_deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    op_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredConfirmedDelete {
+    op_id: Option<String>,
+    notice: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DeferredBranchFinish {
+    run_id: String,
+    compute: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActivePointOp {
+    kind: PendingOpKind,
+    op_id: Option<String>,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Point {
@@ -26,6 +66,81 @@ struct Point {
     parent_hash: String,
     backend: KernelBackend,
     python: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_op: Option<PendingPointOp>,
+}
+
+fn session_socket_alive(session_root: &Path, session_id: &str) -> bool {
+    executions::valid_id(session_id)
+        && UnixStream::connect(client::session_socket(session_root, session_id)).is_ok()
+}
+
+impl Point {
+    fn is_unresolved_delete(&self) -> bool {
+        self.pending_op
+            .as_ref()
+            .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.unresolved)
+    }
+
+    fn is_remote_deleted(&self) -> bool {
+        self.pending_op
+            .as_ref()
+            .is_some_and(|op| op.kind == PendingOpKind::Deleting && op.remote_deleted)
+    }
+
+    /// Record confirmed remote deletion without ever overwriting another session's/op's
+    /// `session` or `op_id`. Returns `true` if `self.pending_op` changed.
+    fn mark_remote_deleted(
+        &mut self,
+        fallback_session: &str,
+        fallback_op_id: Option<&str>,
+    ) -> bool {
+        match self.pending_op.as_mut() {
+            Some(existing) if existing.kind == PendingOpKind::Deleting => {
+                let changed = !existing.unresolved || !existing.remote_deleted;
+                existing.unresolved = true;
+                existing.remote_deleted = true;
+                changed
+            }
+            None => {
+                self.pending_op = Some(PendingPointOp {
+                    kind: PendingOpKind::Deleting,
+                    session: fallback_session.to_owned(),
+                    unresolved: true,
+                    remote_deleted: true,
+                    op_id: fallback_op_id.map(str::to_owned),
+                });
+                true
+            }
+            Some(_) => false,
+        }
+    }
+
+    fn owns_pending_op(&self, kind: PendingOpKind, session_id: &str, op_id: Option<&str>) -> bool {
+        self.pending_op.as_ref().is_some_and(|op| {
+            op.kind == kind && op.session == session_id && op.op_id.as_deref() == op_id
+        })
+    }
+
+    fn active_pending_op(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+        active_ops: &HashMap<String, ActivePointOp>,
+    ) -> Option<PendingOpKind> {
+        let op = self.pending_op.as_ref()?;
+        if op.unresolved && op.kind == PendingOpKind::Deleting {
+            return Some(PendingOpKind::Deleting);
+        }
+        let alive = if current_session == Some(op.session.as_str()) {
+            active_ops
+                .get(&self.info.id)
+                .is_some_and(|active| active.kind == op.kind && active.op_id == op.op_id)
+        } else {
+            session_socket_alive(session_root, &op.session)
+        };
+        alive.then_some(op.kind)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,10 +223,20 @@ impl Family {
         info.path.as_deref().context("Missing private branch file.")
     }
 
-    fn bytes(&self) -> u64 {
+    fn bytes(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+        active_ops: &HashMap<String, ActivePointOp>,
+    ) -> u64 {
         self.points
             .iter()
-            .map(|p| p.info.size_bytes * (1 + u64::from(p.info.downloaded)))
+            .map(|p| {
+                let extra_copy = p.info.downloaded
+                    || p.active_pending_op(session_root, current_session, active_ops)
+                        == Some(PendingOpKind::Downloading);
+                p.info.size_bytes * (1 + u64::from(extra_copy))
+            })
             .sum()
     }
 }
@@ -147,6 +272,16 @@ pub(super) struct Branch {
     changes: Option<changes::CatalogChange>,
     preview: Option<Preview>,
     lease: Option<File>,
+    queue_cleanup_pending: bool,
+    active_point_ops: HashMap<String, ActivePointOp>,
+    unresolved_deletes: HashSet<String>,
+    deferred_confirmed_deletes: HashMap<String, DeferredConfirmedDelete>,
+    deferred_download_clears: HashSet<(String, Option<String>)>,
+    deferred_download_cleanups: HashSet<(String, Option<String>)>,
+    deferred_delete_clears: HashSet<(String, Option<String>)>,
+    deferred_unsent_delete_clears: Vec<(String, String)>,
+    deferred_restore_status: Option<bool>,
+    deferred_finish: Option<DeferredBranchFinish>,
 }
 
 fn key(path: &Path) -> String {
@@ -257,6 +392,16 @@ impl Branch {
             changes: None,
             preview: None,
             lease: None,
+            queue_cleanup_pending: false,
+            active_point_ops: HashMap::new(),
+            unresolved_deletes: HashSet::new(),
+            deferred_confirmed_deletes: HashMap::new(),
+            deferred_download_clears: HashSet::new(),
+            deferred_download_cleanups: HashSet::new(),
+            deferred_delete_clears: HashSet::new(),
+            deferred_unsent_delete_clears: Vec::new(),
+            deferred_restore_status: None,
+            deferred_finish: None,
         };
         if !enabled && private.is_none() {
             return Ok(branch);
@@ -320,11 +465,34 @@ impl Branch {
     pub(super) fn child(&self) -> bool {
         self.inherited > 0
     }
+    #[cfg(test)]
+    pub(super) fn dir_for_test(&self) -> &Path {
+        &self.dir
+    }
     fn project(&self) -> &Path {
         self.dir.parent().expect("branch project")
     }
-    fn data(&self) -> PathBuf {
+    pub(super) fn data(&self) -> PathBuf {
         self.dir.join("data")
+    }
+    pub(super) fn download_staging_root(
+        &self,
+        checkpoint_id: &str,
+        op_id: &str,
+    ) -> Option<PathBuf> {
+        let valid_part = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        };
+        if !valid_part(checkpoint_id) || !valid_part(op_id) {
+            return None;
+        }
+        Some(
+            self.data()
+                .join(format!(".downloading-{checkpoint_id}-{op_id}")),
+        )
     }
     fn frozen(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.tb"))
@@ -344,18 +512,615 @@ impl Branch {
     fn persist(&self, family: &Family) -> Result<()> {
         storage::write_json(&self.dir.join("family.json"), family)
     }
+    fn persist_checked(
+        &self,
+        family: &Family,
+    ) -> std::result::Result<(), storage::AtomicWriteError> {
+        storage::write_json_checked(&self.dir.join("family.json"), family)
+    }
     fn write(&mut self, family: &Family) -> Result<()> {
         self.persist(family)?;
+        self.catalog_changed(family);
+        Ok(())
+    }
+    fn write_checked(
+        &mut self,
+        family: &Family,
+    ) -> std::result::Result<(), storage::AtomicWriteError> {
+        self.persist_checked(family)?;
         self.catalog_changed(family);
         Ok(())
     }
     fn transaction(&self) -> Result<File> {
         storage::lock(&self.dir.join("family.lock"))
     }
+    fn transaction_with_deadline(&self, deadline: Option<Instant>) -> Result<File> {
+        match deadline {
+            Some(deadline) => storage::lock_with_deadline(&self.dir.join("family.lock"), deadline),
+            None => self.transaction(),
+        }
+    }
     fn budget(&self) -> Result<u64> {
         Ok(storage::read_optional(&self.project().join("budget.json"))?.unwrap_or(DEFAULT_BUDGET))
     }
-    fn usage(&self, current: Option<&Family>) -> Result<u64> {
+    fn set_active_point_op(&mut self, id: &str, kind: PendingOpKind, op_id: Option<String>) {
+        self.active_point_ops
+            .insert(id.to_owned(), ActivePointOp { kind, op_id });
+    }
+    pub(super) fn clear_active_point_op(&mut self, id: &str) {
+        self.active_point_ops.remove(id);
+        self.unresolved_deletes.remove(id);
+    }
+    fn clear_active_point_op_if_matches(
+        &mut self,
+        id: &str,
+        kind: PendingOpKind,
+        op_id: Option<&str>,
+    ) {
+        let matches = self
+            .active_point_ops
+            .get(id)
+            .is_some_and(|active| active.kind == kind && active.op_id.as_deref() == op_id);
+        if matches {
+            self.active_point_ops.remove(id);
+            if kind == PendingOpKind::Deleting {
+                self.unresolved_deletes.remove(id);
+            }
+        }
+    }
+    fn clear_active_point_op_if_not_unresolved(&mut self, id: &str) {
+        if !self.unresolved_deletes.contains(id) {
+            self.active_point_ops.remove(id);
+        }
+    }
+    pub(super) fn mark_unresolved_delete(&mut self, id: &str) {
+        let existing_op_id = self
+            .active_point_ops
+            .get(id)
+            .filter(|active| active.kind == PendingOpKind::Deleting)
+            .and_then(|active| active.op_id.clone());
+        self.active_point_ops.insert(
+            id.to_owned(),
+            ActivePointOp {
+                kind: PendingOpKind::Deleting,
+                op_id: existing_op_id,
+            },
+        );
+        self.unresolved_deletes.insert(id.to_owned());
+    }
+    pub(super) fn defer_download_clear(&mut self, id: &str, op_id: Option<&str>) {
+        self.deferred_download_clears
+            .insert((id.to_owned(), op_id.map(str::to_owned)));
+    }
+    pub(super) fn defer_download_cleanup(&mut self, id: &str, op_id: Option<&str>) {
+        self.deferred_download_cleanups
+            .insert((id.to_owned(), op_id.map(str::to_owned)));
+    }
+    pub(super) fn defer_confirmed_delete(
+        &mut self,
+        id: &str,
+        op_id: Option<&str>,
+        notice: Option<String>,
+    ) {
+        self.deferred_confirmed_deletes.insert(
+            id.to_owned(),
+            DeferredConfirmedDelete {
+                op_id: op_id.map(str::to_owned),
+                notice,
+            },
+        );
+    }
+    pub(super) fn clear_deferred_confirmed_delete(&mut self, id: &str) {
+        self.deferred_confirmed_deletes.remove(id);
+    }
+    pub(super) fn has_deferred_confirmed_delete(&self, id: &str) -> bool {
+        self.deferred_confirmed_deletes.contains_key(id)
+    }
+    pub(super) fn defer_finish(&mut self, run_id: &str, compute: String) {
+        self.deferred_finish = Some(DeferredBranchFinish {
+            run_id: run_id.to_owned(),
+            compute,
+        });
+    }
+    pub(super) fn clear_deferred_finish(&mut self) {
+        self.deferred_finish = None;
+    }
+    pub(super) fn has_pending_deferred_reconciliation(&self) -> bool {
+        self.enabled
+            && (!self.deferred_confirmed_deletes.is_empty()
+                || !self.deferred_download_clears.is_empty()
+                || !self.deferred_download_cleanups.is_empty()
+                || !self.deferred_delete_clears.is_empty()
+                || !self.deferred_unsent_delete_clears.is_empty()
+                || self.deferred_restore_status.is_some()
+                || self.deferred_finish.is_some())
+    }
+    #[cfg(test)]
+    pub(in crate::session) fn has_deferred_download_clear(&self, id: &str) -> bool {
+        self.deferred_download_clears.iter().any(|(cp, _)| cp == id)
+    }
+    #[cfg(test)]
+    pub(in crate::session) fn has_deferred_download_cleanup(&self, id: &str) -> bool {
+        self.deferred_download_cleanups
+            .iter()
+            .any(|(cp, _)| cp == id)
+    }
+    #[cfg(test)]
+    pub(in crate::session) fn has_deferred_finish(&self) -> bool {
+        self.deferred_finish.is_some()
+    }
+    fn is_unresolved_delete(&self, id: &str) -> bool {
+        self.unresolved_deletes.contains(id)
+    }
+    fn remote_capture_cleanups_path(&self) -> PathBuf {
+        self.dir.join("remote_capture_cleanups.json")
+    }
+    fn remote_capture_cleanups_lock_path(&self) -> PathBuf {
+        self.dir.join("remote_capture_cleanups.lock")
+    }
+    pub(super) fn load_remote_capture_cleanups(
+        &self,
+    ) -> Result<Vec<UnresolvedRemoteCaptureCleanup>> {
+        self.load_remote_capture_cleanups_with_deadline(None)
+    }
+    pub(super) fn load_remote_capture_cleanups_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<UnresolvedRemoteCaptureCleanup>> {
+        let path = self.remote_capture_cleanups_path();
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let lock_path = self.remote_capture_cleanups_lock_path();
+        let _lock = match deadline {
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
+        let mut entries: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        for entry in &mut entries {
+            entry.runtime_name = crate::colab::normalize_runtime_name(&entry.runtime_name);
+        }
+        Ok(entries)
+    }
+    #[cfg(test)]
+    pub(super) fn upsert_remote_capture_cleanups(
+        &self,
+        entries: &[UnresolvedRemoteCaptureCleanup],
+    ) -> Result<()> {
+        self.upsert_remote_capture_cleanups_with_deadline(entries, None)
+    }
+    pub(super) fn upsert_remote_capture_cleanups_with_deadline(
+        &self,
+        entries: &[UnresolvedRemoteCaptureCleanup],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Some(root) = self.project().parent() {
+            if let Some(state) = root.parent() {
+                fs::create_dir_all(state)?;
+            }
+            storage::private_dir(root)?;
+        }
+        storage::private_dir(self.project())?;
+        storage::private_dir(&self.dir)?;
+        let path = self.remote_capture_cleanups_path();
+        let lock_path = self.remote_capture_cleanups_lock_path();
+        let _lock = match deadline {
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
+        let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        for entry in entries {
+            let normalized = UnresolvedRemoteCaptureCleanup {
+                checkpoint_id: entry.checkpoint_id.clone(),
+                runtime_name: crate::colab::normalize_runtime_name(&entry.runtime_name),
+                manifest_sha256: entry.manifest_sha256.clone(),
+            };
+            if let Some(existing) = stored
+                .iter_mut()
+                .find(|item| item.checkpoint_id == normalized.checkpoint_id)
+            {
+                *existing = normalized;
+            } else {
+                stored.push(normalized);
+            }
+        }
+        storage::write_json(&path, &stored)
+    }
+    #[cfg(test)]
+    pub(super) fn remove_remote_capture_cleanup(
+        &self,
+        checkpoint_id: &str,
+        runtime_name: &str,
+        manifest_sha256: &str,
+    ) -> Result<()> {
+        self.remove_remote_capture_cleanups_with_deadline(
+            &[(
+                checkpoint_id.to_owned(),
+                runtime_name.to_owned(),
+                manifest_sha256.to_owned(),
+            )],
+            None,
+        )
+    }
+    pub(super) fn remove_remote_capture_cleanups_with_deadline(
+        &self,
+        removals: &[(String, String, String)],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if removals.is_empty() {
+            return Ok(());
+        }
+        let path = self.remote_capture_cleanups_path();
+        let lock_path = self.remote_capture_cleanups_lock_path();
+        let _lock = match deadline {
+            Some(d) => storage::lock_with_deadline(&lock_path, d)?,
+            None => storage::lock(&lock_path)?,
+        };
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let normalized_removals: HashSet<(String, String, String)> = removals
+            .iter()
+            .map(|(cp, rt, sha)| {
+                (
+                    cp.clone(),
+                    crate::colab::normalize_runtime_name(rt),
+                    sha.clone(),
+                )
+            })
+            .collect();
+        let mut stored: Vec<UnresolvedRemoteCaptureCleanup> =
+            storage::read_optional(&path)?.unwrap_or_default();
+        let before = stored.len();
+        stored.retain(|item| {
+            let key = (
+                item.checkpoint_id.clone(),
+                crate::colab::normalize_runtime_name(&item.runtime_name),
+                item.manifest_sha256.clone(),
+            );
+            !normalized_removals.contains(&key)
+        });
+        if stored.len() == before {
+            return Ok(());
+        }
+        if stored.is_empty() {
+            storage::remove(&path)
+        } else {
+            storage::write_json(&path, &stored)
+        }
+    }
+    /// Persist any in-memory `unresolved_deletes`, deferred confirmed deletes, deferred download
+    /// pending-op clears/cleanups, deferred run finish metadata, or deferred child availability
+    /// updates to `family.json` as soon as catalog access succeeds.
+    pub(super) fn reconcile_unresolved_deletes(
+        &mut self,
+        session_root: &Path,
+        session_id: &str,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let _ = session_root;
+        if !self.enabled
+            || (self.unresolved_deletes.is_empty()
+                && self.deferred_confirmed_deletes.is_empty()
+                && self.deferred_download_clears.is_empty()
+                && self.deferred_download_cleanups.is_empty()
+                && self.deferred_delete_clears.is_empty()
+                && self.deferred_unsent_delete_clears.is_empty()
+                && self.deferred_restore_status.is_none()
+                && self.deferred_finish.is_none())
+        {
+            return Ok(());
+        }
+        let _lock = match self.transaction_with_deadline(deadline) {
+            Ok(lock) => lock,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::TimedOut) =>
+            {
+                return Err(error);
+            }
+            Err(_) => return Ok(()),
+        };
+        let Ok(mut family) = self.read() else {
+            return Ok(());
+        };
+        let mut changed = false;
+        let mut removed_ids = Vec::new();
+        let mut completed_confirmed_deletes = Vec::new();
+        let mut handed_off_confirmed_deletes = Vec::new();
+        let mut applied_notice: Option<String> = None;
+
+        // 1. Reconcile deferred confirmed remote deletions idempotently under `family.lock`
+        //    without ever stripping or overwriting another session's/op's reservation!
+        let confirmed_entries: Vec<(String, DeferredConfirmedDelete)> = self
+            .deferred_confirmed_deletes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, deferred) in confirmed_entries {
+            let Some(idx) = family.points.iter().position(|p| p.info.id == id) else {
+                completed_confirmed_deletes.push(id.clone());
+                removed_ids.push(id);
+                continue;
+            };
+            if family.points[idx].info.branch != self.id {
+                completed_confirmed_deletes.push(id);
+                continue;
+            }
+            let owned_by_other_delete = family.points[idx].pending_op.as_ref().is_some_and(|op| {
+                op.kind == PendingOpKind::Deleting
+                    && (op.session != session_id
+                        || op.op_id.as_deref() != deferred.op_id.as_deref())
+            });
+            let owned_by_other_kind = family.points[idx]
+                .pending_op
+                .as_ref()
+                .is_some_and(|op| op.kind != PendingOpKind::Deleting);
+            if owned_by_other_delete {
+                if family.points[idx].mark_remote_deleted(session_id, deferred.op_id.as_deref()) {
+                    changed = true;
+                }
+                handed_off_confirmed_deletes.push((id, deferred.op_id));
+                continue;
+            }
+            if owned_by_other_kind {
+                completed_confirmed_deletes.push(id);
+                continue;
+            }
+            if family.points[idx].info.pinned
+                || family
+                    .nodes
+                    .iter()
+                    .any(|n| n.info.checkpoint.as_deref() == Some(id.as_str()))
+            {
+                if family.points[idx].mark_remote_deleted(session_id, deferred.op_id.as_deref()) {
+                    changed = true;
+                }
+                completed_confirmed_deletes.push(id);
+                continue;
+            }
+            let data_dir = self.data().join(&id);
+            let data_removed = match fs::remove_dir_all(&data_dir) {
+                Ok(()) => true,
+                Err(e) if e.kind() == ErrorKind::NotFound => true,
+                Err(_) => false,
+            };
+            let frozen_removed = data_removed && storage::remove(&self.frozen(&id)).is_ok();
+            if data_removed && frozen_removed {
+                family.points.remove(idx);
+                changed = true;
+                if let Some(notice) = deferred.notice {
+                    applied_notice = Some(notice);
+                }
+                completed_confirmed_deletes.push(id.clone());
+                removed_ids.push(id);
+            } else {
+                if family.points[idx].mark_remote_deleted(session_id, deferred.op_id.as_deref()) {
+                    changed = true;
+                }
+                if !data_dir.exists() && family.points[idx].info.downloaded {
+                    family.points[idx].info.downloaded = false;
+                    changed = true;
+                }
+                completed_confirmed_deletes.push(id);
+            }
+        }
+
+        for id in &self.unresolved_deletes {
+            if removed_ids.contains(id)
+                || handed_off_confirmed_deletes.iter().any(|(cp, _)| cp == id)
+            {
+                continue;
+            }
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                let can_promote = !point.is_unresolved_delete()
+                    && point
+                        .pending_op
+                        .as_ref()
+                        .is_none_or(|op| op.session == session_id);
+                if can_promote {
+                    let existing_op_id = point.pending_op.as_ref().and_then(|op| op.op_id.clone());
+                    let existing_remote_deleted = point
+                        .pending_op
+                        .as_ref()
+                        .is_some_and(|op| op.remote_deleted);
+                    point.pending_op = Some(PendingPointOp {
+                        kind: PendingOpKind::Deleting,
+                        session: session_id.to_owned(),
+                        unresolved: true,
+                        remote_deleted: existing_remote_deleted,
+                        op_id: existing_op_id,
+                    });
+                    changed = true;
+                }
+            } else {
+                removed_ids.push(id.clone());
+            }
+        }
+
+        // 2. Clean up deferred download directories BEFORE clearing `pending_op` so ownership
+        //    verification `(PendingOpKind::Downloading, session_id, op_id)` runs while our exact
+        //    reservation is still present. NEVER delete another session/op's checkpoint data!
+        let mut cleaned_downloads = Vec::new();
+        for (id, op_id) in &self.deferred_download_cleanups {
+            let mut staging_ok = true;
+            if let Some(oid) = op_id.as_deref()
+                && let Some(staging_root) = self.download_staging_root(id, oid)
+            {
+                match fs::remove_dir_all(&staging_root) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(_) => staging_ok = false,
+                }
+            }
+            let should_remove_published = family
+                .points
+                .iter()
+                .find(|p| p.info.id == *id)
+                .is_some_and(|point| {
+                    !point.info.downloaded
+                        && point.owns_pending_op(
+                            PendingOpKind::Downloading,
+                            session_id,
+                            op_id.as_deref(),
+                        )
+                });
+            let published_ok = if should_remove_published {
+                let path = self.data().join(id);
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            } else {
+                true
+            };
+            if staging_ok && published_ok {
+                cleaned_downloads.push((id.clone(), op_id.clone()));
+            }
+        }
+
+        let mut cleared_downloads = Vec::new();
+        for (id, op_id) in &self.deferred_download_clears {
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.owns_pending_op(PendingOpKind::Downloading, session_id, op_id.as_deref()) {
+                    point.pending_op = None;
+                    if !self.data().join(id).exists() {
+                        point.info.downloaded = false;
+                    }
+                    changed = true;
+                }
+                cleared_downloads.push((id.clone(), op_id.clone()));
+            } else {
+                cleared_downloads.push((id.clone(), op_id.clone()));
+            }
+        }
+        let mut cleared_deletes = Vec::new();
+        for (id, op_id) in &self.deferred_delete_clears {
+            if self.unresolved_deletes.contains(id) {
+                cleared_deletes.push((id.clone(), op_id.clone()));
+                continue;
+            }
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.owns_pending_op(PendingOpKind::Deleting, session_id, op_id.as_deref())
+                    && !point.is_unresolved_delete()
+                {
+                    point.pending_op = None;
+                    changed = true;
+                }
+                cleared_deletes.push((id.clone(), op_id.clone()));
+            } else {
+                cleared_deletes.push((id.clone(), op_id.clone()));
+            }
+        }
+        let mut cleared_unsent_deletes = Vec::new();
+        for (id, op_id) in &self.deferred_unsent_delete_clears {
+            if self.unresolved_deletes.contains(id) {
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+                continue;
+            }
+            if let Some(point) = family.points.iter_mut().find(|p| p.info.id == *id) {
+                if point.owns_pending_op(PendingOpKind::Deleting, session_id, Some(op_id.as_str()))
+                {
+                    point.pending_op = None;
+                    changed = true;
+                }
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+            } else {
+                cleared_unsent_deletes.push((id.clone(), op_id.clone()));
+            }
+        }
+        let mut applied_restore_status = false;
+        if let Some(available) = self.deferred_restore_status {
+            if self.child() {
+                if let Ok(node) = family.node_mut(&self.id) {
+                    if node.info.available != available {
+                        node.info.available = available;
+                        changed = true;
+                    }
+                    applied_restore_status = true;
+                }
+            } else {
+                applied_restore_status = true;
+            }
+        }
+        let mut applied_finish = false;
+        if let Some(ref deferred_finish) = self.deferred_finish
+            && let Ok(node) = family.node_mut(&self.id)
+        {
+            node.info.last_run = Some(deferred_finish.run_id.clone());
+            node.info.compute = deferred_finish.compute.clone();
+            changed = true;
+            applied_finish = true;
+        }
+        if !changed || self.write(&family).is_ok() {
+            if let Some(notice) = applied_notice {
+                self.notice = Some(notice);
+            }
+            for id in completed_confirmed_deletes {
+                self.deferred_confirmed_deletes.remove(&id);
+            }
+            for (id, op_id) in handed_off_confirmed_deletes {
+                self.deferred_confirmed_deletes.remove(&id);
+                self.clear_active_point_op_if_matches(
+                    &id,
+                    PendingOpKind::Deleting,
+                    op_id.as_deref(),
+                );
+                self.unresolved_deletes.remove(&id);
+            }
+            for id in removed_ids {
+                self.clear_active_point_op(&id);
+            }
+            for entry in cleared_downloads {
+                self.deferred_download_clears.remove(&entry);
+            }
+            for entry in cleared_deletes {
+                let id = entry.0.clone();
+                self.deferred_delete_clears.remove(&entry);
+                self.clear_active_point_op_if_not_unresolved(&id);
+            }
+            for (id, op_id) in cleared_unsent_deletes {
+                self.deferred_unsent_delete_clears
+                    .retain(|(cp, oid)| !(cp == &id && oid == &op_id));
+                self.clear_active_point_op_if_not_unresolved(&id);
+            }
+            for entry in cleaned_downloads {
+                self.deferred_download_cleanups.remove(&entry);
+            }
+            if applied_restore_status {
+                self.deferred_restore_status = None;
+            }
+            if applied_finish {
+                self.deferred_finish = None;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn restore_inputs_spec(&self) -> Result<Option<(PathBuf, String, String)>> {
+        if !self.child() {
+            return Ok(None);
+        }
+        let family = self.read()?;
+        let point = family.inputs(&self.id)?;
+        Ok(Some((
+            self.data(),
+            point.info.id.clone(),
+            point.manifest.clone(),
+        )))
+    }
+    fn usage(
+        &self,
+        session_root: &Path,
+        current_session: Option<&str>,
+        current: Option<&Family>,
+    ) -> Result<u64> {
         let mut bytes = 0;
         for entry in fs::read_dir(self.project())? {
             let path = entry?.path();
@@ -369,11 +1134,11 @@ impl Branch {
             if path == self.dir
                 && let Some(family) = current
             {
-                bytes += family.bytes();
+                bytes += family.bytes(session_root, current_session, &self.active_point_ops);
             } else if let Some(family) =
                 storage::read_optional::<Family>(&path.join("family.json"))?
             {
-                bytes += family.bytes();
+                bytes += family.bytes(session_root, current_session, &self.active_point_ops);
             }
         }
         Ok(bytes)
@@ -399,31 +1164,57 @@ impl Branch {
         path.starts_with(self.project().parent().expect("branch root"))
     }
 
-    pub(super) fn restore_status(&mut self, available: bool) -> Result<()> {
+    pub(super) fn restore_status_with_deadline(
+        &mut self,
+        available: bool,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if self.child() {
-            let _lock = self.transaction()?;
-            let mut family = self.read()?;
+            let _lock = match self.transaction_with_deadline(deadline) {
+                Ok(lock) => lock,
+                Err(error) => {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
+            };
+            let mut family = match self.read() {
+                Ok(family) => family,
+                Err(error) => {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
+            };
             let info = &mut family.node_mut(&self.id)?.info;
             if info.available != available {
                 info.available = available;
-                self.write(&family)?;
+                if let Err(error) = self.write(&family) {
+                    self.deferred_restore_status = Some(available);
+                    return Err(error);
+                }
             }
+            self.deferred_restore_status = None;
         }
         Ok(())
     }
 
-    pub(super) fn restore(&self, worker: &Worker) -> Result<()> {
+    pub(super) fn restore_with_deadline(
+        &self,
+        worker: &Worker,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         if !self.child() {
             return Ok(());
         }
         let family = self.read()?;
         let point = family.inputs(&self.id)?;
-        worker.checkpoint(
-            &self.data(),
-            &point.info.id,
-            CheckpointCommand::Restore { manifest_sha256: &point.manifest },
-        )
-            .context("Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.")?;
+        let command = CheckpointCommand::Restore {
+            manifest_sha256: &point.manifest,
+        };
+        let result = match deadline {
+            Some(d) => worker.checkpoint_with_deadline(&self.data(), &point.info.id, command, d),
+            None => worker.checkpoint(&self.data(), &point.info.id, command),
+        };
+        result.context("Could not restore saved inputs. Check the runtime, packages and available storage. No cells were replayed.")?;
         Ok(())
     }
     pub(super) fn report(&mut self, error: impl std::fmt::Display) {
@@ -452,21 +1243,65 @@ fn original(config: &Config, id: &str, backend: &KernelBackend) -> BranchInfo {
 }
 
 impl Session {
-    fn init_family(&mut self) -> Result<()> {
+    pub(super) fn init_family(&mut self) -> Result<()> {
+        self.init_family_with_deadline(None)
+            .map_err(|fault| anyhow::anyhow!("{}", fault.message))
+    }
+
+    pub(super) fn init_family_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), Fault> {
         if self.branch.enabled {
             return Ok(());
         }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fault {
+                cause: Some(ErrorCause::Disconnected),
+                code: "unavailable",
+                message: "checkpoint capture timed out before initializing branch family".into(),
+            });
+        }
         let dir = &self.branch.dir;
         let root = self.branch.project().parent().expect("branch root");
-        fs::create_dir_all(root.parent().expect("state directory"))?;
+        fs::create_dir_all(root.parent().expect("state directory")).map_err(anyhow::Error::from)?;
         for folder in [root, self.branch.project(), dir, &self.branch.data()] {
             storage::private_dir(folder)?;
         }
-        let _lock = self.branch.transaction()?;
-        ensure!(
-            !dir.join("family.json").try_exists()?,
-            "Another session created this branch family. Reopen the notebook."
-        );
+        let _lock = self
+            .branch
+            .transaction_with_deadline(deadline)
+            .map_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == ErrorKind::TimedOut)
+                {
+                    Fault {
+                        cause: Some(ErrorCause::Disconnected),
+                        code: "unavailable",
+                        message: "checkpoint capture timed out while waiting for catalog lock"
+                            .into(),
+                    }
+                } else {
+                    Fault::from(err)
+                }
+            })?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Fault {
+                cause: Some(ErrorCause::Disconnected),
+                code: "unavailable",
+                message: "checkpoint capture timed out before initializing branch family".into(),
+            });
+        }
+        if dir
+            .join("family.json")
+            .try_exists()
+            .map_err(anyhow::Error::from)?
+        {
+            return Err(Fault::from(anyhow::anyhow!(
+                "Another session created this branch family. Reopen the notebook."
+            )));
+        }
         let mut family = Family::default();
         family.nodes.push(Node::new(original(
             &self.config,
@@ -476,12 +1311,13 @@ impl Session {
         if let Some(path) = &self.config.path {
             storage::write_json(&root.join(format!("{}.json", key(path))), &self.branch.dir)?;
         }
-        self.branch.write(&family)?;
+        // Callers publish the catalog change once their checkpoint, mark, or budget commits.
+        self.branch.persist(&family)?;
         self.branch.enabled = true;
         Ok(())
     }
 
-    fn branch_state(&self, managed: bool) -> Result<BranchState> {
+    pub(in crate::session) fn branch_state(&self, managed: bool) -> Result<BranchState> {
         let mut state = BranchState {
             current: self.branch.id.clone(),
             notice: self.branch.notice.clone(),
@@ -495,7 +1331,9 @@ impl Session {
             .transpose()?;
         if !managed && self.branch.project().try_exists()? {
             state.budget_bytes = self.branch.budget()?;
-            state.used_bytes = self.branch.usage(family.as_ref())?;
+            state.used_bytes =
+                self.branch
+                    .usage(&self.config.root, Some(&self.config.id), family.as_ref())?;
         }
         if let Some(family) = family {
             let marks = &family.node(&self.branch.id)?.marks;
@@ -523,10 +1361,7 @@ impl Session {
                         &self.config.root,
                         path,
                     ))?
-                    .filter(|id| {
-                        executions::valid_id(id)
-                            && client::session_socket(&self.config.root, id).exists()
-                    });
+                    .filter(|id| session_socket_alive(&self.config.root, id));
                 }
                 if info.parent.is_some() {
                     info.available &= self.available(family.inputs(&info.id)?);
@@ -564,6 +1399,15 @@ impl Session {
     }
 
     fn available(&self, point: &Point) -> bool {
+        if self.branch.is_unresolved_delete(&point.info.id)
+            || point.active_pending_op(
+                &self.config.root,
+                Some(&self.config.id),
+                &self.branch.active_point_ops,
+            ) == Some(PendingOpKind::Deleting)
+        {
+            return false;
+        }
         self.branch.frozen(&point.info.id).is_file()
             && (point.backend.is_colab()
                 || self
@@ -583,6 +1427,9 @@ impl Session {
 
     pub(super) fn branch_action(&mut self, action: BranchRequest, actor: &str) -> Response {
         use BranchRequest::*;
+        let _ = self
+            .branch
+            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
         let managed = actor.starts_with("agent:");
         if matches!(action, ListCheckpoints | ListBranches) {
             return Ok(Reply::Branch(Box::new(self.branch_state(managed)?)));
@@ -595,6 +1442,7 @@ impl Session {
         if self.recovery.is_some() {
             return Err(Fault::conflict("Resolve notebook recovery first."));
         }
+        self.require_not_reopen_required()?;
         let mut opened = None;
         let mut comparison = None;
         let mut kept = Vec::new();
@@ -602,7 +1450,11 @@ impl Session {
             ListCheckpoints | ListBranches => unreachable!(),
             CreateCheckpoint { names } => {
                 self.idle()?;
-                self.capture_inputs(&names)?;
+                if let checkpoints::CaptureCommitOutcome::CommittedWithDurabilityWarning(detail) =
+                    self.capture_inputs(&names)?
+                {
+                    return Err(Fault::from(anyhow::anyhow!("{detail}")));
+                }
             }
             MarkCheckpoint { cell, names } => {
                 self.idle()?;
@@ -626,7 +1478,12 @@ impl Session {
             SetBudget { bytes } => {
                 self.init_family()?;
                 let _lock = storage::lock(&self.branch.project().join("budget.lock"))?;
-                if bytes == 0 || bytes < self.branch.usage(None)? {
+                if bytes == 0
+                    || bytes
+                        < self
+                            .branch
+                            .usage(&self.config.root, Some(&self.config.id), None)?
+                {
                     return Err(Fault::invalid(
                         "The storage limit must cover the existing checkpoints.",
                     ));
@@ -644,11 +1501,21 @@ impl Session {
                     .ok_or_else(|| {
                         Fault::missing("Open the notebook that owns this checkpoint.")
                     })?;
+                if self.branch.is_unresolved_delete(&checkpoint)
+                    || point.active_pending_op(
+                        &self.config.root,
+                        Some(&self.config.id),
+                        &self.branch.active_point_ops,
+                    ) == Some(PendingOpKind::Deleting)
+                {
+                    return Err(Fault::conflict("This checkpoint is being deleted."));
+                }
                 point.info.pinned = pinned;
                 self.branch.write(&family)?;
             }
             DownloadCheckpoint { checkpoint } => self.manage_point(&checkpoint, true)?,
             DeleteCheckpoint { checkpoint } => self.manage_point(&checkpoint, false)?,
+            PruneCheckpoint { checkpoint } => self.prune_point(&checkpoint)?,
             CreateBranch { checkpoint, name } => {
                 let id = self.fork(&checkpoint, name)?;
                 opened = Some(self.open_child(&id)?);
@@ -713,8 +1580,14 @@ impl Session {
             .filter(|cell| cell.kind.is_executable())
     }
 
-    fn idle(&self) -> Result<(), Fault> {
-        if self.active.is_some() || !self.pending.is_empty() || self.pause.is_some() {
+    pub(in crate::session) fn idle(&self) -> Result<(), Fault> {
+        if self.active.is_some()
+            || !self.pending.is_empty()
+            || self.pause.is_some()
+            || self.has_checkpoint_in_flight()
+            || self.switch_backend_in_flight
+            || self.drive_sync_in_flight
+        {
             return Err(Fault::conflict("Wait for execution to finish first."));
         }
         Ok(())
@@ -729,7 +1602,7 @@ impl Session {
                 c.source_view(
                     self.revisions[&c.id],
                     result,
-                    result.is_none() && !c.outputs.is_empty(),
+                    result.is_none() && (!c.outputs.is_empty() || c.result_revision().is_some()),
                 )
             })
             .collect()
@@ -738,6 +1611,9 @@ impl Session {
 
 impl Session {
     fn fork(&mut self, checkpoint: &str, name: String) -> Result<String> {
+        let _ = self
+            .branch
+            .reconcile_unresolved_deletes(&self.config.root, &self.config.id, None);
         let name = name.trim();
         ensure!(
             !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control),

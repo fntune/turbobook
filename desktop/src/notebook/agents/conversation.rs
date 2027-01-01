@@ -160,10 +160,10 @@ impl<'a> Turn<'a> {
         }
     }
 
-    pub(super) fn revision(self) -> Option<u64> {
+    pub(super) fn revision(self) -> Option<(u64, u64)> {
         match self {
             Self::Saved(_) => None,
-            Self::Live(turn) => Some(turn.revision),
+            Self::Live(turn) => Some(turn.live_revision()),
         }
     }
 }
@@ -179,6 +179,7 @@ impl<'a> Turns<'a> {
             && let Some(current) = live.filter(|turn| turn.id.as_deref() == Some(last.id.as_str()))
         {
             if last.status == TurnStatus::Running
+                || (current.unsaved && current.status != last.status)
                 || (current.status == TurnStatus::Complete && current.status != last.status)
             {
                 saved = &saved[..saved.len() - 1];
@@ -205,7 +206,7 @@ impl<'a> Turns<'a> {
 #[derive(Eq, PartialEq)]
 struct TurnStamp {
     id: String,
-    live_revision: Option<u64>,
+    live_revision: Option<(u64, u64)>,
 }
 
 enum CachedSegment {
@@ -277,7 +278,7 @@ impl ReplyFade {
 struct StreamingReply {
     turn: String,
     row: usize,
-    revision: Option<u64>,
+    revision: Option<(u64, u64)>,
     source: String,
     view: Entity<TextViewState>,
     fade: Rc<ReplyFade>,
@@ -291,14 +292,13 @@ pub(super) enum TextChange {
 }
 
 impl StreamingReply {
-    fn text_change(&self, revision: Option<u64>, text: &str) -> TextChange {
-        // Within a live turn revision, changes to the source are append-only.
-        let suffix = if revision.is_some() && self.revision == revision {
-            Some(&text[self.source.len()..])
-        } else {
-            text.strip_prefix(&self.source)
-        };
-        match suffix {
+    fn text_change(&self, revision: Option<(u64, u64)>, text: &str) -> TextChange {
+        if self.revision.map(|(stream, _)| stream) != revision.map(|(stream, _)| stream) {
+            return TextChange::Replace(text.to_owned());
+        }
+        // Verify prefix instead of slicing by source length so shorter,
+        // equal-length, or mid-character replays after rejoin replace safely.
+        match text.strip_prefix(&self.source) {
             Some("") => TextChange::Unchanged,
             Some(delta) => TextChange::Append(delta.to_owned()),
             None => TextChange::Replace(text.to_owned()),
@@ -307,7 +307,7 @@ impl StreamingReply {
 
     fn update_text(
         &mut self,
-        revision: Option<u64>,
+        revision: Option<(u64, u64)>,
         change: TextChange,
         _window: &Window,
         cx: &mut Context<Notebook>,
@@ -365,7 +365,7 @@ struct Markdown {
     preview: Option<Entity<TextViewState>>,
     segments: Vec<CachedSegment>,
     source: SharedString,
-    revision: Option<u64>,
+    revision: Option<(u64, u64)>,
     generation: u64,
     row: usize,
     last_used: u64,
@@ -558,7 +558,12 @@ impl Conversation {
 
     // End the project read before updating the text entity. Copy only the
     // appended bytes, including when several network chunks arrive per frame.
-    pub(super) fn text_change(&self, turn: &str, revision: Option<u64>, text: &str) -> TextChange {
+    pub(super) fn text_change(
+        &self,
+        turn: &str,
+        revision: Option<(u64, u64)>,
+        text: &str,
+    ) -> TextChange {
         let Some(reply) = self.streaming.as_ref().filter(|r| r.turn == turn) else {
             return TextChange::Append(text.to_owned());
         };
@@ -582,7 +587,7 @@ impl Conversation {
         }) else {
             return false;
         };
-        let revision = Some(turn.revision);
+        let revision = Some(turn.live_revision());
         let change = reply.text_change(revision, &turn.text);
         #[cfg(feature = "agent-benchmark")]
         let previous_parsed_len = reply.view.read(cx).rendered_text().source().len();
@@ -596,7 +601,7 @@ impl Conversation {
         &mut self,
         row: usize,
         turn: &str,
-        revision: Option<u64>,
+        revision: Option<(u64, u64)>,
         change: TextChange,
         window: &Window,
         cx: &mut Context<Notebook>,
@@ -647,7 +652,7 @@ impl Conversation {
         &mut self,
         row: usize,
         turn: &str,
-        revision: Option<u64>,
+        revision: Option<(u64, u64)>,
         source: SharedString,
         window: &mut Window,
         cx: &mut Context<Notebook>,
@@ -766,7 +771,7 @@ impl Conversation {
         &mut self,
         row: usize,
         turn: &str,
-        revision: Option<u64>,
+        revision: Option<(u64, u64)>,
         source: &str,
         colors: Colors,
         cx: &Context<Notebook>,
@@ -1921,6 +1926,59 @@ mod tests {
         let rows = Turns::new(std::slice::from_ref(&turn), Some(&live));
         assert_eq!(rows.len(), 1);
         assert!(matches!(rows.get(0), Some(Turn::Saved(_))));
+    }
+
+    #[gpui_kit::test]
+    fn rejoined_stream_with_shorter_or_mutated_text_replaces_without_panicking(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
+        window
+            .update(cx, |_, _, cx| {
+                let first = LiveTurn::fixture("turn-1", "Prompt");
+                let rejoined = LiveTurn::fixture("turn-1", "Prompt");
+                assert_ne!(first.live_revision(), rejoined.live_revision());
+
+                let view = cx.new(|cx| TextViewState::markdown("", cx));
+                let parsed = cx.observe(&view, |_, _, _| {});
+                let reply = StreamingReply {
+                    turn: "turn-1".into(),
+                    row: 0,
+                    revision: Some(first.live_revision()),
+                    source: "hello 🌍 world".into(),
+                    view,
+                    fade: Rc::default(),
+                    _parsed: parsed,
+                };
+
+                // Shorter non-empty replay at colliding revision falls back to Replace instead of slicing past end.
+                assert!(matches!(
+                    reply.text_change(Some(first.live_revision()), "hello"),
+                    TextChange::Replace(ref s) if s == "hello"
+                ));
+                // Multi-byte UTF-8 boundary difference falls back to Replace cleanly.
+                assert!(matches!(
+                    reply.text_change(Some(first.live_revision()), "hello 🚀 world!"),
+                    TextChange::Replace(ref s) if s == "hello 🚀 world!"
+                ));
+                // Equal-length mutated text falls back to Replace instead of emitting empty Append.
+                assert!(matches!(
+                    reply.text_change(Some(first.live_revision()), "HELLO 🌍 world"),
+                    TextChange::Replace(ref s) if s == "HELLO 🌍 world"
+                ));
+                // Valid prefix extension at matching revision appends only the suffix.
+                assert!(matches!(
+                    reply.text_change(Some(first.live_revision()), "hello 🌍 world!"),
+                    TextChange::Append(ref s) if s == "!"
+                ));
+                // Distinct stream identity on rejoin forces Replace even when prefix matches.
+                assert!(matches!(
+                    reply.text_change(Some(rejoined.live_revision()), "hello 🌍 world!"),
+                    TextChange::Replace(ref s) if s == "hello 🌍 world!"
+                ));
+            })
+            .unwrap();
     }
 
     #[test]

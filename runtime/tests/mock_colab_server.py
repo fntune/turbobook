@@ -19,9 +19,11 @@ import time
 import types
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_EXEC_LOCK = threading.Lock()
 
 
 def _ws_recv_frame(sock: Any) -> tuple[int, bytes] | None:
@@ -72,10 +74,54 @@ class _MockKernel:
         self.globals: dict[str, Any] = {}
         self.interrupt_event = threading.Event()
         self.stdin_queue: queue.Queue[str] = queue.Queue()
+        self._exec_queue: queue.Queue[Callable[[], None] | None] = queue.Queue()
+        self._closed = False
+        self._worker = threading.Thread(
+            target=self._run_loop, name=f"mock-kernel-{kernel_id}", daemon=True
+        )
+        self._worker.start()
+
+    def _run_loop(self) -> None:
+        while True:
+            task = self._exec_queue.get()
+            if task is None:
+                return
+            try:
+                task()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    def submit(self, fn: Callable[[], None]) -> None:
+        if not self._closed:
+            self._exec_queue.put(fn)
 
     def reset(self) -> None:
-        self.globals.clear()
-        self.interrupt_event.clear()
+        done = threading.Event()
+
+        def _do_reset() -> None:
+            conns = self.globals.get("__turbobook_sql_conns__")
+            if isinstance(conns, dict):
+                for c in list(conns.values()):
+                    with contextlib.suppress(Exception):
+                        c.close()
+            self.globals.clear()
+            self.interrupt_event.clear()
+            done.set()
+
+        if not self._closed:
+            self._exec_queue.put(_do_reset)
+            done.wait(timeout=5.0)
+        else:
+            self.globals.clear()
+            self.interrupt_event.clear()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._exec_queue.put(None)
+        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=2.0)
 
 
 class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -369,6 +415,7 @@ class MockColabServer:
                     if removed is None:
                         self._send_json(404, {"error": "kernel not found"})
                     else:
+                        removed.close()
                         self._send_json(204, {})
                     return
                 if path.startswith("/v1beta/runtimes/"):
@@ -504,11 +551,15 @@ class MockColabServer:
     def close(self) -> None:
         self._httpd.shutdown()
         self._httpd.server_close()
+        with self.lock:
+            kernels = list(self.kernels.values())
+        for kernel in kernels:
+            kernel.close()
 
     def _serve_ws_kernel(self, sock: Any, kernel: _MockKernel) -> None:
         send_lock = threading.Lock()
 
-        def send_msg(channel: str, msg_type: str, content: dict[str, Any], parent_header: dict[str, Any]) -> None:
+        def send_msg(channel: str, msg_type: str, content: dict[str, Any], parent_header: dict[str, Any]) -> bool:
             envelope = {
                 "channel": channel,
                 "header": {
@@ -520,14 +571,19 @@ class MockColabServer:
                 "metadata": {},
                 "content": content,
             }
-            with send_lock:
-                _ws_send_frame(sock, 0x1, json.dumps(envelope).encode("utf-8"))
+            try:
+                with send_lock:
+                    _ws_send_frame(sock, 0x1, json.dumps(envelope).encode("utf-8"))
+                return True
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return False
 
         def run_code(code: str, parent_header: dict[str, Any], silent: bool) -> None:
             kernel.interrupt_event.clear()
 
             def _mock_input(prompt: str = "") -> str:
-                send_msg("stdin", "input_request", {"prompt": str(prompt), "password": False}, parent_header)
+                if not send_msg("stdin", "input_request", {"prompt": str(prompt), "password": False}, parent_header):
+                    raise EOFError("client disconnected")
                 return kernel.stdin_queue.get(timeout=10.0)
 
             def _mock_display(data: Any, raw: bool = False) -> None:
@@ -571,80 +627,81 @@ class MockColabServer:
 
             import sys
 
-            prev_ipy = sys.modules.get("IPython")
-            prev_ipy_disp = sys.modules.get("IPython.display")
-            sys.modules["IPython"] = fake_ipy
-            sys.modules["IPython.display"] = fake_ipy_display
-            try:
-                tree = ast.parse(code, mode="exec")
-                last_expr = None
-                if tree.body and isinstance(tree.body[-1], ast.Expr):
-                    last_expr = ast.Expression(tree.body.pop().value)
-                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                    exec(compile(tree, "<colab>", "exec"), ns)
-                    result = eval(compile(last_expr, "<colab>", "eval"), ns) if last_expr is not None else None
-                stdout_text = out_buf.getvalue()
-                stderr_text = err_buf.getvalue()
-                # A shell reply can arrive before the final IOPub data.
-                if stdout_text:
-                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
-                    send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
-                if stderr_text:
-                    send_msg("iopub", "stream", {"name": "stderr", "text": stderr_text}, parent_header)
-                if result is not None and not silent:
+            with _EXEC_LOCK:
+                prev_ipy = sys.modules.get("IPython")
+                prev_ipy_disp = sys.modules.get("IPython.display")
+                sys.modules["IPython"] = fake_ipy
+                sys.modules["IPython.display"] = fake_ipy_display
+                try:
+                    tree = ast.parse(code, mode="exec")
+                    last_expr = None
+                    if tree.body and isinstance(tree.body[-1], ast.Expr):
+                        last_expr = ast.Expression(tree.body.pop().value)
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        exec(compile(tree, "<colab>", "exec"), ns)
+                        result = eval(compile(last_expr, "<colab>", "eval"), ns) if last_expr is not None else None
+                    stdout_text = out_buf.getvalue()
+                    stderr_text = err_buf.getvalue()
+                    # A shell reply can arrive before the final IOPub data.
+                    if stdout_text:
+                        send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
+                        send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
+                    if stderr_text:
+                        send_msg("iopub", "stream", {"name": "stderr", "text": stderr_text}, parent_header)
+                    if result is not None and not silent:
+                        send_msg(
+                            "iopub",
+                            "execute_result",
+                            {"data": {"text/plain": repr(result)}, "metadata": {}},
+                            parent_header,
+                        )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                    if not stdout_text:
+                        send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
+                except KeyboardInterrupt:
                     send_msg(
                         "iopub",
-                        "execute_result",
-                        {"data": {"text/plain": repr(result)}, "metadata": {}},
+                        "error",
+                        {"ename": "KeyboardInterrupt", "evalue": "interrupted", "traceback": ["KeyboardInterrupt"]},
                         parent_header,
                     )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-                if not stdout_text:
-                    send_msg("shell", "execute_reply", {"status": "ok"}, parent_header)
-            except KeyboardInterrupt:
-                send_msg(
-                    "iopub",
-                    "error",
-                    {"ename": "KeyboardInterrupt", "evalue": "interrupted", "traceback": ["KeyboardInterrupt"]},
-                    parent_header,
-                )
-                send_msg(
-                    "shell",
-                    "execute_reply",
-                    {"status": "abort", "ename": "KeyboardInterrupt", "evalue": "interrupted"},
-                    parent_header,
-                )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-            except Exception as err:
-                stdout_text = out_buf.getvalue()
-                if stdout_text:
-                    send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
-                send_msg(
-                    "iopub",
-                    "error",
-                    {
-                        "ename": type(err).__name__,
-                        "evalue": str(err),
-                        "traceback": [f"{type(err).__name__}: {err}"],
-                    },
-                    parent_header,
-                )
-                send_msg(
-                    "shell",
-                    "execute_reply",
-                    {"status": "error", "ename": type(err).__name__, "evalue": str(err)},
-                    parent_header,
-                )
-                send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
-            finally:
-                if prev_ipy is None:
-                    sys.modules.pop("IPython", None)
-                else:
-                    sys.modules["IPython"] = prev_ipy
-                if prev_ipy_disp is None:
-                    sys.modules.pop("IPython.display", None)
-                else:
-                    sys.modules["IPython.display"] = prev_ipy_disp
+                    send_msg(
+                        "shell",
+                        "execute_reply",
+                        {"status": "abort", "ename": "KeyboardInterrupt", "evalue": "interrupted"},
+                        parent_header,
+                    )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                except Exception as err:
+                    stdout_text = out_buf.getvalue()
+                    if stdout_text:
+                        send_msg("iopub", "stream", {"name": "stdout", "text": stdout_text}, parent_header)
+                    send_msg(
+                        "iopub",
+                        "error",
+                        {
+                            "ename": type(err).__name__,
+                            "evalue": str(err),
+                            "traceback": [f"{type(err).__name__}: {err}"],
+                        },
+                        parent_header,
+                    )
+                    send_msg(
+                        "shell",
+                        "execute_reply",
+                        {"status": "error", "ename": type(err).__name__, "evalue": str(err)},
+                        parent_header,
+                    )
+                    send_msg("iopub", "status", {"execution_state": "idle"}, parent_header)
+                finally:
+                    if prev_ipy is None:
+                        sys.modules.pop("IPython", None)
+                    else:
+                        sys.modules["IPython"] = prev_ipy
+                    if prev_ipy_disp is None:
+                        sys.modules.pop("IPython.display", None)
+                    else:
+                        sys.modules["IPython.display"] = prev_ipy_disp
 
         while True:
             frame = _ws_recv_frame(sock)
@@ -658,7 +715,10 @@ class MockColabServer:
                     pass
                 break
             if opcode == 0x9:
-                _ws_send_frame(sock, 0xA, payload)
+                try:
+                    _ws_send_frame(sock, 0xA, payload)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    break
                 continue
             if opcode != 0x1:
                 continue
@@ -667,11 +727,9 @@ class MockColabServer:
             msg_type = header.get("msg_type")
             content = msg.get("content") or {}
             if msg_type == "execute_request":
-                threading.Thread(
-                    target=run_code,
-                    args=(str(content.get("code", "")), header, bool(content.get("silent", False))),
-                    daemon=True,
-                ).start()
+                code = str(content.get("code", ""))
+                silent = bool(content.get("silent", False))
+                kernel.submit(lambda c=code, h=header, s=silent: run_code(c, h, s))
             elif msg_type == "input_reply":
                 kernel.stdin_queue.put(str(content.get("value", "")))
             elif msg_type == "complete_request":

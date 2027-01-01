@@ -23,7 +23,7 @@ fn complete(turn: RunningTurn) -> Result<Vec<NotebookLink>> {
                 // Acceptance must use only notebook tools available to an already signed-in adapter.
                 turn.answer(&request_id, None)?;
             }
-            TurnEvent::Finished(status) => {
+            TurnEvent::Finished(status) | TurnEvent::FinishedUnsaved { status, .. } => {
                 ensure!(
                     status == TurnStatus::Complete,
                     "Adapter returned {status:?}"

@@ -37,6 +37,8 @@ The installer selects the [latest stable release](https://github.com/fntune/turb
 
 > [!WARNING]
 > In beta.20, use **Close** to keep a notebook branch. Reject agent requests to delete branches. An earlier request can delete newer edits. Deleting a branch after a crash can also remove work that you could still recover.
+>
+> **Fixed in beta.21 / beta.22:** The server now re-checks the branch's session, revision, saved file, and pending recovery state when you approve deletion, cancelling stale requests before anything is removed. See [docs/notebook-branches.md](docs/notebook-branches.md).
 
 See [GitHub Releases](https://github.com/fntune/turbobook/releases) for published builds. The [Mac App Store build instructions](desktop/store/README.md) cover the sandboxed version with bundled Python.
 
@@ -239,7 +241,7 @@ turbobook session start /abs/path/to/project/analysis.tb
 }
 ```
 
-The Mac app connects to fx and custom ACP agents in **Settings → Connections**. Press `⌘K` for a temporary prompt over the notebook. Press `⌘↩` to send the question. Continue in **Turbobook Agent**. To move the pane, use **Settings → Appearance → Agent pane**. Managed agents have a separate [set of eight tools](docs/agent-workflow.md#managed-tools). The external MCP configuration above gives a trusted client broader notebook access.
+The Mac app connects to fx and custom ACP agents in **Settings → Connections**. Press `⌘K` for a temporary prompt over the notebook. Press `⌘↩` to send the question. Continue in **Turbobook Agent**. To move the pane, use **Settings → Appearance → Agent pane**. Managed agents have a separate [set of 16 tools](docs/agent-workflow.md#managed-tools) (availability depends on Ask, Explore, or Live mode). The external MCP configuration above gives a trusted client broader notebook access.
 
 ---
 

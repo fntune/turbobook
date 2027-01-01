@@ -61,10 +61,10 @@ A Turbobook notebook (`.tb`) is indented two-space JSON with a stable UUID per c
 | Field | Meaning |
 | --- | --- |
 | `id` | Unique non-empty string (random UUID v4 by default), preserved for the lifetime of the cell. |
-| `type` | `"code"` (default when omitted) or `"markdown"`. |
-| `source` | Cell source text (Python code or Markdown). |
-| `outputs` | Saved output array (always empty for Markdown cells). Output kinds: `stream` (`name`: `"stdout"` or `"stderr"`, `text`), `execute_result` / `display_data` (`text` and MIME `data` map including `text/plain`, `image/png`, `application/vnd.turbobook.table+json`), and `error` (`ename`, `evalue`, `traceback`, `text`). |
-| `meta` | Optional execution and provenance metadata (see below). |
+| `type` | `"code"` (default when omitted), `"markdown"`, or `"sql"`. |
+| `source` | Cell source text (Python code, Markdown, or SQL). |
+| `outputs` | Saved output array (always empty for Markdown cells). Output kinds: `stream` (`name`: `"stdout"` or `"stderr"`, `text`), `execute_result` / `display_data` (`text` and MIME `data` map including `text/plain`, `image/png`, `application/vnd.turbobook.table+json`, `application/vnd.turbobook.chart+json`, and `application/vnd.turbobook.widget+json`), and `error` (`ename`, `evalue`, `traceback`, `text`). |
+| `meta` | Optional execution, layout, SQL, and provenance metadata (see below). |
 
 ### Cell metadata (`cells[].meta`)
 
@@ -75,7 +75,11 @@ A Turbobook notebook (`.tb`) is indented two-space JSON with a stable UUID per c
 | `turbobook_source_revision` | Monotonic source revision integer for optimistic concurrency (`>= 1`). |
 | `turbobook_result_revision` | Cell source revision that produced the stored `outputs`. |
 | `turbobook_result_actor` | Actor object (`{"id": "...", "kind": "terminal" \| "mac" \| "cli" \| "editor"}`) that executed the cell. |
-| `ipynb` / `ipynb_cell_type` | Preserved Jupyter cell metadata (including `ipynb_cell_type: "raw"` so nbformat raw cells round-trip losslessly). |
+| `connection` | Optional named SQL connection (from `connections.toml` or `local`) for `"sql"` cells. |
+| `into` | Optional Python variable name receiving the result of a `"sql"` cell: a pandas or Polars DataFrame when available locally (or a pandas DataFrame on Colab), falling back to a list-based table (`_TableResult`, a `list` of row dicts) locally or a plain `list` of dicts on Colab when pandas is unavailable. |
+| `collapsed` | Boolean (`true` when present): cell source is folded in the editor. |
+| `output_collapsed` | Boolean (`true` when present): cell output is collapsed in the editor. |
+| `ipynb` / `ipynb_cell_type` | Preserved Jupyter cell metadata (including `ipynb_cell_type: "raw"` so nbformat raw cells preserve their cell type on round-trip, and `ipynb.cellView` such as `"form"` for Colab `#@param` form cells). |
 
 Clearing outputs (`cell clear`, `/clear`, or converting a cell to Markdown) removes `outputs`, `exec_count`, `exec_ms`, `turbobook_result_revision`, and `turbobook_result_actor`.
 
@@ -85,26 +89,30 @@ Saves are written through atomic temporary-file replacement + `fsync`, preservin
 
 ---
 
-## Jupyter `.ipynb` Import & Export
+## Jupyter `.ipynb` Import & Multi-Format Export
 
-Turbobook includes a lossless **nbformat v4** bridge in the CLI and inline terminal:
+Turbobook includes an **nbformat v4** bridge plus multi-format export (`py`, `md`, `html`, `ipynb`) in the CLI and inline terminal:
 
 ```sh
 # Import a Jupyter notebook (.ipynb -> .tb)
 turbobook import report.ipynb                    # writes report.tb
 turbobook import report.ipynb -o out.tb --force  # custom output path, overwrite if present
 
-# Export a Turbobook notebook (.tb -> .ipynb, nbformat 4.5)
-turbobook export report.tb                       # writes report.ipynb
-turbobook export report.tb -o out.ipynb --force  # custom output path, overwrite if present
+# Export a Turbobook notebook (.tb -> .ipynb, .py, .md, or standalone .html)
+turbobook export report.tb                                 # writes report.ipynb (nbformat 4.5)
+turbobook export report.tb --format py -o report.py        # Python script
+turbobook export report.tb --format md -o report.md        # Markdown document
+turbobook export report.tb --format html -o report.html    # standalone HTML report
+turbobook export report.tb -o report.exported.ipynb        # custom output path (add --force to overwrite an existing file)
 ```
 
 Inside the interactive terminal, use `/export [path.ipynb] [--force]` or `:export [path.ipynb]` (`:export!` to overwrite).
 
-### What is preserved
+### What is preserved (and what is not)
 
 - **Cells & IDs:** `code`, `markdown`, and `raw` cells (stored as `markdown` with `meta.ipynb_cell_type = "raw"` and exported back as `"raw"`). Unique `.ipynb` cell IDs are kept; missing or duplicate IDs receive fresh UUIDs.
 - **Execution state:** `execution_count` maps to/from `meta.exec_count`.
 - **Outputs:** `stream` (`stdout`/`stderr`), `execute_result`, `display_data` (including `text/plain`, base64 `image/png`, and JSON MIME bundles), and `error` (`ename`, `evalue`, `traceback`).
 - **Metadata:** Notebook-level (`kernelspec`, `language_info`, custom fields) and cell-level `metadata` objects round-trip under `metadata.ipynb` / `cells[].meta.ipynb`. Default `python3` kernelspec metadata is populated on export if absent.
+- **Not preserved on round-trip:** Markdown cell `attachments` and rich output `metadata` (per-output display metadata on `execute_result` / `display_data`) are not preserved across `.ipynb` -> `.tb` -> `.ipynb` conversion. Export to a separate file (e.g. `report.exported.ipynb`) rather than overwriting the original `.ipynb` if you need to retain those fields.
 - **Safety:** Both `import` and `export` refuse to overwrite an existing destination file unless `--force` is specified.

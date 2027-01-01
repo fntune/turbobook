@@ -23,7 +23,11 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicI32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -142,6 +146,18 @@ pub enum TurnStatus {
     NeedsNewSession(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecoveredReply {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub response: String,
+    #[serde(default)]
+    pub activity: Vec<String>,
+    #[serde(default)]
+    pub links: Vec<NotebookLink>,
+    pub status: TurnStatus,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TurnRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -160,6 +176,8 @@ pub struct TurnRecord {
     pub status: TurnStatus,
     pub session: Option<String>,
     scope: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pending_cancel: bool,
 }
 
 impl TurnRecord {
@@ -169,25 +187,32 @@ impl TurnRecord {
 
     fn collect_receipts(&mut self, offset: &mut u64, stage: ReceiptStage) -> Result<()> {
         let scope = self.scope.as_ref().context("missing turn scope")?;
-        for link in read_receipts(scope, &self.id, offset)? {
+        let (links, mut first_error) = read_receipts(scope, &self.id, offset)?;
+        for link in links {
             if !self.links.contains(&link) {
                 self.links.push(link);
             }
         }
-        if stage == ReceiptStage::Active || self.context.policy.is_none() {
-            return Ok(());
-        }
-        // The completed receipt has the chart flag. Only recover runs whose
-        // tool stopped before it could write that receipt.
-        let started = crate::mcp::guided::started_runs(scope);
-        for link in read_receipts(&started, &self.id, &mut 0)? {
-            if !self
-                .links
-                .iter()
-                .any(|existing| existing.session == link.session && existing.run == link.run)
-            {
-                self.links.push(link);
+        if stage != ReceiptStage::Active && self.context.policy.is_some() {
+            // The completed receipt has the chart flag. Only recover runs whose
+            // tool stopped before it could write that receipt.
+            let started = crate::mcp::guided::started_runs(scope);
+            let (started_links, started_error) = read_receipts(&started, &self.id, &mut 0)?;
+            if first_error.is_none() {
+                first_error = started_error;
             }
+            for link in started_links {
+                if !self
+                    .links
+                    .iter()
+                    .any(|existing| existing.session == link.session && existing.run == link.run)
+                {
+                    self.links.push(link);
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -250,7 +275,23 @@ pub enum TurnEvent {
     PermissionClosed(String),
     ControlFailed(String),
     HistoryWarning(HistoryWarning),
+    Disconnected(String),
     Finished(TurnStatus),
+    FinishedUnsaved {
+        status: TurnStatus,
+        #[serde(default = "default_save_reply_warning")]
+        warning: HistoryWarning,
+    },
+}
+
+fn default_save_reply_warning() -> HistoryWarning {
+    HistoryWarning::SaveReply
+}
+
+impl TurnEvent {
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Finished(_) | Self::FinishedUnsaved { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -278,32 +319,143 @@ impl HistoryWarning {
     }
 }
 
+struct WorkerHandle {
+    thread: Option<thread::JoinHandle<()>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+    child_pgid: Arc<AtomicI32>,
+}
+
+struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut finished = lock.lock().expect("agent worker state");
+        *finished = true;
+        cvar.notify_all();
+    }
+}
+
+enum ControlChannel {
+    Local(mpsc::Sender<Input>),
+    Hosted(mpsc::Sender<(host::Control, Option<async_channel::Sender<Result<()>>>)>),
+}
+
 pub struct RunningTurn {
     pub id: String,
     pub events: async_channel::Receiver<TurnEvent>,
     pub created_thread: Option<AgentThread>,
-    control: mpsc::Sender<Input>,
+    control: ControlChannel,
     cancel_on_drop: bool,
+    worker: Option<WorkerHandle>,
 }
 
 impl RunningTurn {
     pub fn cancel(&self) -> Result<()> {
-        Ok(self.control.send(Input::Cancel(self.id.clone()))?)
+        match &self.control {
+            ControlChannel::Local(tx) => Ok(tx.send(Input::Cancel(self.id.clone()))?),
+            ControlChannel::Hosted(tx) => Ok(tx.send((host::Control::Cancel, None))?),
+        }
+    }
+
+    pub fn cancel_with_outcome(&self) -> Result<async_channel::Receiver<Result<()>>> {
+        let (reply_tx, reply_rx) = async_channel::bounded(1);
+        match &self.control {
+            ControlChannel::Local(tx) => {
+                tx.send(Input::Cancel(self.id.clone()))?;
+                let _ = reply_tx.try_send(Ok(()));
+            }
+            ControlChannel::Hosted(tx) => {
+                tx.send((host::Control::Cancel, Some(reply_tx)))?;
+            }
+        }
+        Ok(reply_rx)
     }
 
     pub fn answer(&self, request_id: &str, option_id: Option<&str>) -> Result<()> {
-        Ok(self.control.send(Input::Answer {
-            turn: self.id.clone(),
-            request: request_id.into(),
-            option: option_id.map(str::to_owned),
-        })?)
+        match &self.control {
+            ControlChannel::Local(tx) => Ok(tx.send(Input::Answer {
+                turn: self.id.clone(),
+                request: request_id.into(),
+                option: option_id.map(str::to_owned),
+            })?),
+            ControlChannel::Hosted(tx) => Ok(tx.send((
+                host::Control::Answer {
+                    request: request_id.into(),
+                    option: option_id.map(str::to_owned),
+                },
+                None,
+            ))?),
+        }
     }
+
+    fn local_control(&self) -> mpsc::Sender<Input> {
+        match &self.control {
+            ControlChannel::Local(tx) => tx.clone(),
+            ControlChannel::Hosted(_) => panic!("local_control called on hosted RunningTurn"),
+        }
+    }
+
+    pub(super) fn join_within(&mut self, timeout: Duration) {
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if wait_worker_done(&worker.done, timeout)
+            && let Some(handle) = worker.thread.take()
+        {
+            let _ = handle.join();
+        }
+    }
+
+    pub(super) fn shutdown_and_join(&mut self, timeout: Duration) {
+        self.events.close();
+        let _ = self.cancel();
+        let Some(worker) = self.worker.as_mut() else {
+            return;
+        };
+        if !wait_worker_done(&worker.done, timeout) {
+            let pgid = worker.child_pgid.load(Ordering::SeqCst);
+            if pgid > 0 {
+                // Fallback kill for a detached CLI or adapter process group if
+                // the worker thread did not unwind within the bounded timeout.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+                let _ = wait_worker_done(&worker.done, Duration::from_millis(500));
+            }
+        }
+        if worker.thread.as_ref().is_some_and(|h| h.is_finished())
+            && let Some(handle) = worker.thread.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_worker_done(done: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+    let (lock, cvar) = done;
+    let guard = lock.lock().expect("agent worker state");
+    if *guard {
+        return true;
+    }
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, timeout, |finished| !*finished)
+        .expect("agent worker state");
+    *guard
 }
 
 impl Drop for RunningTurn {
     fn drop(&mut self) {
         if self.cancel_on_drop {
-            let _ = self.cancel();
+            if self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.thread.is_some())
+            {
+                self.shutdown_and_join(Duration::from_secs(3));
+            } else {
+                let _ = self.cancel();
+            }
         }
     }
 }
@@ -344,6 +496,10 @@ impl AgentRuntime {
         }
     }
 
+    pub fn store(&self) -> &ThreadStore {
+        &self.store
+    }
+
     pub fn delete(&self, id: &str) -> Result<AgentThread> {
         let row = self.store.delete(id)?;
         let adapter = self.idle.lock().expect("idle agents").take(id);
@@ -358,6 +514,21 @@ impl AgentRuntime {
             .as_ref()
             .context("only host turns can be rejoined")?;
         host::attach(transport.clone(), self.store.project.clone(), turn, None)
+    }
+
+    pub fn cancel_turn(&self, turn: Uuid) -> Result<()> {
+        let transport = self
+            .store
+            .transport
+            .as_ref()
+            .context("only host turns can be cancelled directly")?;
+        transport.call::<()>(
+            &self.store.project,
+            host::AgentCall::Control {
+                turn,
+                command: host::Control::Cancel,
+            },
+        )
     }
 
     pub fn start(
@@ -478,6 +649,7 @@ impl AgentRuntime {
             status: TurnStatus::Running,
             session: None,
             scope: Some(transport.scope()),
+            pending_cancel: false,
         };
         let (events, receiver) = async_channel::bounded(256);
         if row.turns.is_empty() && !row.title_custom && row.title == "New thread" {
@@ -495,6 +667,8 @@ impl AgentRuntime {
         row.updated = storage::now();
         self.store.save(&row)?;
         let created_thread = inline.then(|| row.clone());
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let child_pgid = Arc::new(AtomicI32::new(0));
         let mut work = Work {
             store: self.store.clone(),
             row,
@@ -504,13 +678,16 @@ impl AgentRuntime {
             receipt_offset: 0,
             tool_titles: HashMap::new(),
             owner: None,
+            child_pgid: child_pgid.clone(),
         };
         let helper = self.helper.clone();
         let pool = Arc::downgrade(&self.idle);
         let control = transport.tx.clone();
-        thread::Builder::new()
+        let worker_done = done.clone();
+        let worker = thread::Builder::new()
             .name("notebook-agent".into())
             .spawn(move || {
+                let _signal = DoneSignal(worker_done);
                 let scope = transport.scope();
                 let result = transport.run(&agent, &helper, new_session, &mut work);
                 let reuse = matches!(result, Ok(TurnStatus::Complete | TurnStatus::Cancelled))
@@ -586,8 +763,13 @@ impl AgentRuntime {
             id,
             events: receiver,
             created_thread,
-            control,
+            control: ControlChannel::Local(control),
             cancel_on_drop: true,
+            worker: Some(WorkerHandle {
+                thread: Some(worker),
+                done,
+                child_pgid,
+            }),
         })
     }
 }
@@ -694,6 +876,7 @@ struct Work {
     receipt_offset: u64,
     tool_titles: HashMap<String, String>,
     owner: Option<TurnOwner>,
+    child_pgid: Arc<AtomicI32>,
 }
 
 const CHART_GUIDANCE: &str = r#"For native interactive line charts, use Matplotlib with one set of linear axes and automatic limits.
@@ -810,12 +993,11 @@ impl Work {
 
     fn receipts(&mut self, stage: ReceiptStage) -> Result<()> {
         let before = self.turn.links.len();
-        self.turn
-            .collect_receipts(&mut self.receipt_offset, stage)?;
+        let outcome = self.turn.collect_receipts(&mut self.receipt_offset, stage);
         for link in &self.turn.links[before..] {
             self.send(TurnEvent::Link(link.clone()))?;
         }
-        Ok(())
+        outcome
     }
 
     fn prompt(&self, embedded: bool) -> Vec<acp::PromptContentBlock> {
@@ -938,16 +1120,21 @@ enum ReceiptStage {
     Final,
 }
 
-fn read_receipts(scope: &Path, turn: &str, offset: &mut u64) -> Result<Vec<NotebookLink>> {
+fn read_receipts(
+    scope: &Path,
+    turn: &str,
+    offset: &mut u64,
+) -> Result<(Vec<NotebookLink>, Option<anyhow::Error>)> {
     let path = scope.with_added_extension(format!("{turn}.jsonl"));
     let mut file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(e) => return Err(e.into()),
     };
     file.seek(SeekFrom::Start(*offset))?;
     let mut reader = BufReader::new(file);
     let mut links = Vec::new();
+    let mut first_error = None;
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
@@ -955,8 +1142,13 @@ fn read_receipts(scope: &Path, turn: &str, offset: &mut u64) -> Result<Vec<Noteb
         if bytes.last() != Some(&b'\n') {
             break;
         }
-        links.push(serde_json::from_slice(&bytes)?);
         *offset += size as u64;
+        match serde_json::from_slice(&bytes) {
+            Ok(link) => links.push(link),
+            Err(error) => {
+                first_error.get_or_insert_with(|| error.into());
+            }
+        }
     }
-    Ok(links)
+    Ok((links, first_error))
 }

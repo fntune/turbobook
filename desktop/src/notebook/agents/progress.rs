@@ -1,6 +1,9 @@
 //! Keep the provider's current step visible even when the user scrolls up.
 use super::*;
-use crate::{agent_runtime::ProviderPhase, agent_ui::LiveTurn};
+use crate::{
+    agent_runtime::ProviderPhase,
+    agent_ui::{ConnectionState, LiveTurn},
+};
 use gpui_kit::{RenderOnce, Role, TestSupportExt as _};
 use std::time::{Duration, SystemTime};
 use turbobook::guided::Mode;
@@ -8,6 +11,17 @@ use turbobook::guided::Mode;
 fn caption(turn: &LiveTurn, pending_review: bool) -> String {
     if turn.cancel_requested {
         return "Stopping agent…".into();
+    }
+    match &turn.connection_state {
+        ConnectionState::Reconnecting => return "Reconnecting to agent…".into(),
+        ConnectionState::Disconnected(_) => {
+            return if turn.manual_reconnect {
+                "Connection lost — reconnect to check status".into()
+            } else {
+                "Connection lost — still running on host".into()
+            };
+        }
+        ConnectionState::Connected => {}
     }
     if !turn.permissions.is_empty() {
         return "Permission needed".into();

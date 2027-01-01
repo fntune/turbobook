@@ -4,9 +4,10 @@ use gpui_kit::{
 };
 use turbobook::guided::{Action, BranchProposal, Decision, Mode as AgentMode, Policy, fx};
 
-// The preview belongs to the first pending review. Moving or changing an
+// The preview belongs to the active pending review. Moving or changing an
 // edited cell also changes the label or the diff, even with the same request.
 pub(super) struct ReviewPreview {
+    review_id: String,
     targets: Vec<Option<(usize, u64)>>,
     text: SharedString,
     focus: FocusHandle,
@@ -28,7 +29,7 @@ impl ReviewPreview {
             .map(|id| book.cell(id).map(|cell| (book.row(id), cell.revision)))
     }
 
-    fn new(action: &Action, book: &Notebook, cx: &Context<Notebook>) -> Self {
+    fn new(review_id: String, action: &Action, book: &Notebook, cx: &Context<Notebook>) -> Self {
         let text = match action {
             Action::Branch { proposal } => match proposal {
                 BranchProposal::CreateCheckpoint { names } => {
@@ -92,6 +93,7 @@ impl ReviewPreview {
                 .join("\n\n"),
         };
         Self {
+            review_id,
             targets: Self::targets(action, book).collect(),
             text: text.into(),
             focus: cx.focus_handle(),
@@ -168,7 +170,25 @@ pub(super) fn activity_caption(text: &str) -> &'static str {
     }
 }
 
+pub(super) enum ReviewDock {
+    Card(AnyElement),
+    Banner(AnyElement),
+    CardWithBanner {
+        card: AnyElement,
+        banner: AnyElement,
+    },
+}
+
 impl Notebook {
+    pub(super) fn has_remote_agent_choices(&self, cx: &App) -> bool {
+        self.remote_connection().is_some()
+            && self
+                .agents
+                .project
+                .as_ref()
+                .is_some_and(|p| !p.read(cx).available_agents.is_empty())
+    }
+
     pub(super) fn agent_config(&self, cx: &App) -> Option<crate::preferences::AdapterConfig> {
         if let Some(choice) = self.agents.choice.as_ref() {
             return Some(choice.clone());
@@ -289,25 +309,8 @@ impl Notebook {
                     return;
                 }
                 match result {
-                    Ok(Reply::Reviews(reviews)) if this.agents.pending_reviews != reviews => {
-                        if this.agents.pending_reviews.first() != reviews.first() {
-                            this.agents.review_preview = None;
-                        }
-                        this.agents.pending_reviews = reviews;
-                        if let Some(detail) = &this.agents.detail {
-                            detail.update(cx, |_, cx| cx.notify());
-                        }
-                        if let Some(first) = this.agents.pending_reviews.first() {
-                            if let Some(target) = this.review_owner(&first.item.turn, cx) {
-                                this.select_agent(target, window, cx);
-                            } else {
-                                this.agents.review = None;
-                                this.shell.tab = PaneTab::Threads;
-                                this.shell.pane_open = true;
-                                this.persist_workspace_chrome(cx);
-                            }
-                        }
-                        cx.notify();
+                    Ok(Reply::Reviews(reviews)) => {
+                        this.apply_pending_reviews(reviews, window, cx);
                     }
                     Err(error) => {
                         this.message = Some(format!("Could not check pending reviews. {error}"));
@@ -321,14 +324,150 @@ impl Notebook {
         );
     }
 
-    fn review_owner(&self, turn: &str, cx: &App) -> Option<ThreadId> {
+    pub(super) fn apply_pending_reviews(
+        &mut self,
+        reviews: Vec<turbobook::guided::Review>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.agents.pending_reviews == reviews {
+            return;
+        }
+        let previous_active = self.selected_review(cx).map(|r| r.id.clone());
+        let previous_ids: HashSet<String> = self
+            .agents
+            .pending_reviews
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        self.agents.pending_reviews = reviews;
+        let next_active = self.selected_review(cx).map(|r| r.id.clone());
+        if previous_active != next_active {
+            self.agents.review_preview = None;
+        }
+        if let Some(detail) = &self.agents.detail {
+            detail.update(cx, |_, cx| cx.notify());
+        }
+        let newly_arrived = self
+            .agents
+            .pending_reviews
+            .iter()
+            .any(|review| !previous_ids.contains(&review.id));
+        if !self.agents.pending_reviews.is_empty()
+            && newly_arrived
+            && self.agents.review.is_none()
+            && self.agents.navigation.is_none()
+        {
+            // Never let an older pending review from another thread steal the
+            // currently selected thread, and never clobber an explicitly opened
+            // receipt (which instead displays a pending-proposal indicator until
+            // the user chooses to inspect the proposal).
+            if self.agents.selected.is_none()
+                && !self.shell.pane_open
+                && let Some(owner) = self
+                    .agents
+                    .pending_reviews
+                    .iter()
+                    .rev()
+                    .find_map(|r| self.review_owner(&r.item.turn, cx))
+            {
+                self.select_agent(owner, window, cx);
+            } else {
+                self.shell.tab = PaneTab::Threads;
+                self.shell.pane_open = true;
+                self.persist_workspace_chrome(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn selected_review(&self, cx: &App) -> Option<&turbobook::guided::Review> {
+        if let Some(selected) = self.agents.selected.as_ref()
+            && let Some(review) = self
+                .agents
+                .pending_reviews
+                .iter()
+                .find(|r| self.review_owner(&r.item.turn, cx).as_ref() == Some(selected))
+        {
+            return Some(review);
+        }
         self.agents
-            .project
-            .as_ref()?
-            .read(cx)
+            .pending_reviews
+            .iter()
+            .find(|r| self.review_owner(&r.item.turn, cx).is_none())
+    }
+
+    fn other_thread_review(&self, cx: &App) -> Option<(&turbobook::guided::Review, ThreadId)> {
+        self.agents.pending_reviews.iter().find_map(|r| {
+            let owner = self.review_owner(&r.item.turn, cx)?;
+            (self.agents.selected.as_ref() != Some(&owner)).then_some((r, owner))
+        })
+    }
+
+    pub(super) fn review_owner(&self, turn: &str, cx: &App) -> Option<ThreadId> {
+        let project = self.agents.project.as_ref()?.read(cx);
+        project
             .live
             .iter()
             .find_map(|(thread, live)| (live.id.as_deref() == Some(turn)).then(|| thread.clone()))
+            .or_else(|| {
+                project.threads.iter().find_map(|thread| {
+                    thread
+                        .turns
+                        .iter()
+                        .any(|record| record.id == turn)
+                        .then(|| ThreadId(thread.id.clone()))
+                })
+            })
+    }
+
+    fn other_thread_review_banner(&self, owner: ThreadId, cx: &Context<Self>) -> AnyElement {
+        let colors = Colors::from(cx);
+        row()
+            .flex_shrink_0()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(colors.stroke())
+            .bg(colors.panel)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Pending request in another thread"),
+            )
+            .child(
+                action(
+                    "show-pending-review",
+                    "Review pending request…",
+                    move |n, w, cx| n.select_agent(owner.clone(), w, cx),
+                    cx,
+                )
+                .primary(),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn review_dock(
+        &mut self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<ReviewDock> {
+        let card = self
+            .selected_review(cx)
+            .map(|r| r.id.clone())
+            .and_then(|id| self.review_card_for_id(&id, window, cx));
+        let banner = self
+            .other_thread_review(cx)
+            .map(|(_, owner)| self.other_thread_review_banner(owner, cx));
+        match (card, banner) {
+            (Some(card), Some(banner)) => Some(ReviewDock::CardWithBanner { card, banner }),
+            (Some(card), None) => Some(ReviewDock::Card(card)),
+            (None, Some(banner)) => Some(ReviewDock::Banner(banner)),
+            (None, None) => None,
+        }
     }
 
     pub(super) fn review_card(
@@ -336,21 +475,34 @@ impl Notebook {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        let review = self.agents.pending_reviews.first()?;
-        if let Some(owner) = self.review_owner(&review.item.turn, cx)
-            && self.agents.selected.as_ref() != Some(&owner)
-        {
-            return Some(
-                action(
-                    "show-pending-review",
-                    "Review pending request…",
-                    move |n, w, cx| n.select_agent(owner.clone(), w, cx),
-                    cx,
-                )
-                .primary()
-                .into_any_element(),
-            );
+        if let Some(id) = self.selected_review(cx).map(|r| r.id.clone()) {
+            return self.review_card_for_id(&id, window, cx);
         }
+        let (_, owner) = self.other_thread_review(cx)?;
+        Some(
+            action(
+                "show-pending-review",
+                "Review pending request…",
+                move |n, w, cx| n.select_agent(owner.clone(), w, cx),
+                cx,
+            )
+            .primary()
+            .into_any_element(),
+        )
+    }
+
+    fn review_card_for_id(
+        &mut self,
+        review_id: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let review = self
+            .agents
+            .pending_reviews
+            .iter()
+            .find(|r| r.id == review_id)?
+            .clone();
         let colors = Colors::from(cx);
         let mut card = stack()
             .flex_shrink_0()
@@ -409,13 +561,15 @@ impl Notebook {
         };
         let request = &review.item.action;
         if self.agents.review_preview.as_ref().is_none_or(|cached| {
-            !cached
-                .targets
-                .iter()
-                .copied()
-                .eq(ReviewPreview::targets(request, self))
+            cached.review_id != review.id
+                || !cached
+                    .targets
+                    .iter()
+                    .copied()
+                    .eq(ReviewPreview::targets(request, self))
         }) {
-            self.agents.review_preview = Some(ReviewPreview::new(request, self, cx));
+            self.agents.review_preview =
+                Some(ReviewPreview::new(review.id.clone(), request, self, cx));
         }
         let preview = self.agents.review_preview.as_ref()?;
         let text = preview.text.clone();
@@ -653,8 +807,15 @@ mod tests {
         let window = cx.add_window(|_, cx| Notebook::unconnected(None, cx));
         window
             .update(cx, |book, _, cx| {
-                let preview =
-                    |proposal| ReviewPreview::new(&Action::Branch { proposal }, book, cx).text;
+                let preview = |proposal| {
+                    ReviewPreview::new(
+                        "branch-preview".into(),
+                        &Action::Branch { proposal },
+                        book,
+                        cx,
+                    )
+                    .text
+                };
                 let keep = preview(BranchProposal::KeepCells {
                     branch: "trial".into(),
                     cells: vec!["cell-1".into(), "cell-2".into()],
@@ -745,6 +906,255 @@ mod tests {
                 empty.cells.clear();
                 book.receive(empty, w, cx);
                 assert!(render(book, w, cx).starts_with("Cell deleted"));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pending_explore_proposal_shows_non_hijacking_banner_in_other_threads(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let owner_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": "owner-thread",
+                "title": "Owner",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": "proposal-turn",
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": "Proposed a cell.",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Complete"
+                }]
+            }))
+            .unwrap();
+        let other_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": "other-thread",
+                "title": "Other",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": []
+            }))
+            .unwrap();
+        let project =
+            cx.new(|_| Project::with_threads("/proj".into(), vec![owner_thread, other_thread]));
+        let window = cx.add_window(|window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(state(1, "x = 1\n"), window, cx);
+            book.set_agent_project(Some(project), window, cx);
+            book.agents.pending_reviews.push(Review {
+                id: "explore-prop".into(),
+                actor: "agent".into(),
+                item: Submission {
+                    turn: "proposal-turn".into(),
+                    request_id: "req-1".into(),
+                    policy: Policy {
+                        mode: AgentMode::Explore,
+                        ..Policy::default()
+                    },
+                    anchor: None,
+                    action: Action::Cells {
+                        cells: vec![Candidate {
+                            kind: CellKind::Code,
+                            source: "x = 2\n".into(),
+                            cell: None,
+                            revision: None,
+                        }],
+                        run: false,
+                    },
+                },
+                decision: None,
+                runs: vec![],
+                cells: vec![],
+            });
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                // Saved-thread fallback identifies owner-thread even when not in project.live.
+                assert_eq!(
+                    book.review_owner("proposal-turn", cx),
+                    Some(ThreadId("owner-thread".into()))
+                );
+                // On the owning thread, show the full review card.
+                book.agents.selected = Some(ThreadId("owner-thread".into()));
+                assert!(matches!(book.review_dock(w, cx), Some(ReviewDock::Card(_))));
+                // On an unrelated thread, show a compact banner instead of hijacking the composer.
+                book.agents.selected = Some(ThreadId("other-thread".into()));
+                assert!(matches!(
+                    book.review_dock(w, cx),
+                    Some(ReviewDock::Banner(_))
+                ));
+                // On the draft view, also show a compact banner.
+                book.agents.selected = None;
+                assert!(matches!(
+                    book.review_dock(w, cx),
+                    Some(ReviewDock::Banner(_))
+                ));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn older_explore_proposal_does_not_steal_selection_from_active_thread_review(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let explore_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": "explore-thread",
+                "title": "Explore",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 1,
+                "turns": [{
+                    "id": "explore-turn",
+                    "actor": "agent",
+                    "prompt": "Explore",
+                    "response": "Proposed cells.",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Complete"
+                }]
+            }))
+            .unwrap();
+        let active_thread: crate::agent_runtime::AgentThread =
+            serde_json::from_value(serde_json::json!({
+                "id": "active-thread",
+                "title": "Active",
+                "agent": { "executable": "codex", "arguments": [] },
+                "updated": 2,
+                "turns": [{
+                    "id": "active-turn",
+                    "actor": "agent",
+                    "prompt": "Inspect",
+                    "response": "",
+                    "activity": [],
+                    "links": [],
+                    "context": { "attachments": [] },
+                    "status": "Running"
+                }]
+            }))
+            .unwrap();
+        let project =
+            cx.new(|_| Project::with_threads("/proj".into(), vec![explore_thread, active_thread]));
+        let explore_review = Review {
+            id: "explore-prop".into(),
+            actor: "agent".into(),
+            item: Submission {
+                turn: "explore-turn".into(),
+                request_id: "req-explore".into(),
+                policy: Policy {
+                    mode: AgentMode::Explore,
+                    ..Policy::default()
+                },
+                anchor: None,
+                action: Action::Cells {
+                    cells: vec![Candidate {
+                        kind: CellKind::Code,
+                        source: "explore_val = 1\n".into(),
+                        cell: None,
+                        revision: None,
+                    }],
+                    run: false,
+                },
+            },
+            decision: None,
+            runs: vec![],
+            cells: vec![],
+        };
+        let active_review = Review {
+            id: "active-preview".into(),
+            actor: "agent".into(),
+            item: Submission {
+                turn: "active-turn".into(),
+                request_id: "req-active".into(),
+                policy: Policy {
+                    mode: AgentMode::Explore,
+                    ..Policy::default()
+                },
+                anchor: None,
+                action: Action::Preview {
+                    name: "active_df".into(),
+                },
+            },
+            decision: None,
+            runs: vec![],
+            cells: vec![],
+        };
+
+        let window = cx.add_window(|window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.receive(state(1, "x = 1\n"), window, cx);
+            book.set_agent_project(Some(project), window, cx);
+            book.agents.pending_reviews = vec![explore_review.clone()];
+            book.agents.selected = Some(ThreadId("active-thread".into()));
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                // Active thread receives its own pending review while explore-thread still has an older one.
+                book.apply_pending_reviews(
+                    vec![explore_review.clone(), active_review.clone()],
+                    w,
+                    cx,
+                );
+                // Selection stays on active-thread instead of being stolen by explore-thread.
+                assert_eq!(book.agents.selected, Some(ThreadId("active-thread".into())));
+                // Active thread renders its own review card FIRST and keeps explore-thread in the banner.
+                assert!(matches!(
+                    book.review_dock(w, cx),
+                    Some(ReviewDock::CardWithBanner { .. })
+                ));
+                let preview = book.agents.review_preview.as_ref().expect("preview cached");
+                assert_eq!(preview.review_id, "active-preview");
+                assert_eq!(preview.text.as_ref(), "active_df");
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn remote_project_with_detected_agents_offers_picker_without_auto_selecting(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let project = cx.new(|_| {
+            let mut p = Project::with_threads("/remote/proj".into(), vec![]);
+            p.available_agents.push(crate::preferences::AdapterConfig {
+                cli: Some(turbobook::agent_runtime::CliAgent::Codex),
+                executable: "/usr/local/bin/codex".into(),
+                arguments: vec![],
+            });
+            p
+        });
+        let window = cx.add_window(|window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.remote = Some(crate::workspace_state::RemoteTab {
+                connection: turbobook::hosting::SshConnection {
+                    destination: "gpu-box".into(),
+                    executable: "/usr/local/bin/turbobook".into(),
+                },
+                session: None,
+            });
+            book.set_agent_project(Some(project), window, cx);
+            book
+        });
+        window
+            .update(cx, |book, w, cx| {
+                assert!(book.agent_config(cx).is_none());
+                assert!(book.has_remote_agent_choices(cx));
+                book.create_thread(w, cx);
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Choose a detected agent"))
+                );
             })
             .unwrap();
     }

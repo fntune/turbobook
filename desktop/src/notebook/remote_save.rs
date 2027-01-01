@@ -17,7 +17,7 @@ use std::path::PathBuf;
 pub(super) struct RemoteSave {
     input: Entity<InputState>,
     focus: FocusHandle,
-    close: bool,
+    close_attempt: Option<u64>,
     strip_outputs: bool,
     error: Option<String>,
 }
@@ -25,7 +25,7 @@ pub(super) struct RemoteSave {
 impl Notebook {
     pub(super) fn choose_remote_save(
         &mut self,
-        close: bool,
+        close_attempt: Option<u64>,
         strip_outputs: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -47,7 +47,7 @@ impl Notebook {
         self.remote_save = Some(RemoteSave {
             input,
             focus: cx.focus_handle(),
-            close,
+            close_attempt,
             strip_outputs,
             error: None,
         });
@@ -55,7 +55,11 @@ impl Notebook {
     }
 
     fn dismiss_remote_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.remote_save.take().is_some_and(|save| save.close) {
+        if let Some(save) = self.remote_save.take()
+            && save
+                .close_attempt
+                .is_some_and(|id| self.is_close_attempt_active(id))
+        {
             self.cancel_pending_close(window, cx);
         }
         self.focus.focus(window, cx);
@@ -76,10 +80,17 @@ impl Notebook {
             cx.notify();
             return;
         }
-        let (close, strip_outputs) = (save.close, save.strip_outputs);
+        let (close_attempt, strip_outputs) = (save.close_attempt, save.strip_outputs);
         self.remote_save = None;
         self.focus.focus(window, cx);
-        self.save_snapshot_with_options(Some(path), false, close, strip_outputs, window, cx);
+        self.save_snapshot_with_options(
+            Some(path),
+            false,
+            close_attempt,
+            strip_outputs,
+            window,
+            cx,
+        );
         cx.notify();
     }
 

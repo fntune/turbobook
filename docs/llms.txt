@@ -8,7 +8,7 @@
 - **One live session daemon per notebook.** Terminal, Mac app (GPUI), CLI, MCP, VS Code, and Zed all attach over a local Unix socket to the same Python 3.12+ interpreter and share live variables, cell revisions, and outputs.
 - **Structured output.** Commands for live sessions print newline-delimited JSON envelopes to stdout (`{"version":1,"type":"<kind>","data":...}` or `{"version":1,"type":"ok"}`). Use the command output directly, without a `--json` flag. The MCP server uses JSON-RPC.
 - **Stable IDs + optimistic concurrency.** Cells have permanent UUIDs (`id`) and monotonically increasing source `revision` numbers (starting at `1`). Mutations require the reviewed cell `revision`; `save` requires the reviewed notebook `revision`.
-- **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict.
+- **Idempotent execution.** Runs require a caller-supplied `--request-id` / `request_id` (1–256 bytes). Retrying with identical input returns the original run; reusing an ID with different input fails with a conflict. Live sessions retain up to 512 completed runs, a 64 MiB completed-run output cache, and 2,048 request-ID idempotency keys (evicting oldest entries once limits are exceeded).
 - **Session lifetimes.** An editor session closes with its last editor unless a hosted agent has made it persistent. Sessions started by `turbobook session start` (`lifetime: "headless"`) stay alive until `turbobook session stop`. Attaching to an open notebook joins the existing session and preserves its lifetime.
 
 ---
@@ -37,7 +37,7 @@ turbobook [GLOBAL_FLAGS] <SUBCOMMAND> [ARGS...]      # structured JSON agent CLI
 | --- | --- |
 | `0` | Success, accepted request, or `verify` passed. |
 | `1` | Waited Python run ended in `failed`, `interrupted`, or `canceled`, or `verify` failed. |
-| `2` | Request rejected: invalid arguments, stale revision, conflict, not found, or policy refusal. |
+| `2` | Request rejected (invalid arguments, stale revision, conflict, not found, or policy refusal), or incomplete post-commit sync (`drive_sync_incomplete`, where a local notebook replacement already committed — inspect `.data.outcome` and current notebook state before retrying rather than assuming the file is unchanged). |
 | `3` | Waited run returned while the execution queue is paused (`outcome` is `null`). |
 | `4` | Client/connection failure, daemon error, or `unknown` execution outcome. |
 
@@ -70,7 +70,7 @@ turbobook checkpoint unmark CELL
 turbobook checkpoint pin CHECKPOINT
 turbobook checkpoint unpin CHECKPOINT
 turbobook checkpoint download CHECKPOINT
-turbobook checkpoint delete CHECKPOINT
+turbobook checkpoint delete CHECKPOINT [--prune | --local-only]
 turbobook checkpoint budget BYTES
 turbobook branch list
 turbobook branch create CHECKPOINT NAME
@@ -83,7 +83,7 @@ turbobook branch close BRANCH
 turbobook branch delete BRANCH --confirm
 ```
 
-To use a downloaded checkpoint, close the child. Run `restore-downloaded` from its immediate parent. The most recent checkpoint for the child must have a downloaded copy.
+To use a downloaded checkpoint, close the child. Run `restore-downloaded` from its immediate parent. The most recent checkpoint for the child must have a downloaded copy. Pass `--prune` (alias `--local-only`, available after `v0.3.0-beta.22`) to `checkpoint delete` to permanently delete local checkpoint data and its local catalog entry without contacting Colab.
 
 Use `data.opened.session` from create or open to address the child. The child can read inherited cells. Add new cells for changes. To return selected source, run `preview-keep` in the parent and inspect `data.comparison`. After approval, pass `data.comparison.token` to `keep` in the same parent session with the same actor. The inserted cells are unexecuted. Review the current inputs before you run them.
 
@@ -139,7 +139,7 @@ turbobook run history [--cell ID] [--before RUN]       # list private live execu
 turbobook run history <RUN>                           # exact saved source and output previews
 turbobook run get <ID>                               # full run record and outputs
 turbobook run preview <ID>                           # bounded output previews + total output count
-turbobook run wait <ID>                              # wait for a detached run to finish or pause
+turbobook run wait <ID> [--metadata]                 # wait for a detached run to finish or pause (--metadata omits full outputs)
 turbobook run keep <ID>                              # copy experiment source into an unexecuted cell without outputs
 turbobook run interrupt <ID>                         # send KeyboardInterrupt to an active run
 turbobook run cancel <ID>                            # cancel a queued (not yet started) run
@@ -149,6 +149,18 @@ turbobook run table <ID> [--output N]                # print structured table pr
 
 turbobook queue                                      # inspect {active, pending, pause}
 turbobook queue resume <PAUSE>                       # resume queue paused after run_failed or worker_lost
+turbobook review [ID [--decision allow|add|run|reject]]  # inspect pending agent requests or submit a decision (ID required with --decision)
+```
+
+### Runtime Introspection, SQL, Completions, Examples & MCP
+
+```sh
+turbobook vars                                       # inspect live user variables in the running Python kernel
+turbobook connections                                # list configured SQL connections (redacted metadata only)
+turbobook schema <CONNECTION> [--refresh]            # inspect cached or live table/column schema for a SQL connection
+turbobook complete <CELL> <LINE> <COL>               # fetch live runtime completions at 0-based line and column
+turbobook example <demo|checkpoints> [-o|--output FILE]  # write a bundled example notebook without overwriting
+turbobook mcp --project <DIR> --scope-file <FILE> [--managed]  # serve live notebook tools over MCP stdio (see Section 4)
 ```
 
 ### Event Stream, Persistence, `.ipynb` Bridge, Verification & Recovery
@@ -156,7 +168,7 @@ turbobook queue resume <PAUSE>                       # resume queue paused after
 ```sh
 turbobook watch [--after N]                          # push-stream ordered session events as NDJSON (default after=0)
 turbobook save --revision N [--path FILE] [--overwrite] [--clean]
-turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # lossless nbformat v4 .ipynb -> .tb
+turbobook import <FILE.ipynb> [-o|--output FILE.tb] [--force]   # convert nbformat v4 .ipynb -> .tb
 turbobook export <FILE.tb> [--format py|md|html|ipynb] [-o|--output FILE] [--force]
 turbobook verify <FILE.tb>                           # run saved .tb top-to-bottom in a fresh Python interpreter
 turbobook recover <restore|discard>                  # restore or discard local crash-recovery WAL
@@ -172,6 +184,7 @@ For a project the user has selected, set `GOOGLE_CLOUD_QUOTA_PROJECT` to the pro
 turbobook colab auth [--login|--logout|--import-oauth FILE]
 turbobook colab specs                               # list CPU, GPU, and TPU runtime specifications
 turbobook colab runtimes                            # list runtimes in the current Google account
+turbobook colab start [--gpu MODEL | --tpu MODEL] [--high-mem]  # provision a new Colab runtime (CPU, GPU, or TPU)
 turbobook session start train.ipynb --gpu T4        # start a session and attach it to a new T4 runtime
 turbobook --notebook train.ipynb colab attach <ID>   # attach an existing runtime by ID
 turbobook --notebook train.ipynb colab upload weights.txt content/weights.txt
@@ -186,7 +199,7 @@ turbobook --notebook FILE drive sync [--pull|--force]
 
 Use `--colab` for a new CPU runtime, `--gpu MODEL` or `--tpu MODEL` for a new accelerator runtime, and `--runtime ID` for an existing runtime. Use `--high-mem` when the new runtime needs the high-memory configuration. Changing the attached kernel starts a different Python session and its own variables. Switching to local Python leaves the remote runtime running. Stop the remote runtime explicitly to end its quota usage.
 
-`drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes.
+`drive open` returns `.data.local_path`, the local file path. Open that file or start a session with the returned path before syncing. `drive sync` pushes by default and rejects changes if the recorded remote revision has advanced. Use `--pull` to load the remote copy. Use `--force` only if you intend to replace the remote changes. If `drive sync` exits with code `2` and `.data.code == "drive_sync_incomplete"`, the local notebook replacement has already committed, but updating synchronization metadata or another post-commit step did not complete; inspect `.data.outcome` and current notebook state before retrying rather than assuming the file is unchanged.
 
 ### Analytics (v0.3.0-beta.22)
 
@@ -274,7 +287,7 @@ All tool input schemas enforce `"additionalProperties": false`. Arguments marked
 
 ### Revisions & Concurrency
 
-- **Cell revision (`cell.revision`):** Starts at `1`. Increments by `1` whenever source changes (`edit`) or cell kind changes (`set-type`). Unchanged no-op edits/set-types do not increment revision. `cell move` requires the current cell revision to guard against stale views, moves the cell without changing its source revision, and increments the notebook revision.
+- **Cell revision (`cell.revision`):** Starts at `1` and advances strictly monotonically whenever source changes (`edit`) or cell kind changes (`set-type`). Revisions may advance by more than `1` when a retained `result_revision` (or prior session revision for the cell) is higher; always use the `revision` value returned by the server rather than assuming `previous + 1`. Unchanged no-op edits/set-types do not increment revision. `cell move` requires the current cell revision to guard against stale views, moves the cell without changing its source revision, and increments the notebook revision.
 - **Notebook revision (`snapshot.revision`):** Increments on structural edits, source edits, cell moves, cell kind changes, output clears, and completed cell executions. `save --revision N` refuses if the notebook advanced past `N` (`notebook_changed`), ensuring you only persist reviewed state.
 - **Save safety:** `save --path FILE` refuses if `FILE` already exists unless `--overwrite` is passed. `save` atomically writes `.tb` JSON and reports any cells with unpublished private drafts (`drafts`).
 
@@ -311,6 +324,7 @@ The session dequeues runs in order. Live cells use the active kernel. Scratch co
 
 - `turbobook watch --after N` drains all events with `sequence > N`, then holds a push-based Unix-socket subscription (`Subscribe`) with zero polling.
 - Each line is `{"version":1,"type":"event","data":{"sequence":...,"kind":"...","run":...,"actor":...,"output":...}}`.
+- The server retains up to 512 recent events in history; if requested history (`--after N`) has expired, the server emits a `resync` event (`kind: "resync"`) requiring clients to reload current session state before resuming.
 - Persist the last seen `sequence` and pass `--after <seq>` on reconnect to resume without missing events.
 
 ### Rich Outputs & Context-Budget Control
@@ -325,7 +339,8 @@ The session dequeues runs in order. Live cells use the active kernel. Scratch co
 ### `.ipynb` Import & Export
 
 - `turbobook import notebook.ipynb [-o out.tb] [--force]` converts nbformat v4 notebooks (code, markdown, and raw cells; `execution_count`; `stream`, `execute_result`, `display_data`, `error` outputs; notebook & cell metadata).
-- `turbobook export notebook.tb [-o out.ipynb] [--force]` writes lossless nbformat v4.5 JSON.
+- `turbobook export notebook.tb [-o out.ipynb] [--force]` writes nbformat v4.5 JSON.
+- Markdown cell `attachments` and rich output `metadata` (per-output display metadata on `execute_result` / `display_data`) are not preserved across `.ipynb` -> `.tb` -> `.ipynb` round-trips; export to a separate path rather than overwriting the original notebook when those fields matter.
 - Both refuse to overwrite an existing destination unless `--force` is passed.
 
 ---
@@ -414,10 +429,10 @@ turbobook --notebook analysis.tb run export "$RUN_ID" /tmp/plot.png --output 0
 4. Call `get_run` with `{"notebook": "analysis.tb", "run": "<run_id>"}` until `detail.outcome` is non-null (or `pause` is set) and read `outputs`.
 5. Use `run_all` / `run_above` / `run_below` for multi-cell execution, `move_cell` / `duplicate_cell` / `set_cell_type` for structure, and `restart_kernel` / `clear_outputs` for kernel hygiene.
 
-### Recipe 7: Import `.ipynb`, verify reproducibly, export back
+### Recipe 7: Import `.ipynb`, verify reproducibly, export to a separate `.ipynb`
 
 ```sh
 turbobook import analysis.ipynb -o analysis.tb
 turbobook verify analysis.tb                  # runs saved .tb top-to-bottom in fresh Python; exit 0 on pass
-turbobook export analysis.tb -o analysis.ipynb --force
+turbobook export analysis.tb -o analysis.exported.ipynb
 ```

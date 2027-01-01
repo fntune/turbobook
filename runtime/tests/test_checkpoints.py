@@ -144,7 +144,13 @@ class Custom:
 custom = Custom()
 """,
         )
-        for bad in ("secret_key", "custom", "invalid", "missing", "metric"):
+        for bad, expected in (
+            ("secret_key", "credential"),
+            ("custom", "Select Python data"),
+            ("invalid", "credential"),
+            ("missing", "available variables"),
+            ("metric", "distinct"),
+        ):
             rejected = _checkpoint(
                 worker,
                 "capture",
@@ -153,7 +159,7 @@ custom = Custom()
                 budget_bytes=1024,
                 names=["metric", bad],
             )
-            assert rejected["error"] and "do-not-copy" not in json.dumps(rejected)
+            assert expected in rejected["error"] and "do-not-copy" not in json.dumps(rejected)
             assert not (root / "one").exists()
         args = {"checkpoint_id": "one", "names": ["metric", "second"]}
         assert _checkpoint(worker, "capture", root, **args, budget_bytes=1)["error"]
@@ -295,18 +301,18 @@ bad_metadata = pd.DataFrame({"scores": [1]})
 bad_metadata.attrs["credential"] = "do-not-copy"
 """,
         )
-        for name in (
-            "bad_columns",
-            "bad_text",
-            "bad_array",
-            "bad_metadata",
-            "bad_arrow",
-            "ambiguous",
+        for name, expected in (
+            ("bad_columns", "column names"),
+            ("bad_text", "credential"),
+            ("bad_array", "numeric, boolean or date array"),
+            ("bad_metadata", "attributes"),
+            ("bad_arrow", "application metadata"),
+            ("ambiguous", "string dtype"),
         ):
             failed = _checkpoint(
                 source, "capture", root, checkpoint_id="invalid", names=[name], budget_bytes=8192
             )
-            assert failed["error"] and not (root / "invalid").exists()
+            assert expected in failed["error"] and not (root / "invalid").exists()
         captured = _checkpoint(
             source,
             "capture",
@@ -459,3 +465,325 @@ api_key = "do not expose"
             "api_key",
         ):
             assert text not in encoded
+
+
+def test_local_checkpoint_download_returns_explicit_error(tmp_path: Path) -> None:
+    root = tmp_path / "checkpoints"
+    with _worker(tmp_path) as worker:
+        _run(worker, "x = 7")
+        captured = _checkpoint(
+            worker, "capture", root, checkpoint_id="local_one", names=["x"], budget_bytes=4096
+        )
+        assert not captured.get("error"), captured
+        download = _checkpoint(
+            worker,
+            "download",
+            root,
+            checkpoint_id="local_one",
+            manifest_sha256=captured["result"]["manifest_sha256"],
+        )
+        assert download["result"] is None
+        assert "Local checkpoints do not require a remote download" in download["error"]
+
+
+def test_sandbox_relay_unique_sub_ids_bounded_discard_and_local_publish_preserved(
+    tmp_path: Path,
+) -> None:
+    from runtime.turbobook_runtime import checkpoints
+
+    root = tmp_path / "host_checkpoints"
+    # Build a valid single-item checkpoint on disk to obtain a real receipt & part bytes.
+    source_root = tmp_path / "remote_staging"
+    real_receipt = checkpoints.checkpoint_command(
+        {"x": 42},
+        {
+            "command": "checkpoint_capture",
+            "request_id": "seed",
+            "root": str(source_root),
+            "checkpoint_id": "cp1",
+            "names": ["x"],
+            "budget_bytes": 4096,
+        },
+        "docker",
+    )
+    item_bytes = (source_root / "cp1" / "0.json").read_bytes()
+
+    # 1. Successful capture uses unique per-sub-RPC request_ids and survives failed discard in finally.
+    seen_ids: list[str] = []
+    seen_cmds: list[str] = []
+
+    def rpc_publish_ok_discard_fails(msg: dict[str, Any]) -> dict[str, Any]:
+        seen_ids.append(msg["request_id"])
+        seen_cmds.append(msg["command"])
+        if msg["command"] == "checkpoint_capture":
+            return {"event": "checkpoint", "request_id": msg["request_id"], "result": real_receipt}
+        if msg["command"] == "checkpoint_read":
+            import base64
+
+            return {
+                "event": "checkpoint",
+                "request_id": msg["request_id"],
+                "result": {"part": base64.b64encode(item_bytes).decode("ascii")},
+            }
+        if msg["command"] == "checkpoint_discard":
+            raise TimeoutError("discard timed out")
+        raise AssertionError(f"Unexpected command: {msg}")
+
+    result = checkpoints.relay_checkpoint(
+        {
+            "command": "checkpoint_capture",
+            "request_id": "base-req",
+            "root": str(root),
+            "checkpoint_id": "cp1",
+            "names": ["x"],
+            "budget_bytes": 4096,
+        },
+        rpc_publish_ok_discard_fails,
+        sandbox=True,
+    )
+    assert result == real_receipt
+    assert seen_cmds == ["checkpoint_capture", "checkpoint_read", "checkpoint_discard"]
+    assert seen_ids == ["base-req:1", "base-req:2", "base-req:3"]
+    assert (root / "cp1" / "manifest.json").is_file()
+
+    # 2. On transport TimeoutError, checkpoint_discard is skipped and original TimeoutError propagates.
+    timeout_cmds: list[str] = []
+
+    def rpc_times_out(msg: dict[str, Any]) -> dict[str, Any]:
+        timeout_cmds.append(msg["command"])
+        raise TimeoutError("capture stalled")
+
+    with pytest.raises(TimeoutError, match="capture stalled"):
+        checkpoints.relay_checkpoint(
+            {
+                "command": "checkpoint_capture",
+                "request_id": "timeout-req",
+                "root": str(root),
+                "checkpoint_id": "cp2",
+                "names": ["x"],
+                "budget_bytes": 4096,
+            },
+            rpc_times_out,
+            sandbox=True,
+        )
+    assert timeout_cmds == ["checkpoint_capture"]
+
+
+def test_run_container_worker_drains_late_replies_and_forwards_interrupt_during_checkpoint(
+    tmp_path: Path,
+) -> None:
+    ext: dict[str, Any] = {"__name__": "_tb_container_test"}
+    exec(compile(CODEC + "\n" + SOURCES[2], "<ext>", "exec"), ext)
+
+    host_sock, proxy_host_sock = socket.socketpair()
+    proxy_peer_sock, fake_container_sock = socket.socketpair()
+    host_sock.settimeout(5)
+    fake_container_sock.settimeout(5)
+
+    class DummyProcess:
+        pid = os.getpid()
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    fake_peer = ext["_Peer"](DummyProcess(), proxy_peer_sock)
+    ext["_container_peer"] = lambda _launch, *, experiment: fake_peer
+
+    proxy_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(proxy_host_sock, ("", "", "")),
+        daemon=True,
+    )
+    proxy_thread.start()
+
+    try:
+        container_r = fake_container_sock.makefile("rb")
+        host_r = host_sock.makefile("rb")
+
+        # 1. Container emits ready -> host receives ready cleanly.
+        fake_container_sock.sendall(json.dumps({"event": "ready", "version": 1}).encode() + b"\n")
+        assert json.loads(host_r.readline())["event"] == "ready"
+
+        # 2. Host sends checkpoint_capture -> container receives sub-RPC with unique request_id.
+        root = tmp_path / "cp_root"
+        host_sock.sendall(
+            json.dumps({
+                "command": "checkpoint_capture",
+                "request_id": "cp-main",
+                "root": str(root),
+                "checkpoint_id": "cp1",
+                "names": ["x"],
+                "budget_bytes": 4096,
+            }).encode() + b"\n"
+        )
+        sub_req = json.loads(container_r.readline())
+        assert sub_req["command"] == "checkpoint_capture"
+        assert sub_req["request_id"] == "cp-main:1"
+
+        # 3. While checkpoint is waiting for reply, host sends interrupt -> forwarded immediately!
+        host_sock.sendall(json.dumps({"command": "interrupt", "run": "active-run"}).encode() + b"\n")
+        forwarded_int = json.loads(container_r.readline())
+        assert forwarded_int == {"command": "interrupt", "run": "active-run"}
+
+        # 4. Container sends a stale late reply for an old request_id BEFORE the real error reply.
+        fake_container_sock.sendall(
+            json.dumps({
+                "event": "checkpoint",
+                "request_id": "stale-old-id:99",
+                "result": {"checkpoint_id": "wrong"},
+            }).encode() + b"\n"
+        )
+        fake_container_sock.sendall(
+            json.dumps({
+                "event": "checkpoint",
+                "request_id": "cp-main:1",
+                "result": None,
+                "error": "budget too small",
+            }).encode() + b"\n"
+        )
+        # Expect discard sub-RPC with next unique request_id.
+        discard_req = json.loads(container_r.readline())
+        assert discard_req["command"] == "checkpoint_discard"
+        assert discard_req["request_id"] == "cp-main:2"
+        fake_container_sock.sendall(
+            json.dumps({"event": "checkpoint", "request_id": "cp-main:2", "result": {}}).encode() + b"\n"
+        )
+
+        # Host receives the matching checkpoint error event (stale reply was drained!).
+        final_ev = json.loads(host_r.readline())
+        assert final_ev == {
+            "event": "checkpoint",
+            "request_id": "cp-main",
+            "result": None,
+            "error": "budget too small",
+        }
+    finally:
+        for sock in (host_sock, proxy_host_sock, fake_container_sock):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        proxy_thread.join(timeout=5)
+        assert not proxy_thread.is_alive()
+
+
+def test_sandbox_stalled_socket_write_enforces_deadline_releases_lock_and_closes_transport(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    ext: dict[str, Any] = {"__name__": "_tb_container_stall_test"}
+    exec(compile(CODEC + "\n" + SOURCES[2], "<ext>", "exec"), ext)
+
+    # 1. Direct _Peer.send_raw enforces deadline on write_lock acquisition AND closes transport on partial write.
+    a_sock, b_sock = socket.socketpair()
+
+    class DummyProcess:
+        pid = os.getpid()
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    peer = ext["_Peer"](DummyProcess(), a_sock)
+    try:
+        # Lock acquisition respects deadline instead of blocking indefinitely.
+        peer.write_lock.acquire()
+        t0 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            peer.send_raw(b'{"command":"interrupt"}\n', deadline=time.monotonic() + 0.1)
+        assert time.monotonic() - t0 < 0.8
+        peer.write_lock.release()
+
+        # Partial write to a stalled peer socket times out within deadline and aborts transport!
+        huge_frame = b'{"pad":"' + (b"x" * (512 * 1024)) + b'"}\n'
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError):
+            peer.send_raw(huge_frame, deadline=time.monotonic() + 0.15)
+        assert time.monotonic() - t1 < 1.0
+        assert peer._broken is True
+        # write_lock was released (interrupt/other writers are not deadlocked).
+        assert peer.write_lock.acquire(timeout=0.1)
+        peer.write_lock.release()
+        # Subsequent send immediately fails with ConnectionError because transport was aborted.
+        with pytest.raises(ConnectionError):
+            peer.send_raw(b'{"command":"ping"}\n', deadline=time.monotonic() + 0.5)
+    finally:
+        peer.close()
+        b_sock.close()
+
+    # 2. End-to-end run_container_worker checkpoint_restore (checkpoint_write) with stalled peer socket!
+    from runtime.turbobook_runtime import checkpoints
+
+    root = tmp_path / "cp_root"
+    big_val = "A" * (400 * 1024)
+    receipt = checkpoints.checkpoint_command(
+        {"blob": big_val},
+        {
+            "command": "checkpoint_capture",
+            "request_id": "seed-stall",
+            "root": str(root),
+            "checkpoint_id": "cp-stall",
+            "names": ["blob"],
+            "budget_bytes": 1024 * 1024,
+        },
+        "local",
+    )
+
+    host_sock, proxy_host_sock = socket.socketpair()
+    proxy_peer_sock, stalled_container_sock = socket.socketpair()
+    host_sock.settimeout(5)
+    stalled_container_sock.settimeout(5)
+
+    fake_peer = ext["_Peer"](DummyProcess(), proxy_peer_sock)
+    ext["_container_peer"] = lambda _launch, *, experiment: fake_peer
+    ext["EXPERIMENT_TIMEOUT"] = 0.25
+    ext["_DISCARD_TIMEOUT"] = 0.15
+
+    proxy_thread = threading.Thread(
+        target=ext["run_container_worker"],
+        args=(proxy_host_sock, ("", "", "")),
+        daemon=True,
+    )
+    proxy_thread.start()
+    try:
+        host_r = host_sock.makefile("rb")
+        stalled_container_sock.sendall(json.dumps({"event": "ready", "version": 1}).encode() + b"\n")
+        assert json.loads(host_r.readline())["event"] == "ready"
+
+        # Stop reading from stalled_container_sock! Send checkpoint_restore whose checkpoint_write
+        # exceeds the AF_UNIX socket buffer and stalls mid-frame.
+        t_start = time.monotonic()
+        host_sock.sendall(
+            json.dumps({
+                "command": "checkpoint_restore",
+                "request_id": "cp-stall-req",
+                "root": str(root),
+                "checkpoint_id": "cp-stall",
+                "manifest_sha256": receipt["manifest_sha256"],
+            }).encode() + b"\n"
+        )
+        ev = json.loads(host_r.readline())
+        elapsed = time.monotonic() - t_start
+        assert elapsed < 1.5, f"stalled checkpoint write took too long: {elapsed:.2f}s"
+        assert ev["event"] == "checkpoint" and ev["request_id"] == "cp-stall-req"
+        assert ev["result"] is None and "timed out" in ev["error"].lower()
+
+        # Incomplete frame write closed the transport -> proxy exits promptly!
+        proxy_thread.join(timeout=2.0)
+        assert not proxy_thread.is_alive()
+        assert fake_peer.closed is True
+    finally:
+        for sock in (host_sock, proxy_host_sock, stalled_container_sock):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        proxy_thread.join(timeout=2.0)

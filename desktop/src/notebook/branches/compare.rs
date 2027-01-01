@@ -8,6 +8,7 @@ enum Side {
 }
 
 pub(super) struct Review {
+    generation: u64,
     branch: String,
     name: String,
     pub(super) data: Comparison,
@@ -16,10 +17,11 @@ pub(super) struct Review {
     current: ListState,
     other: ListState,
     prepared: HashMap<(Side, usize), Vec<Arc<PresentedOutput>>>,
+    preparing: HashSet<(Side, usize)>,
 }
 
 impl Review {
-    pub(super) fn new(info: &BranchInfo, current: &str, data: Comparison) -> Self {
+    pub(super) fn new(generation: u64, info: &BranchInfo, current: &str, data: Comparison) -> Self {
         let editable = (info.parent.as_deref() == Some(current)).then_some(info.inherited);
         let cursor = data
             .other
@@ -28,6 +30,7 @@ impl Review {
             .unwrap_or(editable.unwrap_or(0));
         let column = |count| ListState::new(count, ListAlignment::Top, px(100.));
         let review = Self {
+            generation,
             branch: info.id.clone(),
             name: info.name.clone(),
             cursor,
@@ -36,6 +39,7 @@ impl Review {
             other: column(data.other.len()),
             data,
             prepared: HashMap::new(),
+            preparing: HashSet::new(),
         };
         review.align();
         review
@@ -305,29 +309,78 @@ impl Notebook {
                     .font_family(cx.theme().mono_font_family.clone())
                     .child(cell.source.clone()),
             );
-        let outputs = review
-            .prepared
-            .entry((side, index))
-            .or_insert_with(|| {
-                std::mem::take(&mut cell.outputs)
+        let review_generation = review.generation;
+        let (prepared_outputs, pending_raw) =
+            if let Some(ready) = review.prepared.get(&(side, index)) {
+                (Some(ready.clone()), None)
+            } else if review.preparing.contains(&(side, index)) {
+                (None, None)
+            } else if cell.outputs.is_empty() {
+                review.prepared.insert((side, index), Vec::new());
+                (Some(Vec::new()), None)
+            } else {
+                review.preparing.insert((side, index));
+                (None, Some(std::mem::take(&mut cell.outputs)))
+            };
+        if let Some(raw_outputs) = pending_raw {
+            let bg = cx.background_spawn(async move {
+                raw_outputs
                     .into_iter()
                     .map(|output| Arc::new(PresentedOutput::prepare_saved(output)))
-                    .collect()
+                    .collect::<Vec<_>>()
+            });
+            cx.spawn_in(window, async move |weak, cx| {
+                let prepared = bg.await;
+                let _ = weak.update_in(cx, |this, _, cx| {
+                    this.complete_review_decode(review_generation, side, index, prepared, cx);
+                });
             })
-            .clone();
-        for (i, output) in outputs.into_iter().enumerate() {
-            result = result.child(div().id(("review-output", i)).child(
-                crate::view::render_output_item(self, output, None, i, colors, window, cx),
-            ));
+            .detach();
+        }
+        if let Some(outputs) = prepared_outputs {
+            for (i, output) in outputs.into_iter().enumerate() {
+                result = result.child(div().id(("review-output", i)).child(
+                    crate::view::render_output_item(self, output, None, i, colors, window, cx),
+                ));
+            }
+        } else {
+            result = result.child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted)
+                    .child("Preparing output…"),
+            );
         }
         result.into_any_element()
+    }
+
+    fn complete_review_decode(
+        &mut self,
+        generation: u64,
+        side: Side,
+        index: usize,
+        prepared: Vec<Arc<PresentedOutput>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(review) = self.review_mut()
+            && review.generation == generation
+        {
+            review.preparing.remove(&(side, index));
+            review.prepared.insert((side, index), prepared);
+            let scroll = match side {
+                Side::Current => &review.current,
+                Side::Other => &review.other,
+            };
+            scroll.remeasure_items(index..index + 1);
+            cx.notify();
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use base64::engine::general_purpose::STANDARD;
     use gpui_kit::TestAppContext;
     use serde_json::json;
     use std::io::Cursor;
@@ -379,7 +432,9 @@ mod tests {
                 last_run: None,
                 compute: "Local".into(),
             };
+            let generation = book.branches.next_compare_generation();
             let review = Review::new(
+                generation,
                 &branch,
                 "root",
                 Comparison {
@@ -439,6 +494,111 @@ mod tests {
                 assert!(matches!(
                     review.take_action(),
                     Some(Action::PreviewKeep { .. })
+                ));
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_comparison_decode_does_not_overwrite_newer_comparison(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(gpui_kit::size(px(1180.), px(850.)), |w, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let snapshot = crate::notebook::tests::state(1, "score");
+            book.receive(snapshot, w, cx);
+            book
+        });
+        cx.run_until_parked();
+        window
+            .update(cx, |book, w, cx| {
+                let snapshot = book.state.clone().unwrap();
+                let mut cell_a = snapshot.cells[0].clone();
+                cell_a.outputs.push(Output {
+                    text: Some("old-branch-output".into()),
+                    ..Default::default()
+                });
+                let mut cell_b = snapshot.cells[0].clone();
+                cell_b.outputs.push(Output {
+                    text: Some("new-branch-output".into()),
+                    ..Default::default()
+                });
+                let branch_a = BranchInfo {
+                    id: "branch-a".into(),
+                    name: "Old".into(),
+                    parent: Some("root".into()),
+                    checkpoint: None,
+                    inherited: 0,
+                    path: None,
+                    session: None,
+                    available: true,
+                    last_run: None,
+                    compute: "Local".into(),
+                };
+                let branch_b = BranchInfo {
+                    id: "branch-b".into(),
+                    name: "New".into(),
+                    ..branch_a.clone()
+                };
+
+                let gen_a = book.branches.next_compare_generation();
+                let review_a = Review::new(
+                    gen_a,
+                    &branch_a,
+                    "root",
+                    Comparison {
+                        current: vec![snapshot.cells[0].clone()],
+                        other: vec![cell_a],
+                        selected: vec![],
+                        parent_changed: false,
+                        token: None,
+                    },
+                );
+                book.branch_page(Page::Compare(Box::new(review_a)), w, cx);
+
+                // Immediately open a newer comparison before the older decode completes.
+                let gen_b = book.branches.next_compare_generation();
+                assert!(gen_b > gen_a);
+                let review_b = Review::new(
+                    gen_b,
+                    &branch_b,
+                    "root",
+                    Comparison {
+                        current: vec![snapshot.cells[0].clone()],
+                        other: vec![cell_b],
+                        selected: vec![],
+                        parent_changed: false,
+                        token: None,
+                    },
+                );
+                book.branch_page(Page::Compare(Box::new(review_b)), w, cx);
+
+                // Simulate late completion from gen_a arriving after gen_b became active.
+                book.complete_review_decode(
+                    gen_a,
+                    Side::Other,
+                    0,
+                    vec![Arc::new(PresentedOutput::Text("stale-output".into()))],
+                    cx,
+                );
+                let review = book.review_mut().unwrap();
+                assert_eq!(review.generation, gen_b);
+                assert!(
+                    !review.prepared.contains_key(&(Side::Other, 0)),
+                    "stale generation callback must be ignored"
+                );
+
+                // Matching generation callback is accepted.
+                book.complete_review_decode(
+                    gen_b,
+                    Side::Other,
+                    0,
+                    vec![Arc::new(PresentedOutput::Text("fresh-output".into()))],
+                    cx,
+                );
+                let review = book.review_mut().unwrap();
+                assert!(matches!(
+                    review.prepared[&(Side::Other, 0)][0].as_ref(),
+                    PresentedOutput::Text(text) if text == "fresh-output"
                 ));
             })
             .unwrap();

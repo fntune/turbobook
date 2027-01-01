@@ -19,7 +19,9 @@ for binary in "$app" "$app/Contents/Helpers/"{turbobook,python3.13}; do
   codesign -d --entitlements - --xml "$binary" > "$stage/signed.plist"
   plutil -lint "$stage/signed.plist"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.app-sandbox' "$stage/signed.plist")" == true ]]
-  if [[ "$binary" != "$app" ]]; then
+  if [[ "$binary" == "$app" ]]; then
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.files.bookmarks.app-scope' "$stage/signed.plist")" == true ]]
+  else
     [[ "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.inherit' "$stage/signed.plist")" == true ]]
   fi
 done

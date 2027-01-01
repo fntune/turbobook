@@ -126,7 +126,7 @@ const ALL_TOOLS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "add_cell",
-        "Append a code or markdown cell to the live notebook.",
+        "Append a code, markdown, or sql cell to the live notebook.",
         &["notebook", "source", "request_id", "type?"],
     ),
     (
@@ -748,6 +748,7 @@ impl Tool {
                 scope: RunScope::All,
                 cell: None,
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::RunAbove {
                 cell, request_id, ..
@@ -755,6 +756,7 @@ impl Tool {
                 scope: RunScope::Above,
                 cell: Some(cell),
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::RunBelow {
                 cell, request_id, ..
@@ -762,6 +764,7 @@ impl Tool {
                 scope: RunScope::Below,
                 cell: Some(cell),
                 request_id: run_key(request_id)?,
+                expected_cells: None,
             },
             Self::MoveCell {
                 cell,
@@ -826,6 +829,7 @@ impl Tool {
                 id: cell,
                 connection,
                 into,
+                expected_revision: None,
             },
             Self::UndoStructure { .. } => Request::UndoStructure,
             Self::RedoStructure { .. } => Request::RedoStructure,
@@ -905,7 +909,15 @@ impl Tool {
                     local_path: abs,
                 }
             }
-            Self::DriveSync { force, pull, .. } => Request::DriveSync { force, pull },
+            Self::DriveSync { force, pull, .. } => Request::DriveSync {
+                force,
+                pull,
+                discard_local: false,
+                expected_revision: None,
+                expected_draft_generation: None,
+                expected_file_id: None,
+                operation_id: Some(uuid::Uuid::new_v4().simple().to_string()),
+            },
         })
     }
 }
@@ -1179,5 +1191,74 @@ pub fn serve(project: &Path, scope_file: &Path, managed: bool) -> Result<()> {
         serde_json::to_writer(&mut output, &response)?;
         output.write_all(b"\n")?;
         output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_cell_tool_description_documents_sql_cells() {
+        let (_, description, _) = ALL_TOOLS
+            .iter()
+            .find(|(name, _, _)| *name == "add_cell")
+            .expect("add_cell tool must exist");
+        assert!(
+            description.contains("code")
+                && description.contains("markdown")
+                && description.contains("sql"),
+            "unexpected add_cell description: {description}"
+        );
+    }
+
+    #[test]
+    fn mcp_drive_sync_request_populates_unique_bounded_operation_id() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let scope = Scope {
+            policy: None,
+            actor: "agent:test".into(),
+            turn_id: None,
+            notebook: None,
+            session: None,
+            cell: None,
+            revision: None,
+        };
+        let req1 = Tool::DriveSync {
+            notebook: "demo.ipynb".into(),
+            force: false,
+            pull: true,
+        }
+        .request(&scope, project.path())?;
+        let req2 = Tool::DriveSync {
+            notebook: "demo.ipynb".into(),
+            force: true,
+            pull: false,
+        }
+        .request(&scope, project.path())?;
+        let Request::DriveSync {
+            operation_id: Some(op1),
+            pull: pull1,
+            force: force1,
+            ..
+        } = req1
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        let Request::DriveSync {
+            operation_id: Some(op2),
+            pull: pull2,
+            force: force2,
+            ..
+        } = req2
+        else {
+            panic!("expected DriveSync with operation_id");
+        };
+        assert!(pull1 && !force1);
+        assert!(!pull2 && force2);
+        assert!(!op1.is_empty() && op1.len() <= 128);
+        assert!(!op2.is_empty() && op2.len() <= 128);
+        assert_ne!(op1, op2);
+        Ok(())
     }
 }

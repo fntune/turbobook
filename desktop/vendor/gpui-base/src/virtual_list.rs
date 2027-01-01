@@ -1,3 +1,4 @@
+// Modified by Turbobook to cull hidden table preview rows and columns and reuse the frame item buffer.
 //! Virtual List for render a large number of differently sized rows/columns.
 //!
 //! > NOTE: This must ensure each column width or row height.

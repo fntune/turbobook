@@ -155,6 +155,14 @@ impl Notebook {
         cx.notify();
     }
 
+    pub(crate) fn can_delete_variable(&self) -> bool {
+        self.connected()
+            && self.pending_destructive_pull.is_none()
+            && self
+                .positions_index_after_active()
+                .is_none_or(|index| index >= self.inherited_count())
+    }
+
     pub(crate) fn delete_variable(
         &mut self,
         name: &str,
@@ -165,15 +173,61 @@ impl Notebook {
             return;
         };
         if !self.connected() {
+            self.message = Some("Reconnect to Python before deleting a variable.".into());
+            cx.notify();
             return;
         }
-        self.command(
-            Request::Add {
-                kind: turbobook::protocol::CellKind::Code,
-                source: code,
-                index: self.positions_index_after_active(),
-                run: None,
-            },
+        if self.block_if_destructive_drive_pull_active("inserting a deletion cell", cx) {
+            return;
+        }
+        if self.has_pending_cell_submission() {
+            self.message = Some(
+                "Wait for the current cell edit to finish before inserting a deletion cell.".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let insert_index = self.positions_index_after_active();
+        if insert_index.is_some_and(|index| index < self.inherited_count()) {
+            self.message = Some(
+                "Select the last inherited cell or a branch cell before inserting a deletion cell."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.publish_and_run(
+            false,
+            Box::new(move |this, window, cx| {
+                if !this.connected() {
+                    this.message = Some("Reconnect to Python before deleting a variable.".into());
+                    cx.notify();
+                    return;
+                }
+                if this.block_if_destructive_drive_pull_active("inserting a deletion cell", cx) {
+                    return;
+                }
+                let index = this.positions_index_after_active();
+                if index.is_some_and(|row| row < this.inherited_count()) {
+                    this.message = Some(
+                        "Select the last inherited cell or a branch cell before inserting a deletion cell."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                this.submit_cell(
+                    turbobook::protocol::CellSubmission::Add {
+                        kind: turbobook::protocol::CellKind::Code,
+                        source: code,
+                        index,
+                        run: None,
+                    },
+                    Box::new(|_, _, _, _| {}),
+                    window,
+                    cx,
+                );
+            }),
             window,
             cx,
         );
@@ -212,6 +266,14 @@ impl Notebook {
             .and_then(|name| self.variables_panel.vars.iter().find(|v| v.name == name))
             .cloned();
         let mono = cx.theme().mono_font_family.clone();
+        let can_delete = self.can_delete_variable();
+        let delete_disabled_tip = if !self.connected() {
+            "Reconnect to Python to insert a deletion cell"
+        } else if self.pending_destructive_pull.is_some() {
+            "Wait for the Google Drive pull to finish before inserting a deletion cell"
+        } else {
+            "Select the last inherited cell or a branch cell to insert a deletion cell"
+        };
 
         let toolbar = div()
             .flex()
@@ -382,20 +444,32 @@ impl Notebook {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(colors.muted)
-                                .opacity(0.)
-                                .group_hover(row_group, |el| el.opacity(1.))
-                                .hover(|s| {
-                                    s.bg(colors.danger.opacity(0.16)).text_color(colors.danger)
+                                .when(can_delete, |el| {
+                                    el.cursor_pointer().text_color(colors.muted).hover(|s| {
+                                        s.bg(colors.danger.opacity(0.16)).text_color(colors.danger)
+                                    })
                                 })
-                                .tooltip(|w, cx| Tooltip::new("Insert deletion cell").build(w, cx))
+                                .when(!can_delete, |el| el.text_color(colors.muted.opacity(0.45)))
+                                .text_xs()
+                                .opacity(0.)
+                                .group_hover(row_group, |el| {
+                                    el.opacity(if can_delete { 1. } else { 0.55 })
+                                })
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(if can_delete {
+                                        "Insert deletion cell"
+                                    } else {
+                                        delete_disabled_tip
+                                    })
+                                    .build(w, cx)
+                                })
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.delete_variable(&del_name, window, cx);
-                                }))
+                                .when(can_delete, |el| {
+                                    el.on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_variable(&del_name, window, cx);
+                                    }))
+                                })
                                 .child("×"),
                         ),
                 );
@@ -457,19 +531,30 @@ impl Notebook {
                                         .id("detail-delete-var")
                                         .px(px(5.))
                                         .py(px(1.))
-                                        .cursor_pointer()
                                         .rounded(px(9.))
                                         .border_1()
                                         .border_color(colors.stroke())
                                         .text_size(px(10.))
-                                        .text_color(colors.muted)
-                                        .hover(|s| {
-                                            s.border_color(colors.danger.opacity(0.5))
-                                                .text_color(colors.danger)
+                                        .when(can_delete, |el| {
+                                            el.cursor_pointer()
+                                                .text_color(colors.muted)
+                                                .hover(|s| {
+                                                    s.border_color(colors.danger.opacity(0.5))
+                                                        .text_color(colors.danger)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_variable(&del_name, window, cx);
+                                                    },
+                                                ))
                                         })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.delete_variable(&del_name, window, cx);
-                                        }))
+                                        .when(!can_delete, |el| {
+                                            el.text_color(colors.muted.opacity(0.45)).tooltip(
+                                                move |w, cx| {
+                                                    Tooltip::new(delete_disabled_tip).build(w, cx)
+                                                },
+                                            )
+                                        })
                                         .child("del"),
                                 )
                                 .child(
@@ -639,5 +724,129 @@ mod tests {
             window.draw(cx).clear(cx);
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn delete_variable_tracks_in_flight_submission_and_respects_destructive_drive_pull(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use turbobook::protocol::{AcceptedCell, CellKind, CellSubmission, Cursor};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vars-pull.tb");
+        std::fs::write(&path, "{}").unwrap();
+
+        let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |w, cx| {
+            let mut book = Notebook::unconnected(Some(path.clone()), cx);
+            book.test_connected_override = true;
+            book.test_hold_submitted_cells = true;
+            let mut snap = crate::notebook::tests::many_cells(2);
+            snap.id = "sess-vars".into();
+            snap.path = Some(path.clone());
+            book.receive(snap, w, cx);
+            book.enter_now("row-0", false, false, w, cx);
+            book
+        });
+        cx.run_until_parked();
+
+        window
+            .update(cx, |book, w, cx| {
+                assert!(book.can_delete_variable());
+                assert!(!book.has_in_flight_cell_or_draft_work());
+
+                // 1. Clicking "Insert deletion cell" registers a tracked cell submission BEFORE
+                //    dispatch so `has_in_flight_cell_or_draft_work()` blocks destructive Drive pulls.
+                book.delete_variable("x", w, cx);
+                assert_eq!(book.test_submitted_cells.len(), 1);
+                assert!(matches!(
+                    &book.test_submitted_cells[0],
+                    CellSubmission::Add {
+                        kind: CellKind::Code,
+                        source,
+                        index: Some(1),
+                        run: None,
+                    } if source == "del x"
+                ));
+                assert!(
+                    book.has_in_flight_cell_or_draft_work(),
+                    "in-flight deletion cell insertion MUST register as pending cell work"
+                );
+
+                // Attempting destructive Drive pull while insertion is in flight MUST be blocked
+                // both before confirmation prompt AND on direct dispatch!
+                let confirm = book.capture_drive_pull_confirm().unwrap();
+                book.sync_notebook_with_drive(false, true, w, cx);
+                assert!(book.pending_drive_pull_confirm.is_none());
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("pending cell edits or draft sync")),
+                    "unexpected status: {:?}",
+                    book.message
+                );
+                book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
+                assert!(
+                    book.test_drive_sync_requests.is_empty(),
+                    "destructive Drive pull must not dispatch while deletion cell insertion is in flight"
+                );
+
+                // 2. Complete the tracked insertion ack + deliver its snapshot revision ->
+                //    in-flight work clears and destructive Drive pull is now allowed.
+                let mut next_snap = book.state.clone().unwrap();
+                next_snap.event = 2;
+                let mut added = next_snap.cells[0].clone();
+                added.id = "del-cell-1".into();
+                added.source = "del x".into();
+                added.revision = 1;
+                next_snap.cells.insert(1, added);
+                book.complete_held_submit_cell_for_test(
+                    Ok(Reply::AcceptedCell(AcceptedCell {
+                        id: "del-cell-1".into(),
+                        revision: 1,
+                        source: "del x".into(),
+                        cursor: Cursor {
+                            session: "sess-vars".into(),
+                            sequence: 2,
+                        },
+                    })),
+                    w,
+                    cx,
+                );
+                // Still tracked in `after_publish` until the session stream catches up to seq 2!
+                assert!(book.has_in_flight_cell_or_draft_work());
+                book.receive(next_snap, w, cx);
+                book.finish_published_for_test(w, cx);
+                assert!(
+                    !book.has_in_flight_cell_or_draft_work(),
+                    "tracked submission must clear once ack and stream event arrive"
+                );
+
+                // 3. Start a destructive Drive pull -> Variables panel deletion MUST now be
+                //    disabled AND rejected even if invoked directly!
+                let confirm2 = book.capture_drive_pull_confirm().unwrap();
+                book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
+                assert_eq!(book.test_drive_sync_requests.len(), 1);
+                assert!(book.pending_destructive_pull.is_some());
+                assert!(
+                    !book.can_delete_variable(),
+                    "Insert deletion cell action must be disabled while destructive Drive pull is active"
+                );
+
+                book.delete_variable("y", w, cx);
+                assert_eq!(
+                    book.test_submitted_cells.len(),
+                    1,
+                    "delete_variable must reject insertion while destructive Drive pull is active"
+                );
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Google Drive pull")),
+                    "unexpected status: {:?}",
+                    book.message
+                );
+            })
+            .unwrap();
     }
 }

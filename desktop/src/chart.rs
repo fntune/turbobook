@@ -111,6 +111,15 @@ impl Chart {
         Some(chart)
     }
 
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.x.len() * std::mem::size_of::<f64>()
+            + self
+                .series
+                .iter()
+                .map(|s| s.name.len() + s.values.len() * std::mem::size_of::<f64>())
+                .sum::<usize>()
+    }
+
     fn axis(&self) -> &str {
         if self.xlabel.is_empty() {
             "X"
@@ -256,7 +265,7 @@ impl Selection {
 #[derive(IntoElement)]
 pub(crate) struct ChartOutput {
     pub chart: Arc<Chart>,
-    pub original: Png,
+    pub original: Option<Png>,
     pub notebook: WeakEntity<Notebook>,
 }
 
@@ -325,28 +334,30 @@ impl ChartView {
         }
     }
 
-    fn open_original(&mut self, cx: &mut Context<Self>) {
+    fn open_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.opening {
             return;
         }
+        let Some(original) = self.output.original.clone() else {
+            return;
+        };
         self.opening = true;
         cx.notify();
-        let original = self.output.original.clone();
         let decode = cx.background_spawn(async move { original.decode() });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let plot = decode.await;
-            let _ = view.update(cx, |this, cx| {
+            let _ = view.update_in(cx, |this, window, cx| {
                 this.opening = false;
                 cx.notify();
                 let _ = this.output.notebook.update(cx, |n, cx| {
                     if let Some(plot) = plot {
-                        n.plot_lightbox = Some(plot);
+                        n.open_plot_lightbox(plot, window, cx);
                     } else {
                         n.message = Some(
                             "Cannot open the original PNG. Run the plotting cell again.".into(),
                         );
+                        cx.notify();
                     }
-                    cx.notify();
                 });
             });
         })
@@ -465,6 +476,7 @@ impl Render for ChartView {
                     .on_click(cx.listener(move |view, _, _, cx| view.change(action, cx))),
             );
         }
+        let has_original = self.output.original.is_some();
         let toolbar = div()
             .flex()
             .items_center()
@@ -475,10 +487,18 @@ impl Render for ChartView {
                     .ghost()
                     .xsmall()
                     .icon(IconName::ExternalLink)
-                    .accessibility_label("Open original PNG")
-                    .tooltip("Open original PNG")
-                    .disabled(self.opening)
-                    .on_click(cx.listener(|view, _, _, cx| view.open_original(cx))),
+                    .accessibility_label(if has_original {
+                        "Open original PNG"
+                    } else {
+                        "Original PNG unavailable"
+                    })
+                    .tooltip(if has_original {
+                        "Open original PNG"
+                    } else {
+                        "Original PNG unavailable"
+                    })
+                    .disabled(self.opening || !has_original)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_original(window, cx))),
             );
         let heading = if !chart.title.is_empty() {
             chart.title.clone()

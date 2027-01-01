@@ -223,10 +223,12 @@ def test_branch_marks_survive_undo_and_restore_only_the_last_marked_run(cli: App
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
     assert branch.call("checkpoint", "list")["marks"] == {cell: ["total"]}
-    saved = branch.call("cell", "run", cell, "--revision", "1", "--request-id", "save")["run"]
+    # Structural undo strictly advances the deleted cell's revision to reject stale rev-1 runs.
+    branch.call("cell", "run", cell, "--revision", "1", "--request-id", "stale", code=2)
+    saved = branch.call("cell", "run", cell, "--revision", "2", "--request-id", "save")["run"]
     assert result_text(saved) == "40"
     branch.call("checkpoint", "unmark", cell)
-    later = branch.call("cell", "run", cell, "--revision", "1", "--request-id", "later")["run"]
+    later = branch.call("cell", "run", cell, "--revision", "2", "--request-id", "later")["run"]
     assert result_text(later) == "50"
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
@@ -236,7 +238,7 @@ def test_branch_marks_survive_undo_and_restore_only_the_last_marked_run(cli: App
     assert branch.status()["cells"][-1]["previous_session"]
     assert result_text(submit(branch, "total")) == "40"
     branch.call("checkpoint", "mark", cell, "total")
-    branch.call("cell", "delete", cell, "--revision", "1")
+    branch.call("cell", "delete", cell, "--revision", "2")
     cli.call("branch", "close", child)
     cli.call("branch", "open", child)
     assert not branch.call("checkpoint", "list")["marks"]
@@ -292,11 +294,21 @@ def test_family_queue_and_failure(cli: App) -> None:
     submit(cli, "total = 30")
     point = cli.call("checkpoint", "create", "total")["checkpoints"][0]
     branch, child = fork(cli, point["id"], "Waiting")
-    submit(cli, "import time\ntime.sleep(0.85)", detach=True)
+    release = cli.root / "family-release"
+    submit(
+        cli,
+        "from pathlib import Path\nimport time\nPath('family-started').touch()\n"
+        "deadline = time.monotonic() + 10\n"
+        "while not Path('family-release').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.025)",
+        detach=True,
+    )
+    cli.wait_for(lambda: (cli.root / "family-started").is_file())
     queued = submit(branch, "total", detach=True)
     state = branch.call("branch", "list")
     assert state["queue"] == [child] and state["running"] == state["branches"][0]["id"]
     branch.call("cell", "add", "--stdin", source="# edit while waiting")
+    release.touch()
     run = branch.call("run", "wait", queued["id"])["run"]
     assert result_text(run) == "30"
     cli.call("checkpoint", "delete", point["id"], code=2)
@@ -370,10 +382,18 @@ def test_queue_recovers_when_owner_and_waiter_exit(cli: App) -> None:
     second, _ = fork(cli, point["id"], "Next")
     owners = find_session_pids(parent)
     assert len(owners) == 1
-    submit(cli, "import time\ntime.sleep(3)", detach=True)
+    submit(
+        cli,
+        "from pathlib import Path\nimport time\nPath('owner-started').touch()\n"
+        "deadline = time.monotonic() + 20\n"
+        "while not Path('owner-release').exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.025)",
+        detach=True,
+    )
+    cli.wait_for(lambda: (cli.root / "owner-started").is_file())
     submit(first, "total += 10", detach=True)
     pending = submit(second, "total + 1", detach=True)
-    assert cli.call("branch", "list")["queue"][0] == child
+    cli.wait_for(lambda: cli.call("branch", "list")["queue"] == [child, second.call("branch", "list")["current"]])
     worker = first.status()["kernel_pid"]
     assert worker and worker != os.getpid()
     os.kill(worker, signal.SIGKILL)

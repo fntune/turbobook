@@ -12,16 +12,15 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     env, fmt, fs,
-    io::{ErrorKind, Read},
+    io::ErrorKind,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
-    thread,
     time::{Duration, Instant},
 };
 
-const DEFAULT_PASSWORD_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_PASSWORD_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CMD_STDERR_BYTES: usize = 512;
 
 /// Supported SQL connection backends.
@@ -217,8 +216,38 @@ impl ConnectionConfig {
     /// payload suitable for the Python worker's `execute_sql` and
     /// `introspect_schema` commands.
     pub(crate) fn worker_spec(&self, colab: bool) -> Result<Value> {
+        self.resolve_for_worker_with_timeout(colab, DEFAULT_PASSWORD_CMD_TIMEOUT)
+    }
+
+    /// Resolve runtime credentials into a worker payload, bounding any `password_cmd`
+    /// execution to `cmd_timeout`.
+    pub(crate) fn resolve_for_worker_with_timeout(
+        &self,
+        colab: bool,
+        cmd_timeout: Duration,
+    ) -> Result<Value> {
+        if cmd_timeout.is_zero() && !colab && self.password_cmd.is_some() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "password_cmd for connection '{}' timed out after {cmd_timeout:?}",
+                    self.name
+                ),
+            )
+            .into());
+        }
+        self.resolve_for_worker_with_deadline(colab, Instant::now() + cmd_timeout)
+    }
+
+    /// Resolve runtime credentials into a worker payload, bounding any `password_cmd`
+    /// execution and stdout/stderr pipe draining to a single absolute `deadline`.
+    pub(crate) fn resolve_for_worker_with_deadline(
+        &self,
+        colab: bool,
+        deadline: Instant,
+    ) -> Result<Value> {
         if !colab {
-            return self.resolve_runtime_spec();
+            return self.resolve_runtime_spec_with_deadline(deadline);
         }
         ensure!(
             matches!(self.kind, ConnectionKind::Duckdb | ConnectionKind::Sqlite),
@@ -237,14 +266,25 @@ impl ConnectionConfig {
 
     /// Resolve runtime credentials with an explicit timeout for `password_cmd`.
     pub fn resolve_runtime_spec_with_timeout(&self, cmd_timeout: Duration) -> Result<Value> {
-        self.resolve_runtime_spec_with_env(cmd_timeout, |var| env::var(var))
+        if cmd_timeout.is_zero() && self.password_cmd.is_some() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "password_cmd for connection '{}' timed out after {cmd_timeout:?}",
+                    self.name
+                ),
+            )
+            .into());
+        }
+        self.resolve_runtime_spec_with_deadline(Instant::now() + cmd_timeout)
     }
 
-    fn resolve_runtime_spec_with_env<F>(
-        &self,
-        cmd_timeout: Duration,
-        lookup_env: F,
-    ) -> Result<Value>
+    /// Resolve runtime credentials with a single absolute deadline for `password_cmd`.
+    pub fn resolve_runtime_spec_with_deadline(&self, deadline: Instant) -> Result<Value> {
+        self.resolve_runtime_spec_with_env(deadline, |var| env::var(var))
+    }
+
+    fn resolve_runtime_spec_with_env<F>(&self, deadline: Instant, lookup_env: F) -> Result<Value>
     where
         F: FnOnce(&str) -> std::result::Result<String, env::VarError>,
     {
@@ -296,7 +336,7 @@ impl ConnectionConfig {
             })?;
             map.insert("password".into(), Value::String(secret));
         } else if let Some(cmd) = &self.password_cmd {
-            let secret = run_password_cmd(&self.name, cmd, cmd_timeout)?;
+            let secret = run_password_cmd_with_deadline(&self.name, cmd, deadline)?;
             map.insert("password".into(), Value::String(secret));
         }
 
@@ -380,7 +420,14 @@ fn expand_tilde(path: &str) -> String {
     path.to_owned()
 }
 
-fn run_password_cmd(conn_name: &str, cmd: &str, timeout: Duration) -> Result<String> {
+fn run_password_cmd_with_deadline(conn_name: &str, cmd: &str, deadline: Instant) -> Result<String> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            ErrorKind::TimedOut,
+            format!("password_cmd for connection '{conn_name}' timed out before execution"),
+        )
+        .into());
+    }
     let mut child = Command::new("sh")
         .args(["-c", cmd])
         .stdin(Stdio::null())
@@ -390,61 +437,26 @@ fn run_password_cmd(conn_name: &str, cmd: &str, timeout: Duration) -> Result<Str
         .spawn()
         .with_context(|| format!("spawn password_cmd for connection '{conn_name}'"))?;
 
-    let mut stdout_pipe = child
-        .stdout
-        .take()
-        .context("password_cmd stdout was not piped")?;
-    let mut stderr_pipe = child
-        .stderr
-        .take()
-        .context("password_cmd stderr was not piped")?;
-
-    let stdout_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        stdout_pipe.read_to_end(&mut buf)?;
-        Ok(buf)
-    });
-    let stderr_handle = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-        let mut buf = Vec::new();
-        stderr_pipe.read_to_end(&mut buf)?;
-        Ok(buf)
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
-                if Instant::now() >= deadline {
-                    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-                        // SAFETY: child was spawned in its own process group (`process_group(0)`).
-                        unsafe {
-                            libc::kill(-pgid, libc::SIGKILL);
-                        }
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    bail!("password_cmd for connection '{conn_name}' timed out after {timeout:?}");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+    let pgid = libc::pid_t::try_from(child.id()).ok().filter(|&p| p > 0);
+    let output = match crate::colab::run_child_with_deadline(&mut child, pgid, None, deadline) {
+        Ok(output) => output,
+        Err(crate::colab::ChildWaitError::TimedOut) => {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                format!("password_cmd for connection '{conn_name}' timed out"),
+            )
+            .into());
         }
+        Err(crate::colab::ChildWaitError::Io(err)) => return Err(err),
     };
 
-    let stdout_bytes = stdout_handle
-        .join()
-        .map_err(|_| anyhow!("password_cmd stdout reader panicked"))??;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| anyhow!("password_cmd stderr reader panicked"))??;
-
-    if !status.success() {
-        let stderr_preview =
-            String::from_utf8_lossy(&stderr_bytes[..stderr_bytes.len().min(MAX_CMD_STDERR_BYTES)]);
+    if !output.status.success() {
+        let stderr_preview = String::from_utf8_lossy(
+            &output.stderr[..output.stderr.len().min(MAX_CMD_STDERR_BYTES)],
+        );
         let stderr_trimmed = stderr_preview.trim();
-        let code = status
+        let code = output
+            .status
             .code()
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".into());
@@ -456,7 +468,7 @@ fn run_password_cmd(conn_name: &str, cmd: &str, timeout: Duration) -> Result<Str
         );
     }
 
-    let stdout = String::from_utf8(stdout_bytes).map_err(|_| {
+    let stdout = String::from_utf8(output.stdout).map_err(|_| {
         anyhow!("password_cmd for connection '{conn_name}' returned non-UTF-8 data")
     })?;
     Ok(stdout.trim().to_owned())
@@ -1400,10 +1412,13 @@ role = "ANALYST_ROLE"
             extra: BTreeMap::from([("schema".into(), "public".into())]),
         };
 
-        let spec = pg.resolve_runtime_spec_with_env(DEFAULT_PASSWORD_CMD_TIMEOUT, |key| {
-            assert_eq!(key, var_name);
-            Ok("env-secret-value".into())
-        })?;
+        let spec = pg.resolve_runtime_spec_with_env(
+            Instant::now() + DEFAULT_PASSWORD_CMD_TIMEOUT,
+            |key| {
+                assert_eq!(key, var_name);
+                Ok("env-secret-value".into())
+            },
+        )?;
 
         assert_eq!(spec["name"], "prod_pg");
         assert_eq!(spec["type"], "postgres");
@@ -1589,6 +1604,53 @@ role = "ANALYST_ROLE"
         );
         assert_eq!(reloaded, Some(cache));
 
+        Ok(())
+    }
+
+    #[test]
+    fn password_cmd_with_background_child_inheriting_stdout_aborts_within_deadline() -> Result<()> {
+        let conn = ConnectionConfig {
+            name: "slow_pipe_pg".into(),
+            kind: ConnectionKind::Postgres,
+            path: None,
+            host: Some("db.example.com".into()),
+            port: Some(5432),
+            database: Some("app".into()),
+            user: Some("svc".into()),
+            password_env: None,
+            // Background child inherits stdout/stderr pipe FDs while the parent shell exits immediately!
+            password_cmd: Some("echo secret; (sleep 2 &) ; exit 0".into()),
+            ssl_mode: None,
+            account: None,
+            warehouse: None,
+            authenticator: None,
+            extra: BTreeMap::new(),
+        };
+
+        let started = Instant::now();
+        let err = conn
+            .resolve_for_worker_with_deadline(false, started + Duration::from_millis(120))
+            .expect_err("inherited stdout FD from background child must abort at deadline");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(ErrorKind::TimedOut),
+            "expected TimedOut error, got {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "password_cmd with lingering stdout descendant must abort near 120ms deadline instead of waiting 2s, took {elapsed:?}"
+        );
+
+        // Verify a normal fast password_cmd still succeeds cleanly under deadline.
+        let fast = ConnectionConfig {
+            password_cmd: Some("printf '  super-secret\\n'".into()),
+            ..conn
+        };
+        let spec =
+            fast.resolve_for_worker_with_deadline(false, Instant::now() + Duration::from_secs(2))?;
+        assert_eq!(spec["password"], "super-secret");
         Ok(())
     }
 }

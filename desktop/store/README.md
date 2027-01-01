@@ -21,7 +21,7 @@ The script checks the SHA-256 hashes of the CPython 3.13.15 archive and the supp
 ## Verify the archive
 
 1. Check the bundle ID, marketing version, build number and signing team in Xcode Organizer. The archive script checks the app signature and reads the entitlements from the signed app and both helpers.
-2. Open a copy of [the example](../../examples/demo.tb) outside the app container. Give access to the file alone. In the Python menu, select **Run All**. Save with Command-S. Quit and reopen the file. Check for a 13 ms median and the two slow requests at 42 ms and 90 ms.
+2. Open a copy of [the example](../../examples/demo.tb) outside the app container. Give access to the file alone. In the Kernel menu, select **Run All Cells**. Save with Command-S. Quit and reopen the file. Check for a 13 ms median and the two slow requests at 42 ms and 90 ms.
 3. Repeat the test with a Jupyter notebook. Check that the original folder contains only the intended files. Test a read-only destination and verify that a failed save prevents execution.
 4. Test with a longer account name. macOS limits the size of a Unix socket address. The client and server use a shorter socket name when the full name will not fit. The session registry retains the complete identifier.
 5. Verify the exported distribution build on a clean Mac through TestFlight. Repeat these checks after an upgrade. A development signature alone does not establish that the Store can distribute a build.

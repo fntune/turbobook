@@ -552,14 +552,18 @@ impl RuntimeList {
 }
 
 struct Settings {
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     connections: connections::Connections,
     focus: gpui_kit::FocusHandle,
     page: SettingsPage,
     opacity: Entity<SliderState>,
     saved_opacity: WorkspaceOpacity,
     opacity_pressed: bool,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     executable: Entity<InputState>,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     arguments: Vec<Entity<gpui_kit::component::input::TextareaState>>,
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     advanced: bool,
     colab_auth: Option<turbobook::colab::ColabAuthStatus>,
     colab_runtimes: RuntimeList,
@@ -625,10 +629,10 @@ impl Settings {
             return;
         }
         prefs.material = material;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save appearance. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save appearance. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -638,10 +642,10 @@ impl Settings {
             return;
         }
         prefs.theme = theme;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save theme. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save theme. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -652,10 +656,10 @@ impl Settings {
             return;
         }
         prefs.font_size = next;
-        self.notice = prefs
-            .save(cx)
-            .err()
-            .map(|e| format!("Could not save font size. {e:#}"));
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(e) => Some(format!("Could not save font size. {e:#}")),
+        };
         cx.notify();
     }
 
@@ -665,10 +669,13 @@ impl Settings {
             return;
         }
         prefs.editing_mode = mode;
-        self.notice = prefs.save(cx).err().map(|error| {
-            eprintln!("Could not save editing preferences: {error:#}");
-            "Could not save the editing preference.".into()
-        });
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(error) => {
+                eprintln!("Could not save editing preferences: {error:#}");
+                Some("Could not save the editing preference.".into())
+            }
+        };
         cx.notify();
     }
 
@@ -678,13 +685,17 @@ impl Settings {
             return;
         }
         prefs.lsp_backend = backend;
-        self.notice = prefs.save(cx).err().map(|error| {
-            eprintln!("Could not save LSP preference: {error:#}");
-            "Could not save the Python LSP setting.".into()
-        });
+        self.notice = match prefs.save(cx) {
+            Ok(outcome) => outcome.into_durability_warning(),
+            Err(error) => {
+                eprintln!("Could not save LSP preference: {error:#}");
+                Some("Could not save the Python LSP setting.".into())
+            }
+        };
         cx.notify();
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn choose_executable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
@@ -722,6 +733,7 @@ impl Settings {
         .detach();
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn adapter(&self, cx: &App) -> anyhow::Result<Option<AdapterConfig>> {
         let arguments = self
             .arguments
@@ -731,6 +743,7 @@ impl Settings {
         AdapterConfig::from_fields(self.executable.read(cx).value().as_ref(), arguments)
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn save_adapter(&mut self, cx: &mut Context<Self>) {
         let mut prefs = Preferences::current(cx);
         let result = self.adapter(cx).and_then(|adapter| {
@@ -739,7 +752,8 @@ impl Settings {
             prefs.save(cx)
         });
         self.notice = Some(match result {
-            Ok(()) => "Local agent settings saved.".into(),
+            Ok(crate::preferences::PersistOutcome::Synced) => "Local agent settings saved.".into(),
+            Ok(crate::preferences::PersistOutcome::ReplacedWithoutDirSync(warning)) => warning,
             Err(e) => format!("Could not save local agent settings. {e:#}"),
         });
         cx.notify();
@@ -937,14 +951,29 @@ impl Settings {
     }
 
     fn sign_out_colab_oauth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.colab_busy {
+            return;
+        }
+        self.colab_busy = true;
+        self.notice = Some("Signing out of Google Colab…".into());
+        cx.notify();
         let bg = cx
             .background_executor()
             .spawn(async move { turbobook::colab::auth_logout(None) });
         cx.spawn_in(window, async move |weak, cx| {
-            let _ = bg.await;
+            let result = bg.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.notice = Some("Cleared stored Turbobook OAuth token.".into());
-                this.refresh_colab(window, cx);
+                this.colab_busy = false;
+                match result {
+                    Ok(_) => {
+                        this.notice = Some("Cleared stored Turbobook OAuth token.".into());
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Sign out failed: {err:#}"));
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -956,19 +985,28 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.colab_busy {
+            return;
+        }
+        self.colab_busy = true;
+        self.notice = Some(format!("Terminating {runtime_name}…"));
+        cx.notify();
         let bg = cx
             .background_executor()
             .spawn(async move { turbobook::colab::delete_runtime(None, &runtime_name) });
         cx.spawn_in(window, async move |weak, cx| {
             let result = bg.await;
-            let _ = weak.update_in(cx, |this, window, cx| match result {
-                Ok(deleted) => {
-                    this.notice = Some(format!("Terminated {deleted}"));
-                    this.refresh_colab(window, cx);
-                }
-                Err(err) => {
-                    this.notice = Some(format!("Terminate failed: {err:#}"));
-                    cx.notify();
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.colab_busy = false;
+                match result {
+                    Ok(deleted) => {
+                        this.notice = Some(format!("Terminated {deleted}"));
+                        this.refresh_colab(window, cx);
+                    }
+                    Err(err) => {
+                        this.notice = Some(format!("Terminate failed: {err:#}"));
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1096,6 +1134,7 @@ impl Settings {
                                 .rounded(px(10.))
                                 .border_1()
                                 .border_color(colors.stroke())
+                                .disabled(self.colab_busy)
                                 .label("Sign out")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.sign_out_colab_oauth(window, cx);
@@ -1141,8 +1180,9 @@ impl Settings {
                         }
                         let mut next = Preferences::current(cx);
                         next.default_colab_accelerator = accel.to_owned();
-                        if let Err(err) = next.save(cx) {
-                            this.notice = Some(err.to_string());
+                        match next.save(cx) {
+                            Ok(outcome) => this.notice = outcome.into_durability_warning(),
+                            Err(err) => this.notice = Some(err.to_string()),
                         }
                         cx.notify();
                     }))
@@ -1177,8 +1217,9 @@ impl Settings {
                     .on_change(cx.listener(|this, checked, _, cx| {
                         let mut next = Preferences::current(cx);
                         next.colab_high_mem = *checked;
-                        if let Err(err) = next.save(cx) {
-                            this.notice = Some(err.to_string());
+                        match next.save(cx) {
+                            Ok(outcome) => this.notice = outcome.into_durability_warning(),
+                            Err(err) => this.notice = Some(err.to_string()),
                         }
                         cx.notify();
                     })),
@@ -1230,6 +1271,7 @@ impl Settings {
                                 .rounded(px(10.))
                                 .border_1()
                                 .border_color(colors.danger.opacity(0.5))
+                                .disabled(self.colab_busy)
                                 .label("Terminate")
                                 .accessibility_label(format!("Terminate {}", rt.short_id()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1264,6 +1306,7 @@ impl Settings {
             }))
     }
 
+    #[cfg_attr(feature = "mac-app-store", allow(dead_code))]
     fn local_agent(&self, colors: Colors, cx: &mut Context<Self>) -> Div {
         let mut form = div()
             .flex()
@@ -1454,11 +1497,14 @@ impl Settings {
         if opacity != WorkspaceOpacity::current(cx) {
             let mut prefs = Preferences::current(cx);
             prefs.workspace_opacity = Some(opacity);
-            self.notice = prefs.save(cx).err().map(|error| {
-                let saved = f32::from(WorkspaceOpacity::current(cx).percent());
-                slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
-                format!("Could not save opacity. {error:#}")
-            });
+            self.notice = match prefs.save(cx) {
+                Ok(outcome) => outcome.into_durability_warning(),
+                Err(error) => {
+                    let saved = f32::from(WorkspaceOpacity::current(cx).percent());
+                    slider.update(cx, |slider, cx| slider.set_value(saved, window, cx));
+                    Some(format!("Could not save opacity. {error:#}"))
+                }
+            };
             cx.notify();
         }
         OpacityPreview::set(None, cx);
@@ -1598,9 +1644,12 @@ impl Settings {
                                         return;
                                     }
                                     prefs.agent_side = side;
-                                    this.notice = prefs.save(cx).err().map(|error| {
-                                        format!("Could not save the agent pane position. {error}")
-                                    });
+                                    this.notice = match prefs.save(cx) {
+                                        Ok(outcome) => outcome.into_durability_warning(),
+                                        Err(error) => Some(format!(
+                                            "Could not save the agent pane position. {error}"
+                                        )),
+                                    };
                                     cx.notify();
                                 })),
                         )

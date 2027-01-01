@@ -41,13 +41,13 @@ def main() -> int:
 
     try:
         if not args.notebook:
-            raise TaskError("Set the path of a .tb notebook.", status=2)
+            raise TaskError("Set the path of a .tb or .ipynb notebook.", status=2)
         try:
             notebook = Path(args.notebook).expanduser().absolute()
         except (OSError, RuntimeError) as error:
             raise TaskError("Could not resolve the notebook path.", status=2) from error
-        if notebook.suffix != ".tb":
-            raise TaskError("Select a .tb notebook.", status=2)
+        if notebook.suffix.lower() not in {".tb", ".ipynb"}:
+            raise TaskError("Select a .tb or .ipynb notebook.", status=2)
         cell, number = args.cell, args.cell_number
         if cell is None and number is None:
             cell = os.environ.get("TURBOBOOK_TASK_CELL")

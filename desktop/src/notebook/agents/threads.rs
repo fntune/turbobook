@@ -313,7 +313,7 @@ impl Notebook {
         self.dispatch_thread_send(fresh, window, cx);
     }
 
-    fn dispatch_thread_send(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch_thread_send(&mut self, fresh: bool, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.agents.project.clone() else {
             return;
         };
@@ -347,11 +347,22 @@ impl Notebook {
                 return;
             }
         }
+        let policy = self.agent_policy(cx);
+        if !self.connected() && (policy.mode != turbobook::guided::Mode::Ask || target.is_none()) {
+            self.message = Some("Reconnect to the notebook before you ask the agent.".into());
+            cx.notify();
+            return;
+        }
         let Some(config) = thread
             .map(|t| t.agent.clone())
             .or_else(|| self.agent_config(cx))
         else {
-            crate::appearance::open_agent_settings(cx);
+            if self.has_remote_agent_choices(cx) {
+                self.message = Some("Choose a detected agent from the agent menu first.".into());
+                cx.notify();
+            } else {
+                crate::appearance::open_agent_settings(cx);
+            }
             return;
         };
         let retry = thread
@@ -406,8 +417,33 @@ impl Notebook {
             cx.notify();
             return;
         }
-        context.policy = Some(self.agent_policy(cx));
-        context.session = self.state.as_ref().map(|s| s.id.clone());
+        let submitted_draft_sources: Vec<(String, Option<String>)> = if target.is_none() && !fresh {
+            context
+                .attachments
+                .iter()
+                .map(|attachment| (attachment.uri.clone(), attachment.session.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        context.policy = Some(policy);
+        context.session = if self.connected() {
+            self.state.as_ref().map(|s| s.id.clone())
+        } else {
+            None
+        };
+        let origin_submission = (!fresh)
+            .then(|| {
+                self.current_composer().map(|input| {
+                    let input_id = input.entity_id();
+                    PendingSubmission {
+                        input: input_id,
+                        prompt_version: self.prompt_version(input_id),
+                        preview_version: self.current_preview_version(input_id),
+                    }
+                })
+            })
+            .flatten();
         if let Some(cell) = thread
             .and_then(|t| t.origin())
             .and_then(|origin| origin.cell.as_deref())
@@ -417,39 +453,28 @@ impl Notebook {
             context.revision = Some(cell.revision);
         }
         let result = project.update(cx, |p, cx| {
-            let id = p.start(
+            p.start(
                 target.as_ref().map(|t| t.0.clone()),
                 config,
                 text,
                 context,
                 fresh,
                 cx,
-            )?;
-            if !fresh
-                && let Some(target) = &target
-                && p.attachments.remove(&id).is_some()
-            {
-                p.turn_changed(target, false, cx);
-            }
-            Ok::<_, anyhow::Error>(id)
+            )
         });
-        if result.is_ok()
-            && !fresh
-            && let Some(input) = self.current_composer()
-        {
-            self.clear_output_preview(input.entity_id());
-        }
         match result {
             Ok(id) if target.is_none() => {
-                self.agents.draft_sources.clear();
                 self.message = None;
                 self.agents.pending_draft = Some(id);
+                self.agents.pending_draft_submission = origin_submission;
+                self.agents.pending_draft_sources = submitted_draft_sources;
             }
-            Ok(id) if !fresh => {
-                self.agents.thread_prompt = Some(prompt("Message this agent…", window, cx));
-                self.focus_thread_composer(&id, window, cx);
+            Ok(submission) => {
+                self.message = None;
+                if let Some(pending) = origin_submission {
+                    self.agents.pending_replies.insert(submission, pending);
+                }
             }
-            Ok(_) => {}
             Err(e) => self.message = Some(e.to_string()),
         }
         cx.notify();
@@ -541,7 +566,7 @@ impl Notebook {
         let index = self
             .positions
             .get(&self.active)
-            .map(|row| (row + 1).min(self.cell_count()))
+            .map(|row| (row + 1).max(self.inherited_count()).min(self.cell_count()))
             .unwrap_or_else(|| self.cell_count());
         (
             index,
@@ -612,6 +637,21 @@ impl Notebook {
         );
     }
 
+    pub(super) fn choose_remote_agent_button(
+        &self,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let button = Button::new(id)
+            .small()
+            .primary()
+            .h(px(28.))
+            .rounded(px(9.))
+            .label("Choose agent")
+            .accessibility_label("Choose remote agent");
+        self.with_agent_picker_menu(button, false, None, cx)
+    }
+
     pub(super) fn agent_picker(
         &self,
         id: &'static str,
@@ -619,7 +659,6 @@ impl Notebook {
         current: Option<crate::preferences::AdapterConfig>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let weak = cx.weak_entity();
         let mut button = Button::new(id).ghost().small();
         if new_thread {
             button = button
@@ -660,6 +699,17 @@ impl Notebook {
                             .is_some_and(|i| i.pending.is_some()),
                 );
         }
+        self.with_agent_picker_menu(button, new_thread, current, cx)
+    }
+
+    fn with_agent_picker_menu(
+        &self,
+        button: Button,
+        new_thread: bool,
+        current: Option<crate::preferences::AdapterConfig>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let weak = cx.weak_entity();
         button.dropdown_menu(move |mut menu, _, cx| {
             let Some(book) = weak.upgrade() else {
                 return menu;
@@ -726,7 +776,12 @@ impl Notebook {
 
     pub(super) fn create_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.agent_config(cx) else {
-            crate::appearance::open_agent_settings(cx);
+            if self.has_remote_agent_choices(cx) {
+                self.message = Some("Choose a detected agent from the agent menu first.".into());
+                cx.notify();
+            } else {
+                crate::appearance::open_agent_settings(cx);
+            }
             return;
         };
         if let Some(project) = self.agents.project.clone() {
@@ -1036,7 +1091,7 @@ impl Notebook {
         }
     }
 
-    fn ensure_thread_composer(
+    pub(super) fn ensure_thread_composer(
         &mut self,
         id: &str,
         window: &mut Window,
@@ -1157,15 +1212,46 @@ impl Notebook {
                 ))
             }));
         let show_footer = !matches!(turn, Turn::Live(turn) if turn.status == TurnStatus::Running && turn.provider_started.is_some());
-        let status_label = if matches!(turn, Turn::Live(turn) if turn.cancel_requested && turn.status == TurnStatus::Running)
-        {
-            "Cancelling…".into()
-        } else if *status == TurnStatus::Running
-            && let Some(last) = activity.last()
-        {
-            controls::activity_caption(last).to_owned()
-        } else {
-            status_text(status)
+        let connection_disconnected = matches!(
+            turn,
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && matches!(live.connection_state, crate::agent_ui::ConnectionState::Disconnected(_))
+        );
+        let needs_manual_reconnect = matches!(
+            turn,
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && live.manual_reconnect
+                    && !live.unsaved
+        );
+        let status_label = match turn {
+            Turn::Live(live) if live.cancel_requested && live.status == TurnStatus::Running => {
+                "Cancelling…".into()
+            }
+            Turn::Live(live)
+                if live.status == TurnStatus::Running
+                    && matches!(
+                        live.connection_state,
+                        crate::agent_ui::ConnectionState::Reconnecting
+                    ) =>
+            {
+                "Reconnecting to agent…".into()
+            }
+            Turn::Live(live) if live.status == TurnStatus::Running => {
+                match &live.connection_state {
+                    crate::agent_ui::ConnectionState::Disconnected(reason) => reason.clone(),
+                    _ => activity.last().map_or_else(
+                        || status_text(status),
+                        |last| controls::activity_caption(last).to_owned(),
+                    ),
+                }
+            }
+            _ if *status == TurnStatus::Running => activity.last().map_or_else(
+                || status_text(status),
+                |last| controls::activity_caption(last).to_owned(),
+            ),
+            _ => status_text(status),
         };
         let retained_activity = (!activity.is_empty()).then(|| {
             let turn = id.clone();
@@ -1222,7 +1308,9 @@ impl Notebook {
                 })
             })
             .collect();
-        let status_color = if running {
+        let status_color = if connection_disconnected {
+            colors.warning
+        } else if running {
             colors.accent
         } else if matches!(status, TurnStatus::Failed(_)) {
             cx.theme().danger
@@ -1261,15 +1349,36 @@ impl Notebook {
             )
             .disabled(project.read(cx).creating)
         });
+        let reconnect = needs_manual_reconnect.then(|| {
+            let project = project.clone();
+            let target = target.clone();
+            action(
+                ("agent-reconnect", index),
+                "Reconnect",
+                move |_, _, cx| project.update(cx, |p, cx| p.reconnect(&target, cx)),
+                cx,
+            )
+            .secondary()
+        });
+        let footer = if show_footer {
+            Some(
+                row()
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .children(reconnect)
+                    .children(fork),
+            )
+        } else {
+            reconnect.map(|button| {
+                row()
+                    .child(div().text_xs().text_color(status_color).child(status_label))
+                    .child(button)
+            })
+        };
         item.children(evidence)
             .id((ElementId::from("agent-turn"), SharedString::from(id)))
             .role(Role::ListItem)
             .children(retained_activity)
-            .children(show_footer.then(|| {
-                row()
-                    .child(div().text_xs().text_color(status_color).child(status_label))
-                    .children(fork)
-            }))
+            .children(footer)
             .children(receipts)
             .children(controls)
             .into_any_element()
@@ -1415,9 +1524,20 @@ impl Notebook {
             );
         }
         let Some(target) = self.agents.selected.clone() else {
-            if let Some(review) = self.review_card(window, cx) {
-                return pane.child(div().flex_1()).child(review).into_any_element();
-            }
+            let review_banner = match self.review_dock(window, cx) {
+                Some(controls::ReviewDock::Card(card)) => {
+                    return pane.child(div().flex_1()).child(card).into_any_element();
+                }
+                Some(controls::ReviewDock::CardWithBanner { card, banner }) => {
+                    return pane
+                        .child(div().flex_1())
+                        .child(banner)
+                        .child(card)
+                        .into_any_element();
+                }
+                Some(controls::ReviewDock::Banner(banner)) => Some(banner),
+                None => None,
+            };
             if self.agents.draft.is_none() {
                 self.agents.draft = Some(prompt("Ask about your notebook…", window, cx));
                 self.refresh_runtime_context(window, cx);
@@ -1425,6 +1545,7 @@ impl Notebook {
             let input = self.agents.draft.as_ref().expect("initialized draft");
             pane = pane
                 .child(self.agent_welcome(colors, cx))
+                .children(review_banner)
                 .child(self.composer(
                     input,
                     Composer::Draft,
@@ -1527,14 +1648,25 @@ impl Notebook {
                 .is_some_and(|t| matches!(t.status, TurnStatus::NeedsNewSession(_)));
         let empty = Self::conversation_turns(p, target).len() == 0;
         let attachments = self.source_controls(project, Some(target), cx);
-        let review = self.review_card(window, cx);
+        let (review_card, review_banner) = match self.review_dock(window, cx) {
+            Some(controls::ReviewDock::Card(card)) => (Some(card), None),
+            Some(controls::ReviewDock::Banner(banner)) => (None, Some(banner)),
+            Some(controls::ReviewDock::CardWithBanner { card, banner }) => {
+                (Some(card), Some(banner))
+            }
+            None => (None, None),
+        };
         let short = short_agent_pane(window);
         let body = if empty {
-            review
+            review_card
                 .is_none()
                 .then(|| self.agent_welcome(Colors::from(cx), cx).into_any_element())
         } else {
-            let min_height = px(if short && review.is_some() { 0. } else { 56. });
+            let min_height = px(if short && review_card.is_some() {
+                0.
+            } else {
+                56.
+            });
             Some(self.conversation_view(target, project, window, cx, min_height))
         };
         let input = self.ensure_thread_composer(id, window, cx);
@@ -1626,9 +1758,9 @@ impl Notebook {
         };
         // A review replaces the composer, including its Stop button.
         let stop = running
-            .filter(|_| review.is_some())
+            .filter(|_| review_card.is_some())
             .map(|stopping| composer::stop(project, target, stopping, cx));
-        let composer_dock = review.unwrap_or_else(|| {
+        let composer_dock = review_card.unwrap_or_else(|| {
             self.composer(
                 &input,
                 Composer::Reply {
@@ -1687,6 +1819,7 @@ impl Notebook {
                     ),
                 )
         }))
+        .children(review_banner)
         .child(composer_dock)
         .into_any_element()
     }
@@ -1959,5 +2092,192 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn insert_code_below_clamps_past_inherited_branch_cells(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            let mut snapshot = crate::notebook::tests::state(1, "base = 1");
+            let mut second = snapshot.cells[0].clone();
+            second.id = "inh-2".into();
+            second.source = "inh = 2".into();
+            let mut third = snapshot.cells[0].clone();
+            third.id = "edit-3".into();
+            third.source = "editable = 3".into();
+            snapshot.cells.push(second);
+            snapshot.cells.push(third);
+            book.branches.attached = Some(turbobook::branches::BranchInfo {
+                id: "child".into(),
+                name: "Trial".into(),
+                parent: Some("root".into()),
+                checkpoint: Some("cp".into()),
+                inherited: 2,
+                path: None,
+                session: Some(snapshot.id.clone()),
+                available: true,
+                last_run: None,
+                compute: "Local".into(),
+            });
+            book.receive(snapshot, window, cx);
+            book.select_cell_command_mode("cell", window, cx);
+            book
+        });
+        window
+            .update(cx, |book, _, _| {
+                // Active cell is row 0 (inherited); row 0 + 1 = 1 is still inherited (< 2), so clamp to 2.
+                let (idx, _) = book.plan_insert_code_below("z = 3".into(), Some("python"));
+                assert_eq!(idx, 2);
+
+                book.active = "edit-3".into();
+                let (idx_after_editable, _) =
+                    book.plan_insert_code_below("w = 4".into(), Some("python"));
+                assert_eq!(idx_after_editable, 3);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn disconnected_explore_send_preserves_draft_and_attachments(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = cx.new(|_| Project::with_threads("/proj".into(), vec![]));
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(Some("/proj/book.tb".into()), cx);
+            book.agents.bound_path = Some("/proj/book.tb".into());
+            book.agents.binding_attempted = true;
+            book.set_agent_project(Some(project), window, cx);
+            book.agents.branch_policy = Some(turbobook::guided::Policy {
+                mode: turbobook::guided::Mode::Explore,
+                ..Default::default()
+            });
+            book.agents.choice = Some(AdapterConfig {
+                cli: Some(turbobook::agent_runtime::CliAgent::Codex),
+                executable: "/usr/bin/false".into(),
+                arguments: vec![],
+            });
+            let draft = prompt("Ask…", window, cx);
+            draft.update(cx, |state, cx| state.set_value("Inspect df", window, cx));
+            book.agents.draft = Some(draft);
+            book.agents.draft_sources.push(DraftSource {
+                cells: 1,
+                capture: Attachment {
+                    uri: "file:///proj/book.tb#cell=c1&revision=1".into(),
+                    title: "Cell 1".into(),
+                    text: "x = 1".into(),
+                    session: Some("sess".into()),
+                },
+            });
+            book
+        });
+        window
+            .update(cx, |book, window, cx| {
+                book.send_thread(false, window, cx);
+                assert!(
+                    book.message
+                        .as_deref()
+                        .is_some_and(|msg| msg.contains("Reconnect"))
+                );
+                assert_eq!(
+                    book.agents
+                        .draft
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .as_ref(),
+                    "Inspect df"
+                );
+                assert_eq!(book.agents.draft_sources.len(), 1);
+            })
+            .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_action_stays_visible_after_cli_provider_progress(cx: &mut TestAppContext) {
+        use crate::{
+            agent_runtime::{AgentThread, ProviderPhase},
+            agent_ui::{ConnectionState, LiveTurn},
+        };
+        use gpui_kit::base::test_support::snapshots;
+        use std::time::{Duration, SystemTime};
+
+        cx.update(gpui_kit::init);
+        let target = ThreadId("cli-reconnect-thread".into());
+        let project = cx.new(|_| {
+            Project::with_threads(
+                PathBuf::from("/test-project"),
+                vec![AgentThread {
+                    id: target.0.clone(),
+                    title: "CLI reconnect".into(),
+                    title_custom: false,
+                    agent: AdapterConfig {
+                        cli: Some(turbobook::agent_runtime::CliAgent::Codex),
+                        executable: "/usr/bin/false".into(),
+                        arguments: vec![],
+                    },
+                    turns: vec![],
+                    session: None,
+                    updated: 0,
+                }],
+            )
+        });
+        let window = cx.open_window(size(px(850.), px(600.)), |window, cx| {
+            let mut book = Notebook::unconnected(None, cx);
+            book.agents.binding_attempted = true;
+            book.set_agent_project(Some(project.clone()), window, cx);
+            book.select_agent(target.clone(), window, cx);
+            book
+        });
+
+        let labels = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            window
+                .update(cx, |_, win, _| {
+                    snapshots(win)
+                        .iter()
+                        .filter_map(|e| e.label().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap()
+        };
+
+        // 1. CLI provider progress event sets provider_started -> connected turn shows progress
+        // bar and hides Reconnect while connected.
+        project.update(cx, |p, cx| {
+            let mut live = LiveTurn::fixture("turn-cli", "Analyze table");
+            live.provider_started = Some(SystemTime::now() - Duration::from_secs(42));
+            live.provider_phase = Some(ProviderPhase::Preparing { step: 1 });
+            p.live.insert(target.clone(), live);
+            p.turn_changed(&target, true, cx);
+        });
+        let connected = labels(cx);
+        assert!(connected.iter().any(|s| s == "Agent · Preparing step 1"));
+        assert!(
+            !connected.iter().any(|s| s == "Reconnect"),
+            "connected turn must not show Reconnect"
+        );
+
+        // 2. Host dies and manual_reconnect becomes true while provider_started is STILL Some:
+        // the Reconnect action MUST be rendered independently of the progress footer condition!
+        project.update(cx, |p, cx| {
+            let live = p.live.get_mut(&target).unwrap();
+            live.connection_state = ConnectionState::Disconnected(
+                "The host agent is no longer running. Reconnect to check its status.".into(),
+            );
+            live.manual_reconnect = true;
+            p.turn_changed(&target, true, cx);
+        });
+        let disconnected = labels(cx);
+        assert!(
+            disconnected.iter().any(|s| s == "Reconnect"),
+            "Reconnect button MUST stay visible after CLI provider progress event, got labels: {disconnected:?}"
+        );
+        assert!(
+            disconnected
+                .iter()
+                .any(|s| s == "Connection lost — reconnect to check status"),
+            "sticky progress bar should also report reconnect status, got labels: {disconnected:?}"
+        );
     }
 }

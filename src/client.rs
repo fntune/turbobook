@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::{ffi::OsStrExt, net::UnixStream},
+    os::unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -343,6 +343,20 @@ impl Client {
         Ok(client)
     }
 
+    #[doc(hidden)]
+    pub fn connect_in(root: PathBuf, id: &str) -> Result<Self> {
+        validate_id(id)?;
+        let client = Self {
+            root,
+            id: id.into(),
+            actor: "cli".into(),
+            remote: None,
+            host_directory: None,
+        };
+        ensure!(client.stream().is_ok(), "session {id} is unavailable");
+        Ok(client)
+    }
+
     pub fn for_notebook(path: &Path) -> Result<Option<Self>> {
         let root = root()?;
         let _registry = registry_lock(&root)?;
@@ -379,6 +393,13 @@ impl Client {
         // Sessions started by an older binary do not recognize Ping.
         self.call(Request::Ping)
             .or_else(|_| self.call(Request::Snapshot))
+    }
+
+    pub fn status(&self) -> Result<SessionStatus> {
+        let Reply::Status(status) = self.call(Request::Status)?.checked()? else {
+            bail!("invalid status reply");
+        };
+        Ok(status)
     }
 
     pub fn attach(&self) -> Result<Attachment> {
@@ -537,17 +558,43 @@ impl Client {
         connection: Option<String>,
         into: Option<String>,
     ) -> Result<Cell> {
+        self.set_sql_meta_at_revision(id, connection, into, None)
+    }
+
+    pub fn set_sql_meta_at_revision(
+        &self,
+        id: String,
+        connection: Option<String>,
+        into: Option<String>,
+        expected_revision: Option<u64>,
+    ) -> Result<Cell> {
         let Reply::Cell(cell) = self
             .call(Request::SetSqlMeta {
                 id,
                 connection,
                 into,
+                expected_revision,
             })?
             .checked()?
         else {
             bail!("invalid set sql meta reply");
         };
         Ok(cell)
+    }
+
+    pub fn get_run_state(&self, id: String) -> Result<(RunStatus, Option<Pause>)> {
+        let Reply::RunState { run, pause } = self.call(Request::GetRunState { id })?.checked()?
+        else {
+            bail!("invalid get run state reply");
+        };
+        Ok((run, pause))
+    }
+
+    pub fn get_review(&self, id: String) -> Result<crate::guided::Review> {
+        let Reply::Review(review) = self.call(Request::GetReview { id })?.checked()? else {
+            bail!("invalid get review reply");
+        };
+        Ok(review)
     }
 
     pub fn undo_structure(&self) -> Result<Snapshot> {
@@ -618,7 +665,33 @@ impl Client {
     }
 
     pub fn stdin_reply(&self, run: String, text: String) -> Result<()> {
-        let Reply::Ok = self.call(Request::StdinReply { run, text })?.checked()? else {
+        let Reply::Ok = self
+            .call(Request::StdinReply {
+                run,
+                text,
+                sequence: None,
+            })?
+            .checked()?
+        else {
+            bail!("invalid stdin reply");
+        };
+        Ok(())
+    }
+
+    pub fn stdin_reply_with_sequence(
+        &self,
+        run: String,
+        text: String,
+        sequence: u64,
+    ) -> Result<()> {
+        let Reply::Ok = self
+            .call(Request::StdinReply {
+                run,
+                text,
+                sequence: Some(sequence),
+            })?
+            .checked()?
+        else {
             bail!("invalid stdin reply");
         };
         Ok(())
@@ -626,7 +699,13 @@ impl Client {
 
     pub fn widget_update(&self, widget_id: String, value: serde_json::Value) -> Result<()> {
         let Reply::Ok = self
-            .call(Request::WidgetUpdate { widget_id, value })?
+            .call(Request::WidgetUpdate {
+                widget_id,
+                value,
+                client_id: None,
+                sequence: None,
+                kernel_generation: None,
+            })?
             .checked()?
         else {
             bail!("invalid widget update reply");
@@ -634,7 +713,14 @@ impl Client {
         Ok(())
     }
 
-    pub fn switch_backend(&self, target: crate::colab::KernelTarget) -> Result<Snapshot> {
+    pub fn switch_backend(&self, mut target: crate::colab::KernelTarget) -> Result<Snapshot> {
+        if self.remote.is_none()
+            && let crate::colab::KernelTarget::Local {
+                python: Some(ref mut path),
+            } = target
+        {
+            *path = std::path::absolute(&*path)?;
+        }
         let Reply::Snapshot(snapshot) = self.call(Request::SwitchBackend { target })?.checked()?
         else {
             bail!("invalid switch backend reply");
@@ -666,6 +752,7 @@ impl Client {
         if let Some(host) = &self.remote {
             return host.upload_to_colab(&self.id, &local_path, remote_path);
         }
+        let local_path = std::path::absolute(&local_path)?;
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabUpload {
                 local_path,
@@ -686,6 +773,7 @@ impl Client {
         if let Some(host) = &self.remote {
             return host.download_from_colab(&self.id, remote_path, &local_path);
         }
+        let local_path = std::path::absolute(&local_path)?;
         let Reply::ColabTransfer(report) = self
             .call(Request::ColabDownload {
                 remote_path,
@@ -699,8 +787,78 @@ impl Client {
     }
 
     pub fn drive_sync(&self, force: bool, pull: bool) -> Result<crate::drive::DriveSyncOutcome> {
-        let Reply::DriveSynced(outcome) =
-            self.call(Request::DriveSync { force, pull })?.checked()?
+        self.drive_sync_with_options(force, pull, false)
+    }
+
+    pub fn drive_sync_with_options(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_expectations(force, pull, discard_local, None, None)
+    }
+
+    pub fn drive_sync_with_expectations(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_expected_file_id(
+            force,
+            pull,
+            discard_local,
+            expected_revision,
+            expected_draft_generation,
+            None,
+        )
+    }
+
+    pub fn drive_sync_with_expected_file_id(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+        expected_file_id: Option<String>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
+        self.drive_sync_with_operation_id(
+            force,
+            pull,
+            discard_local,
+            expected_revision,
+            expected_draft_generation,
+            expected_file_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_sync_with_operation_id(
+        &self,
+        force: bool,
+        pull: bool,
+        discard_local: bool,
+        expected_revision: Option<u64>,
+        expected_draft_generation: Option<u64>,
+        expected_file_id: Option<String>,
+        operation_id: Option<String>,
+    ) -> Result<crate::drive::DriveSyncOutcome> {
+        let Reply::DriveSynced(outcome) = self
+            .call(Request::DriveSync {
+                force,
+                pull,
+                discard_local,
+                expected_revision,
+                expected_draft_generation,
+                expected_file_id,
+                operation_id,
+            })?
+            .checked()?
         else {
             bail!("invalid drive sync reply");
         };
@@ -1060,17 +1218,44 @@ pub fn resolve_python(python: Option<&Path>, cwd: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
+pub(crate) fn resolve_python_with_deadline(
+    python: Option<&Path>,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<PathBuf> {
+    let (_, path) = resolve_python_with_version_deadline(python, cwd, deadline)?;
+    Ok(path)
+}
+
 pub(crate) fn resolve_python_with_version(
     python: Option<&Path>,
     cwd: &Path,
 ) -> Result<(String, PathBuf)> {
+    resolve_python_with_version_deadline(python, cwd, Instant::now() + Duration::from_secs(15))
+}
+
+pub(crate) fn resolve_python_with_version_deadline(
+    python: Option<&Path>,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<(String, PathBuf)> {
+    if Instant::now() >= deadline {
+        bail!("Python interpreter discovery timed out");
+    }
     if let Some(python) = python {
-        return probe_python(&resolve_relative(python, cwd)?, cwd);
+        return probe_python_with_deadline(&resolve_relative(python, cwd)?, cwd, deadline);
     }
     for candidate in python_candidates(cwd) {
-        if let Ok(found) = probe_python(&candidate, cwd) {
+        if Instant::now() >= deadline {
+            bail!("Python interpreter discovery timed out");
+        }
+        let per_probe = (Instant::now() + Duration::from_secs(5)).min(deadline);
+        if let Ok(found) = probe_python_with_deadline(&candidate, cwd, per_probe) {
             return Ok(found);
         }
+    }
+    if Instant::now() >= deadline {
+        bail!("Python interpreter discovery timed out");
     }
     bail!(
         "Python 3.12 or later is required. Select an interpreter or activate a virtual environment."
@@ -1128,15 +1313,37 @@ fn python_source_label(candidate: &Path, executable: &Path) -> String {
 }
 
 fn probe_python(candidate: &Path, cwd: &Path) -> Result<(String, PathBuf)> {
-    let output = Command::new(candidate)
+    probe_python_with_deadline(candidate, cwd, Instant::now() + Duration::from_secs(5))
+}
+
+fn probe_python_with_deadline(
+    candidate: &Path,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<(String, PathBuf)> {
+    if Instant::now() >= deadline {
+        bail!("probing Python at {} timed out", candidate.display());
+    }
+    let mut child = Command::new(candidate)
         .args([
             "-c",
             "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}\\n{sys.executable}') if sys.version_info >= (3, 12) else sys.exit(1)",
         ])
         .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .process_group(0)
+        .spawn()
         .with_context(|| format!("launch Python at {}", candidate.display()))?;
+    let pgid = libc::pid_t::try_from(child.id()).ok();
+    let output = match crate::colab::run_child_with_deadline(&mut child, pgid, None, deadline) {
+        Ok(output) => output,
+        Err(crate::colab::ChildWaitError::TimedOut) => {
+            bail!("probing Python at {} timed out", candidate.display());
+        }
+        Err(crate::colab::ChildWaitError::Io(err)) => return Err(err),
+    };
     ensure!(
         output.status.success(),
         "{} must be Python 3.12 or later",
@@ -1442,7 +1649,7 @@ fn wait_for_run_state_on(
         .into_iter()
         .find(|run| run.id == id)
         .ok_or_else(|| SessionRefusal {
-            cause: None,
+            cause: Some(ErrorCause::NotFound),
             code: "not_found".into(),
             message: "run not found".into(),
         })?;
@@ -1461,7 +1668,7 @@ fn wait_for_run_state_on(
                     current_run = run;
                 } else {
                     return Err(SessionRefusal {
-                        cause: None,
+                        cause: Some(ErrorCause::NotFound),
                         code: "not_found".into(),
                         message: "run not found".into(),
                     }
@@ -1538,7 +1745,7 @@ fn wait_for_runs_on(
     for id in ids {
         if !tracked.contains_key(id) {
             return Err(SessionRefusal {
-                cause: None,
+                cause: Some(ErrorCause::NotFound),
                 code: "not_found".into(),
                 message: "run not found".into(),
             }
@@ -1581,7 +1788,7 @@ fn wait_for_runs_on(
                             && tracked.get(id).is_some_and(|run| run.outcome.is_none())
                         {
                             return Err(SessionRefusal {
-                                cause: None,
+                                cause: Some(ErrorCause::NotFound),
                                 code: "not_found".into(),
                                 message: "run not found".into(),
                             }
@@ -1830,6 +2037,11 @@ mod tests {
             vars_generation: 0,
             backend: crate::colab::KernelBackend::Local,
             drive: None,
+            draft_generation: 0,
+            kernel_generation: 0,
+            drive_sync_in_flight: false,
+            drive_sync_operation_id: None,
+            last_drive_pull_outcome: None,
         };
         let initial = SubscriptionFrame::Projection(Box::new(Projection {
             cursor: Cursor {
@@ -1854,6 +2066,7 @@ mod tests {
                     count: 0,
                 },
                 duration_ms: None,
+                kernel_generation: None,
             }],
         }));
         let replacement = SubscriptionFrame::Projection(Box::new(Projection {
@@ -1889,7 +2102,56 @@ mod tests {
             let err = wait_for_runs_on(&mut sub, &["r1".into()]).unwrap_err();
             let refusal = err.downcast_ref::<SessionRefusal>().expect("refusal");
             assert_eq!(refusal.code, "not_found");
+            assert_eq!(refusal.cause, Some(ErrorCause::NotFound));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_python_timeout_returns_promptly_when_setsid_descendant_holds_stdout_open() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let pid_file = dir.path().join("probe_detached.pid");
+        let real_py = resolve_python(None, dir.path())?;
+        let wrapper = dir.path().join("setsid-python-probe");
+        let script = format!(
+            "#!/bin/sh\nexec \"{}\" -c \"\nimport subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], \
+             start_new_session=True, stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL)\n\
+             open(r'{}', 'w').write(str(p.pid))\n\
+             time.sleep(30)\n\"\n",
+            real_py.display(),
+            pid_file.display()
+        );
+        fs::write(&wrapper, script)?;
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))?;
+
+        let start = Instant::now();
+        let err = probe_python_with_deadline(
+            &wrapper,
+            dir.path(),
+            Instant::now() + Duration::from_millis(180),
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = start.elapsed();
+
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
+            && pid > 0
+        {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "detached setsid() descendant blocked probe_python_with_deadline for {elapsed:?}"
+        );
         Ok(())
     }
 }

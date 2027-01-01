@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from importlib import import_module
@@ -387,6 +388,10 @@ def checkpoint_event(
         event["result"] = operation()
     except (CheckpointError, UnsupportedValue) as error:
         event["error"] = str(error)
+    except TimeoutError:
+        event["error"] = "The checkpoint operation timed out."
+    except ConnectionError:
+        event["error"] = "The sandbox disconnected during the checkpoint operation."
     except FileNotFoundError:
         event["error"] = "A checkpoint file is missing on this runtime."
     except ImportError:
@@ -422,7 +427,11 @@ def checkpoint_command(
         except FileNotFoundError:
             pass
         return {}
-    if request["command"] in ("checkpoint_restore", "checkpoint_delete", "checkpoint_download"):
+    if request["command"] == "checkpoint_download":
+        if runtime != "colab":
+            raise CheckpointError("Local checkpoints do not require a remote download.")
+        return _saved_checkpoint(namespace, request)
+    if request["command"] in ("checkpoint_restore", "checkpoint_delete"):
         return _saved_checkpoint(namespace, request)
     raise CheckpointError("Unknown checkpoint operation.")
 
@@ -497,11 +506,15 @@ def _upload_checkpoint(
     send(_MANIFEST, 0, _manifest_bytes(receipt))
 
 
+_RELAY_TIMEOUT = 120.0
+
+
 def relay_checkpoint(
     request: CaptureRequest | SavedRequest,
     rpc: Callable[[dict[str, Any]], dict[str, Any]],
     *,
     sandbox: bool,
+    timeout: float = _RELAY_TIMEOUT,
 ) -> dict[str, Any]:
     """Transfer Docker data over the existing socket and Colab data only on explicit download."""
     operation = request["command"]
@@ -519,9 +532,28 @@ def relay_checkpoint(
         raise CheckpointError("Docker checkpoints are already on this host.")
     root = f"{_REMOTE_ROOT}/{os.urandom(16).hex()}" if sandbox else _REMOTE_ROOT
     remote = {**request, "root": root}
+    base_id = request["request_id"]
+    deadline = time.monotonic() + timeout
+    sub_seq = 0
+    transport_failed = False
+    remote_dirty = False
 
-    def call(command: str, **fields: Any) -> dict[str, Any]:
-        event = rpc({**remote, "command": command, **fields})
+    def call(command: str, *, allow_expired: bool = False, **fields: Any) -> dict[str, Any]:
+        nonlocal sub_seq, transport_failed
+        if not allow_expired and time.monotonic() >= deadline:
+            transport_failed = True
+            raise TimeoutError("The checkpoint operation timed out.")
+        sub_seq += 1
+        sub_id = f"{base_id}:{sub_seq}"
+        payload = {**remote, "request_id": sub_id, "command": command, **fields}
+        try:
+            event = rpc(payload)
+        except (TimeoutError, ConnectionError, OSError):
+            transport_failed = True
+            raise
+        if event.get("request_id") not in (None, sub_id):
+            transport_failed = True
+            raise ConnectionError("Unexpected checkpoint reply ID.")
         if event.get("error"):
             raise CheckpointError(event["error"][:1024])
         return event["result"]
@@ -536,7 +568,9 @@ def relay_checkpoint(
 
     try:
         if sandbox and request["command"] == "checkpoint_restore":
+            remote_dirty = True
             _upload_checkpoint(request, upload)
+        remote_dirty = remote_dirty or sandbox
         receipt = call(operation)
         if operation == "checkpoint_download" or (sandbox and operation == "checkpoint_capture"):
             _download_checkpoint(
@@ -550,5 +584,8 @@ def relay_checkpoint(
             )
         return receipt
     finally:
-        if sandbox:
-            call("checkpoint_discard")
+        if sandbox and remote_dirty and not transport_failed:
+            try:
+                call("checkpoint_discard", allow_expired=True)
+            except (CheckpointError, TimeoutError, ConnectionError, OSError):
+                pass
