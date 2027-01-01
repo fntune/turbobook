@@ -77,25 +77,18 @@ fn write_atomic_checked_with_fault(
     if let Some(fault) = take_save_fault(path) {
         match fault {
             SaveFault::PreReplace => {
-                return Err(turbobook::storage::AtomicWriteError {
-                    replaced: false,
-                    external_conflict: false,
-                    source: anyhow::anyhow!(
-                        "injected pre-replace failure writing {}",
-                        path.display()
-                    ),
-                });
+                return Err(turbobook::storage::AtomicWriteError::pre_replace(
+                    anyhow::anyhow!("injected pre-replace failure writing {}", path.display()),
+                ));
             }
             SaveFault::PostReplaceDirSync => {
                 turbobook::storage::write_atomic_checked(path, bytes)?;
-                return Err(turbobook::storage::AtomicWriteError {
-                    replaced: true,
-                    external_conflict: false,
-                    source: anyhow::anyhow!(
+                return Err(
+                    turbobook::storage::AtomicWriteError::post_replace_durability(anyhow::anyhow!(
                         "injected post-replace parent-dir sync_all failure for {}",
                         path.display()
-                    ),
-                });
+                    )),
+                );
             }
         }
     }
@@ -104,9 +97,9 @@ fn write_atomic_checked_with_fault(
 
 /// Atomically persist `bytes` to `path`, classifying `AtomicWriteError` in one place:
 /// - `Ok(PersistOutcome::Synced)` when file replacement and parent-dir fsync succeed,
-/// - `Ok(PersistOutcome::ReplacedWithoutDirSync(warning))` when `err.replaced == true`
+/// - `Ok(PersistOutcome::ReplacedWithoutDirSync(warning))` when `err.was_replaced()` is `true`
 ///   (caller MUST NOT roll back in-memory state because disk already holds the new file),
-/// - `Err(err)` when replacement did NOT happen (`err.replaced == false`).
+/// - `Err(err)` when replacement did NOT happen (`!err.was_replaced()`).
 pub(crate) fn write_atomic_persisted(
     path: &Path,
     bytes: &[u8],
@@ -114,16 +107,16 @@ pub(crate) fn write_atomic_persisted(
 ) -> Result<PersistOutcome> {
     match write_atomic_checked_with_fault(path, bytes) {
         Ok(()) => Ok(PersistOutcome::Synced),
-        Err(err) if err.replaced => {
+        Err(err) if err.was_replaced() => {
             let warning = format!(
                 "Saved {label} to {}, but parent directory sync failed: {:#}",
                 path.display(),
-                err.source
+                err.source_error()
             );
             eprintln!("Turbobook {label}: {warning}");
             Ok(PersistOutcome::ReplacedWithoutDirSync(warning))
         }
-        Err(err) => Err(err.source),
+        Err(err) => Err(err.into_source()),
     }
 }
 
