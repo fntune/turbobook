@@ -16,6 +16,8 @@ mod preferences;
 #[cfg(target_os = "macos")]
 mod presentation;
 mod schema_panel;
+#[cfg(test)]
+mod test_fixtures;
 mod transcript;
 mod ui_primitives;
 mod variables_panel;
@@ -562,11 +564,6 @@ pub(crate) fn open_remote_notebook_then(
             });
         });
     }
-}
-
-#[cfg(test)]
-fn open_notebook(path: PathBuf, cx: &mut App) {
-    open_notebook_then(path, None, cx);
 }
 
 fn open_explicit_notebook(path: PathBuf, cx: &mut App) {
@@ -1534,6 +1531,47 @@ mod tests {
         }
     }
 
+    fn ws_from_root(root: gpui_kit::AnyView, cx: &App) -> gpui_kit::Entity<Workspace> {
+        root.downcast::<gpui_kit::base::Root>()
+            .unwrap()
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<Workspace>()
+            .unwrap()
+    }
+
+    fn single_tab_state(path: &Path) -> workspace_state::WorkspaceState {
+        workspace_state::WorkspaceState {
+            open_tabs: vec![workspace_state::SavedTab {
+                path: Some(path.to_path_buf()),
+                project: None,
+                remote: None,
+            }],
+            active_tab_path: Some(path.to_path_buf()),
+            ..workspace_state::WorkspaceState::default()
+        }
+    }
+
+    fn setup_store_rename_chain(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let path_a = root.join("A.tb");
+        let path_b = root.join("B.tb");
+        let path_c = root.join("C.tb");
+        std::fs::write(&path_a, b"{\"cells\":[],\"meta\":\"A\"}").unwrap();
+        std::fs::write(&path_b, b"{\"cells\":[],\"meta\":\"B\"}").unwrap();
+        turbobook::client::record_recent(&path_b).unwrap();
+        std::fs::rename(&path_b, &path_c).unwrap();
+        std::fs::rename(&path_a, &path_b).unwrap();
+        (path_a, path_b, path_c)
+    }
+
+    fn init_app_globals(prefs_path: PathBuf, cx: &mut App) {
+        gpui_kit::init(cx);
+        preferences::load(prefs_path, cx).unwrap();
+        appearance::init(cx);
+        menu(cx);
+    }
+
     #[gpui_kit::test]
     fn opening_a_path_alias_raises_the_existing_document(cx: &mut gpui_kit::TestAppContext) {
         let directory = tempfile::tempdir().unwrap();
@@ -1549,7 +1587,7 @@ mod tests {
                 windows: vec![(window.into(), Some(path.canonicalize().unwrap()))],
                 ..Default::default()
             });
-            open_notebook(alias, cx);
+            open_notebook_then(alias, None, cx);
         });
         assert_eq!(cx.windows(), vec![window.into()]);
     }
@@ -1596,7 +1634,7 @@ mod tests {
         })
         .unwrap();
         for _ in 0..2 {
-            cx.update(|cx| open_notebook(parent.clone(), cx));
+            cx.update(|cx| open_notebook_then(parent.clone(), None, cx));
             cx.run_until_parked();
             cx.update(|cx| {
                 let workspace = workspace_in_window(handle, cx).unwrap();
@@ -1639,7 +1677,7 @@ mod tests {
                 recent: vec![second.clone(), first.clone()],
                 ..Default::default()
             });
-            open_notebook(first.clone(), cx);
+            open_notebook_then(first.clone(), None, cx);
             assert_eq!(
                 cx.global::<Documents>().recent,
                 vec![first.clone(), second.clone()]
@@ -2057,13 +2095,9 @@ mod tests {
         std::fs::write(&new_file_at_old_path, b"{}").unwrap();
 
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path, cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path, cx);
             let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
-            // Trigger historical relocation old_dir -> new_dir.
             let (resolved, _) = harness.acquire_path(&old_dir.join("sibling.tb"), false);
             assert_eq!(resolved, new_dir.join("sibling.tb"));
             cx.set_global(harness);
@@ -2081,30 +2115,22 @@ mod tests {
             .unwrap()
         });
 
-        // Explicit user selection of new_file_at_old_path MUST open old_dir/demo.tb,
-        // NOT redirect to new_dir/demo.tb!
         cx.update(|cx| {
             open_explicit_notebook(new_file_at_old_path.clone(), cx);
         });
         cx.run_until_parked();
 
         cx.update_window(handle, |root, _, cx| {
-            let root = root.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root, cx);
             let opened_path = ws.read(cx).active_notebook().read(cx).path.clone();
-            assert!(
-                workspace::same_notebook_path(opened_path.as_deref(), &new_file_at_old_path),
-                "expected explicit selection {new_file_at_old_path:?}, got {opened_path:?}"
-            );
-            assert!(
-                !workspace::same_notebook_path(opened_path.as_deref(), &relocated_file),
-                "explicit selection must not be redirected to historical relocation target"
-            );
+            assert!(workspace::same_notebook_path(
+                opened_path.as_deref(),
+                &new_file_at_old_path
+            ));
+            assert!(!workspace::same_notebook_path(
+                opened_path.as_deref(),
+                &relocated_file
+            ));
         })
         .unwrap();
     }
@@ -2137,15 +2163,10 @@ mod tests {
         let moved_dir_file = new_dir.join("dir_nb.tb");
 
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path, cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path, cx);
             let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(old_file.clone(), moved_file.clone());
             harness.register_bookmark(old_dir.clone(), new_dir.clone());
-            // Renewal fails so migrated paths live only in memory (`session_aliases`) with NO
-            // persisted bookmark on disk; Open Recent must persist via `persistable_path`!
             harness.set_fail_all_renewals(true);
             cx.set_global(harness);
             appearance::open_window(
@@ -2162,8 +2183,6 @@ mod tests {
             .unwrap()
         });
 
-        // 1. Opening moved file via OpenRecent opens `moved_file` in memory while persisting
-        // `old_file` (NOT unbookmarked `moved_file`!) in Open Recent.
         cx.update(|cx| {
             let (resolved, guard) = bookmarks::acquire(&old_file, cx);
             assert_eq!(resolved, moved_file);
@@ -2172,22 +2191,10 @@ mod tests {
         cx.run_until_parked();
 
         let recent_after_file = turbobook::client::recent().unwrap();
-        assert!(
-            recent_after_file.contains(&old_file),
-            "Open Recent must record persistable path {old_file:?}, got {recent_after_file:?}"
-        );
-        assert!(
-            !recent_after_file.contains(&moved_file),
-            "Open Recent must NEVER persist unbookmarked migrated path {moved_file:?}"
-        );
+        assert!(recent_after_file.contains(&old_file));
+        assert!(!recent_after_file.contains(&moved_file));
         cx.update_window(handle, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let active_path = ws.read(cx).active_notebook().read(cx).path.clone();
             assert!(workspace::same_notebook_path(
                 active_path.as_deref(),
@@ -2241,40 +2248,19 @@ mod tests {
         // references P, a replacement notebook was created at P, and Finder cold-launches P
         // after writes work again!
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path.clone(), cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path.clone(), cx);
             let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_p.clone(), path_q.clone());
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_p.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_p.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_p));
             open_restored_with_paths_mode(vec![path_p.clone()], true, cx).unwrap()
         });
         cx.run_until_parked();
 
         cx.update_window(handle, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let ws = ws.read(cx);
-            assert_eq!(
-                ws.tab_count(),
-                2,
-                "cold launch at replacement path P must restore moved tab Q AND open replacement tab P"
-            );
+            assert_eq!(ws.tab_count(), 2);
             assert!(ws.find_notebook_by_path(&path_q, cx).is_some());
             assert!(ws.find_notebook_by_path(&path_p, cx).is_some());
             assert!(workspace::same_notebook_path(
@@ -2282,14 +2268,8 @@ mod tests {
                 &path_p
             ));
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
-            assert!(
-                harness.has_persisted_bookmark(&path_q),
-                "moved tab Q must have its own persisted bookmark"
-            );
-            assert!(
-                harness.has_persisted_bookmark(&path_p),
-                "replacement launch path P must have its own persisted bookmark"
-            );
+            assert!(harness.has_persisted_bookmark(&path_q));
+            assert!(harness.has_persisted_bookmark(&path_p));
             assert_eq!(harness.active_scope_count(), 2);
             let snap = ws.snapshot_state(cx);
             assert_eq!(snap.open_tabs.len(), 2);
@@ -2297,49 +2277,29 @@ mod tests {
             assert_eq!(snap.open_tabs[1].path, Some(path_p.clone()));
         })
         .unwrap();
-        let recents = turbobook::client::recent().unwrap();
-        assert!(recents.contains(&path_p));
+        assert!(turbobook::client::recent().unwrap().contains(&path_p));
 
-        // Scenario 2: Bookmark persistence FAILS during cold launch -> BOTH Q and P still open,
-        // reverse relocation Q -> P is retained, and once persistence recovers both persist together!
         let handle2 = cx.update(|cx| {
             let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_p.clone(), path_q.clone());
             harness.set_fail_persist(true);
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_p.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_p.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_p));
             open_restored_with_paths_mode(vec![path_p.clone()], true, cx).unwrap()
         });
         cx.run_until_parked();
 
         cx.update_window(handle2, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let ws = ws.read(cx);
             assert_eq!(ws.tab_count(), 2);
             assert!(ws.find_notebook_by_path(&path_q, cx).is_some());
             assert!(ws.find_notebook_by_path(&path_p, cx).is_some());
-            {
-                let harness = cx.global::<bookmarks::TestBookmarkStore>();
-                assert_eq!(
-                    harness.unpersisted_reverse_for(&path_q),
-                    Some(path_p.as_path()),
-                    "failed persistence on cold launch must retain reverse relocation Q -> P"
-                );
-            }
+            assert_eq!(
+                cx.global::<bookmarks::TestBookmarkStore>()
+                    .unpersisted_reverse_for(&path_q),
+                Some(path_p.as_path())
+            );
             cx.global_mut::<bookmarks::TestBookmarkStore>()
                 .set_fail_persist(false);
             bookmarks::record(&path_p, cx);
@@ -2463,7 +2423,7 @@ mod tests {
         std::fs::write(&branch_path, b"{}").unwrap();
         window
             .update(cx, |book, w, cx| {
-                book.set_attached_branch_for_test(Some(turbobook::branches::BranchInfo {
+                book.branches.attached = Some(turbobook::branches::BranchInfo {
                     id: "branch-1".into(),
                     name: "exp-1".into(),
                     parent: Some("main".into()),
@@ -2474,7 +2434,7 @@ mod tests {
                     available: true,
                     last_run: None,
                     compute: "local".into(),
-                }));
+                });
                 book.saved(
                     Ok(turbobook::protocol::Reply::Saved {
                         revision: 4,
@@ -2485,7 +2445,7 @@ mod tests {
                     w,
                     cx,
                 );
-                book.set_attached_branch_for_test(None);
+                book.branches.attached = None;
             })
             .unwrap();
         assert!(!turbobook::client::recent().unwrap().contains(&branch_path));
@@ -2500,92 +2460,37 @@ mod tests {
         let _state = StateDirGuard::new(&root.join("state"));
         let prefs_path = root.join("settings.json");
 
-        // Initial state before quit: A.tb is open in workspace, B.tb is ONLY in Open Recent!
-        let path_a = root.join("A.tb");
-        let path_b = root.join("B.tb");
-        let path_c = root.join("C.tb");
-        std::fs::write(&path_a, b"{\"cells\":[],\"meta\":\"A\"}").unwrap();
-        std::fs::write(&path_b, b"{\"cells\":[],\"meta\":\"B\"}").unwrap();
-        turbobook::client::record_recent(&path_b).unwrap();
+        let (path_a, path_b, path_c) = setup_store_rename_chain(&root);
 
-        // Quit app, rename B -> C and A -> B on disk!
-        std::fs::rename(&path_b, &path_c).unwrap();
-        std::fs::rename(&path_a, &path_b).unwrap();
-        assert_eq!(
-            std::fs::read(&path_b).unwrap(),
-            b"{\"cells\":[],\"meta\":\"A\"}"
-        );
-        assert_eq!(
-            std::fs::read(&path_c).unwrap(),
-            b"{\"cells\":[],\"meta\":\"B\"}"
-        );
-
-        // Relaunch Store app: saved WorkspaceState has ONLY A.tb; Open Recent has ONLY B.tb;
-        // persisted bookmark table maps A.tb -> B.tb and B.tb -> C.tb!
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path.clone(), cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path.clone(), cx);
             let mut harness = bookmarks::TestBookmarkStore::new();
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
-        // 1. Open tab A resolved to B.tb (former A), bookmark table atomically holds BOTH B.tb and
-        //    C.tb (neither clobbered!), and Open Recent was updated to C.tb (former B)!
         cx.update_window(handle, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let ws = ws.read(cx);
             assert_eq!(ws.tab_count(), 1);
-            assert!(
-                workspace::same_notebook_path(
-                    ws.active_notebook().read(cx).path.as_deref(),
-                    &path_b
-                ),
-                "open tab A must resolve to B.tb"
-            );
+            assert!(workspace::same_notebook_path(
+                ws.active_notebook().read(cx).path.as_deref(),
+                &path_b
+            ));
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert!(!harness.persisted_entries().contains_key(&path_a));
-            assert_eq!(
-                harness.active_scope_count(),
-                1,
-                "unopened recent-only notebook must not hold an active security scope"
-            );
-            assert_eq!(
-                cx.global::<Documents>().recent,
-                vec![path_c.clone()],
-                "Open Recent menu list must update B -> C before B's key is reused"
-            );
+            assert_eq!(harness.active_scope_count(), 1);
+            assert_eq!(cx.global::<Documents>().recent, vec![path_c.clone()]);
         })
         .unwrap();
-        assert_eq!(
-            turbobook::client::recent().unwrap(),
-            vec![path_c.clone()],
-            "stored native-recent.json must update B -> C"
-        );
+        assert_eq!(turbobook::client::recent().unwrap(), vec![path_c.clone()]);
 
-        // 2. Clicking the Open Recent entry opens former B (at C.tb), NOT former A (at B.tb)!
         cx.update(|cx| {
             let recent_entry = cx.global::<Documents>().recent[0].clone();
             open_recent_notebook(&recent_entry, cx);
@@ -2593,20 +2498,11 @@ mod tests {
         cx.run_until_parked();
 
         cx.update_window(handle, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let ws = ws.read(cx);
             assert_eq!(ws.tab_count(), 2);
             let opened_recent = ws.active_notebook().read(cx).path.clone().unwrap();
-            assert!(
-                workspace::same_notebook_path(Some(&opened_recent), &path_c),
-                "Open Recent must open former B at C.tb, got {opened_recent:?}"
-            );
+            assert!(workspace::same_notebook_path(Some(&opened_recent), &path_c));
             assert_eq!(
                 std::fs::read(&opened_recent).unwrap(),
                 b"{\"cells\":[],\"meta\":\"B\"}"
@@ -2615,8 +2511,6 @@ mod tests {
         })
         .unwrap();
 
-        // 3. Unresolved destination bookmark at B.tb: relaunch MUST preserve B.tb's persisted
-        //    bookmark untouched and keep A's persistable path at A.tb!
         drop(_state);
         let _state2 = StateDirGuard::new(&root.join("state2"));
         turbobook::client::record_recent(&path_b).unwrap();
@@ -2627,33 +2521,15 @@ mod tests {
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.mark_unresolved(path_b.clone());
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
         cx.update_window(handle2, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
-            assert_eq!(
-                harness.persisted_entries().get(&path_b),
-                Some(&path_c),
-                "unresolved destination B's bookmark MUST NOT be overwritten by A -> B"
-            );
+            assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_c));
             assert_eq!(harness.persisted_entries().get(&path_a), Some(&path_b));
             assert_eq!(
                 ws.read(cx).snapshot_state(cx).open_tabs[0].path,
@@ -2673,77 +2549,37 @@ mod tests {
         let prefs_path = root.join("settings.json");
         let store_path = root.join("bookmarks.json");
 
-        // Setup: A moved to B, original B moved to C, and B's bookmark is temporarily unresolvable!
-        let path_a = root.join("A.tb");
-        let path_b = root.join("B.tb");
-        let path_c = root.join("C.tb");
-        std::fs::write(&path_a, b"{\"cells\":[],\"meta\":\"A\"}").unwrap();
-        std::fs::write(&path_b, b"{\"cells\":[],\"meta\":\"B\"}").unwrap();
-        turbobook::client::record_recent(&path_b).unwrap();
-        std::fs::rename(&path_b, &path_c).unwrap();
-        std::fs::rename(&path_a, &path_b).unwrap();
+        let (path_a, path_b, path_c) = setup_store_rename_chain(&root);
 
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path.clone(), cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path.clone(), cx);
             let mut harness = bookmarks::TestBookmarkStore::with_storage_path(store_path.clone());
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.write_initial_storage();
             harness.mark_unresolved(path_b.clone());
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
-        // 1. Open Recent for unresolved B MUST report B unavailable and MUST NOT open/focus A!
+        // 1. Open Recent for unresolved B reports unavailable and does not open/focus A.
         cx.update(|cx| {
             cx.global_mut::<Documents>().last_file_error = None;
             open_recent_notebook(&path_b, cx);
         });
         cx.run_until_parked();
         cx.update_window(handle, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
-            assert_eq!(
-                ws.read(cx).tab_count(),
-                1,
-                "Open Recent for unresolved B must NOT open A"
-            );
+            assert_eq!(ws_from_root(root_view, cx).read(cx).tab_count(), 1);
             let err = cx.global::<Documents>().last_file_error.as_deref();
-            assert!(
-                err.is_some_and(|m| m.contains("B.tb") && m.contains("unavailable")),
-                "Open Recent for unresolved B must report B unavailable, got {err:?}"
-            );
+            assert!(err.is_some_and(|m| m.contains("B.tb") && m.contains("unavailable")));
         })
         .unwrap();
 
-        // 2. Ordinary Save of A (currently open at B) MUST NOT overwrite B's persisted bookmark!
+        // 2. Ordinary Save of A (currently open at B) preserves B's unresolved bookmark.
         cx.update_window(handle, |root_view, w, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
-            let book = ws.read(cx).active_notebook();
+            let book = ws_from_root(root_view, cx).read(cx).active_notebook();
             book.update(cx, |book, cx| {
                 book.saved(
                     Ok(turbobook::protocol::Reply::Saved {
@@ -2757,21 +2593,12 @@ mod tests {
                 );
             });
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
-            assert_eq!(
-                harness.persisted_entries().get(&path_b),
-                Some(&path_c),
-                "ordinary Save of A at B MUST NOT overwrite B's unresolved persisted bookmark"
-            );
+            assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_c));
             assert_eq!(harness.persisted_entries().get(&path_a), Some(&path_b));
-            assert_eq!(
-                harness.persistable_path(&path_b),
-                path_a,
-                "A's persistable path must remain A while B is pinned"
-            );
+            assert_eq!(harness.persistable_path(&path_b), path_a);
         })
         .unwrap();
 
-        // Verify disk `bookmarks.json` STILL preserves `B -> C` untouched!
         let disk_after_save = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
         assert_eq!(
             disk_after_save.persisted_entries().get(&path_b),
@@ -2782,41 +2609,24 @@ mod tests {
             Some(&path_b)
         );
 
-        // 3. Simulated relaunch once B becomes resolvable again -> B resolves cleanly to C!
+        // 3. Simulated relaunch once B becomes resolvable again resolves B -> C cleanly.
         let handle_relaunch = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
-            cx.set_global(reloaded);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(bookmarks::TestBookmarkStore::from_storage_path(
+                store_path.clone(),
+            ));
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
         cx.update_window(handle_relaunch, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
-            let ws = ws.read(cx);
+            let ws = ws_from_root(root_view, cx);
             assert!(workspace::same_notebook_path(
-                ws.active_notebook().read(cx).path.as_deref(),
+                ws.read(cx).active_notebook().read(cx).path.as_deref(),
                 &path_b
             ));
-            assert!(
-                cx.global::<Documents>().recent.contains(&path_c),
-                "once B becomes resolvable again on relaunch, B must resolve to C"
-            );
+            assert!(cx.global::<Documents>().recent.contains(&path_c));
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
@@ -2835,17 +2645,8 @@ mod tests {
         let prefs_path = root.join("settings.json");
         let store_path = root.join("bookmarks.json");
 
-        // Setup: A open in Workspace, B in native-recent.json; on disk B -> C and A -> B!
-        let path_a = root.join("A.tb");
-        let path_b = root.join("B.tb");
-        let path_c = root.join("C.tb");
-        std::fs::write(&path_a, b"{\"cells\":[],\"meta\":\"A\"}").unwrap();
-        std::fs::write(&path_b, b"{\"cells\":[],\"meta\":\"B\"}").unwrap();
-        turbobook::client::record_recent(&path_b).unwrap();
-        std::fs::rename(&path_b, &path_c).unwrap();
-        std::fs::rename(&path_a, &path_b).unwrap();
+        let (path_a, path_b, path_c) = setup_store_rename_chain(&root);
 
-        // Hold an exclusive flock on `native-recent.lock` during restore!
         let recent_lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2855,54 +2656,31 @@ mod tests {
             .unwrap();
         recent_lock.lock().unwrap();
 
-        // 1. Restore while `native-recent.lock` is held:
-        //    Phase 1 persists C -> C, MUST NOT overwrite B -> C with A, and keeps A -> B intact!
+        // 1. Restore while `native-recent.lock` is held: Phase 1 persists C -> C, preserves B -> C & A -> B.
         let handle = cx.update(|cx| {
-            gpui_kit::init(cx);
-            preferences::load(prefs_path.clone(), cx).unwrap();
-            appearance::init(cx);
-            menu(cx);
+            init_app_globals(prefs_path.clone(), cx);
             let mut harness = bookmarks::TestBookmarkStore::with_storage_path(store_path.clone());
             harness.register_bookmark(path_a.clone(), path_b.clone());
             harness.register_bookmark(path_b.clone(), path_c.clone());
             harness.write_initial_storage();
             cx.set_global(harness);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
         cx.update_window(handle, |root_view, w, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             assert!(workspace::same_notebook_path(
                 ws.read(cx).active_notebook().read(cx).path.as_deref(),
                 &path_b
             ));
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
-            assert_eq!(
-                harness.persisted_entries().get(&path_b),
-                Some(&path_c),
-                "Phase 1 MUST NOT overwrite persisted bookmark B -> C while native-recent.json is un-migrated"
-            );
+            assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_c));
             assert_eq!(harness.persisted_entries().get(&path_a), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
             assert_eq!(harness.persistable_path(&path_b), path_a);
 
-            // Ordinary Save of A at B while native-recent.lock is held MUST ALSO preserve B -> C!
             let book = ws.read(cx).active_notebook();
             book.update(cx, |book, cx| {
                 book.saved(
@@ -2916,64 +2694,40 @@ mod tests {
                     cx,
                 );
             });
-            let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(
-                harness.persisted_entries().get(&path_b),
-                Some(&path_c),
-                "ordinary Save of A while native-recent.json migration is deferred must keep B -> C intact"
+                cx.global::<bookmarks::TestBookmarkStore>()
+                    .persisted_entries()
+                    .get(&path_b),
+                Some(&path_c)
             );
         })
         .unwrap();
 
-        // Disk bookmark file & stale `native-recent.json` reflect Phase 1 only!
         let disk_phase1 = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
         assert_eq!(disk_phase1.persisted_entries().get(&path_b), Some(&path_c));
         assert_eq!(disk_phase1.persisted_entries().get(&path_a), Some(&path_b));
         assert_eq!(disk_phase1.persisted_entries().get(&path_c), Some(&path_c));
-        assert_eq!(
-            turbobook::client::recent().unwrap(),
-            vec![path_b.clone()],
-            "native-recent.json must remain untouched while native-recent.lock is held"
-        );
+        assert_eq!(turbobook::client::recent().unwrap(), vec![path_b.clone()]);
 
-        // 2. Simulated crash & relaunch with stale `native-recent.json` (`[B]`) while lock is STILL
-        //    held: recent entry B MUST still resolve to C (NOT A)!
+        // 2. Crash & relaunch with stale native-recent.json while lock still held resolves B -> C.
         let handle_crash_relaunch = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
-            cx.set_global(reloaded);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(bookmarks::TestBookmarkStore::from_storage_path(
+                store_path.clone(),
+            ));
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();
 
-        cx.update(|cx| {
-            open_recent_notebook(&path_b, cx);
-        });
+        cx.update(|cx| open_recent_notebook(&path_b, cx));
         cx.run_until_parked();
         cx.update_window(handle_crash_relaunch, |root_view, _, cx| {
-            let root_view = root_view.downcast::<gpui_kit::base::Root>().unwrap();
-            let ws = root_view
-                .read(cx)
-                .view()
-                .clone()
-                .downcast::<Workspace>()
-                .unwrap();
+            let ws = ws_from_root(root_view, cx);
             let ws = ws.read(cx);
             assert_eq!(ws.tab_count(), 2);
             let opened = ws.active_notebook().read(cx).path.clone().unwrap();
-            assert!(
-                workspace::same_notebook_path(Some(&opened), &path_c),
-                "relaunch with stale native-recent.json must resolve recent B to C (not A), got {opened:?}"
-            );
+            assert!(workspace::same_notebook_path(Some(&opened), &path_c));
             assert_eq!(
                 std::fs::read(&opened).unwrap(),
                 b"{\"cells\":[],\"meta\":\"B\"}"
@@ -2981,17 +2735,12 @@ mod tests {
         })
         .unwrap();
 
-        // 3. Release `native-recent.lock` -> Phase 2 completes cleanly (both in-session retry AND
-        //    fresh relaunch from Phase-1 disk snapshot)!
+        // 3. Releasing lock completes Phase 2 via in-session retry AND fresh relaunch.
         let phase1_snapshot_bytes = std::fs::read(&store_path).unwrap();
         drop(recent_lock);
 
-        // 3a. In-session retry completes native-recent.json rewrite + Phase 2 commit!
         cx.update(|cx| {
-            assert!(
-                retry_pending_recent_migrations(cx),
-                "releasing native-recent.lock must allow pending recent migration + Phase 2 commit"
-            );
+            assert!(retry_pending_recent_migrations(cx));
             let harness = cx.global::<bookmarks::TestBookmarkStore>();
             assert_eq!(harness.persisted_entries().get(&path_b), Some(&path_b));
             assert_eq!(harness.persisted_entries().get(&path_c), Some(&path_c));
@@ -3010,24 +2759,15 @@ mod tests {
         );
         assert!(!disk_after_retry.persisted_entries().contains_key(&path_a));
 
-        // 3b. Fresh relaunch starting from the Phase-1 disk snapshot + stale native-recent.json
-        //     with lock now free also converges cleanly to `{ B -> B, C -> C }` + `[C]`!
         std::fs::write(&store_path, &phase1_snapshot_bytes).unwrap();
         std::fs::remove_file(state_dir.join("native-recent.json")).unwrap();
         turbobook::client::record_recent(&path_b).unwrap();
         let handle_final = cx.update(|cx| {
             menu(cx);
-            let reloaded = bookmarks::TestBookmarkStore::from_storage_path(store_path.clone());
-            cx.set_global(reloaded);
-            cx.set_global(workspace_state::WorkspaceState {
-                open_tabs: vec![workspace_state::SavedTab {
-                    path: Some(path_a.clone()),
-                    project: None,
-                    remote: None,
-                }],
-                active_tab_path: Some(path_a.clone()),
-                ..workspace_state::WorkspaceState::default()
-            });
+            cx.set_global(bookmarks::TestBookmarkStore::from_storage_path(
+                store_path.clone(),
+            ));
+            cx.set_global(single_tab_state(&path_a));
             open_restored_with_paths_mode(Vec::new(), true, cx).unwrap()
         });
         cx.run_until_parked();

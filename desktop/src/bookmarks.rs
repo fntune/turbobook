@@ -31,7 +31,7 @@ use crate::persistence::{PersistOutcome, same_canonical_path, write_atomic_persi
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-struct BookmarkFile {
+pub(crate) struct BookmarkFile {
     /// Canonical path string -> encoded security-scoped bookmark data.
     #[serde(default)]
     entries: BTreeMap<String, String>,
@@ -187,14 +187,6 @@ impl<H> ScopeTable<H> {
             .insert(resolved_path.to_path_buf(), Arc::downgrade(&arc));
         Some(arc)
     }
-
-    #[cfg(test)]
-    fn active_count(&self) -> usize {
-        self.active
-            .values()
-            .filter(|weak| weak.strong_count() > 0)
-            .count()
-    }
 }
 
 /// Query item for `resolve_saved_batch`: resolves a saved path against a single
@@ -274,6 +266,23 @@ pub(crate) trait BookmarkBackend: 'static {
         resolved: &ResolvedBookmark<Self::ResolvedHandle>,
         already_active: bool,
     ) -> Option<String>;
+
+    fn persist_file(
+        &self,
+        storage_path: Option<&Path>,
+        data: &BookmarkFile,
+    ) -> Result<PersistOutcome> {
+        let Some(path) = storage_path else {
+            return Ok(PersistOutcome::Synced);
+        };
+        match data.save(path) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                eprintln!("Turbobook bookmarks: {err:#}");
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store"))]
@@ -431,10 +440,6 @@ pub(crate) struct BookmarkStore<B: BookmarkBackend> {
     deferred_commits: Vec<DeferredKeyCommit>,
     scopes: ScopeTable<B::ScopeHandle>,
     backend: B,
-    #[cfg(test)]
-    fail_persist: bool,
-    #[cfg(test)]
-    last_durability_error: Option<String>,
 }
 
 #[cfg(any(test, all(target_os = "macos", feature = "mac-app-store")))]
@@ -463,50 +468,12 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
             deferred_commits: Vec::new(),
             scopes: ScopeTable::default(),
             backend,
-            #[cfg(test)]
-            fail_persist: false,
-            #[cfg(test)]
-            last_durability_error: None,
         }
     }
 
     fn persist(&mut self) -> Result<PersistOutcome> {
-        #[cfg(test)]
-        if self.fail_persist {
-            self.last_durability_error = None;
-            anyhow::bail!("simulated bookmark persistence failure");
-        }
-        let Some(ref storage_path) = self.storage_path else {
-            #[cfg(test)]
-            {
-                self.last_durability_error = None;
-            }
-            return Ok(PersistOutcome::Synced);
-        };
-        match self.data.save(storage_path) {
-            Ok(PersistOutcome::Synced) => {
-                #[cfg(test)]
-                {
-                    self.last_durability_error = None;
-                }
-                Ok(PersistOutcome::Synced)
-            }
-            Ok(PersistOutcome::ReplacedWithoutDirSync(warning)) => {
-                #[cfg(test)]
-                {
-                    self.last_durability_error = Some(warning.clone());
-                }
-                Ok(PersistOutcome::ReplacedWithoutDirSync(warning))
-            }
-            Err(err) => {
-                eprintln!("Turbobook bookmarks: {err:#}");
-                #[cfg(test)]
-                {
-                    self.last_durability_error = None;
-                }
-                Err(err)
-            }
-        }
+        self.backend
+            .persist_file(self.storage_path.as_deref(), &self.data)
     }
 
     fn is_pinned_unresolved(&self, key: &str) -> bool {
@@ -1503,170 +1470,208 @@ impl<B: BookmarkBackend> BookmarkStore<B> {
 }
 
 #[cfg(test)]
-pub(crate) struct FakeScopeHandle {
-    path: PathBuf,
-    stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
-}
+mod fake_backend {
+    use super::*;
+    use std::cell::RefCell;
 
-#[cfg(test)]
-impl Drop for FakeScopeHandle {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.stops.lock() {
-            guard.push(self.path.clone());
+    pub(crate) struct FakeScopeHandle {
+        path: PathBuf,
+        stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    }
+
+    impl Drop for FakeScopeHandle {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.stops.lock() {
+                guard.push(self.path.clone());
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct FakeBookmarkBackend {
+        unresolved_keys: HashSet<PathBuf>,
+        fail_renewals: HashSet<PathBuf>,
+        fail_all_renewals: bool,
+        fail_persist: bool,
+        last_durability_error: RefCell<Option<String>>,
+        pub(crate) starts: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        pub(crate) stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    }
+
+    impl BookmarkBackend for FakeBookmarkBackend {
+        type ResolvedHandle = PathBuf;
+        type ScopeHandle = FakeScopeHandle;
+
+        fn create_bookmark(&self, path: &Path) -> Option<String> {
+            Some(path.to_string_lossy().into_owned())
+        }
+
+        fn resolve_bookmark(
+            &self,
+            key: &str,
+            encoded: &str,
+        ) -> Option<ResolvedBookmark<Self::ResolvedHandle>> {
+            let origin = PathBuf::from(key);
+            if self.unresolved_keys.contains(&origin) {
+                return None;
+            }
+            Some(ResolvedBookmark {
+                path: PathBuf::from(encoded),
+                is_stale: false,
+                handle: origin,
+            })
+        }
+
+        fn start_access(
+            &self,
+            resolved: &ResolvedBookmark<Self::ResolvedHandle>,
+        ) -> Option<Self::ScopeHandle> {
+            if let Ok(mut guard) = self.starts.lock() {
+                guard.push(resolved.path.clone());
+            }
+            Some(FakeScopeHandle {
+                path: resolved.path.clone(),
+                stops: Arc::clone(&self.stops),
+            })
+        }
+
+        fn renew_bookmark(
+            &self,
+            resolved: &ResolvedBookmark<Self::ResolvedHandle>,
+            _already_active: bool,
+        ) -> Option<String> {
+            if self.fail_all_renewals
+                || self.fail_renewals.contains(&resolved.handle)
+                || self.fail_renewals.contains(&resolved.path)
+            {
+                return None;
+            }
+            Some(resolved.path.to_string_lossy().into_owned())
+        }
+
+        fn persist_file(
+            &self,
+            storage_path: Option<&Path>,
+            data: &BookmarkFile,
+        ) -> Result<PersistOutcome> {
+            if self.fail_persist {
+                *self.last_durability_error.borrow_mut() = None;
+                anyhow::bail!("simulated bookmark persistence failure");
+            }
+            let Some(path) = storage_path else {
+                *self.last_durability_error.borrow_mut() = None;
+                return Ok(PersistOutcome::Synced);
+            };
+            match data.save(path) {
+                Ok(PersistOutcome::Synced) => {
+                    *self.last_durability_error.borrow_mut() = None;
+                    Ok(PersistOutcome::Synced)
+                }
+                Ok(PersistOutcome::ReplacedWithoutDirSync(warning)) => {
+                    *self.last_durability_error.borrow_mut() = Some(warning.clone());
+                    Ok(PersistOutcome::ReplacedWithoutDirSync(warning))
+                }
+                Err(err) => {
+                    *self.last_durability_error.borrow_mut() = None;
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    pub(crate) type TestBookmarkStore = BookmarkStore<FakeBookmarkBackend>;
+
+    impl TestBookmarkStore {
+        pub(crate) fn new() -> Self {
+            Self::from_parts(
+                None,
+                BookmarkFile::default(),
+                FakeBookmarkBackend::default(),
+            )
+        }
+
+        pub(crate) fn with_storage_path(storage_path: PathBuf) -> Self {
+            Self::from_parts(
+                Some(storage_path),
+                BookmarkFile::default(),
+                FakeBookmarkBackend::default(),
+            )
+        }
+
+        pub(crate) fn from_storage_path(storage_path: PathBuf) -> Self {
+            let data = BookmarkFile::load(&storage_path);
+            Self::from_parts(Some(storage_path), data, FakeBookmarkBackend::default())
+        }
+
+        pub(crate) fn write_initial_storage(&self) {
+            if let Some(ref storage_path) = self.storage_path {
+                self.data.save(storage_path).unwrap();
+            }
+        }
+
+        pub(crate) fn register_bookmark(&mut self, old_key: PathBuf, resolved_target: PathBuf) {
+            self.data.entries.insert(
+                old_key.to_string_lossy().into_owned(),
+                resolved_target.to_string_lossy().into_owned(),
+            );
+        }
+
+        pub(crate) fn set_fail_all_renewals(&mut self, fail: bool) {
+            self.backend.fail_all_renewals = fail;
+        }
+
+        pub(crate) fn set_fail_persist(&mut self, fail: bool) {
+            self.backend.fail_persist = fail;
+        }
+
+        pub(crate) fn fail_renewal_for(&mut self, old_key: PathBuf) {
+            self.backend.fail_renewals.insert(old_key);
+        }
+
+        pub(crate) fn clear_fail_renewals(&mut self) {
+            self.backend.fail_renewals.clear();
+        }
+
+        pub(crate) fn mark_unresolved(&mut self, key: PathBuf) {
+            self.backend.unresolved_keys.insert(key);
+        }
+
+        pub(crate) fn starts(&self) -> &Arc<std::sync::Mutex<Vec<PathBuf>>> {
+            &self.backend.starts
+        }
+
+        pub(crate) fn stops(&self) -> &Arc<std::sync::Mutex<Vec<PathBuf>>> {
+            &self.backend.stops
+        }
+
+        pub(crate) fn active_scope_count(&self) -> usize {
+            self.scopes
+                .active
+                .values()
+                .filter(|weak| weak.strong_count() > 0)
+                .count()
+        }
+
+        pub(crate) fn unpersisted_reverse_for(&self, resolved: &Path) -> Option<&Path> {
+            self.unpersisted_reverse.get(resolved).map(PathBuf::as_path)
+        }
+
+        pub(crate) fn last_durability_error(&self) -> Option<String> {
+            self.backend.last_durability_error.borrow().clone()
+        }
+
+        pub(crate) fn persisted_entries(&self) -> BTreeMap<PathBuf, PathBuf> {
+            self.data
+                .entries
+                .iter()
+                .map(|(k, v)| (PathBuf::from(k), PathBuf::from(v)))
+                .collect()
         }
     }
 }
 
 #[cfg(test)]
-#[derive(Default)]
-pub(crate) struct FakeBookmarkBackend {
-    unresolved_keys: HashSet<PathBuf>,
-    fail_renewals: HashSet<PathBuf>,
-    fail_all_renewals: bool,
-    pub(crate) starts: Arc<std::sync::Mutex<Vec<PathBuf>>>,
-    pub(crate) stops: Arc<std::sync::Mutex<Vec<PathBuf>>>,
-}
-
-#[cfg(test)]
-impl BookmarkBackend for FakeBookmarkBackend {
-    type ResolvedHandle = PathBuf;
-    type ScopeHandle = FakeScopeHandle;
-
-    fn create_bookmark(&self, path: &Path) -> Option<String> {
-        Some(path.to_string_lossy().into_owned())
-    }
-
-    fn resolve_bookmark(
-        &self,
-        key: &str,
-        encoded: &str,
-    ) -> Option<ResolvedBookmark<Self::ResolvedHandle>> {
-        let origin = PathBuf::from(key);
-        if self.unresolved_keys.contains(&origin) {
-            return None;
-        }
-        Some(ResolvedBookmark {
-            path: PathBuf::from(encoded),
-            is_stale: false,
-            handle: origin,
-        })
-    }
-
-    fn start_access(
-        &self,
-        resolved: &ResolvedBookmark<Self::ResolvedHandle>,
-    ) -> Option<Self::ScopeHandle> {
-        if let Ok(mut guard) = self.starts.lock() {
-            guard.push(resolved.path.clone());
-        }
-        Some(FakeScopeHandle {
-            path: resolved.path.clone(),
-            stops: Arc::clone(&self.stops),
-        })
-    }
-
-    fn renew_bookmark(
-        &self,
-        resolved: &ResolvedBookmark<Self::ResolvedHandle>,
-        _already_active: bool,
-    ) -> Option<String> {
-        if self.fail_all_renewals
-            || self.fail_renewals.contains(&resolved.handle)
-            || self.fail_renewals.contains(&resolved.path)
-        {
-            return None;
-        }
-        Some(resolved.path.to_string_lossy().into_owned())
-    }
-}
-
-#[cfg(test)]
-pub(crate) type TestBookmarkStore = BookmarkStore<FakeBookmarkBackend>;
-
-#[cfg(test)]
-impl TestBookmarkStore {
-    pub(crate) fn new() -> Self {
-        Self::from_parts(
-            None,
-            BookmarkFile::default(),
-            FakeBookmarkBackend::default(),
-        )
-    }
-
-    pub(crate) fn with_storage_path(storage_path: PathBuf) -> Self {
-        Self::from_parts(
-            Some(storage_path),
-            BookmarkFile::default(),
-            FakeBookmarkBackend::default(),
-        )
-    }
-
-    pub(crate) fn from_storage_path(storage_path: PathBuf) -> Self {
-        let data = BookmarkFile::load(&storage_path);
-        Self::from_parts(Some(storage_path), data, FakeBookmarkBackend::default())
-    }
-
-    pub(crate) fn write_initial_storage(&self) {
-        if let Some(ref storage_path) = self.storage_path {
-            self.data.save(storage_path).unwrap();
-        }
-    }
-
-    pub(crate) fn register_bookmark(&mut self, old_key: PathBuf, resolved_target: PathBuf) {
-        self.data.entries.insert(
-            old_key.to_string_lossy().into_owned(),
-            resolved_target.to_string_lossy().into_owned(),
-        );
-    }
-
-    pub(crate) fn set_fail_all_renewals(&mut self, fail: bool) {
-        self.backend.fail_all_renewals = fail;
-    }
-
-    pub(crate) fn set_fail_persist(&mut self, fail: bool) {
-        self.fail_persist = fail;
-    }
-
-    pub(crate) fn fail_renewal_for(&mut self, old_key: PathBuf) {
-        self.backend.fail_renewals.insert(old_key);
-    }
-
-    pub(crate) fn clear_fail_renewals(&mut self) {
-        self.backend.fail_renewals.clear();
-    }
-
-    pub(crate) fn mark_unresolved(&mut self, key: PathBuf) {
-        self.backend.unresolved_keys.insert(key);
-    }
-
-    pub(crate) fn starts(&self) -> &Arc<std::sync::Mutex<Vec<PathBuf>>> {
-        &self.backend.starts
-    }
-
-    pub(crate) fn stops(&self) -> &Arc<std::sync::Mutex<Vec<PathBuf>>> {
-        &self.backend.stops
-    }
-
-    pub(crate) fn active_scope_count(&self) -> usize {
-        self.scopes.active_count()
-    }
-
-    pub(crate) fn unpersisted_reverse_for(&self, resolved: &Path) -> Option<&Path> {
-        self.unpersisted_reverse.get(resolved).map(PathBuf::as_path)
-    }
-
-    pub(crate) fn last_durability_error(&self) -> Option<&str> {
-        self.last_durability_error.as_deref()
-    }
-
-    pub(crate) fn persisted_entries(&self) -> BTreeMap<PathBuf, PathBuf> {
-        self.data
-            .entries
-            .iter()
-            .map(|(k, v)| (PathBuf::from(k), PathBuf::from(v)))
-            .collect()
-    }
-}
+pub(crate) use fake_backend::TestBookmarkStore;
 
 #[cfg(all(target_os = "macos", feature = "mac-app-store", not(test)))]
 type ActiveBookmarkStore = BookmarkStore<MacOsBookmarkBackend>;
@@ -2294,7 +2299,6 @@ mod tests {
         );
         store.data.entries.insert("/tmp/old".into(), "b2xk".into());
         assert_eq!(store.persist().unwrap(), PersistOutcome::Synced);
-        assert_eq!(store.last_durability_error, None);
 
         // Pre-replace failure leaves disk unchanged and returns Err.
         store.data.entries.insert("/tmp/new".into(), "bmV3".into());
@@ -2306,15 +2310,12 @@ mod tests {
                 .contains_key("/tmp/new")
         );
 
-        // Post-replace dir-fsync failure replaces disk, reports `ReplacedWithoutDirSync`,
-        // and records the durability error separately.
+        // Post-replace dir-fsync failure replaces disk and reports `ReplacedWithoutDirSync`.
         inject_save_fault(store_path.clone(), SaveFault::PostReplaceDirSync);
         let outcome = store.persist().unwrap();
-        assert!(matches!(outcome, PersistOutcome::ReplacedWithoutDirSync(_)));
         assert!(
-            store
-                .last_durability_error
-                .as_deref()
+            outcome
+                .durability_warning()
                 .is_some_and(|e| e.contains("parent directory sync failed"))
         );
         assert!(

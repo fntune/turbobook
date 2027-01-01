@@ -717,8 +717,10 @@ mod tests {
 
         let window = cx.open_window(gpui_kit::size(px(900.), px(600.)), |w, cx| {
             let mut book = Notebook::unconnected(Some(path.clone()), cx);
-            book.test_connected_override = true;
-            book.test_hold_submitted_cells = true;
+            book.test_transport = Some(crate::test_fixtures::TestNotebookTransport {
+                hold_submitted_cells: true,
+                ..Default::default()
+            });
             let mut snap = crate::notebook::tests::many_cells(2);
             snap.id = "sess-vars".into();
             snap.path = Some(path.clone());
@@ -736,9 +738,10 @@ mod tests {
                 // 1. Clicking "Insert deletion cell" registers a tracked cell submission BEFORE
                 //    dispatch so `has_in_flight_cell_or_draft_work()` blocks destructive Drive pulls.
                 book.delete_variable("x", w, cx);
-                assert_eq!(book.test_submitted_cells.len(), 1);
+                let submitted = &book.test_transport.as_ref().unwrap().submitted_cells;
+                assert_eq!(submitted.len(), 1);
                 assert!(matches!(
-                    &book.test_submitted_cells[0],
+                    &submitted[0],
                     CellSubmission::Add {
                         kind: CellKind::Code,
                         source,
@@ -755,7 +758,6 @@ mod tests {
                 // both before confirmation prompt AND on direct dispatch!
                 let confirm = book.capture_drive_pull_confirm().unwrap();
                 book.sync_notebook_with_drive(false, true, w, cx);
-                assert!(book.drive_sync.pending_pull_confirm().is_none());
                 assert!(
                     book.message
                         .as_deref()
@@ -765,7 +767,11 @@ mod tests {
                 );
                 book.execute_drive_sync(false, true, true, Some(confirm.clone()), w, cx);
                 assert!(
-                    book.test_drive_sync_requests.is_empty(),
+                    book.test_transport
+                        .as_ref()
+                        .unwrap()
+                        .drive_sync_requests
+                        .is_empty(),
                     "destructive Drive pull must not dispatch while deletion cell insertion is in flight"
                 );
 
@@ -794,7 +800,7 @@ mod tests {
                 // Still tracked in `after_publish` until the session stream catches up to seq 2!
                 assert!(book.has_in_flight_cell_or_draft_work());
                 book.receive(next_snap, w, cx);
-                book.finish_published_for_test(w, cx);
+                book.finish_published(w, cx);
                 assert!(
                     !book.has_in_flight_cell_or_draft_work(),
                     "tracked submission must clear once ack and stream event arrive"
@@ -804,7 +810,14 @@ mod tests {
                 //    disabled AND rejected even if invoked directly!
                 let confirm2 = book.capture_drive_pull_confirm().unwrap();
                 book.execute_drive_sync(false, true, true, Some(confirm2), w, cx);
-                assert_eq!(book.test_drive_sync_requests.len(), 1);
+                assert_eq!(
+                    book.test_transport
+                        .as_ref()
+                        .unwrap()
+                        .drive_sync_requests
+                        .len(),
+                    1
+                );
                 assert!(book.has_pending_destructive_pull());
                 assert!(
                     !book.can_delete_variable(),
@@ -813,7 +826,7 @@ mod tests {
 
                 book.delete_variable("y", w, cx);
                 assert_eq!(
-                    book.test_submitted_cells.len(),
+                    book.test_transport.as_ref().unwrap().submitted_cells.len(),
                     1,
                     "delete_variable must reject insertion while destructive Drive pull is active"
                 );

@@ -716,4 +716,77 @@ mod tests {
         assert_eq!(done.deferred_kernel_generation, Some(2));
         assert!(!rc.is_replay_pending());
     }
+
+    #[test]
+    fn on_projection_completes_replay_clears_errors_and_respects_stale_drive_reconnect() {
+        use crate::notebook::drive_sync::DriveSyncServerState;
+
+        let mut rc = ReconnectController::default();
+        let gen1 = rc.begin_resumed_replay("sess-1".into(), true);
+        let deferred = DeferredDriveStatusReconcile {
+            path: None,
+            path_digest: None,
+            drive_state: DriveSyncServerState::default(),
+            operation_id: Some("op-1".into()),
+            recovery_epoch: Some(5),
+            resume_generation: gen1,
+        };
+        rc.arm_future_catchup("sess-1".into(), 10, Some(deferred), Some(3));
+        assert!(rc.projection_completes_idle_drive_probe("sess-1", 10, |d| {
+            d.operation_id.as_deref() == Some("op-1")
+        }));
+
+        // Stale reconnect projection for an active Drive probe must NOT bump probe_generation!
+        let before_gen = rc.probe_generation();
+        let (completed, _) = rc.on_projection("sess-1", 8, false, true, true);
+        assert!(!completed);
+        assert_eq!(rc.probe_generation(), before_gen);
+        assert!(rc.is_replay_pending());
+
+        // Same-session projection reaching target_sequence completes replay & clears phase.
+        let (completed, _) = rc.on_projection("sess-1", 10, false, false, false);
+        assert!(completed);
+        assert!(!rc.is_replay_pending());
+
+        // Failed recovery error clears cleanly on fresh reconnected projection.
+        let _ = rc.begin_resumed_replay("sess-1".into(), true);
+        rc.mark_failed(Some("sess-1".into()), "probe failed".into());
+        let (completed, cleared_err) = rc.on_projection("sess-1", 12, false, true, false);
+        assert!(completed);
+        assert_eq!(cleared_err.as_deref(), Some("probe failed"));
+        assert!(rc.recovery_error().is_none());
+    }
+
+    #[test]
+    fn higher_target_and_deferred_drive_pruning_behave_monotonically() {
+        use crate::notebook::drive_sync::DriveSyncServerState;
+
+        let mut rc = ReconnectController::default();
+        let gen1 = rc.begin_resumed_replay("sess-1".into(), true);
+        let deferred = DeferredDriveStatusReconcile {
+            path: None,
+            path_digest: None,
+            drive_state: DriveSyncServerState::default(),
+            operation_id: Some("op-a".into()),
+            recovery_epoch: Some(2),
+            resume_generation: gen1,
+        };
+        rc.arm_future_catchup("sess-1".into(), 20, Some(deferred), Some(4));
+
+        // Lower status_event must NEVER downgrade target_sequence or clobber deferred kernel gen.
+        rc.arm_future_catchup("sess-1".into(), 15, None, Some(2));
+        assert!(rc.has_higher_target("sess-1", 19));
+        rc.record_target_for_same_session("sess-1", 15, true);
+        assert!(rc.has_higher_target("sess-1", 19));
+
+        // Kernel widget reset preserves deferred Drive status catchup while dropping widget wait.
+        rc.on_kernel_widgets_reset();
+        assert!(!rc.awaiting_widgets());
+        assert!(rc.deferred_drive_status().is_some());
+
+        // Pruning a stale deferred Drive status when nothing else is awaited returns to Idle.
+        rc.prune_deferred_drive_status(|_| false);
+        assert!(!rc.is_replay_pending());
+        assert!(!rc.has_catchup_target());
+    }
 }

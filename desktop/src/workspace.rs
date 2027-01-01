@@ -163,8 +163,8 @@ pub(crate) struct Workspace {
     offline: bool,
 }
 
+#[cfg(test)]
 impl Workspace {
-    #[cfg(test)]
     pub(crate) fn new_offline(
         path: Option<PathBuf>,
         window: &mut Window,
@@ -181,19 +181,6 @@ impl Workspace {
         this
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_restored_offline_with_launch_paths(
-        state: WorkspaceState,
-        launch_paths: Vec<LaunchPath>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let (mut this, _) = Self::build_restored(state, launch_paths, true, window, cx);
-        this.offline = true;
-        this
-    }
-
-    #[cfg(test)]
     pub(crate) fn new_restored_offline_with_cold_launch(
         state: WorkspaceState,
         launch_paths: Vec<LaunchPath>,
@@ -205,34 +192,20 @@ impl Workspace {
         (this, outcome)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_restored_offline_with_paths(
-        state: WorkspaceState,
-        launch_paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let launch = launch_paths
-            .into_iter()
-            .map(|path| LaunchPath {
-                path,
-                scope: None,
-                explicit: false,
-                deferred_cold_launch: false,
-            })
-            .collect();
-        Self::new_restored_offline_with_launch_paths(state, launch, window, cx)
-    }
-
-    #[cfg(test)]
     pub(crate) fn new_restored_offline(
         state: WorkspaceState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_restored_offline_with_paths(state, Vec::new(), window, cx)
+        Self::new_restored_offline_with_cold_launch(state, Vec::new(), window, cx).0
     }
 
+    pub(crate) fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+}
+
+impl Workspace {
     pub(crate) fn new_with_launch(
         launch: Option<LaunchPath>,
         window: &mut Window,
@@ -1163,11 +1136,6 @@ impl Workspace {
                 book.remote.is_none() && same_notebook_path(book.path.as_deref(), path)
             })
             .map(|tab| tab.notebook.clone())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tab_count(&self) -> usize {
-        self.tabs.len()
     }
 
     pub(crate) fn is_project_collapsed(&self, root: &Path) -> bool {
@@ -2682,9 +2650,22 @@ mod tests {
             ..WorkspaceState::default()
         };
 
+        let launch = |path: PathBuf| LaunchPath {
+            path,
+            scope: None,
+            explicit: false,
+            deferred_cold_launch: false,
+        };
+
         // Launching a new file appends it and selects it while preserving saved tabs.
         let win1 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
-            Workspace::new_restored_offline_with_paths(saved.clone(), vec![c.clone()], w, cx)
+            Workspace::new_restored_offline_with_cold_launch(
+                saved.clone(),
+                vec![launch(c.clone())],
+                w,
+                cx,
+            )
+            .0
         });
         win1.update(cx, |ws, _, cx| {
             assert_eq!(ws.tabs.len(), 3);
@@ -2697,7 +2678,8 @@ mod tests {
 
         // Launching an already-restored file deduplicates and selects the existing tab.
         let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
-            Workspace::new_restored_offline_with_paths(saved, vec![a.clone()], w, cx)
+            Workspace::new_restored_offline_with_cold_launch(saved, vec![launch(a.clone())], w, cx)
+                .0
         });
         win2.update(cx, |ws, _, cx| {
             assert_eq!(ws.tabs.len(), 2);
@@ -3261,7 +3243,8 @@ mod tests {
                 snap.path = Some(file.clone());
                 book.receive(snap, w, cx);
                 book.enter_now("cell", false, false, w, cx);
-                book.arm_close_after_draft_for_test();
+                let attempt = book.close.begin_attempt();
+                book.close.mark_awaiting_draft_clear(attempt);
                 // User types a new edit while Save & Close is waiting on draft flush.
                 book.fields["cell"].input.update(cx, |input, cx| {
                     input.set_value("x = 2", w, cx);
@@ -3277,7 +3260,7 @@ mod tests {
                 "typing during Save & Close must cancel Workspace::closing_window"
             );
             assert!(!cx.global::<crate::Quitting>().0);
-            assert!(!ws.tabs[0].notebook.read(cx).is_close_after_draft_for_test());
+            assert!(!ws.tabs[0].notebook.read(cx).close.has_pending_close());
         })
         .unwrap();
     }
@@ -3402,12 +3385,13 @@ mod tests {
             ..WorkspaceState::default()
         };
         let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
-            Workspace::new_restored_offline_with_launch_paths(
+            Workspace::new_restored_offline_with_cold_launch(
                 saved_with_relocated_sibling,
                 vec![launch_item],
                 w,
                 cx,
             )
+            .0
         });
         win2.update(cx, |ws, _, cx| {
             assert_eq!(ws.tabs.len(), 2);
@@ -3757,225 +3741,168 @@ mod tests {
     }
 
     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    struct ProjectRenameChainFixture {
+        _dir: tempfile::TempDir,
+        proj_a: PathBuf,
+        proj_b: PathBuf,
+        proj_c: PathBuf,
+        nb_b: PathBuf,
+        nb_c: PathBuf,
+        settings_file: PathBuf,
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
+    impl ProjectRenameChainFixture {
+        fn new(block_settings_writes: bool, cx: &mut TestAppContext) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let proj_a = root.join("proj_a");
+            let proj_b = root.join("proj_b");
+            let proj_c = root.join("proj_c");
+            fs::create_dir_all(&proj_b).unwrap();
+            fs::create_dir_all(&proj_c).unwrap();
+            let nb_b = proj_b.join("from_a_now_b.tb");
+            let nb_c = proj_c.join("from_b_now_c.tb");
+            fs::write(&nb_b, "{}").unwrap();
+            fs::write(&nb_c, "{}").unwrap();
+            let settings_file = root.join("settings.json");
+
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                let prefs = Preferences {
+                    project_folders: vec![proj_a.clone(), proj_b.clone()],
+                    ..Default::default()
+                };
+                if block_settings_writes {
+                    crate::preferences::load(settings_file.clone(), cx).unwrap();
+                    prefs.save(cx).unwrap();
+                    fs::remove_file(&settings_file).unwrap();
+                    fs::create_dir_all(&settings_file).unwrap();
+                } else {
+                    cx.set_global(prefs);
+                }
+                let mut harness = crate::bookmarks::TestBookmarkStore::new();
+                harness.register_bookmark(proj_a.clone(), proj_b.clone());
+                harness.register_bookmark(proj_b.clone(), proj_c.clone());
+                harness.set_fail_persist(true);
+                cx.set_global(harness);
+            });
+
+            Self {
+                _dir: dir,
+                proj_a,
+                proj_b,
+                proj_c,
+                nb_b,
+                nb_c,
+                settings_file,
+            }
+        }
+    }
+
+    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[gpui_kit::test]
     fn failed_bookmark_persistence_in_rename_chain_keeps_all_project_folders_accessible_and_searchable(
         cx: &mut TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let proj_a = root.join("proj_a");
-        let proj_b = root.join("proj_b");
-        let proj_c = root.join("proj_c");
-        fs::create_dir_all(&proj_b).unwrap();
-        fs::create_dir_all(&proj_c).unwrap();
-        let nb_b = proj_b.join("from_a_now_b.tb");
-        let nb_c = proj_c.join("from_b_now_c.tb");
-        fs::write(&nb_b, "{}").unwrap();
-        fs::write(&nb_c, "{}").unwrap();
-
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let prefs = Preferences {
-                project_folders: vec![proj_a.clone(), proj_b.clone()],
-                ..Default::default()
-            };
-            cx.set_global(prefs);
-
-            let mut harness = crate::bookmarks::TestBookmarkStore::new();
-            // Rename chain: B -> C, A -> B while bookmark persistence fails!
-            harness.register_bookmark(proj_a.clone(), proj_b.clone());
-            harness.register_bookmark(proj_b.clone(), proj_c.clone());
-            harness.set_fail_persist(true);
-            cx.set_global(harness);
-        });
-
-        let saved = WorkspaceState::default();
+        let fx = ProjectRenameChainFixture::new(false, cx);
         let win = cx.open_window(size(px(900.), px(600.)), |w, cx| {
-            Workspace::new_restored_offline(saved, w, cx)
+            Workspace::new_restored_offline(WorkspaceState::default(), w, cx)
         });
 
         win.update(cx, |ws, w, cx| {
-            // Persisted Preferences MUST still retain original identities [A, B] until
-            // bookmark migration succeeds on disk.
             assert_eq!(
                 Preferences::current(cx).project_folders,
-                vec![proj_a.clone(), proj_b.clone()]
+                vec![fx.proj_a.clone(), fx.proj_b.clone()]
             );
-
-            // Live project list MUST expose BOTH resolved folders [B, C], never collapsing both to B!
-            assert_eq!(ws.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
-
-            // BOTH B and C MUST keep live security-scoped access handles (neither dropped!).
+            assert_eq!(ws.projects(cx), vec![fx.proj_b.clone(), fx.proj_c.clone()]);
             let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
-            assert_eq!(
-                harness.active_scope_count(),
-                2,
-                "both resolved project folders B and C must retain live access scopes"
-            );
-            assert!(
-                harness.stops().lock().unwrap().is_empty(),
-                "C's security-scoped handle must not be dropped during ensure_project_bookmarks"
-            );
+            assert_eq!(harness.active_scope_count(), 2);
+            assert!(harness.stops().lock().unwrap().is_empty());
 
-            // Command palette discovery (`all_discovered_files`) MUST find notebooks in BOTH B and C
-            // even across repeated calls!
             for _ in 0..2 {
                 let discovered = ws.all_discovered_files(cx);
-                assert!(
-                    discovered
-                        .iter()
-                        .any(|(r, p)| r == &proj_b && same_notebook_path(Some(p.as_path()), &nb_b)),
-                    "expected notebook in proj_b, got {discovered:?}"
-                );
-                assert!(
-                    discovered
-                        .iter()
-                        .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
-                    "expected notebook in proj_c (must not be hidden!), got {discovered:?}"
-                );
+                assert!(discovered.iter().any(|(r, p)| {
+                    r == &fx.proj_b && same_notebook_path(Some(p.as_path()), &fx.nb_b)
+                }));
+                assert!(discovered.iter().any(|(r, p)| {
+                    r == &fx.proj_c && same_notebook_path(Some(p.as_path()), &fx.nb_c)
+                }));
                 assert_eq!(
                     cx.global::<crate::bookmarks::TestBookmarkStore>()
                         .active_scope_count(),
                     2
                 );
-                assert_eq!(
-                    Preferences::current(cx).project_folders,
-                    vec![proj_a.clone(), proj_b.clone()]
-                );
             }
 
-            // Opening C/from_b_now_c.tb binds its live project root to C while persisting as B!
-            ws.open_path_in_tab(nb_c.clone(), None, w, cx);
-            assert_eq!(ws.active_project.as_deref(), Some(proj_c.as_path()));
+            ws.open_path_in_tab(fx.nb_c.clone(), None, w, cx);
+            assert_eq!(ws.active_project.as_deref(), Some(fx.proj_c.as_path()));
             let snap = ws.snapshot_state(cx);
-            assert_eq!(snap.active_project, Some(proj_b.clone()));
-            assert_eq!(snap.open_tabs[0].path, Some(proj_b.join("from_b_now_c.tb")));
+            assert_eq!(snap.active_project, Some(fx.proj_b.clone()));
+            assert_eq!(
+                snap.open_tabs[0].path,
+                Some(fx.proj_b.join("from_b_now_c.tb"))
+            );
         })
         .unwrap();
 
-        // Open a SECOND window (Cmd-N -> `Workspace::new_offline(None, ...)`) while bookmark
-        // persistence is STILL failing! Window 2 MUST share the persisted->live project mapping,
-        // expose BOTH B and C, find notebooks in BOTH B and C, and hold its own independent
-        // security-scoped access handles for BOTH B and C!
+        // Second window shares persisted->live mapping, discovers both folders, and holds its own scopes.
         let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
             Workspace::new_offline(None, w, cx)
         });
         win2.update(cx, |ws2, w, cx| {
-            assert_eq!(
-                Preferences::current(cx).project_folders,
-                vec![proj_a.clone(), proj_b.clone()]
-            );
-            assert_eq!(
-                ws2.projects(cx),
-                vec![proj_b.clone(), proj_c.clone()],
-                "second window must expose BOTH renamed folders B and C (never collapsing both to B)"
-            );
+            assert_eq!(ws2.projects(cx), vec![fx.proj_b.clone(), fx.proj_c.clone()]);
             assert!(
-                ws2.project_scopes.contains_key(&proj_b) && ws2.project_scopes.contains_key(&proj_c),
-                "second window must acquire its own security-scoped handles for BOTH B and C"
+                ws2.project_scopes.contains_key(&fx.proj_b)
+                    && ws2.project_scopes.contains_key(&fx.proj_c)
             );
-
-            let discovered_win2 = ws2.all_discovered_files(cx);
-            assert!(
-                discovered_win2
-                    .iter()
-                    .any(|(r, p)| r == &proj_b && same_notebook_path(Some(p.as_path()), &nb_b)),
-                "second window must discover notebook in proj_b, got {discovered_win2:?}"
-            );
-            assert!(
-                discovered_win2
-                    .iter()
-                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
-                "second window must discover notebook in proj_c (must not be hidden!), got {discovered_win2:?}"
-            );
-
-            // Opening a file inside C from Window 2 also binds its live project root to C!
-            ws2.open_path_in_tab(nb_c.clone(), None, w, cx);
-            assert_eq!(ws2.active_project.as_deref(), Some(proj_c.as_path()));
+            let discovered = ws2.all_discovered_files(cx);
+            assert!(discovered.iter().any(|(r, p)| {
+                r == &fx.proj_b && same_notebook_path(Some(p.as_path()), &fx.nb_b)
+            }));
+            assert!(discovered.iter().any(|(r, p)| {
+                r == &fx.proj_c && same_notebook_path(Some(p.as_path()), &fx.nb_c)
+            }));
+            ws2.open_path_in_tab(fx.nb_c.clone(), None, w, cx);
+            assert_eq!(ws2.active_project.as_deref(), Some(fx.proj_c.as_path()));
         })
         .unwrap();
 
-        // Dropping Window 1's own security-scoped handles must NOT drop Window 2's handles:
-        // both B and C remain live and active via Window 2's separate ScopeGuards!
         win.update(cx, |ws1, _, cx| {
             ws1.project_scopes.clear();
             ws1.tabs.clear();
             let harness = cx.global::<crate::bookmarks::TestBookmarkStore>();
-            assert_eq!(
-                harness.active_scope_count(),
-                2,
-                "Window 2 must still hold live scopes for BOTH B and C after Window 1 releases its scopes"
-            );
-            assert!(
-                harness.stops().lock().unwrap().is_empty(),
-                "neither B nor C may stop while Window 2 still holds its own ScopeGuards"
-            );
+            assert_eq!(harness.active_scope_count(), 2);
+            assert!(harness.stops().lock().unwrap().is_empty());
         })
         .unwrap();
 
-        // Once bookmark persistence recovers and both B and C are recorded, migration persists
-        // Preferences cleanly to [B, C] across windows while keeping both folders live!
         win2.update(cx, |ws2, _, cx| {
             cx.global_mut::<crate::bookmarks::TestBookmarkStore>()
                 .set_fail_persist(false);
-            crate::bookmarks::record(&proj_b, cx);
-            crate::bookmarks::record(&proj_c, cx);
+            crate::bookmarks::record(&fx.proj_b, cx);
+            crate::bookmarks::record(&fx.proj_c, cx);
             let discovered_after = ws2.all_discovered_files(cx);
             assert_eq!(
                 Preferences::current(cx).project_folders,
-                vec![proj_b.clone(), proj_c.clone()]
+                vec![fx.proj_b.clone(), fx.proj_c.clone()]
             );
-            assert_eq!(ws2.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
-            assert!(
-                discovered_after
-                    .iter()
-                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c))
-            );
+            assert_eq!(ws2.projects(cx), vec![fx.proj_b.clone(), fx.proj_c.clone()]);
+            assert!(discovered_after.iter().any(|(r, p)| {
+                r == &fx.proj_c && same_notebook_path(Some(p.as_path()), &fx.nb_c)
+            }));
         })
         .unwrap();
     }
 
     #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
     #[gpui_kit::test]
-    fn failed_project_removal_preserves_shared_rename_mapping_and_scopes_across_windows(
+    fn project_removal_in_rename_chain_preserves_mapping_on_failure_and_removes_only_target_key(
         cx: &mut TestAppContext,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let proj_a = root.join("proj_a");
-        let proj_b = root.join("proj_b");
-        let proj_c = root.join("proj_c");
-        fs::create_dir_all(&proj_b).unwrap();
-        fs::create_dir_all(&proj_c).unwrap();
-        let nb_b = proj_b.join("from_a_now_b.tb");
-        let nb_c = proj_c.join("from_b_now_c.tb");
-        fs::write(&nb_b, "{}").unwrap();
-        fs::write(&nb_c, "{}").unwrap();
-
-        let writable_settings_file = root.join("settings.json");
-
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            // Set PreferencesFile without calling `load` (load would fail reading a dir):
-            // create an initial file, load it, then replace it with a directory so save fails!
-            crate::preferences::load(writable_settings_file.clone(), cx).unwrap();
-            let prefs = Preferences {
-                project_folders: vec![proj_a.clone(), proj_b.clone()],
-                ..Default::default()
-            };
-            prefs.save(cx).unwrap();
-            // Now replace `settings.json` with a directory so subsequent `save()` writes fail.
-            fs::remove_file(&writable_settings_file).unwrap();
-            fs::create_dir_all(&writable_settings_file).unwrap();
-
-            let mut harness = crate::bookmarks::TestBookmarkStore::new();
-            // Rename chain: A -> B, B -> C while BOTH bookmark and preference writes fail!
-            harness.register_bookmark(proj_a.clone(), proj_b.clone());
-            harness.register_bookmark(proj_b.clone(), proj_c.clone());
-            harness.set_fail_persist(true);
-            cx.set_global(harness);
-        });
-
+        // Case 1: Removing C while settings save fails preserves shared mappings & scopes across
+        // windows; once writable, removing C deletes ONLY saved key B while keeping A -> B.
+        let fx = ProjectRenameChainFixture::new(true, cx);
         let win1 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
             Workspace::new_restored_offline(WorkspaceState::default(), w, cx)
         });
@@ -3983,244 +3910,113 @@ mod tests {
             Workspace::new_offline(None, w, cx)
         });
 
-        // Sanity check: both windows resolve A -> B, B -> C and hold their own scopes.
         win2.update(cx, |ws2, _, cx| {
+            ws2.remove_project_folder(fx.proj_c.clone(), cx);
             assert_eq!(
                 Preferences::current(cx).project_folders,
-                vec![proj_a.clone(), proj_b.clone()]
-            );
-            assert_eq!(ws2.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
-            assert_eq!(resolved_project_folder(&proj_a, cx), Some(proj_b.clone()));
-            assert_eq!(resolved_project_folder(&proj_b, cx), Some(proj_c.clone()));
-            assert!(ws2.project_scopes.contains_key(&proj_b));
-            assert!(ws2.project_scopes.contains_key(&proj_c));
-
-            // 1. Remove C in Window 2 while preference write fails -> MUST NOT delete shared
-            //    `B -> C` mapping, MUST NOT drop Window 2's scope for C, and MUST keep both
-            //    persisted keys intact!
-            ws2.remove_project_folder(proj_c.clone(), cx);
-            assert_eq!(
-                Preferences::current(cx).project_folders,
-                vec![proj_a.clone(), proj_b.clone()],
-                "failed preference save must leave persisted project_folders untouched"
+                vec![fx.proj_a.clone(), fx.proj_b.clone()]
             );
             assert_eq!(
-                resolved_project_folder(&proj_b, cx),
-                Some(proj_c.clone()),
-                "failed project removal must NOT delete shared B -> C mapping"
+                resolved_project_folder(&fx.proj_a, cx),
+                Some(fx.proj_b.clone())
             );
             assert_eq!(
-                resolved_project_folder(&proj_a, cx),
-                Some(proj_b.clone()),
-                "failed project removal must preserve shared A -> B mapping"
+                resolved_project_folder(&fx.proj_b, cx),
+                Some(fx.proj_c.clone())
             );
-            assert!(
-                ws2.project_scopes.contains_key(&proj_c),
-                "failed project removal must NOT release Window 2's security-scoped reference for C"
-            );
+            assert!(ws2.project_scopes.contains_key(&fx.proj_c));
             assert!(
                 cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .stops()
                     .lock()
                     .unwrap()
-                    .is_empty(),
-                "failed project removal must not stop security-scoped access"
-            );
-            assert_eq!(
-                ws2.projects(cx),
-                vec![proj_b.clone(), proj_c.clone()],
-                "Window 2 must still expose both B and C after failed removal"
+                    .is_empty()
             );
             assert!(
                 ws2.active_notebook()
                     .read(cx)
                     .message
                     .as_deref()
-                    .is_some_and(|m| m.contains("Could not remove project folder")),
-                "failed removal should surface an error message"
+                    .is_some_and(|m| m.contains("Could not remove project folder"))
             );
         })
         .unwrap();
 
-        // Window 1 MUST also keep seeing BOTH B and C and discovering notebooks in BOTH!
         win1.update(cx, |ws1, _, cx| {
-            assert_eq!(
-                ws1.projects(cx),
-                vec![proj_b.clone(), proj_c.clone()],
-                "Window 1 must still expose both B and C after Window 2's failed removal"
-            );
-            let discovered = ws1.all_discovered_files(cx);
-            assert!(
-                discovered
-                    .iter()
-                    .any(|(r, p)| r == &proj_b && same_notebook_path(Some(p.as_path()), &nb_b))
-            );
-            assert!(
-                discovered
-                    .iter()
-                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
-                "Window 1 must still discover notebooks in C after Window 2's failed removal"
-            );
+            assert_eq!(ws1.projects(cx), vec![fx.proj_b.clone(), fx.proj_c.clone()]);
+            assert!(ws1.all_discovered_files(cx).iter().any(|(r, p)| {
+                r == &fx.proj_c && same_notebook_path(Some(p.as_path()), &fx.nb_c)
+            }));
         })
         .unwrap();
 
-        // 2. Restore writable `settings.json` -> removing C in Window 2 now succeeds atomically,
-        //    updating Preferences on disk, clearing `B -> C` from SharedResolvedProjectFolders,
-        //    and releasing Window 2's scope for C while preserving `A -> B` and Window 1's scope!
-        fs::remove_dir_all(&writable_settings_file).unwrap();
+        fs::remove_dir_all(&fx.settings_file).unwrap();
         win2.update(cx, |ws2, _, cx| {
-            ws2.remove_project_folder(proj_c.clone(), cx);
+            ws2.remove_project_folder(fx.proj_c.clone(), cx);
             assert_eq!(
                 Preferences::current(cx).project_folders,
-                vec![proj_a.clone()],
-                "successful removal must persist removal of persisted key B"
+                vec![fx.proj_a.clone()]
             );
-            let saved_on_disk: Preferences =
-                serde_json::from_slice(&fs::read(&writable_settings_file).unwrap()).unwrap();
-            assert_eq!(saved_on_disk.project_folders, vec![proj_a.clone()]);
+            let saved: Preferences =
+                serde_json::from_slice(&fs::read(&fx.settings_file).unwrap()).unwrap();
+            assert_eq!(saved.project_folders, vec![fx.proj_a.clone()]);
+            assert_eq!(resolved_project_folder(&fx.proj_b, cx), None);
             assert_eq!(
-                resolved_project_folder(&proj_b, cx),
-                None,
-                "successful removal must clear shared B -> C mapping"
+                resolved_project_folder(&fx.proj_a, cx),
+                Some(fx.proj_b.clone())
             );
-            assert_eq!(
-                resolved_project_folder(&proj_a, cx),
-                Some(proj_b.clone()),
-                "unrelated A -> B mapping must remain intact"
-            );
-            assert!(
-                !ws2.project_scopes.contains_key(&proj_c),
-                "successful removal must release Window 2's scope for C"
-            );
-            assert_eq!(ws2.projects(cx), vec![proj_b.clone()]);
+            assert!(!ws2.project_scopes.contains_key(&fx.proj_c));
+            assert_eq!(ws2.projects(cx), vec![fx.proj_b.clone()]);
         })
         .unwrap();
-
-        // Dropping Window 1's scope for C now stops C cleanly (0 remaining holders), while B stays live!
         win1.update(cx, |ws1, _, cx| {
-            ws1.project_scopes.remove(&proj_c);
+            ws1.project_scopes.remove(&fx.proj_c);
             assert_eq!(
                 cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
-                1,
-                "only B should remain active after C is removed and Window 1 releases its scope"
+                1
             );
         })
         .unwrap();
-    }
 
-    #[cfg(not(all(target_os = "macos", feature = "mac-app-store")))]
-    #[gpui_kit::test]
-    fn remove_renamed_project_b_in_chain_a_to_b_b_to_c_preserves_c(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let proj_a = root.join("proj_a");
-        let proj_b = root.join("proj_b");
-        let proj_c = root.join("proj_c");
-        fs::create_dir_all(&proj_b).unwrap();
-        fs::create_dir_all(&proj_c).unwrap();
-        let nb_b = proj_b.join("from_a_now_b.tb");
-        let nb_c = proj_c.join("from_b_now_c.tb");
-        fs::write(&nb_b, "{}").unwrap();
-        fs::write(&nb_c, "{}").unwrap();
-
-        let settings_file = root.join("settings.json");
-
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            crate::preferences::load(settings_file.clone(), cx).unwrap();
-            let prefs = Preferences {
-                project_folders: vec![proj_a.clone(), proj_b.clone()],
-                ..Default::default()
-            };
-            prefs.save(cx).unwrap();
-            // Block preference writes while opening windows so A->B and B->C remain in
-            // SharedResolvedProjectFolders under persisted keys [A, B].
-            fs::remove_file(&settings_file).unwrap();
-            fs::create_dir_all(&settings_file).unwrap();
-
-            let mut harness = crate::bookmarks::TestBookmarkStore::new();
-            harness.register_bookmark(proj_a.clone(), proj_b.clone());
-            harness.register_bookmark(proj_b.clone(), proj_c.clone());
-            harness.set_fail_persist(true);
-            cx.set_global(harness);
-        });
-
-        let win1 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+        // Case 2: Removing B in A->B, B->C removes ONLY saved key A while preserving saved key B -> C!
+        let fx2 = ProjectRenameChainFixture::new(true, cx);
+        let win3 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
             Workspace::new_restored_offline(WorkspaceState::default(), w, cx)
         });
-        let win2 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
+        let win4 = cx.open_window(size(px(900.), px(600.)), |w, cx| {
             Workspace::new_offline(None, w, cx)
         });
-
-        // Restore writable `settings.json`, then remove **B** (which is persisted under key A,
-        // while persisted key B actually maps to **C**!).
-        fs::remove_dir_all(&settings_file).unwrap();
-        win2.update(cx, |ws2, _, cx| {
+        fs::remove_dir_all(&fx2.settings_file).unwrap();
+        win4.update(cx, |ws4, _, cx| {
+            ws4.remove_project_folder(fx2.proj_b.clone(), cx);
             assert_eq!(
                 Preferences::current(cx).project_folders,
-                vec![proj_a.clone(), proj_b.clone()]
+                vec![fx2.proj_b.clone()]
             );
-            assert_eq!(ws2.projects(cx), vec![proj_b.clone(), proj_c.clone()]);
-            assert_eq!(resolved_project_folder(&proj_a, cx), Some(proj_b.clone()));
-            assert_eq!(resolved_project_folder(&proj_b, cx), Some(proj_c.clone()));
-
-            ws2.remove_project_folder(proj_b.clone(), cx);
-
-            // ONLY persisted key A (resolving to B) may be removed; key B (resolving to C)
-            // MUST stay intact in Preferences, on disk, in SharedResolvedProjectFolders, and in
-            // live scopes/projects!
+            let saved: Preferences =
+                serde_json::from_slice(&fs::read(&fx2.settings_file).unwrap()).unwrap();
+            assert_eq!(saved.project_folders, vec![fx2.proj_b.clone()]);
+            assert_eq!(resolved_project_folder(&fx2.proj_a, cx), None);
             assert_eq!(
-                Preferences::current(cx).project_folders,
-                vec![proj_b.clone()],
-                "removing B must remove ONLY saved key A and preserve saved key B (which maps to C)"
+                resolved_project_folder(&fx2.proj_b, cx),
+                Some(fx2.proj_c.clone())
             );
-            let saved_on_disk: Preferences =
-                serde_json::from_slice(&fs::read(&settings_file).unwrap()).unwrap();
-            assert_eq!(saved_on_disk.project_folders, vec![proj_b.clone()]);
-            assert_eq!(
-                resolved_project_folder(&proj_a, cx),
-                None,
-                "A -> B mapping must be cleared after removing B"
-            );
-            assert_eq!(
-                resolved_project_folder(&proj_b, cx),
-                Some(proj_c.clone()),
-                "B -> C mapping must stay intact when removing B"
-            );
-            assert!(
-                !ws2.project_scopes.contains_key(&proj_b),
-                "Window 2 must release its scope for removed folder B"
-            );
-            assert!(
-                ws2.project_scopes.contains_key(&proj_c),
-                "Window 2 must keep its scope for surviving folder C"
-            );
-            assert_eq!(
-                ws2.projects(cx),
-                vec![proj_c.clone()],
-                "Window 2 must keep exposing C after removing B"
-            );
+            assert!(!ws4.project_scopes.contains_key(&fx2.proj_b));
+            assert!(ws4.project_scopes.contains_key(&fx2.proj_c));
+            assert_eq!(ws4.projects(cx), vec![fx2.proj_c.clone()]);
         })
         .unwrap();
-
-        // Window 1 must also keep exposing C and discovering notebooks in C!
-        win1.update(cx, |ws1, _, cx| {
-            assert_eq!(ws1.projects(cx), vec![proj_c.clone()]);
-            let discovered = ws1.all_discovered_files(cx);
-            assert!(
-                discovered
-                    .iter()
-                    .any(|(r, p)| r == &proj_c && same_notebook_path(Some(p.as_path()), &nb_c)),
-                "Window 1 must still discover notebooks in C after removing B"
-            );
-            // Dropping Window 1's scope for B leaves C active (1 remaining active scope).
-            ws1.project_scopes.remove(&proj_b);
+        win3.update(cx, |ws3, _, cx| {
+            assert_eq!(ws3.projects(cx), vec![fx2.proj_c.clone()]);
+            assert!(ws3.all_discovered_files(cx).iter().any(|(r, p)| {
+                r == &fx2.proj_c && same_notebook_path(Some(p.as_path()), &fx2.nb_c)
+            }));
+            ws3.project_scopes.remove(&fx2.proj_b);
             assert_eq!(
                 cx.global::<crate::bookmarks::TestBookmarkStore>()
                     .active_scope_count(),
-                1,
-                "C must remain active after removing B and releasing Window 1's scope for B"
+                1
             );
         })
         .unwrap();

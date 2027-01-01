@@ -2,7 +2,10 @@
 use super::*;
 use crate::workspace::Workspace;
 use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, base::test_support::snapshots};
-use turbobook::protocol::Outcome;
+use turbobook::{
+    protocol::{Lifetime, Outcome},
+    storage::Notebook as ExportNotebook,
+};
 
 struct Server(Client);
 impl Drop for Server {

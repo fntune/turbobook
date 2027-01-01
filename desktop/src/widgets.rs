@@ -1,10 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
+    rc::Rc,
     time::Duration,
 };
 
-#[cfg(test)]
-use gpui_kit::App;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, ElementId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -385,13 +384,54 @@ struct WidgetDispatchReply {
     result: anyhow::Result<turbobook::protocol::Reply>,
 }
 
-#[cfg(test)]
-type DeferredWidgetReply = (
-    String,
-    PendingWidgetUpdate,
-    u64,
-    anyhow::Result<turbobook::protocol::Reply>,
-);
+pub(crate) type WidgetReplyHandler = Box<
+    dyn FnOnce(
+        &mut Notebook,
+        anyhow::Result<turbobook::protocol::Reply>,
+        &Window,
+        &mut Context<Notebook>,
+    ),
+>;
+
+/// Transport seam for dispatching `Request::WidgetUpdate` RPCs.
+pub(crate) trait WidgetTransport {
+    fn is_connected(&self, notebook: &Notebook) -> bool;
+    fn send(
+        &self,
+        notebook: &mut Notebook,
+        request: Request,
+        on_reply: WidgetReplyHandler,
+        window: &Window,
+        cx: &mut Context<Notebook>,
+    );
+}
+
+struct RemoteWidgetTransport;
+
+impl WidgetTransport for RemoteWidgetTransport {
+    fn is_connected(&self, notebook: &Notebook) -> bool {
+        notebook.connected()
+    }
+
+    fn send(
+        &self,
+        notebook: &mut Notebook,
+        request: Request,
+        on_reply: WidgetReplyHandler,
+        window: &Window,
+        cx: &mut Context<Notebook>,
+    ) {
+        notebook.request_remote(
+            move |client| crate::connection::request(&client, request),
+            move |this, result, window, cx| {
+                on_reply(this, result, window, cx);
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+    }
+}
 
 fn is_widget_transport_error(error: &anyhow::Error) -> bool {
     if let Some(refusal) = error
@@ -403,7 +443,6 @@ fn is_widget_transport_error(error: &anyhow::Error) -> bool {
     true
 }
 
-#[derive(Default)]
 pub(crate) struct WidgetHost {
     entries: HashMap<String, WidgetEntry>,
     controls: HashMap<String, CachedWidgetControl>,
@@ -413,23 +452,31 @@ pub(crate) struct WidgetHost {
     next_update_seq: u64,
     resume_epoch: u64,
     needs_reconnect_flush: bool,
-    #[cfg(test)]
-    pub(crate) test_connected_sink: Option<Vec<(String, Value)>>,
-    #[cfg(test)]
-    pub(crate) test_dispatched_requests: Vec<(String, Value, String, u64)>,
-    #[cfg(test)]
-    pub(crate) test_dispatched_kernel_generations: Vec<Option<u64>>,
-    #[cfg(test)]
-    pub(crate) test_next_dispatch_errors: std::collections::VecDeque<anyhow::Error>,
-    #[cfg(test)]
-    pub(crate) test_defer_dispatch_errors: bool,
-    #[cfg(test)]
-    pub(crate) test_defer_dispatch_ok: bool,
-    #[cfg(test)]
-    test_deferred_replies: std::collections::VecDeque<DeferredWidgetReply>,
+    transport: Rc<dyn WidgetTransport>,
+}
+
+impl Default for WidgetHost {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            controls: HashMap::new(),
+            widget_owners: HashMap::new(),
+            owner_verification: HashMap::new(),
+            syncing: HashSet::new(),
+            next_update_seq: 0,
+            resume_epoch: 0,
+            needs_reconnect_flush: false,
+            transport: Rc::new(RemoteWidgetTransport),
+        }
+    }
 }
 
 impl WidgetHost {
+    #[cfg(test)]
+    pub(crate) fn set_transport(&mut self, transport: Rc<dyn WidgetTransport>) {
+        self.transport = transport;
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.next_update_seq = self.next_update_seq.wrapping_add(1).max(1);
         self.next_update_seq
@@ -452,8 +499,6 @@ impl WidgetHost {
         self.owner_verification.clear();
         self.syncing.clear();
         self.needs_reconnect_flush = false;
-        #[cfg(test)]
-        self.test_deferred_replies.clear();
     }
 
     pub(crate) fn bind_widget_generation(
@@ -465,13 +510,6 @@ impl WidgetHost {
             .entry(widget_id.to_owned())
             .or_default()
             .bound_generation = Some(kernel_generation);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn widget_generation(&self, widget_id: &str) -> Option<Option<u64>> {
-        self.entries
-            .get(widget_id)
-            .and_then(|entry| entry.bound_generation)
     }
 
     pub(crate) fn has_live_widgets(&self) -> bool {
@@ -610,12 +648,6 @@ impl WidgetHost {
 
     pub(crate) fn owners_needing_verification(&self) -> Vec<OutputOwner> {
         self.owner_verification.keys().cloned().collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mark_owner_pending_hydration(&mut self, owner: OutputOwner) {
-        self.owner_verification
-            .insert(owner, OwnerVerifyState::PendingHydration);
     }
 
     pub(crate) fn mark_owner_failed(&mut self, owner: OutputOwner) {
@@ -1029,83 +1061,6 @@ impl WidgetHost {
         self.syncing.remove(widget_id);
     }
 
-    #[cfg(test)]
-    pub(crate) fn values_is_empty(&self) -> bool {
-        self.entries.values().all(|entry| entry.value.is_none())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_any_widget_owners(&self) -> bool {
-        !self.widget_owners.is_empty()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_widget_count(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| entry.value.is_some())
-            .count()
-            + self.controls.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_cache_count(&self) -> usize {
-        self.controls.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_pending_update(&self, widget_id: &str) -> bool {
-        self.entries.get(widget_id).is_some_and(|entry| {
-            matches!(
-                entry.sync,
-                WidgetSyncState::Debouncing { .. }
-                    | WidgetSyncState::Queued { .. }
-                    | WidgetSyncState::RetryScheduled { .. }
-                    | WidgetSyncState::InFlight {
-                        next_queued: Some(_),
-                        ..
-                    }
-            )
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_in_flight_update(&self, widget_id: &str) -> bool {
-        self.has_in_flight_update_inner(widget_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn in_flight_value(&self, widget_id: &str) -> Option<&Value> {
-        self.entries
-            .get(widget_id)
-            .and_then(|entry| match &entry.sync {
-                WidgetSyncState::InFlight { update, .. } => Some(&update.value),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_debounce_task(&self, widget_id: &str) -> bool {
-        self.entries.get(widget_id).is_some_and(|entry| {
-            matches!(
-                entry.sync,
-                WidgetSyncState::Debouncing { .. }
-                    | WidgetSyncState::InFlight {
-                        debounce_task: Some(_),
-                        ..
-                    }
-            )
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_retry_task(&self, widget_id: &str) -> bool {
-        self.entries
-            .get(widget_id)
-            .is_some_and(|entry| matches!(entry.sync, WidgetSyncState::RetryScheduled { .. }))
-    }
-
-    #[cfg(test)]
     pub(crate) fn failed_error(&self, widget_id: &str) -> Option<&str> {
         self.entries
             .get(widget_id)
@@ -1114,102 +1069,11 @@ impl WidgetHost {
                 _ => None,
             })
     }
-
-    #[cfg(test)]
-    pub(crate) fn pending_attempts(&self, widget_id: &str) -> Option<u8> {
-        self.entries
-            .get(widget_id)
-            .and_then(|entry| match &entry.sync {
-                WidgetSyncState::Debouncing { update, .. }
-                | WidgetSyncState::Queued { update }
-                | WidgetSyncState::RetryScheduled { update, .. }
-                | WidgetSyncState::InFlight {
-                    next_queued: Some(update),
-                    ..
-                } => Some(update.attempts),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn failed_attempts(&self, widget_id: &str) -> Option<u8> {
-        self.entries
-            .get(widget_id)
-            .and_then(|entry| match &entry.sync {
-                WidgetSyncState::Exhausted { update, .. } => Some(update.attempts),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deferred_reply_count(&self) -> usize {
-        self.test_deferred_replies.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cached_input_value(&self, widget_id: &str, cx: &App) -> Option<String> {
-        self.controls
-            .get(widget_id)
-            .and_then(|control| match control {
-                CachedWidgetControl::Input { entity, .. } => {
-                    Some(entity.read(cx).value().to_string())
-                }
-                CachedWidgetControl::Slider { .. } => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_value(&self, widget_id: &str) -> Option<&Value> {
-        self.entries
-            .get(widget_id)
-            .and_then(|entry| match &entry.sync {
-                WidgetSyncState::Debouncing { update, .. }
-                | WidgetSyncState::Queued { update }
-                | WidgetSyncState::RetryScheduled { update, .. }
-                | WidgetSyncState::InFlight {
-                    next_queued: Some(update),
-                    ..
-                } => Some(&update.value),
-                _ => None,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_updates_for_test_insert(
-        &mut self,
-        widget_id: String,
-        value: Value,
-        cx: &App,
-    ) {
-        let seq = self.next_seq();
-        let kernel_generation = self.widget_generation(&widget_id).flatten();
-        let timer = cx.background_executor().timer(WIDGET_UPDATE_DEBOUNCE);
-        let task = cx.background_spawn(async move {
-            timer.await;
-        });
-        let entry = self.entries.entry(widget_id).or_default();
-        entry.sync = WidgetSyncState::Debouncing {
-            update: PendingWidgetUpdate {
-                value,
-                seq,
-                attempts: 0,
-                kernel_generation,
-            },
-            _task: task,
-        };
-    }
 }
 
 impl Notebook {
     fn widget_transport_connected(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.connected() || self.widgets.test_connected_sink.is_some()
-        }
-        #[cfg(not(test))]
-        {
-            self.connected()
-        }
+        self.widgets.transport.is_connected(self)
     }
 
     fn dispatch_widget_update(
@@ -1222,8 +1086,6 @@ impl Notebook {
         if update.kernel_generation != self.kernel_generation {
             return;
         }
-        // Strict invariant: NEVER dispatch widget updates while resumed replay is active
-        // or the widget's output owner is still unverified (pending or failed hydration).
         if self.is_resumed_widget_replay_pending()
             || self.is_widget_awaiting_reconnect_verification(&widget_id)
         {
@@ -1232,28 +1094,16 @@ impl Notebook {
             self.widgets.mark_reconnect_pending();
             return;
         }
-        // Strict invariant: at most one WidgetUpdate RPC in flight per widget_id.
+        // At most one WidgetUpdate RPC in flight per widget_id.
         if self.widgets.has_in_flight_update_inner(&widget_id) {
             self.widgets.queue_or_supersede(&widget_id, update);
             return;
         }
-        // Count the initial transmission as attempt 1 so max attempts is exactly
+        // Count the initial transmission as attempt 1 so max attempts equals
         // WIDGET_RETRY_MAX_ATTEMPTS total transmissions (1 initial + 2 backoff retries).
         update.attempts = update.attempts.saturating_add(1);
         let client_id = self.widget_client_id.clone();
         let kernel_generation = update.kernel_generation;
-        #[cfg(test)]
-        {
-            self.widgets.test_dispatched_requests.push((
-                widget_id.clone(),
-                update.value.clone(),
-                client_id.clone(),
-                update.seq,
-            ));
-            self.widgets
-                .test_dispatched_kernel_generations
-                .push(kernel_generation);
-        }
         let dispatch_epoch = self.widgets.resume_epoch;
         let entry = self.widgets.entries.entry(widget_id.clone()).or_default();
         entry.sync = WidgetSyncState::InFlight {
@@ -1262,73 +1112,6 @@ impl Notebook {
             next_queued: None,
             debounce_task: None,
         };
-        #[cfg(test)]
-        if self.widgets.test_connected_sink.is_some() {
-            if let Some(error) = self.widgets.test_next_dispatch_errors.pop_front() {
-                if self.widgets.test_defer_dispatch_errors {
-                    self.widgets.test_deferred_replies.push_back((
-                        widget_id,
-                        update,
-                        dispatch_epoch,
-                        Err(error),
-                    ));
-                } else {
-                    let action = turbobook::feedback::Action::for_request(&widget_update_request(
-                        widget_id.clone(),
-                        update.value.clone(),
-                        Some(client_id),
-                        Some(update.seq),
-                        kernel_generation,
-                    ));
-                    self.finish_widget_update(
-                        WidgetDispatchReply {
-                            widget_id,
-                            update,
-                            dispatch_epoch,
-                            action,
-                            result: Err(error),
-                        },
-                        window,
-                        cx,
-                    );
-                }
-                cx.notify();
-                return;
-            }
-            if self.widgets.test_defer_dispatch_ok {
-                self.widgets.test_deferred_replies.push_back((
-                    widget_id,
-                    update,
-                    dispatch_epoch,
-                    Ok(turbobook::protocol::Reply::Ok),
-                ));
-                cx.notify();
-                return;
-            }
-            if let Some(sink) = &mut self.widgets.test_connected_sink {
-                sink.push((widget_id.clone(), update.value.clone()));
-            }
-            let action = turbobook::feedback::Action::for_request(&widget_update_request(
-                widget_id.clone(),
-                update.value.clone(),
-                Some(client_id),
-                Some(update.seq),
-                kernel_generation,
-            ));
-            self.finish_widget_update(
-                WidgetDispatchReply {
-                    widget_id,
-                    update,
-                    dispatch_epoch,
-                    action,
-                    result: Ok(turbobook::protocol::Reply::Ok),
-                },
-                window,
-                cx,
-            );
-            cx.notify();
-            return;
-        }
         let req = widget_update_request(
             widget_id.clone(),
             update.value.clone(),
@@ -1337,9 +1120,11 @@ impl Notebook {
             kernel_generation,
         );
         let action = turbobook::feedback::Action::for_request(&req);
-        self.request_remote(
-            move |client| crate::connection::request(&client, req),
-            move |this, result, window, cx| {
+        let transport = Rc::clone(&self.widgets.transport);
+        transport.send(
+            self,
+            req,
+            Box::new(move |this, result, window, cx| {
                 this.finish_widget_update(
                     WidgetDispatchReply {
                         widget_id,
@@ -1351,71 +1136,10 @@ impl Notebook {
                     window,
                     cx,
                 );
-                cx.notify();
-            },
+            }),
             window,
             cx,
         );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver_deferred_widget_errors(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.deliver_all_deferred_widget_replies(window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver_next_deferred_widget_reply(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some((widget_id, update, dispatch_epoch, result)) =
-            self.widgets.test_deferred_replies.pop_front()
-        else {
-            return false;
-        };
-        if result.is_ok()
-            && let Some(sink) = &mut self.widgets.test_connected_sink
-        {
-            sink.push((widget_id.clone(), update.value.clone()));
-        }
-        let action = turbobook::feedback::Action::for_request(&widget_update_request(
-            widget_id.clone(),
-            update.value.clone(),
-            Some(self.widget_client_id.clone()),
-            Some(update.seq),
-            update.kernel_generation,
-        ));
-        self.finish_widget_update(
-            WidgetDispatchReply {
-                widget_id,
-                update,
-                dispatch_epoch,
-                action,
-                result,
-            },
-            window,
-            cx,
-        );
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver_all_deferred_widget_replies(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let count = self.widgets.test_deferred_replies.len();
-        for _ in 0..count {
-            if !self.deliver_next_deferred_widget_reply(window, cx) {
-                break;
-            }
-        }
     }
 
     fn drain_ready_pending_widget_update(
@@ -1593,12 +1317,6 @@ impl Notebook {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn flush_pending_widget_updates(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let none = HashSet::new();
-        self.flush_verified_widget_updates(&none, window, cx);
-    }
-
     pub(crate) fn flush_verified_widget_updates(
         &mut self,
         unverified_widgets: &HashSet<String>,
@@ -1622,31 +1340,6 @@ impl Notebook {
             update.attempts = 0;
             self.dispatch_widget_update(widget_id, update, window, cx);
         }
-    }
-
-    #[cfg(test)]
-    fn effective_widget_generation(&self, widget_id: &str) -> Option<u64> {
-        self.widgets
-            .widget_generation(widget_id)
-            .unwrap_or(self.kernel_generation)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn schedule_widget_update(
-        &mut self,
-        widget_id: String,
-        value: Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let producing_generation = self.effective_widget_generation(&widget_id);
-        self.schedule_widget_update_for_generation(
-            widget_id,
-            value,
-            producing_generation,
-            window,
-            cx,
-        );
     }
 
     pub(crate) fn schedule_widget_update_for_generation(
@@ -1708,18 +1401,6 @@ impl Notebook {
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub(crate) fn send_widget_update(
-        &mut self,
-        widget_id: String,
-        value: Value,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let producing_generation = self.effective_widget_generation(&widget_id);
-        self.send_widget_update_for_generation(widget_id, value, producing_generation, window, cx);
-    }
-
     pub(crate) fn send_widget_update_for_generation(
         &mut self,
         widget_id: String,
@@ -1764,14 +1445,7 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let verification_error = self.widget_verification_error(widget_id);
-        let failed_update =
-            self.widgets
-                .entries
-                .get(widget_id)
-                .and_then(|entry| match &entry.sync {
-                    WidgetSyncState::Exhausted { error, .. } => Some(error.clone()),
-                    _ => None,
-                });
+        let failed_update = self.widgets.failed_error(widget_id).map(str::to_owned);
         if verification_error.is_none() && failed_update.is_none() {
             return element;
         }
@@ -1890,17 +1564,6 @@ impl Notebook {
                 .child(other.plain_summary())
                 .into_any_element(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn render_widget_output(
-        &mut self,
-        spec: &WidgetSpec,
-        colors: Colors,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        self.render_widget_output_for_generation(spec, self.kernel_generation, colors, window, cx)
     }
 
     pub(crate) fn render_widget_output_for_generation(
@@ -2564,7 +2227,14 @@ mod tests {
                     value: true,
                 };
                 self.0.update(cx, |book, cx| {
-                    book.render_widget_output(&spec, Colors::from(cx), window, cx)
+                    let kgen = book.kernel_generation;
+                    book.render_widget_output_for_generation(
+                        &spec,
+                        kgen,
+                        Colors::from(cx),
+                        window,
+                        cx,
+                    )
                 })
             }
         }
@@ -2745,11 +2415,18 @@ mod tests {
         let window = cx.open_window(size(px(900.), px(640.)), |window, cx| {
             let book = cx.new(|cx| {
                 let mut book = Notebook::unconnected(None, cx);
-                let mut snap = crate::notebook::tests::state(1, "_tb.checkbox('Enable')");
+                let mut snap = crate::test_fixtures::sample_snapshot(1, "_tb.checkbox('Enable')");
                 snap.cells[0].result_revision = Some(1);
                 book.receive(snap, window, cx);
-                book.send_widget_update("w_cb".into(), json!(true), window, cx);
-                book.send_widget_update("w_sl".into(), json!(7), window, cx);
+                let kgen = book.kernel_generation;
+                book.send_widget_update_for_generation(
+                    "w_cb".into(),
+                    json!(true),
+                    kgen,
+                    window,
+                    cx,
+                );
+                book.send_widget_update_for_generation("w_sl".into(), json!(7), kgen, window, cx);
                 book
             });
             Root::new(book, window, cx)
@@ -2761,8 +2438,10 @@ mod tests {
                 assert_eq!(book.widgets.value("w_cb"), Some(&json!(true)));
                 assert_eq!(book.widgets.value("w_sl"), Some(&json!(7)));
                 let colors = Colors::from(cx);
+                let kgen = book.kernel_generation;
                 for spec in &specs {
-                    let _ = book.render_widget_output(spec, colors, window, cx);
+                    let _ =
+                        book.render_widget_output_for_generation(spec, kgen, colors, window, cx);
                 }
             });
             window.draw(cx).clear(cx);
@@ -2784,7 +2463,14 @@ mod tests {
                     value: false,
                 };
                 self.0.update(cx, |book, cx| {
-                    book.render_widget_output(&spec, Colors::from(cx), window, cx)
+                    let kgen = book.kernel_generation;
+                    book.render_widget_output_for_generation(
+                        &spec,
+                        kgen,
+                        Colors::from(cx),
+                        window,
+                        cx,
+                    )
                 })
             }
         }
@@ -2795,18 +2481,21 @@ mod tests {
             let view = cx.new(|_| RetryHarness(book.clone()));
             Root::new(view, window, cx)
         });
+        let transport = crate::test_fixtures::FakeWidgetTransport::connected();
         cx.update_window(window.into(), |_, window, cx| {
             book.update(cx, |book, cx| {
-                book.widgets.test_connected_sink = Some(Vec::new());
+                book.widgets.set_transport(transport.clone());
                 for _ in 0..3 {
-                    book.widgets
-                        .test_next_dispatch_errors
-                        .push_back(anyhow::Error::new(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "pipe closed",
-                        )));
+                    transport.push_error(crate::test_fixtures::broken_pipe_error());
                 }
-                book.send_widget_update("w_retry_ui".into(), json!(true), window, cx);
+                let kgen = book.kernel_generation;
+                book.send_widget_update_for_generation(
+                    "w_retry_ui".into(),
+                    json!(true),
+                    kgen,
+                    window,
+                    cx,
+                );
             });
         })
         .unwrap();
@@ -2827,8 +2516,8 @@ mod tests {
             window.click(retry_id, cx);
             assert!(book.read(cx).widgets.failed_error("w_retry_ui").is_none());
             assert_eq!(
-                book.read(cx).widgets.test_connected_sink.as_deref(),
-                Some(&[("w_retry_ui".to_owned(), json!(true))][..])
+                transport.delivered(),
+                vec![("w_retry_ui".to_owned(), json!(true))]
             );
         })
         .unwrap();
@@ -2842,24 +2531,133 @@ mod tests {
             generation: 1,
         };
         host.record_widget_owner("w1".into(), owner.clone());
-        host.mark_owner_pending_hydration(owner.clone());
+        host.owner_verification
+            .insert(owner.clone(), OwnerVerifyState::PendingHydration);
         assert!(host.is_widget_awaiting_verification("w1"));
         assert!(!host.is_owner_failed(&owner));
 
         host.mark_owner_failed(owner.clone());
         assert!(host.is_owner_failed(&owner));
         assert_eq!(host.next_unverified_output_retry_attempt(&owner), Some(1));
-        // Repeated mark_owner_failed preserves existing retry count!
         host.mark_owner_failed(owner.clone());
         assert_eq!(host.next_unverified_output_retry_attempt(&owner), Some(2));
         assert_eq!(host.next_unverified_output_retry_attempt(&owner), None);
 
-        // Disconnect resets retry attempts while keeping failed owner blocked.
         host.requeue_in_flight_on_disconnect();
         assert!(host.is_owner_failed(&owner));
         assert_eq!(host.next_unverified_output_retry_attempt(&owner), Some(1));
 
         assert!(host.clear_owner_verification(&owner));
         assert!(!host.is_widget_awaiting_verification("w1"));
+    }
+
+    #[test]
+    fn widget_host_coalesces_queued_updates_and_reconciles_multi_owner_lifecycle() {
+        let mut host = WidgetHost::default();
+        let owner_c1_g1 = OutputOwner::Cell {
+            id: "c1".into(),
+            generation: 1,
+        };
+        let owner_c1_g2 = OutputOwner::Cell {
+            id: "c1".into(),
+            generation: 2,
+        };
+        let owner_c2_g1 = OutputOwner::Cell {
+            id: "c2".into(),
+            generation: 1,
+        };
+        let owner_run = OutputOwner::Run { id: "run-1".into() };
+
+        // 1. Strict 1-in-flight + coalesced next_queued + requeue on disconnect.
+        let s1 = host.next_seq();
+        host.entries.entry("w1".into()).or_default().sync = WidgetSyncState::InFlight {
+            update: PendingWidgetUpdate {
+                value: json!(10),
+                seq: s1,
+                attempts: 1,
+                kernel_generation: Some(1),
+            },
+            obsolete: false,
+            next_queued: None,
+            debounce_task: None,
+        };
+        let s2 = host.next_seq();
+        host.queue_or_supersede(
+            "w1",
+            PendingWidgetUpdate {
+                value: json!(20),
+                seq: s2,
+                attempts: 0,
+                kernel_generation: Some(1),
+            },
+        );
+        let s3 = host.next_seq();
+        host.queue_or_supersede(
+            "w1",
+            PendingWidgetUpdate {
+                value: json!(30),
+                seq: s3,
+                attempts: 0,
+                kernel_generation: Some(1),
+            },
+        );
+        assert_eq!(
+            host.take_in_flight_if_matching("w1", s1),
+            Some((false, true))
+        );
+        let ready = host.take_ready_updates_excluding(&HashSet::new());
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].1.value, json!(30));
+
+        // Disconnect requeues in-flight update with attempts reset to 0.
+        host.entries.entry("w1".into()).or_default().sync = WidgetSyncState::InFlight {
+            update: PendingWidgetUpdate {
+                value: json!(40),
+                seq: host.next_seq(),
+                attempts: 2,
+                kernel_generation: Some(1),
+            },
+            obsolete: false,
+            next_queued: None,
+            debounce_task: None,
+        };
+        host.requeue_in_flight_on_disconnect();
+        let ready_after_dc = host.take_ready_updates_excluding(&HashSet::new());
+        assert_eq!(ready_after_dc.len(), 1);
+        assert_eq!(ready_after_dc[0].1.value, json!(40));
+        assert_eq!(ready_after_dc[0].1.attempts, 0);
+
+        // 2. Multi-owner widget stays alive until its LAST owner is removed/replaced.
+        host.set_value("w_multi", json!(5));
+        host.record_widget_owner("w_multi".into(), owner_c1_g1.clone());
+        host.record_widget_owner("w_multi".into(), owner_c2_g1.clone());
+        host.record_widget_owner("w_multi".into(), owner_run.clone());
+        host.set_value("w_obsolete", json!(9));
+        host.record_widget_owner("w_obsolete".into(), owner_c2_g1.clone());
+
+        // Reconcile projection where c1 advances gen 1->2, c2 disappears, run-1 survives.
+        let live_cells = HashMap::from([("c1", (owner_c1_g2.clone(), 1usize))]);
+        let live_runs = HashMap::from([(&owner_run, 1usize)]);
+        let changed = host.reconcile_owners_for_projection(
+            &live_cells,
+            &live_runs,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert!(changed.contains(&owner_c1_g2));
+        assert!(host.value("w_obsolete").is_none());
+        assert_eq!(host.value("w_multi"), Some(&json!(5)));
+        assert!(host.is_widget_awaiting_verification("w_multi"));
+
+        // Loading c1_g2 without w_multi removes c1_g2 owner, keeping run-1 owner alive.
+        host.reconcile_loaded_owner_widgets(&owner_c1_g2, &HashSet::new());
+        host.clear_owner_verification(&owner_c1_g2);
+        assert!(!host.is_widget_awaiting_verification("w_multi"));
+        assert_eq!(host.value("w_multi"), Some(&json!(5)));
+
+        // Pruning the last surviving owner (run-1) prunes w_multi completely.
+        host.prune_owner_references(&owner_run);
+        assert!(host.value("w_multi").is_none());
+        assert!(!host.has_widget_owner("w_multi"));
     }
 }

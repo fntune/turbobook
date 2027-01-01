@@ -29,12 +29,12 @@ pub(crate) struct Overlay {
     pub scroll: gpui_kit::ScrollHandle,
 }
 
-struct PendingBlock {
-    cursor: Cursor,
-    selection: Vec<String>,
-    previous: String,
-    row: usize,
-    focus: Option<FocusHandle>,
+pub(super) struct PendingBlock {
+    pub(super) cursor: Cursor,
+    pub(super) selection: Vec<String>,
+    pub(super) previous: String,
+    pub(super) row: usize,
+    pub(super) focus: Option<FocusHandle>,
 }
 
 #[derive(Default)]
@@ -43,7 +43,7 @@ pub(crate) struct Controls {
     pub compact: HashSet<String>,
     pub latest: Option<String>,
     pub overlay: Option<Overlay>,
-    block: Option<PendingBlock>,
+    pub(super) block: Option<PendingBlock>,
     pub advance: usize,
     pub reading: Option<Pixels>,
     pub(crate) pending_chord: Option<PendingChord>,
@@ -181,23 +181,6 @@ impl Notebook {
             window,
             cx,
         );
-    }
-
-    #[cfg(test)]
-    pub(super) fn arm_pending_block_for_test(
-        &mut self,
-        cursor: Cursor,
-        previous: String,
-        focus: Option<FocusHandle>,
-    ) {
-        self.publishing = true;
-        self.controls.block = Some(PendingBlock {
-            cursor,
-            selection: Vec::new(),
-            previous,
-            row: 0,
-            focus,
-        });
     }
 
     pub(super) fn finish_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -50,8 +50,8 @@ impl BranchCommand {
 }
 
 #[derive(Default)]
-pub(super) struct Branches {
-    pub(super) attached: Option<BranchInfo>,
+pub(crate) struct Branches {
+    pub(crate) attached: Option<BranchInfo>,
     catalog: BranchState,
     forkable: HashSet<String>,
     downloaded_inputs: HashSet<String>,

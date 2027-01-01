@@ -1,6 +1,4 @@
 use crate::connection::explain;
-#[cfg(test)]
-use base64::Engine as _;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -8,8 +6,6 @@ use std::{
     time::Duration,
 };
 use turbobook::feedback::Action as NotebookAction;
-#[cfg(test)]
-use turbobook::storage::Notebook as ExportNotebook;
 use turbobook::storage::StoredCell;
 
 use anyhow::{Result, bail};
@@ -22,8 +18,6 @@ use gpui_kit::{
     component::input::{EditorState, InputEvent, InputState},
     px,
 };
-#[cfg(test)]
-use turbobook::protocol::{Lifetime, Output};
 use turbobook::{
     client::Client,
     editor::{Editor, Mode, merge_sources},
@@ -111,13 +105,9 @@ pub(crate) use drive_sync::{
     DriveSyncServerState, PendingDrivePullConfirm, RemoteDriveSyncStart, RemoteSyncMode,
     build_drive_sync_request,
 };
-#[cfg(test)]
-pub(crate) use drive_sync::{notebook_path_digest, planned_drive_sync_expected_file_id};
 mod export;
 pub(crate) use export::ExportFormat;
 use export::{ExportCellSpec, ExportSpec, write_export_file};
-#[cfg(test)]
-pub(crate) use export::{export_cells_html, export_cells_md, export_cells_py};
 mod keys;
 pub(crate) use keys::{Destination, Inspector, PendingChord};
 mod reconnect;
@@ -351,7 +341,8 @@ impl From<LocalDraft> for Draft {
 }
 
 type Action = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
-type CellAction = Box<dyn FnOnce(&mut Notebook, AcceptedCell, &mut Window, &mut Context<Notebook>)>;
+pub(crate) type CellAction =
+    Box<dyn FnOnce(&mut Notebook, AcceptedCell, &mut Window, &mut Context<Notebook>)>;
 type LeaveAction = Box<dyn FnOnce(&mut Notebook, &mut Window, &mut Context<Notebook>)>;
 
 struct PublishedAction {
@@ -382,7 +373,7 @@ pub(crate) struct Notebook {
     remote_save: Option<remote_save::RemoteSave>,
     generation: u64,
     pub(crate) reconnect: ReconnectController,
-    branches: branches::Branches,
+    pub(crate) branches: branches::Branches,
     pub state: Option<Snapshot>,
     pub runs: HashMap<String, RunView>,
     run_kernel_generations: HashMap<String, Option<u64>>,
@@ -455,39 +446,11 @@ pub(crate) struct Notebook {
     publishing: bool,
     after_publish: Option<PublishedAction>,
     pending_replacements: VecDeque<PendingCellReplacement>,
-    close: CloseWorkflow,
+    pub(crate) close: CloseWorkflow,
     recovering: bool,
     _prefs_observer: Subscription,
     #[cfg(test)]
-    force_output_eviction: bool,
-    #[cfg(test)]
-    drain_calls: usize,
-    #[cfg(test)]
-    pub(crate) test_connected_override: bool,
-    #[cfg(test)]
-    pub(crate) test_hold_submitted_cells: bool,
-    #[cfg(test)]
-    test_pending_submit_finish: Option<CellAction>,
-    #[cfg(test)]
-    pub(crate) test_submitted_cells: Vec<CellSubmission>,
-    #[cfg(test)]
-    pub(crate) test_sent_drafts: Vec<Option<Draft>>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_requests: Vec<Request>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_operation_ids: Vec<Option<String>>,
-    #[cfg(test)]
-    pub(crate) test_drive_sync_status_requests: usize,
-    #[cfg(test)]
-    pub(crate) test_status_probe_requests: Vec<(String, u64, u8)>,
-    #[cfg(test)]
-    pub(crate) test_subscription_recovery_attempts: usize,
-    #[cfg(test)]
-    pub(crate) test_retried_output_owners: Vec<OutputOwner>,
-    #[cfg(test)]
-    pub(crate) test_push_new_copy_paths: Vec<PathBuf>,
-    #[cfg(test)]
-    pub(crate) test_commands: Vec<Request>,
+    pub(crate) test_transport: Option<crate::test_fixtures::TestNotebookTransport>,
 }
 
 impl Notebook {
@@ -679,35 +642,7 @@ impl Notebook {
             recovering: false,
             _prefs_observer,
             #[cfg(test)]
-            force_output_eviction: false,
-            #[cfg(test)]
-            drain_calls: 0,
-            #[cfg(test)]
-            test_connected_override: false,
-            #[cfg(test)]
-            test_hold_submitted_cells: false,
-            #[cfg(test)]
-            test_pending_submit_finish: None,
-            #[cfg(test)]
-            test_submitted_cells: Vec::new(),
-            #[cfg(test)]
-            test_sent_drafts: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_requests: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_operation_ids: Vec::new(),
-            #[cfg(test)]
-            test_drive_sync_status_requests: 0,
-            #[cfg(test)]
-            test_status_probe_requests: Vec::new(),
-            #[cfg(test)]
-            test_subscription_recovery_attempts: 0,
-            #[cfg(test)]
-            test_retried_output_owners: Vec::new(),
-            #[cfg(test)]
-            test_push_new_copy_paths: Vec::new(),
-            #[cfg(test)]
-            test_commands: Vec::new(),
+            test_transport: None,
         }
     }
 
@@ -829,8 +764,8 @@ impl Notebook {
         self.pending_replacements.clear();
         self.reset_publish();
         #[cfg(test)]
-        {
-            self.test_pending_submit_finish = None;
+        if let Some(transport) = &mut self.test_transport {
+            transport.pending_submit_finish = None;
         }
     }
 
@@ -1075,33 +1010,6 @@ impl Notebook {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn finish_resumed_snapshot_reply(
-        &mut self,
-        expected_session: &str,
-        snap: Snapshot,
-        next_kernel_gen: u64,
-        drive_state: DriveSyncServerState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let probe_generation = self.reconnect.probe_generation();
-        self.finish_resumed_status_reply(
-            expected_session,
-            probe_generation,
-            NotebookStatusProbe {
-                id: snap.id,
-                path: snap.path,
-                path_digest: None,
-                event: snap.event,
-                kernel_generation: next_kernel_gen,
-                drive_state,
-            },
-            window,
-            cx,
-        );
-    }
-
     pub(crate) fn finish_resumed_status_reply(
         &mut self,
         expected_session: &str,
@@ -1297,17 +1205,6 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.test_status_probe_requests.push((
-                expected_session.clone(),
-                probe_generation,
-                attempt,
-            ));
-            if self.connection.is_none() && self.test_connected_override {
-                return;
-            }
-        }
         let Some(connection) = &self.connection else {
             return;
         };
@@ -1417,11 +1314,8 @@ impl Notebook {
         let generation = self.generation;
         let probe_generation = self.reconnect.probe_generation();
         #[cfg(test)]
-        {
-            self.test_subscription_recovery_attempts += 1;
-            if self.connection.is_none() && self.test_connected_override {
-                return;
-            }
+        if self.connection.is_none() && self.test_transport.is_some() {
+            return;
         }
         let Some(starter) = self
             .connection
@@ -1542,7 +1436,7 @@ impl Notebook {
                 } else {
                     #[cfg(test)]
                     {
-                        if self.test_connected_override {
+                        if self.test_transport.is_some() {
                             let mut fresh = fresh;
                             let first_frame = fresh.take_first_frame_for_test();
                             let frames = fresh.take_frames_for_test();
@@ -1617,10 +1511,6 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.test_drive_sync_status_requests += 1;
-        }
         let probe_generation = self.reconnect.begin_drive_status_probe();
         self.drive_sync
             .record_status_probe_epoch(crate::connection::next_subscription_epoch());
@@ -1726,18 +1616,7 @@ impl Notebook {
             .reconcile_local_meta(state, is_remote, has_draft, change_kind);
     }
 
-    #[cfg(test)]
-    fn project(&mut self, projection: Projection, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_with_reconnect_at_epoch(
-            projection,
-            false,
-            crate::connection::next_subscription_epoch(),
-            window,
-            cx,
-        );
-    }
-
-    fn project_with_reconnect_at_epoch(
+    pub(crate) fn project_with_reconnect_at_epoch(
         &mut self,
         projection: Projection,
         reconnected: bool,
@@ -1753,48 +1632,6 @@ impl Notebook {
             next_drive_sync,
             reconnected,
             subscription_epoch,
-            window,
-            cx,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_projection_with_kernel_generation(
-        &mut self,
-        projection: Projection,
-        next_kernel_generation: u64,
-        reconnected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next_drive_sync = DriveSyncServerState::from_session_state(&projection.state);
-        self.apply_projection_with_state_flags_at_epoch(
-            projection,
-            next_kernel_generation,
-            next_drive_sync,
-            reconnected,
-            crate::connection::next_subscription_epoch(),
-            window,
-            cx,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_projection_with_state_flags(
-        &mut self,
-        projection: Projection,
-        next_kernel_generation: u64,
-        next_drive_sync: DriveSyncServerState,
-        reconnected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_projection_with_state_flags_at_epoch(
-            projection,
-            next_kernel_generation,
-            next_drive_sync,
-            reconnected,
-            crate::connection::next_subscription_epoch(),
             window,
             cx,
         );
@@ -2011,7 +1848,7 @@ impl Notebook {
         self.plot_lightbox = None;
         self.plot_lightbox_return_focus = None;
         self.lsp.clear_popups();
-        // Defense-in-depth (F5): when a same-session Projection replaces a cell's outputs
+        // Defense-in-depth: when a same-session Projection replaces a cell's outputs
         // with an empty result (`outputs.count == 0`) while its output generation advanced
         // (or a Drive pull committed) and NO new run finished for that cell, detach the
         // historical in-session run ID so it cannot re-attach to the empty restored cell
@@ -2166,34 +2003,13 @@ impl Notebook {
         self.schedule_lsp_sync(window, cx);
     }
 
-    fn apply(
+    pub(crate) fn apply(
         &mut self,
         change: SessionChange,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let next_kernel_generation = change.state.as_ref().map(|s| s.kernel_generation);
-        let next_drive_sync = change
-            .state
-            .as_ref()
-            .map(DriveSyncServerState::from_session_state);
-        self.apply_change_with_state_flags(
-            change,
-            next_kernel_generation,
-            next_drive_sync,
-            window,
-            cx,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn apply_change_with_kernel_generation(
-        &mut self,
-        change: SessionChange,
-        next_kernel_generation: Option<u64>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
         let next_drive_sync = change
             .state
             .as_ref()
@@ -2707,13 +2523,6 @@ impl Notebook {
         self.expired_run_outputs.contains(run_id)
     }
 
-    #[cfg(test)]
-    pub(super) fn output_owner_has_error(&self, owner: &OutputOwner) -> bool {
-        self.outputs
-            .get(owner)
-            .is_some_and(|entry| entry.error.is_some())
-    }
-
     pub(crate) fn cell_fallback_range_for_run(
         &self,
         cell_id: &str,
@@ -2983,11 +2792,7 @@ impl Notebook {
     }
 
     fn prune_output_cache(&mut self, window: &Window) {
-        #[cfg(test)]
-        let allow_evict = self.connected() || self.force_output_eviction;
-        #[cfg(not(test))]
-        let allow_evict = self.connected();
-        if !allow_evict {
+        if !self.connected() {
             return;
         }
         self.prune_output_cache_inner(window);
@@ -3396,8 +3201,6 @@ impl Notebook {
         {
             return;
         }
-        #[cfg(test)]
-        self.test_retried_output_owners.push(range.owner.clone());
         self.widgets.reset_owner_retry_attempts(&range.owner);
         if let Some(entry) = self.outputs.get_mut(&range.owner) {
             if entry.pending.is_some() {
@@ -3529,8 +3332,10 @@ impl Notebook {
             return;
         }
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_commands.push(command);
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.commands.push(command);
             cx.notify();
             return;
         }
@@ -3553,7 +3358,7 @@ impl Notebook {
     pub fn connected(&self) -> bool {
         #[cfg(test)]
         {
-            self.connection.is_some() || self.test_connected_override
+            self.connection.is_some() || self.test_transport.is_some()
         }
         #[cfg(not(test))]
         {
@@ -4359,18 +4164,6 @@ impl Notebook {
         self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
     }
 
-    #[cfg(test)]
-    pub(crate) fn receive_with_kernel_generation(
-        &mut self,
-        state: Snapshot,
-        next_kernel_generation: u64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next_drive_sync = DriveSyncServerState::from_snapshot(&state);
-        self.receive_with_state_flags(state, next_kernel_generation, next_drive_sync, window, cx);
-    }
-
     pub(crate) fn receive_with_state_flags(
         &mut self,
         mut state: Snapshot,
@@ -4732,8 +4525,10 @@ impl Notebook {
         let sent = self.pending_draft.clone();
         self.sending_draft = true;
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_sent_drafts.push(sent.clone().map(Draft::from));
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.sent_drafts.push(sent.clone().map(Draft::from));
             self.finish_draft_reply(sent, Ok(Reply::Ok), window, cx);
             return;
         }
@@ -5223,11 +5018,13 @@ impl Notebook {
             return;
         }
         #[cfg(test)]
-        if self.connection.is_none() && self.test_connected_override {
-            self.test_submitted_cells.push(submission);
-            if self.test_hold_submitted_cells {
+        if self.connection.is_none()
+            && let Some(transport) = &mut self.test_transport
+        {
+            transport.submitted_cells.push(submission);
+            if transport.hold_submitted_cells {
                 self.publishing = true;
-                self.test_pending_submit_finish = Some(finish);
+                transport.pending_submit_finish = Some(finish);
             }
             return;
         }
@@ -5253,19 +5050,11 @@ impl Notebook {
         cx: &mut Context<Self>,
     ) {
         let finish = self
-            .test_pending_submit_finish
-            .take()
+            .test_transport
+            .as_mut()
+            .and_then(|t| t.pending_submit_finish.take())
             .unwrap_or_else(|| Box::new(|_, _, _, _| {}));
         self.published(result, finish, window, cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish_published_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.finish_published(window, cx);
     }
 
     fn published(
@@ -5383,7 +5172,7 @@ impl Notebook {
         }
     }
 
-    fn finish_published(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn finish_published(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(action), Some(state)) = (&self.after_publish, &self.state) else {
             return;
         };
@@ -5729,8 +5518,8 @@ impl Notebook {
                 .detach();
             } else {
                 #[cfg(test)]
-                if self.test_connected_override {
-                    self.test_commands.push(Request::SetCellCollapsed {
+                if let Some(transport) = &mut self.test_transport {
+                    transport.commands.push(Request::SetCellCollapsed {
                         id: id.to_owned(),
                         collapsed: Some(collapsed),
                         output_collapsed: None,
@@ -5782,8 +5571,8 @@ impl Notebook {
             .detach();
         } else {
             #[cfg(test)]
-            if self.test_connected_override {
-                self.test_commands.push(Request::SetCellCollapsed {
+            if let Some(transport) = &mut self.test_transport {
+                transport.commands.push(Request::SetCellCollapsed {
                     id: id.to_owned(),
                     collapsed: None,
                     output_collapsed: Some(output_collapsed),
@@ -6124,10 +5913,6 @@ impl Notebook {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        #[cfg(test)]
-        {
-            self.drain_calls += 1;
-        }
         while !self.publishing && self.connected() && !self.has_pending_destructive_pull() {
             let Some(next) = self.pending_replacements.pop_front() else {
                 break;
@@ -7467,23 +7252,6 @@ impl Notebook {
         self.drive_sync.clear_local_push(push_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn begin_pending_destructive_drive_pull(
-        &mut self,
-        cx: &App,
-    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
-        self.begin_remote_drive_sync(uuid::Uuid::new_v4().to_string(), true, cx)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn begin_pending_destructive_drive_pull_with_operation_id(
-        &mut self,
-        operation_id: String,
-        cx: &App,
-    ) -> Option<(u64, HashMap<String, FieldSnapshot>)> {
-        self.begin_remote_drive_sync(operation_id, true, cx)
-    }
-
     pub(crate) fn field_confirmed_for_destructive_pull_discard(
         &self,
         id: &str,
@@ -8378,14 +8146,6 @@ impl Notebook {
         self.note_draft_sync(window, cx);
     }
 
-    #[cfg(all(test, not(all(target_os = "macos", feature = "mac-app-store"))))]
-    pub(crate) fn set_attached_branch_for_test(
-        &mut self,
-        branch: Option<turbobook::branches::BranchInfo>,
-    ) {
-        self.branches.attached = branch;
-    }
-
     pub(crate) fn record_saved_notebook_bookmark_and_recent(&self, path: &Path, cx: &mut App) {
         if self.remote.is_none() {
             crate::bookmarks::record_save(path, cx);
@@ -8704,18 +8464,6 @@ impl Notebook {
 
     pub(crate) fn cancel_pending_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pending_close_deferred(cx);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn arm_close_after_draft_for_test(&mut self) -> u64 {
-        let attempt_id = self.begin_close_attempt();
-        self.close.mark_awaiting_draft_clear(attempt_id);
-        attempt_id
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_close_after_draft_for_test(&self) -> bool {
-        self.close.has_pending_close()
     }
 
     fn cancel_pending_close_deferred(&mut self, cx: &mut Context<Self>) {

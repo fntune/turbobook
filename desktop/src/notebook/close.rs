@@ -293,4 +293,33 @@ mod tests {
         assert!(!wf.is_closing_editor());
         assert!(wf.is_attempt_active(attempt_2));
     }
+
+    #[test]
+    fn close_facts_reports_only_work_stopped_by_last_editor_and_choices_match_connection() {
+        let mut snap = crate::test_fixtures::sample_snapshot(2, "x = 1");
+        snap.saved_revision = 1;
+        snap.active = Some("run-1".into());
+        snap.pending = vec!["run-2".into(), "run-3".into()];
+
+        // Shared session (2 editors): closing this window stops nothing and skips prompt.
+        snap.editor_count = 2;
+        let shared = CloseFacts::new(&snap, false, true);
+        assert!(!shared.needs_prompt());
+        assert!(shared.detail().is_empty());
+
+        // Last editor connected: prompts with Save / Close Without Saving / Keep Open.
+        snap.editor_count = 1;
+        let connected = CloseFacts::new(&snap, false, true);
+        assert!(connected.needs_prompt());
+        assert!(connected.detail().contains("unsaved edits"));
+        assert!(connected.detail().contains("active run"));
+        assert!(connected.detail().contains("2 queued runs"));
+        assert_eq!(connected.choices()[0].label(), "Save and Close");
+
+        // Last editor disconnected with local draft: offers Reconnect instead of Save.
+        let disconnected = CloseFacts::new(&snap, true, false);
+        assert!(disconnected.needs_prompt());
+        assert!(disconnected.detail().contains("Python disconnected"));
+        assert_eq!(disconnected.choices()[0].label(), "Reconnect");
+    }
 }

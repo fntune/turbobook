@@ -41,15 +41,6 @@ pub(crate) struct DriveSyncServerState {
 }
 
 impl DriveSyncServerState {
-    #[cfg(test)]
-    pub(crate) fn from_in_flight(in_flight: bool) -> Self {
-        Self {
-            in_flight,
-            operation_id: None,
-            last_pull_outcome: None,
-        }
-    }
-
     pub(crate) fn pull_outcome_tuple(outcome: &DrivePullCompletion) -> (String, bool, bool) {
         (
             outcome.operation_id.clone(),
@@ -368,19 +359,6 @@ impl DriveSyncCoordinator {
         self.last_observed_pull_outcome.as_ref()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_last_observed_pull_outcome(&mut self, outcome: Option<(String, bool, bool)>) {
-        self.last_observed_pull_outcome = outcome;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_pull_confirm(&self) -> Option<&PendingDrivePullConfirm> {
-        match &self.active {
-            DriveOp::AwaitingPullConfirm(confirm) => Some(confirm),
-            _ => None,
-        }
-    }
-
     pub(crate) fn set_pending_pull_confirm(&mut self, confirm: PendingDrivePullConfirm) {
         if matches!(self.active, DriveOp::Idle | DriveOp::AwaitingPullConfirm(_)) {
             self.active = DriveOp::AwaitingPullConfirm(confirm);
@@ -434,11 +412,6 @@ impl DriveSyncCoordinator {
         self.active_remote().filter(|op| op.is_destructive_pull())
     }
 
-    #[cfg(test)]
-    pub(crate) fn active_sync_id(&self) -> Option<u64> {
-        self.active_remote().map(|op| op.id)
-    }
-
     pub(crate) fn operation_id_for_sync(&self, sync_id: Option<u64>) -> Option<String> {
         self.active_remote()
             .filter(|op| Some(op.id) == sync_id)
@@ -458,11 +431,6 @@ impl DriveSyncCoordinator {
         self.active_remote().is_some_and(|op| {
             op.is_awaiting_status() && op.matches_session(session_id, current_session)
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_local_meta(&self) -> Option<&(PathBuf, DriveSyncMeta)> {
-        self.pending_local_meta.as_ref()
     }
 
     pub(crate) fn set_pending_local_meta(&mut self, path: PathBuf, meta: DriveSyncMeta) {
@@ -1077,7 +1045,7 @@ mod tests {
         assert!(coord.mark_awaiting_authoritative_status(Some(id), 2));
 
         // Non-authoritative StreamEvent without matching completion must NOT release.
-        let idle = DriveSyncServerState::from_in_flight(false);
+        let idle = DriveSyncServerState::default();
         let eff = coord.reconcile(DriveReconcileInput {
             session_id: "sess-1",
             current_session_id: Some("sess-1"),
@@ -1145,7 +1113,7 @@ mod tests {
         assert!(op.confirmed_started_at_event.is_none());
 
         assert!(coord.mark_awaiting_authoritative_status(Some(id), 2));
-        let idle = DriveSyncServerState::from_in_flight(false);
+        let idle = DriveSyncServerState::default();
         let eff = coord.reconcile(DriveReconcileInput {
             session_id: "sess-1",
             current_session_id: Some("sess-1"),
@@ -1175,5 +1143,448 @@ mod tests {
             resume_generation: 1,
         });
         assert!(!eff_dup.request_status_probe);
+
+        // Clearing completed probe gen 1 unlocks follow-up probes on later idle events.
+        coord.clear_completed_probe_generation(1);
+        let eff_after_clear = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(13),
+            drive_state: &idle,
+            source: DriveSyncReconcileSource::StreamEvent,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(eff_after_clear.request_status_probe);
+    }
+
+    #[test]
+    fn canceled_conflict_and_mismatched_operation_id_preserve_drafts() {
+        let path = PathBuf::from("/tmp/coord-outcomes.tb");
+        let mut coord = DriveSyncCoordinator::default();
+        let id = start_pull(&mut coord, "op-pull-a", &path, 1);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id), 2));
+
+        // Direct reply confirmation rules: conflict preserves, mismatched/missing is unconfirmed,
+        // canceled preserves, matching committed+discard confirms discard.
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), true),
+            DrivePullDiscardConfirmation::ConfirmedPreserve
+        );
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), false),
+            DrivePullDiscardConfirmation::Unconfirmed
+        );
+        coord.last_observed_pull_outcome = Some(("op-other".into(), true, true));
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), false),
+            DrivePullDiscardConfirmation::Unconfirmed
+        );
+        coord.last_observed_pull_outcome = Some(("op-pull-a".into(), false, false));
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), false),
+            DrivePullDiscardConfirmation::ConfirmedPreserve
+        );
+        coord.last_observed_pull_outcome = Some(("op-pull-a".into(), true, false));
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), false),
+            DrivePullDiscardConfirmation::ConfirmedPreserve
+        );
+        coord.last_observed_pull_outcome = Some(("op-pull-a".into(), true, true));
+        assert_eq!(
+            coord.direct_reply_confirmation(Some("op-pull-a"), false),
+            DrivePullDiscardConfirmation::ConfirmedDiscard
+        );
+
+        // Reconcile on conflict (committed=true, discard_drafts=false) releases WITHOUT discarding.
+        let conflict = DriveSyncServerState {
+            in_flight: false,
+            operation_id: None,
+            last_pull_outcome: Some(("op-pull-a".into(), true, false)),
+        };
+        let eff = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(8),
+            drive_state: &conflict,
+            source: DriveSyncReconcileSource::StreamEvent,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(!coord.has_destructive_pull());
+        assert!(eff.discard_drafts.is_none());
+        assert!(eff.resume_draft_sync);
+        assert!(eff.drain_pending_replacements);
+    }
+
+    #[test]
+    fn transport_loss_rejects_earlier_idle_events_and_deduplicates_delayed_probes() {
+        let path = PathBuf::from("/tmp/coord-earlier.tb");
+        let mut coord = DriveSyncCoordinator::default();
+        let id = start_pull(&mut coord, "op-pull-1", &path, 1);
+
+        // Confirm op-pull-1 running at event 10.
+        let running = DriveSyncServerState {
+            in_flight: true,
+            operation_id: Some("op-pull-1".into()),
+            last_pull_outcome: None,
+        };
+        let _ = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(10),
+            drive_state: &running,
+            source: DriveSyncReconcileSource::StreamEvent,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(coord.mark_awaiting_authoritative_status(Some(id), 2));
+
+        // Earlier queued idle event (event 9 < 10) must NOT release or clear server_in_flight.
+        let idle = DriveSyncServerState::default();
+        let _ = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(9),
+            drive_state: &idle,
+            source: DriveSyncReconcileSource::StreamEvent,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(coord.has_destructive_pull());
+        assert!(coord.server_in_flight());
+
+        // Authoritative probe at event 10 confirming op absent releases cleanly.
+        let eff = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(10),
+            drive_state: &idle,
+            source: DriveSyncReconcileSource::AuthoritativeProbe,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(!coord.has_destructive_pull());
+        assert!(eff.resume_draft_sync);
+
+        // Unconfirmed transport-lost pull receiving earlier idle status probe schedules one
+        // deduplicated delayed follow-up per current_event.
+        let id2 = start_pull(&mut coord, "op-pull-2", &path, 3);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id2), 4));
+        let first =
+            coord.observe_earlier_status_probe("sess-1", Some("sess-1"), 15, 14, &idle, true);
+        assert!(first.safe_idle_reconcile);
+        assert!(first.schedule_delayed_followup);
+        let dup = coord.observe_earlier_status_probe("sess-1", Some("sess-1"), 15, 14, &idle, true);
+        assert!(!dup.schedule_delayed_followup);
+    }
+
+    #[test]
+    fn queued_reconnect_projection_cannot_release_newer_pull_or_invalidate_probe() {
+        let path = PathBuf::from("/tmp/coord-epoch.tb");
+        let mut coord = DriveSyncCoordinator::default();
+        let id = start_pull(&mut coord, "op-epoch", &path, 10);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id), 20));
+        assert!(coord.has_pending_recovery_newer_than(19));
+        assert!(coord.has_pending_recovery_newer_than(20));
+        assert!(!coord.has_pending_recovery_newer_than(21));
+
+        // Queued reconnect projection from epoch 20 (<= recovery_epoch 20) MUST NOT release.
+        let idle = DriveSyncServerState::default();
+        let _ = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(5),
+            drive_state: &idle,
+            source: DriveSyncReconcileSource::ReconnectedProjection {
+                subscription_epoch: 20,
+            },
+            is_remote: false,
+            connected: true,
+            resume_generation: 3,
+        });
+        assert!(coord.has_destructive_pull());
+
+        // Manual reconnect probe dedup shares pending_probe_generation with competing follow-ups.
+        assert!(coord.needs_manual_reconnect_projection_probe(3));
+        coord.record_pending_probe_generation(3);
+        assert!(!coord.needs_manual_reconnect_projection_probe(3));
+        coord.record_status_probe_epoch(25);
+        assert!(coord.has_pending_recovery_newer_than(25));
+
+        // Fresh reconnect projection with epoch 26 (> recovery_epoch) releases cleanly.
+        let _ = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: Some(&path),
+            path_digest: None,
+            source_event: Some(6),
+            drive_state: &idle,
+            source: DriveSyncReconcileSource::ReconnectedProjection {
+                subscription_epoch: 26,
+            },
+            is_remote: false,
+            connected: true,
+            resume_generation: 3,
+        });
+        assert!(!coord.has_destructive_pull());
+    }
+
+    #[test]
+    fn reconcile_matches_compact_path_digest_for_local_and_remote_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = dir.path().join("digest-local.tb");
+        std::fs::write(&local_path, "{}").unwrap();
+        let canon = std::fs::canonicalize(&local_path).unwrap();
+        let local_digest = notebook_path_digest(&canon);
+
+        let mut coord = DriveSyncCoordinator::default();
+        let id = start_pull(&mut coord, "op-local", &local_path, 1);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id), 2));
+
+        // Matching compact digest confirms our op is running (does not drop pull as mismatched path).
+        let running = DriveSyncServerState {
+            in_flight: true,
+            operation_id: Some("op-local".into()),
+            last_pull_outcome: None,
+        };
+        let _ = coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: None,
+            path_digest: Some(&local_digest),
+            source_event: Some(10),
+            drive_state: &running,
+            source: DriveSyncReconcileSource::AuthoritativeProbe,
+            is_remote: false,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(coord.has_destructive_pull());
+        assert_eq!(
+            coord.active_remote().unwrap().confirmed_started_at_event,
+            Some(10)
+        );
+
+        // Remote path matches raw digest without calling local canonicalize.
+        let remote_path = PathBuf::from("/remote/nonexistent/book.tb");
+        let remote_digest = notebook_path_digest(&remote_path);
+        let mut remote_coord = DriveSyncCoordinator::default();
+        let rid = start_pull(&mut remote_coord, "op-remote", &remote_path, 1);
+        assert!(remote_coord.mark_awaiting_authoritative_status(Some(rid), 2));
+        let remote_running = DriveSyncServerState {
+            in_flight: true,
+            operation_id: Some("op-remote".into()),
+            last_pull_outcome: None,
+        };
+        let _ = remote_coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: None,
+            path_digest: Some(&remote_digest),
+            source_event: Some(4),
+            drive_state: &remote_running,
+            source: DriveSyncReconcileSource::AuthoritativeProbe,
+            is_remote: true,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(remote_coord.has_destructive_pull());
+
+        // Mismatched digest releases the destructive pull and resumes draft sync.
+        let wrong_digest = notebook_path_digest(Path::new("/other/notebook.tb"));
+        let eff = remote_coord.reconcile(DriveReconcileInput {
+            session_id: "sess-1",
+            current_session_id: Some("sess-1"),
+            path: None,
+            path_digest: Some(&wrong_digest),
+            source_event: Some(5),
+            drive_state: &DriveSyncServerState::default(),
+            source: DriveSyncReconcileSource::AuthoritativeProbe,
+            is_remote: true,
+            connected: true,
+            resume_generation: 1,
+        });
+        assert!(!remote_coord.has_destructive_pull());
+        assert!(eff.resume_draft_sync);
+    }
+
+    #[test]
+    fn deferred_drive_status_from_pull_a_never_releases_pull_b() {
+        let path = PathBuf::from("/tmp/coord-deferred.tb");
+        let mut coord = DriveSyncCoordinator::default();
+        let id_a = start_pull(&mut coord, "op-a", &path, 1);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id_a), 10));
+
+        let deferred_a = coord
+            .build_deferred_status(Some(path.clone()), None, DriveSyncServerState::default(), 7)
+            .expect("build deferred status for pull A");
+        assert!(coord.deferred_status_matches_active(&deferred_a, 7));
+        assert!(!coord.deferred_status_matches_active(&deferred_a, 8));
+
+        // Pull A completes and later disconnected Pull B starts with new operation_id & epoch.
+        let (cleared, _) = coord.clear_remote_sync(Some(id_a));
+        assert!(cleared);
+        let id_b = start_pull(&mut coord, "op-b", &path, 11);
+        assert!(coord.mark_awaiting_authoritative_status(Some(id_b), 20));
+        assert!(
+            !coord.deferred_status_matches_active(&deferred_a, 7),
+            "deferred status from Pull A must never match Pull B"
+        );
+    }
+
+    #[test]
+    fn build_drive_sync_request_wraps_confirmed_and_fallback_pull_in_at_notebook() {
+        let path = PathBuf::from("/tmp/confirm.tb");
+        let confirm = PendingDrivePullConfirm {
+            path: path.clone(),
+            session_id: "sess-a".into(),
+            revision: 5,
+            server_draft_generation: 9,
+            local_draft_generation: 2,
+            file_id: Some("file-1".into()),
+        };
+        let req = build_drive_sync_request(DriveSyncRequestSpec {
+            force: false,
+            pull: true,
+            discard_local: true,
+            confirm: Some(&confirm),
+            fallback_path: None,
+            fallback_session_id: None,
+            fallback_file_id: None,
+            operation_id: Some("op-1".into()),
+        });
+        assert!(matches!(
+            req,
+            Request::AtNotebook {
+                path: p,
+                expected_session: Some(s),
+                request: inner,
+            } if p == path && s == "sess-a" && matches!(
+                *inner,
+                Request::DriveSync {
+                    force: false,
+                    pull: true,
+                    discard_local: true,
+                    expected_revision: Some(5),
+                    expected_draft_generation: Some(9),
+                    expected_file_id: Some(ref fid),
+                    operation_id: Some(ref oid),
+                } if fid == "file-1" && oid == "op-1"
+            )
+        ));
+
+        // Non-pull push without confirm sends bare Request::DriveSync.
+        let push = build_drive_sync_request(DriveSyncRequestSpec {
+            force: false,
+            pull: false,
+            discard_local: false,
+            confirm: None,
+            fallback_path: Some(&path),
+            fallback_session_id: Some("sess-a"),
+            fallback_file_id: Some("file-1"),
+            operation_id: Some("op-push".into()),
+        });
+        assert!(matches!(
+            push,
+            Request::DriveSync {
+                pull: false,
+                expected_file_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn reconcile_local_meta_preserves_new_copy_and_respects_disk_manifest() {
+        use turbobook::drive::{DriveSyncManifest, save_manifest};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.tb");
+        std::fs::write(&path, "{}").unwrap();
+        let meta_a = crate::test_fixtures::sample_drive_meta("file-a", DriveSyncState::Synced);
+        let meta_b = crate::test_fixtures::sample_drive_meta("file-b", DriveSyncState::Synced);
+        let meta_c = crate::test_fixtures::sample_drive_meta("file-c", DriveSyncState::Synced);
+
+        save_manifest(
+            &path,
+            &DriveSyncManifest {
+                file_id: "file-b".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: meta_b.web_view_link.clone(),
+                head_revision_id: None,
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: None,
+                conflict: false,
+                conflict_message: None,
+            },
+        )
+        .unwrap();
+
+        let mut coord = DriveSyncCoordinator::default();
+        coord.set_pending_local_meta(path.clone(), meta_b.clone());
+
+        // Delayed saved event carrying stale file-a is overridden by disk manifest file-b.
+        let mut snap = crate::test_fixtures::sample_snapshot(2, "x = 2");
+        snap.path = Some(path.clone());
+        snap.saved_revision = 2;
+        snap.drive = Some(meta_a);
+        coord.reconcile_local_meta(&mut snap, false, true, Some("saved"));
+        assert_eq!(
+            snap.drive.as_ref().map(|d| d.file_id.as_str()),
+            Some("file-b")
+        );
+        assert_eq!(
+            snap.drive.as_ref().map(|d| d.state),
+            Some(DriveSyncState::Dirty)
+        );
+
+        // Matching file-b clears pending_local_meta.
+        snap.drive = Some(meta_b.clone());
+        coord.reconcile_local_meta(&mut snap, false, false, Some("notebook_saved"));
+        assert!(coord.pending_local_meta.is_none());
+
+        // External disk manifest update to file-c overrides pending file-b and clears it.
+        coord.set_pending_local_meta(path.clone(), meta_b);
+        save_manifest(
+            &path,
+            &DriveSyncManifest {
+                file_id: "file-c".into(),
+                name: "demo.ipynb".into(),
+                web_view_link: meta_c.web_view_link.clone(),
+                head_revision_id: None,
+                remote_modified_time: None,
+                last_synced_at: None,
+                last_synced_sha256: None,
+                conflict: false,
+                conflict_message: None,
+            },
+        )
+        .unwrap();
+        snap.drive = Some(meta_c);
+        coord.reconcile_local_meta(&mut snap, false, false, Some("notebook_saved"));
+        assert!(coord.pending_local_meta.is_none());
+        assert_eq!(
+            snap.drive.as_ref().map(|d| d.file_id.as_str()),
+            Some("file-c")
+        );
     }
 }
